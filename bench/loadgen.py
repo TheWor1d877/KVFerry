@@ -47,6 +47,27 @@ class DependencyError(RuntimeError):
     pass
 
 
+def _probe_component_endpoints(group: str) -> None:
+    # TODO B 类条目一：每轮发请求前对依赖组件端点做连接前探活，就绪才继续；
+    # 未配置或不可达报 DependencyError，不降级为无依据轮次（与网关端点不降级
+    # 口径一致）。协议选型理由见 config.probe_grpc_endpoint。
+    try:
+        if config.group_needs_kvferry_storage(group):
+            config.probe_grpc_endpoint(
+                config.storage_endpoint(),
+                config.ENV_STORAGE_ENDPOINT,
+                "KVFerry 存储节点",
+            )
+        if config.group_needs_decision_service(group):
+            config.probe_grpc_endpoint(
+                config.decision_endpoint(),
+                config.ENV_DECISION_ENDPOINT,
+                "决策服务",
+            )
+    except ValueError as exc:
+        raise DependencyError(str(exc)) from None
+
+
 @dataclass
 class RoundSpec:
     tier: str
@@ -901,6 +922,7 @@ def judge_reconciliation(
 
 def run_round(spec: RoundSpec) -> dict[str, Any]:
     gateway = check_gateway(spec.gateway)
+    _probe_component_endpoints(spec.group)
     trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:
@@ -1015,6 +1037,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
 
 def warmup_round(spec: RoundSpec) -> int:
     gateway = check_gateway(spec.gateway)
+    _probe_component_endpoints(spec.group)
     trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:

@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/audit"
@@ -305,6 +306,10 @@ func run(args []string) int {
 		Remote:          remoteClient,
 		Log:             log,
 	}))
+	// 标准健康检查（grpc.health.v1，TODO B 类条目一）：与业务 gRPC 同端口，
+	// 消费方连接前探活复用此端点；就绪状态与 BlockStore 的 Ready 同源（D46），
+	// 协议选型理由见 server.NewHealth。
+	grpc_health_v1.RegisterHealthServer(gsrv, server.NewHealth(ready.Load))
 
 	lis, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {

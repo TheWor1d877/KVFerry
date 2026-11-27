@@ -129,6 +129,9 @@ def main(argv: list[str] | None = None) -> int:
         cost_tables.tuned = interbench.sweep_tuned(
             Path(args.trace) if args.trace else None, cost_tables
         )
+        # 版本目录落盘即注入链源头（TODO B 类条目二）：目录名是权威版本号，
+        # 消费方（bench 的 cost_table_version、决策服务与取回组件）经
+        # KVFERRY_COST_TABLE_ROOT 按版本读取，约定见 tables.py 顶部注释。
         final_dir = tables.write_version(table_root, cost_tables)
         print(f"落盘版本目录: {final_dir}", file=sys.stderr)
         return 0

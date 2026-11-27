@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import socket
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,12 @@ ENV_DECISION_ENDPOINT = "KVFERRY_DECISION_ENDPOINT"
 ENV_FETCH_BUDGET = "KVFERRY_FETCH_BUDGET_BYTES"
 ENV_CONNECTOR_BUDGET = "KVFERRY_CONNECTOR_BUDGET_BYTES"
 ENV_COST_TABLE_VERSION = "KVFERRY_COST_TABLE_VERSION"
+ENV_COST_TABLE_ROOT = "KVFERRY_COST_TABLE_ROOT"
+
+# 表版本目录命名与 calibrate/tables.py 的 _DIR_NAME_RE 同口径：UTC 时刻目录名，
+# 消费方按目录名字典序取最新（D29）。
+_VERSION_DIR_RE = re.compile(r"^\d{8}T\d{6}Z$")
+GRPC_PROBE_TIMEOUT_S = 5.0
 
 
 DEFAULT_DATA_ROOT = "~/kvferry-bench/data"
@@ -303,6 +310,76 @@ def gateway_endpoint() -> str | None:
     return value or None
 
 
+def storage_endpoint() -> str | None:
+    value = os.environ.get(ENV_STORAGE_ENDPOINT, "").strip()
+    return value or None
+
+
+def decision_endpoint() -> str | None:
+    value = os.environ.get(ENV_DECISION_ENDPOINT, "").strip()
+    return value or None
+
+
+def group_needs_kvferry_storage(group: str) -> bool:
+    # 依赖表是唯一口径：kvferry-storage 组件依赖即需 KVFERRY_STORAGE_ENDPOINT，
+    # layered-storage 组（sticky-static）不在此列。
+    return "kvferry-storage" in GROUP_DEPENDENCIES[group]
+
+
+def group_needs_decision_service(group: str) -> bool:
+    return "decision-service" in GROUP_DEPENDENCIES[group]
+
+
+def _split_grpc_endpoint(endpoint: str) -> tuple[str, int]:
+    # gRPC 端点格式：host:port；IPv6 写 [host]:port；监听通配 ":port" 与 "0.0.0.0"
+    # 统一按 127.0.0.1 探活。带 scheme 或缺端口属配置错误，直接报错不猜。
+    text = endpoint.strip()
+    if "://" in text:
+        raise ValueError(f"gRPC 端点不接受 URL scheme: {endpoint}")
+    if text.startswith("["):
+        host, sep, rest = text[1:].partition("]")
+        port_text = rest.lstrip(":") if sep else ""
+        if not sep or not port_text or ":" in port_text:
+            raise ValueError(f"gRPC 端点 IPv6 形式须为 [host]:port: {endpoint}")
+    else:
+        host, sep, port_text = text.rpartition(":")
+        if not sep or ":" in port_text or not port_text:
+            raise ValueError(f"gRPC 端点须为 host:port: {endpoint}")
+    try:
+        port = int(port_text)
+    except ValueError:
+        raise ValueError(f"gRPC 端点端口不是整数: {endpoint}") from None
+    if not 0 < port < 65536:
+        raise ValueError(f"gRPC 端点端口越界: {endpoint}")
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    return host, port
+
+
+def probe_grpc_endpoint(endpoint: str | None, env_name: str, label: str) -> str:
+    """gRPC 组件端点连接前探活：读地址、TCP 拨号验证可达，就绪才继续。
+
+    协议选型（TODO B 类条目一）：存储与决策的就绪判定协议统一为 gRPC 标准健康
+    检查（grpc.health.v1），服务端实现见 storage/internal/server/health.go 与
+    decision/internal/health/grpc.go，探活复用业务 gRPC 端口，不另开 HTTP 健康端口。
+    bench 不引入 grpcio（不新增第三方依赖），消费侧探活取 TCP 拨号口径，验证端口
+    监听与进程可达；完整 health.v1 Check 由 Go 侧挂载路径（取回组件）执行。
+    """
+    if not endpoint:
+        raise ValueError(
+            f"未配置 {env_name}；{label} 不降级为无地址轮次（与网关端点不降级口径一致）"
+        )
+    host, port = _split_grpc_endpoint(endpoint)
+    try:
+        with socket.create_connection((host, port), timeout=GRPC_PROBE_TIMEOUT_S):
+            pass
+    except OSError as exc:
+        raise ValueError(
+            f"{label} 端点探活失败: {endpoint}（{type(exc).__name__}: {exc}）"
+        ) from None
+    return endpoint
+
+
 def _int_env(name: str) -> int | None:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -319,7 +396,33 @@ def connector_budget_bytes() -> int | None:
 
 
 def cost_table_version() -> str:
-    return os.environ.get(ENV_COST_TABLE_VERSION, "").strip() or "unknown"
+    # 代价表版本注入链（TODO B 类条目二）：calibrate write_version 在
+    # KVFERRY_COST_TABLE_ROOT 下落版本目录（UTC 时刻目录名，D29）→ 本函数读取 →
+    # run_meta.json 的 cost_table_version 记真实版本。优先级：显式
+    # KVFERRY_COST_TABLE_VERSION 最高（校准复跑指定历史版本）；未声明时按
+    # calibrate/tables.py 同口径扫描表库根取字典序最新版本目录名。
+    # 版本目录缺失（根未设、根不可读、根下无版本目录）一律记 unknown，不报错、
+    # 不猜测：unknown 正是决策侧「表缺失退回」的语义基础（D30、D36），掩盖缺失
+    # 会让退回链路失去触发条件。
+    explicit = os.environ.get(ENV_COST_TABLE_VERSION, "").strip()
+    if explicit:
+        return explicit
+    return _latest_table_version(os.environ.get(ENV_COST_TABLE_ROOT, ""))
+
+
+def _latest_table_version(root_text: str) -> str:
+    if not root_text:
+        return "unknown"
+    root = Path(root_text).expanduser()
+    try:
+        candidates = sorted(
+            p.name
+            for p in root.iterdir()
+            if p.is_dir() and _VERSION_DIR_RE.fullmatch(p.name)
+        )
+    except OSError:
+        return "unknown"
+    return candidates[-1] if candidates else "unknown"
 
 
 

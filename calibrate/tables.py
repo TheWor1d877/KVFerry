@@ -22,6 +22,16 @@ TUNED_FILE = "tuned.json"
 MANIFEST_FILE = "manifest.json"
 TABLE_FILES = (T1_FILE, T2_FILE, T3_FILE, T4_FILE, TUNED_FILE)
 
+# 版本目录约定（D29、D30，TODO B 类条目二）：表库根（KVFERRY_COST_TABLE_ROOT）
+# 下每个版本一个目录，目录名为 UTC 时刻 YYYYMMDDTHHMMSSZ；目录内固定五张表
+# t1_fetch/t2_recompute/t3_interference/t4_decision/tuned.json 加 manifest.json，
+# manifest.version 与目录名逐字一致，各表文件内 version 也与目录名一致（D30）。
+# 产出只增不改：write_version 只落新目录，旧版本目录永不回写。
+# 消费方（bench、决策服务、取回组件）按版本读取：显式声明了版本号
+# （KVFERRY_COST_TABLE_VERSION）就打开同名目录，缺文件即报错退回（D30、D36）；
+# 声明为 unknown 就按目录名字典序取最新。bench 的 run_meta.json 依同口径回填
+# cost_table_version：表库根下能发现版本目录就记最新目录名，发现不了记 unknown，
+# 不掩盖缺失——unknown 正是决策侧「表缺失退回」的语义基础（D30、D36）。
 _DIR_NAME_RE = re.compile(r"^\d{8}T\d{6}Z$")
 _UNKNOWN = "unknown"
 _COLLISION_RETRIES = 3
