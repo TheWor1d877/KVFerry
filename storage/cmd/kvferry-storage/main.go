@@ -25,6 +25,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/startup"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
+	"github.com/TheWor1d877/KVFerry/storage/internal/transfer"
 )
 
 // reasonSinkDemoted 是下沉成功后本机段回收的原因取值（D50）。
@@ -256,6 +257,37 @@ func run(args []string) int {
 	go hb.Run(hbCtx)
 
 	lru := cache.New(cfg.ReadCacheBytes)
+
+	// 数据通道发送端装配（M3/M5 最小接线）：与 gRPC 服务同进程（R36），段文件
+	// 句柄与 DRAM LRU 都在本进程内。限速按 rate_limit_mbps 注入，0 关闭（D60）；
+	// 路径选择接线属 TODO 项，本装配固定 TCP 行为，不受 transfer_path 开关影响。
+	transferMaxBytes := uint32(nodeSpec.BlockBytes)
+	if nodeSpec.BlockBytes <= 0 || int64(transferMaxBytes) != nodeSpec.BlockBytes {
+		fmt.Fprintln(os.Stderr, fmt.Errorf("block_bytes %d out of transfer range", nodeSpec.BlockBytes))
+		return 1
+	}
+	sender := transfer.NewSender(store, lru, transferMaxBytes, log)
+	if cfg.RateLimitMbps > 0 {
+		sender.SetLimiter(transfer.NewLimiter(cfg.RateLimitMbps, 0))
+	}
+	chanSrv := transfer.New(transferMaxBytes, sender, log)
+	defer chanSrv.Close()
+	transferLis, err := net.Listen("tcp", cfg.TransferListen)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, fmt.Errorf("listen transfer %s: %w", cfg.TransferListen, err))
+		return 1
+	}
+	go func() {
+		if err := chanSrv.Serve(transferLis); err != nil {
+			log.Warn("transfer serve stopped", telemetry.Fields{
+				Result: "failed",
+				Reason: err.Error(),
+			})
+		}
+	}()
+	log.Info("transfer channel serving", telemetry.Fields{
+		Result: cfg.TransferListen,
+	})
 
 	var ready atomic.Bool
 	ready.Store(true)

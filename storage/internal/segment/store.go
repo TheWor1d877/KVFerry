@@ -517,6 +517,44 @@ func (s *Store) Get(blockHash string) ([]byte, int64, error) {
 	return data, seq, nil
 }
 
+// Lookup 按块哈希查数据区偏移与块字节数，只读不改状态，供控制面批量查询（D57）。
+// 数据偏移取段基址加段头长度；写入时块字节已按节点口径校验，长度直接取口径，不读段头。
+// 未命中返回 ok=false，其余值置零；加锁方式与 Get 的映射查询一致。
+func (s *Store) Lookup(blockHash string) (segmentSeq int64, dataOffset int64, blockBytes int64, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seq, found := s.index[blockHash]
+	if !found {
+		return 0, 0, 0, false
+	}
+	return seq, s.offset(seq) + HeaderSize, s.kvSpec.BlockBytes, true
+}
+
+// File 返回段数据文件句柄，供发送端按段偏移 sendfile 直发 socket（R38）。
+// 调用方只读使用，不得关闭；文件由 Store.Close 统一关闭。
+func (s *Store) File() *os.File {
+	return s.f
+}
+
+// SegmentDataCRC 返回已写段记录的块数据 CRC32C，供数据帧头复用（D58）。
+// 直接读段头，不读块字节；段号越界、段头损坏或状态非已写时返回 ok=false。
+func (s *Store) SegmentDataCRC(segmentSeq int64) (uint32, bool) {
+	if segmentSeq < 0 || segmentSeq >= s.totalSegments {
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	buf := make([]byte, HeaderSize)
+	if _, err := s.f.ReadAt(buf, s.offset(segmentSeq)); err != nil {
+		return 0, false
+	}
+	h, err := Decode(buf)
+	if err != nil || h.State != StateWritten {
+		return 0, false
+	}
+	return h.DataCRC, true
+}
+
 // touchLocked 刷新块的最后访问逻辑序号，调用方须持写锁。
 func (s *Store) touchLocked(blockHash string) {
 	s.accessGen++

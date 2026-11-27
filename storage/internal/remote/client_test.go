@@ -35,6 +35,12 @@ func (f *failingPeer) GetBlock(ctx context.Context, in *api.GetBlockRequest, opt
 	return nil, errors.New("peer read failed")
 }
 
+// LookupBlocks 是 BlockStoreClient 新增方法的最小桩（D57）：远端读路径不使用批量查询，
+// 这里只满足接口，调用即失败。
+func (f *failingPeer) LookupBlocks(ctx context.Context, in *api.LookupBlocksRequest, opts ...grpc.CallOption) (*api.LookupBlocksResponse, error) {
+	return nil, errors.New("peer lookup failed")
+}
+
 func (f *failingPeer) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

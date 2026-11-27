@@ -90,3 +90,41 @@ func TestUpdateExistingKey(t *testing.T) {
 		t.Errorf("get = len %d ok %v, want 60 true", len(got), ok)
 	}
 }
+func TestPinSkipsEviction(t *testing.T) {
+	lru := New(40)
+	lru.Put("a", make([]byte, 40))
+	if !lru.Pin("a") {
+		t.Fatal("pin existing entry failed")
+	}
+	if got := lru.RefCount("a"); got != 1 {
+		t.Fatalf("refcount = %d, want 1", got)
+	}
+	// 唯一队尾块被 pin，驱逐跳过后 b 仍加入，容量暂超限。
+	lru.Put("b", make([]byte, 40))
+	if _, ok := lru.Get("a"); !ok {
+		t.Error("pinned entry a must not be evicted")
+	}
+
+	lru.Unpin("a")
+	if got := lru.RefCount("a"); got != 0 {
+		t.Fatalf("refcount after unpin = %d, want 0", got)
+	}
+	lru.Unpin("a")
+	if got := lru.RefCount("a"); got != 0 {
+		t.Fatalf("refcount after extra unpin = %d, want 0", got)
+	}
+	lru.Put("c", make([]byte, 40))
+	if _, ok := lru.Get("a"); ok {
+		t.Error("unpinned entry a should be reclaimable")
+	}
+}
+
+func TestPinMissDoesNotCreate(t *testing.T) {
+	lru := New(40)
+	if lru.Pin("missing") {
+		t.Error("pin on absent entry should fail")
+	}
+	if got := lru.RefCount("missing"); got != 0 {
+		t.Errorf("refcount = %d, want 0", got)
+	}
+}

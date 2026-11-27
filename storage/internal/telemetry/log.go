@@ -39,6 +39,24 @@ type Fields struct {
 	Shards int64
 	// Entries 记清单条目数（D48、D55）。
 	Entries int64
+	// RequestID 记推理请求标识，传输引擎链路打点使用。
+	RequestID string
+	// SourceNode 记块来源存储节点，传输引擎链路打点使用。
+	SourceNode string
+	// StateFrom 与 StateTo 记块或请求状态迁移前后值，传输引擎链路打点使用。
+	StateFrom string
+	StateTo   string
+	// RateWaitMs 记令牌桶等待耗时，传输引擎打点使用。
+	RateWaitMs int64
+	// Path 记传输路径，取 tcp 或 rdma。
+	Path string
+	// FrameType 记数据通道帧类型。
+	FrameType string
+	// ConnID 记数据通道连接标识。
+	ConnID string
+	// Hit 与 Miss 记批量查询命中与未命中块数。
+	Hit  int64
+	Miss int64
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希与时间戳，经短哈希得到，
@@ -143,6 +161,36 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Entries != 0 {
 		attrs = append(attrs, slog.Int64("entries", f.Entries))
+	}
+	if f.RequestID != "" {
+		attrs = append(attrs, slog.String("request_id", f.RequestID))
+	}
+	if f.SourceNode != "" {
+		attrs = append(attrs, slog.String("source_node", f.SourceNode))
+	}
+	if f.StateFrom != "" {
+		attrs = append(attrs, slog.String("state_from", f.StateFrom))
+	}
+	if f.StateTo != "" {
+		attrs = append(attrs, slog.String("state_to", f.StateTo))
+	}
+	if f.RateWaitMs != 0 {
+		attrs = append(attrs, slog.Int64("rate_wait_ms", f.RateWaitMs))
+	}
+	if f.Path != "" {
+		attrs = append(attrs, slog.String("path", f.Path))
+	}
+	if f.FrameType != "" {
+		attrs = append(attrs, slog.String("frame_type", f.FrameType))
+	}
+	if f.ConnID != "" {
+		attrs = append(attrs, slog.String("conn_id", f.ConnID))
+	}
+	if f.Hit != 0 {
+		attrs = append(attrs, slog.Int64("hit", f.Hit))
+	}
+	if f.Miss != 0 {
+		attrs = append(attrs, slog.Int64("miss", f.Miss))
 	}
 	return attrs
 }

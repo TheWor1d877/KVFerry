@@ -71,6 +71,12 @@ func TestDefaults(t *testing.T) {
 	if cfg.AuditMaxMbps != 128 {
 		t.Errorf("audit_max_mbps = %d, want 128", cfg.AuditMaxMbps)
 	}
+	if cfg.TransferListen != ":9101" {
+		t.Errorf("transfer_listen = %q, want :9101", cfg.TransferListen)
+	}
+	if cfg.RateLimitMbps != 0 {
+		t.Errorf("rate_limit_mbps = %d, want 0 (disabled)", cfg.RateLimitMbps)
+	}
 }
 
 func TestMissingRequired(t *testing.T) {
@@ -122,6 +128,39 @@ func TestSaveRateRatioOutOfRange(t *testing.T) {
 	}
 }
 
+func TestTransferPathDefaultsToTCP(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullRequired))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TransferPath != "tcp" {
+		t.Errorf("transfer_path = %q, want tcp", cfg.TransferPath)
+	}
+}
+
+func TestTransferPathExplicitRDMA(t *testing.T) {
+	content := fullRequired + "\ntransfer_path: rdma\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TransferPath != "rdma" {
+		t.Errorf("transfer_path = %q, want rdma", cfg.TransferPath)
+	}
+}
+
+func TestTransferPathRejectsUnknown(t *testing.T) {
+	for _, path := range []string{"udp", "TCP", "rdma ", "infiniband"} {
+		content := fullRequired + "\ntransfer_path: \"" + path + "\"\n"
+		_, err := Load(writeConfig(t, content))
+		if err == nil {
+			t.Errorf("transfer_path %q should be rejected", path)
+		} else if !strings.Contains(err.Error(), "transfer_path") {
+			t.Errorf("error %q should mention transfer_path", err.Error())
+		}
+	}
+}
+
 func TestReadCacheBytesZero(t *testing.T) {
 	content := fullRequired + "\nread_cache_bytes: 0\n"
 	cfg, err := Load(writeConfig(t, content))
@@ -130,5 +169,35 @@ func TestReadCacheBytesZero(t *testing.T) {
 	}
 	if cfg.ReadCacheBytes != 0 {
 		t.Errorf("read_cache_bytes = %d, want 0 (explicit zero disables cache)", cfg.ReadCacheBytes)
+	}
+}
+func TestTransferListenExplicit(t *testing.T) {
+	// 双实例演练时 gRPC 与数据通道各占一个端口，两个进程配置互不冲突。
+	content := fullRequired + "\ntransfer_listen: 127.0.0.1:9201\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TransferListen != "127.0.0.1:9201" {
+		t.Errorf("transfer_listen = %q, want 127.0.0.1:9201", cfg.TransferListen)
+	}
+}
+
+func TestRateLimitMbpsExplicitAndNegative(t *testing.T) {
+	content := fullRequired + "\nrate_limit_mbps: 200\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.RateLimitMbps != 200 {
+		t.Errorf("rate_limit_mbps = %d, want 200", cfg.RateLimitMbps)
+	}
+
+	negative := fullRequired + "\nrate_limit_mbps: -1\n"
+	_, err = Load(writeConfig(t, negative))
+	if err == nil {
+		t.Error("negative rate_limit_mbps should be rejected")
+	} else if !strings.Contains(err.Error(), "rate_limit_mbps") {
+		t.Errorf("error %q should mention rate_limit_mbps", err.Error())
 	}
 }

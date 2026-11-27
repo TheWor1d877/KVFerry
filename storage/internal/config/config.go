@@ -29,6 +29,15 @@ type Config struct {
 	AuditIntervalS      int
 	AuditSamplePct      int
 	AuditMaxMbps        int
+	// TransferPath 是数据通道路径，取 tcp 或 rdma（D60）。RDMA 当前为空实现，
+	// 开关只影响选择结果，不改 TCP 行为。
+	TransferPath string
+	// TransferListen 是数据通道监听地址，与 gRPC 监听分开（D57、D58）。双实例
+	// 演练时两个进程各取不同端口，gRPC 与数据通道也各取不同端口。
+	TransferListen string
+	// RateLimitMbps 是数据帧令牌桶限速（D60），0 表示关闭；只作用于数据通道，
+	// 控制面批量查询与完成事件不经过令牌桶。
+	RateLimitMbps int
 }
 
 type fileConfig struct {
@@ -51,6 +60,11 @@ type fileConfig struct {
 	AuditIntervalS      *int     `yaml:"audit_interval_s"`
 	AuditSamplePct      *int     `yaml:"audit_sample_pct"`
 	AuditMaxMbps        *int     `yaml:"audit_max_mbps"`
+	// 空串表示未配置，缺省值由 defaults 补 tcp；与其余字符串键的用法一致。
+	TransferPath string `yaml:"transfer_path"`
+	// 空串表示未配置，缺省值由 defaults 补 :9101；数据通道监听与 gRPC 分开。
+	TransferListen string `yaml:"transfer_listen"`
+	RateLimitMbps  *int   `yaml:"rate_limit_mbps"`
 }
 
 func defaults() Config {
@@ -69,6 +83,10 @@ func defaults() Config {
 		AuditIntervalS:      3600,
 		AuditSamplePct:      1,
 		AuditMaxMbps:        128,
+		TransferPath:        "tcp",
+		// 数据通道缺省监听与 gRPC 的 :9100 相邻，双实例各自改端口不冲突。
+		TransferListen: ":9101",
+		RateLimitMbps:  0,
 	}
 }
 
@@ -143,6 +161,15 @@ func Load(path string) (Config, error) {
 	if fc.AuditMaxMbps != nil {
 		cfg.AuditMaxMbps = *fc.AuditMaxMbps
 	}
+	if fc.TransferPath != "" {
+		cfg.TransferPath = fc.TransferPath
+	}
+	if fc.TransferListen != "" {
+		cfg.TransferListen = fc.TransferListen
+	}
+	if fc.RateLimitMbps != nil {
+		cfg.RateLimitMbps = *fc.RateLimitMbps
+	}
 
 	var missing []string
 	if cfg.NodeID == "" {
@@ -166,6 +193,16 @@ func Load(path string) (Config, error) {
 
 	if cfg.SaveRateRatio < 0 || cfg.SaveRateRatio > 1 {
 		return Config{}, fmt.Errorf("save_rate_ratio must be in [0, 1], got %v", cfg.SaveRateRatio)
+	}
+
+	// 取值只允许 tcp 或 rdma，不做大小写归一，避免配置里的笔误被悄悄接受（D60）。
+	if cfg.TransferPath != "tcp" && cfg.TransferPath != "rdma" {
+		return Config{}, fmt.Errorf("transfer_path must be tcp or rdma, got %q", cfg.TransferPath)
+	}
+
+	// 限速取非负整数，0 表示关闭；负值无意义，拒绝而不是按 0 处理（D60）。
+	if cfg.RateLimitMbps < 0 {
+		return Config{}, fmt.Errorf("rate_limit_mbps must be non-negative, got %d", cfg.RateLimitMbps)
 	}
 
 	return cfg, nil

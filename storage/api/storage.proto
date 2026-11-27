@@ -56,8 +56,28 @@ message BlockEntry {
   int64 block_bytes = 4;
 }
 
+// D57：一次请求的全部块哈希，响应 entries 与请求同序。
+message LookupBlocksRequest {
+  repeated string block_hashes = 1;
+}
+
+// D57：未命中项 found 为 false，segment_offset 与 block_bytes 置零。
+message LookupEntry {
+  string block_hash = 1;
+  bool found = 2;
+  int64 segment_offset = 3;
+  int64 block_bytes = 4;
+}
+
+// D57：批量查询响应。
+message LookupBlocksResponse {
+  repeated LookupEntry entries = 1;
+}
+
 // D40
 service BlockStore {
   rpc PutBlock(PutBlockRequest) returns (PutBlockResponse);
   rpc GetBlock(GetBlockRequest) returns (GetBlockResponse);
+  // D57：批量查地址，一次调用处理整个块列表。
+  rpc LookupBlocks(LookupBlocksRequest) returns (LookupBlocksResponse);
 }
