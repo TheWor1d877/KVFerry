@@ -1,0 +1,32 @@
+"""传输引擎配置键的默认值与校验（D60）。"""
+
+import pytest
+
+from kvferry_connector.config import ConfigError, TransferConfig, validate_config
+
+
+def test_defaults_match_d60():
+    cfg = TransferConfig()
+    assert cfg.transfer_path == "tcp"
+    assert cfg.inflight_blocks_cap is None
+    assert cfg.rate_limit_mbps == 0
+    assert cfg.lookup_timeout_ms == 500
+    assert cfg.recv_buffer_mib == 64
+    validate_config(cfg)
+
+
+def test_path_validation():
+    validate_config(TransferConfig(transfer_path="rdma"))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(transfer_path="udp"))
+
+
+def test_numeric_validation():
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(inflight_blocks_cap=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rate_limit_mbps=-1))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(lookup_timeout_ms=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(recv_buffer_mib=0))

@@ -1,0 +1,72 @@
+"""数据通道连接，与 Go 侧 storage/internal/transfer/conn.go 对应（D58）。
+
+只做连接建立、整帧收发与错误分类，不做业务逻辑；块状态、期限与撤读在 M4 起接入。
+"""
+
+from __future__ import annotations
+
+import socket
+
+from .frame import (
+    FRAME_HEADER_SIZE,
+    Frame,
+    FrameTooLargeError,
+    _parse_header,
+    decode_frame,
+    encode,
+)
+
+# 默认连接与读超时。不设超时，对端不回帧时 recv 会永久阻塞，取回线程跟着挂住。
+DEFAULT_TIMEOUT_S = 10.0
+
+
+def connect(addr: str | tuple[str, int], timeout_s: float = DEFAULT_TIMEOUT_S) -> socket.socket:
+    """连接数据通道。addr 取 host:port 字符串或 (host, port) 元组。"""
+    host, port = _split_addr(addr)
+    sock = socket.create_connection((host, port), timeout=timeout_s)
+    sock.settimeout(timeout_s)
+    return sock
+
+
+def _split_addr(addr: str | tuple[str, int]) -> tuple[str, int]:
+    if isinstance(addr, str):
+        host, sep, port = addr.rpartition(":")
+        if not sep or not host or not port:
+            raise ValueError(f"address {addr!r} must be host:port")
+        return host, int(port)
+    host, port = addr
+    return str(host), int(port)
+
+
+def send_frame(sock: socket.socket, frame: Frame) -> None:
+    """编码并整帧写出。socket 断开时抛 ConnectionError。"""
+    payload = encode(frame)
+    try:
+        sock.sendall(payload)
+    except OSError as exc:
+        raise ConnectionError(f"send frame: {exc}") from exc
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    chunks: list[bytes] = []
+    got = 0
+    while got < size:
+        try:
+            chunk = sock.recv(size - got)
+        except OSError as exc:
+            raise ConnectionError(f"recv frame: {exc}") from exc
+        if not chunk:
+            raise ConnectionError(f"connection closed after {got} of {size} bytes")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def recv_frame(sock: socket.socket, max_block_bytes: int) -> Frame:
+    """读满定长头，按头里的长度读数据区，再整帧解码。断线抛 ConnectionError。"""
+    head = _recv_exact(sock, FRAME_HEADER_SIZE)
+    _frame_type, _result, _block_id, _offset, length, _crc = _parse_header(head)
+    if length > max_block_bytes:
+        raise FrameTooLargeError(f"frame length {length} exceeds max {max_block_bytes}")
+    body = _recv_exact(sock, length) if length else b""
+    return decode_frame(head + body, max_block_bytes)
