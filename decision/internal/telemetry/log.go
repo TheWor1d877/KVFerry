@@ -19,7 +19,8 @@ import (
 // session 标识会话，request_id 标识请求，action 记决策动作，confidence 记置信档，
 // wasted_bytes 记升温浪费字节。
 // ReplicaID、GearBlocks、FullBlocks、GearChanged、GearTsMs 是档位记录五字段（D106），
-// 只在档位上报打点里设置，档位块数大于零时随行输出。
+// 档位上报打点全字段设置；决策查询返回打点按当次算账读数设置 GearBlocks 与
+// FullBlocks（D116），GearChanged 与 GearTsMs 取零值。档位块数大于零时随行输出。
 type Fields struct {
 	TraceID     string
 	NodeID      string

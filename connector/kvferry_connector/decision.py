@@ -105,7 +105,9 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
 class DecisionClient:
     """决策查询客户端，call 可注入，便于测试与替换传输层。
 
-    timeout_ms 取配置键 decision_rpc_timeout_ms，缺省 100（D69）。
+    timeout_ms 取配置键 decision_rpc_timeout_ms，缺省 100（D69）；replica_id
+    是本副本标识（D67），组装时随请求携带（D117），缺省空标识按满额缺省口径
+    （D116）。
     """
 
     def __init__(
@@ -116,11 +118,13 @@ class DecisionClient:
         ],
         timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
         clock: Callable[[], int] | None = None,
+        replica_id: str = "",
     ) -> None:
         self._call = call
         self._timeout = timeout_ms / 1000.0
         self._clock = clock or _monotonic_ms
         self._last_callback_ms = 0
+        self._replica_id = replica_id
 
     @property
     def last_callback_ms(self) -> int:
@@ -155,6 +159,7 @@ class DecisionClient:
             last_avg_step_ms=max(0, int(last_avg_step_ms)),
             last_decode_batch=max(0, int(last_decode_batch)),
             last_prefill_tokens=max(0, int(last_prefill_tokens)),
+            replica_id=self._replica_id,
         )
         started = self._clock()
         try:
@@ -208,19 +213,24 @@ class DecisionClient:
 
 
 class GrpcDecisionClient(DecisionClient):
-    """基于 gRPC channel 的决策查询客户端，与存储节点上报同进程同监听（D73）。"""
+    """基于 gRPC channel 的决策查询客户端，与存储节点上报同进程同监听（D73）。
+
+    replica_id 是本副本标识（D67），随查询请求组装（D117）；取值由组装处从
+    配置或注入传入，缺省空标识按满额缺省口径（D116）。
+    """
 
     def __init__(
         self,
         channel: grpc.Channel,
         timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
+        replica_id: str = "",
     ) -> None:
         self._stub = channel.unary_unary(
             "/kvferry.decision.v1.DecisionQuery/QueryDecision",
             request_serializer=decision_pb2.DecisionQueryRequest.SerializeToString,
             response_deserializer=decision_pb2.DecisionQueryResponse.FromString,
         )
-        super().__init__(self._grpc_call, timeout_ms)
+        super().__init__(self._grpc_call, timeout_ms, replica_id=replica_id)
 
     def _grpc_call(
         self, request: decision_pb2.DecisionQueryRequest, timeout: float

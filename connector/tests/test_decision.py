@@ -824,3 +824,115 @@ def test_warmup_absent_parses_empty():
     outcome = _parse(_response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="deadline_short"))
 
     assert outcome.warmup == ()
+
+def test_warmup_entries_parse_in_order_per_source_node():
+    """升温指令按来源节点拆条多条携带时逐条保序解析（D103、D56、D65）。"""
+    resp = _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
+    first = resp.warmup.add()
+    first.source_node = "node-a"
+    first.block_hashes.extend(["aa", "bb"])
+    first.rate_limit_mbps = 300
+    second = resp.warmup.add()
+    second.source_node = "node-b"
+    second.block_hashes.extend(["cc"])
+    second.rate_limit_mbps = 0
+
+    outcome = _parse(resp)
+
+    assert outcome.warmup == (
+        DecisionWarmup("node-a", ("aa", "bb"), 300),
+        DecisionWarmup("node-b", ("cc",), 0),
+    )
+
+
+def test_retrieve_response_carries_blocks_and_warmup():
+    """取回响应与升温指令同响应共存时各归各位（D68、R59、D103）。"""
+    resp = _response(
+        decision_pb2.DECISION_ACTION_RETRIEVE,
+        groups=((storage_pb2.BLOCK_LAYER_LOCAL, (("h1", 5000),)),),
+    )
+    item = resp.warmup.add()
+    item.source_node = "node-a"
+    item.block_hashes.extend(["aa"])
+    item.rate_limit_mbps = 300
+
+    outcome = _parse(resp)
+
+    assert outcome.action == ACTION_RETRIEVE
+    assert [b.block_hash for b in outcome.blocks] == ["h1"]
+    assert outcome.warmup == (DecisionWarmup("node-a", ("aa",), 300),)
+
+
+def test_warmup_blank_entry_passes_through_proto_defaults():
+    """升温指令条目缺字段时按 proto3 缺省值原样透传，解析不做字段校验（D103）。
+
+    rate_limit_mbps=0 的口径是未携带按链路能力发送（D66），空来源节点与空哈希
+    列表同样原样进入 DecisionOutcome，由消费方决定处置。
+    """
+    resp = _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
+    resp.warmup.add()
+
+    outcome = _parse(resp)
+
+    assert outcome.warmup == (DecisionWarmup("", (), 0),)
+
+
+def test_warmup_dropped_on_unknown_action_early_return():
+    """未知动作提前退回重算时，响应即使携带升温指令也不解析（R58）。"""
+    resp = _response(decision_pb2.DECISION_ACTION_UNSPECIFIED)
+    item = resp.warmup.add()
+    item.source_node = "node-a"
+    item.block_hashes.extend(["aa"])
+    item.rate_limit_mbps = 300
+    assert len(resp.warmup) == 1  # 前置：响应确实携带升温指令
+
+    outcome = _parse(resp)
+
+    assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "unknown_action"
+    assert outcome.warmup == ()
+
+
+def test_warmup_dropped_on_empty_block_list_early_return():
+    """取回动作且块列表为空提前退回重算时，升温指令不随降级结果携带。"""
+    resp = _response(decision_pb2.DECISION_ACTION_RETRIEVE)
+    item = resp.warmup.add()
+    item.source_node = "node-a"
+    item.block_hashes.extend(["aa"])
+    item.rate_limit_mbps = 300
+    assert len(resp.warmup) == 1  # 前置：响应确实携带升温指令
+
+    outcome = _parse(resp)
+
+    assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "empty_block_list"
+    assert outcome.warmup == ()
+
+# ------------------------------------------------------- 副本标识组装（D67、D117）
+
+
+def test_query_request_carries_replica_id():
+    """查询组装携带副本标识（D67、D117）：构造注入的标识随请求原样携带。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    DecisionClient(call, replica_id="replica-0").query(
+        prefix_hashes=["h1"], queue_length=1
+    )
+
+    assert call.requests[0].replica_id == "replica-0"
+
+
+def test_query_request_replica_id_defaults_empty():
+    """缺省构造时请求副本标识为空（D116：空标识按满额缺省口径取槽）。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    DecisionClient(call).query(prefix_hashes=["h1"], queue_length=1)
+
+    assert call.requests[0].replica_id == ""
+
+
+def test_grpc_decision_client_carries_replica_id():
+    """gRPC 客户端构造注入的副本标识随请求组装（D67、D117）。"""
+    channel = _RecordingChannel()
+    channel.response = _response(decision_pb2.DECISION_ACTION_RECOMPUTE)
+    client = GrpcDecisionClient(channel, timeout_ms=250, replica_id="replica-1")
+    client.query(prefix_hashes=["h1"], queue_length=2)
+
+    request, _ = channel.calls[0]
+    assert request.replica_id == "replica-1"

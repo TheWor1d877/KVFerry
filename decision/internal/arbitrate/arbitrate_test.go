@@ -410,3 +410,190 @@ func TestOverheadWithinLimit(t *testing.T) {
 		}
 	}
 }
+// fakeGear 是档位读数源桩（D117）：按副本标识回放槽读数，读取计数供单次决策
+// 快照读取断言；readsAfter 之后的读取回放 secondReading，模拟读取间隙新上报
+// 到达（D116 单次一致性算例）。档位算例单 goroutine 执行，槽表不加锁。
+type fakeGear struct {
+	slots         map[string]GearReading
+	reads         atomic.Int64
+	readsAfter    int64
+	secondReading GearReading
+}
+
+func newFakeGear() *fakeGear {
+	return &fakeGear{slots: make(map[string]GearReading)}
+}
+
+func (g *fakeGear) set(replicaID string, r GearReading) {
+	g.slots[replicaID] = r
+}
+
+func (g *fakeGear) GearOf(replicaID string) GearReading {
+	n := g.reads.Add(1)
+	if g.readsAfter > 0 && n > g.readsAfter {
+		return g.secondReading
+	}
+	return g.slots[replicaID]
+}
+
+// gearInput 是档位算例输入：单块 128000000 字节登记在 dram，满额有效带宽
+// 1e9 × 0.8 × 0.8 = 6.4e8，字节项 128e6 ÷ 6.4e8 = 0.2。
+func gearInput(replicaID string) Input {
+	return Input{
+		PrefixHashes:  []string{"g"},
+		Blocks:        []HitBlock{{Hash: "g", Bytes: 128000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		Snapshot:      baseSnap(),
+		FormChunked:   true,
+		BytesPerToken: 1000,
+		ReplicaID:     replicaID,
+	}
+}
+
+// TestDecideGearDiscountMultipliesRetrieveCost 覆盖档位折扣比例乘进取回侧有效
+// 带宽合成（D116、R78）：比例 24/48 = 0.5，取回 = 0.01 + 1e-4 +
+// 128000000/320000000 = 0.4101；重算账不经档位折扣（R79），
+// 重算 = 128000 × 4e-6 × 1.5 = 0.768 与满额口径一致。
+func TestDecideGearDiscountMultipliesRetrieveCost(t *testing.T) {
+	g := newFakeGear()
+	g.set("replica-r1", GearReading{GearBlocks: 24, FullBlocks: 48})
+	a := New(newFake(), WithGearSource(g))
+	a.tables.(*fakeTables).tokenTime = 4e-6
+	d := a.Decide(gearInput("replica-r1"))
+	if d.Action != ActionRetrieve {
+		t.Fatalf("action = %v, want 取回", d.Action)
+	}
+	if !almostEq(d.RetrieveSec, 0.01+1e-4+128000000.0/320000000.0) {
+		t.Errorf("retrieve = %v, want 0.4101", d.RetrieveSec)
+	}
+	if !almostEq(d.RecomputeSec, 0.768) {
+		t.Errorf("recompute = %v, want 0.768 untouched by gear", d.RecomputeSec)
+	}
+	if d.GearBlocks != 24 || d.FullBlocks != 48 {
+		t.Errorf("decision gear reading = %d/%d, want 24/48", d.GearBlocks, d.FullBlocks)
+	}
+}
+
+// TestDecideGearDefaultsFullBeforeFirstReport 覆盖对应副本首条上报到达前按满额
+// 缺省（D116、D117）：无槽副本与未注入读数源都取满额比例 1，
+// 取回 = 0.01 + 1e-4 + 0.2 = 0.2101。
+func TestDecideGearDefaultsFullBeforeFirstReport(t *testing.T) {
+	g := newFakeGear()
+	a := New(newFake(), WithGearSource(g))
+	a.tables.(*fakeTables).tokenTime = 4e-6
+	d := a.Decide(gearInput("replica-new"))
+	if d.Action != ActionRetrieve || !almostEq(d.RetrieveSec, 0.01+1e-4+128000000.0/640000000.0) {
+		t.Errorf("action/retrieve = %v/%v, want 取回 0.2101", d.Action, d.RetrieveSec)
+	}
+	if d.GearBlocks != 0 || d.FullBlocks != 0 {
+		t.Errorf("decision gear reading = %d/%d, want zero", d.GearBlocks, d.FullBlocks)
+	}
+	bare := New(newFake())
+	bare.tables.(*fakeTables).tokenTime = 4e-6
+	if d := bare.Decide(gearInput("replica-r1")); !almostEq(d.RetrieveSec, 0.01+1e-4+128000000.0/640000000.0) {
+		t.Errorf("retrieve without gear source = %v, want 0.2101", d.RetrieveSec)
+	}
+}
+
+// TestDecideGearPerReplicaSlots 覆盖仲裁按请求副本标识取对应槽读数（D117）：
+// 副本 r1 比例 12/48 = 0.25，取回 = 0.01 + 1e-4 + 128000000/160000000 = 0.8101；
+// 副本 r2 满额取回 0.2101；重算 = 128000 × 1.2e-5 × 1.5 = 2.304 大于两笔取回，
+// 两副本都输出取回且各取各槽互不串扰。
+func TestDecideGearPerReplicaSlots(t *testing.T) {
+	g := newFakeGear()
+	g.set("replica-r1", GearReading{GearBlocks: 12, FullBlocks: 48})
+	g.set("replica-r2", GearReading{GearBlocks: 48, FullBlocks: 48})
+	a := New(newFake(), WithGearSource(g))
+	a.tables.(*fakeTables).tokenTime = 1.2e-5
+	d1 := a.Decide(gearInput("replica-r1"))
+	if d1.Action != ActionRetrieve || !almostEq(d1.RetrieveSec, 0.01+1e-4+128000000.0/160000000.0) {
+		t.Errorf("r1 action/retrieve = %v/%v, want 取回 0.8101", d1.Action, d1.RetrieveSec)
+	}
+	d2 := a.Decide(gearInput("replica-r2"))
+	if d2.Action != ActionRetrieve || !almostEq(d2.RetrieveSec, 0.01+1e-4+128000000.0/640000000.0) {
+		t.Errorf("r2 action/retrieve = %v/%v, want 取回 0.2101", d2.Action, d2.RetrieveSec)
+	}
+	if d1.GearBlocks != 12 || d2.GearBlocks != 48 {
+		t.Errorf("gear readings = %d/%d, want 12/48", d1.GearBlocks, d2.GearBlocks)
+	}
+}
+
+// TestDecideGearRatioConsistentWithinDecision 覆盖单次决策内档位比例一致（D116）：
+// 仲裁进入时读一次读数源，候选选路与层汇总两处合成用同一比例，读取间隙的新
+// 上报不改变本次账。槽读数 (6,8) 比例 0.75，第二次读取起回放 (3,8) 比例 0.375；
+// 手算单比例账：取回 = 0.01 + 1e-4 + 128000000/480000000 ≈ 0.2767667，
+// 两处混用比例的账 ≈ 0.5434333，输出取单一口径值且读数源只读一次。
+func TestDecideGearRatioConsistentWithinDecision(t *testing.T) {
+	g := newFakeGear()
+	g.set("replica-r1", GearReading{GearBlocks: 6, FullBlocks: 8})
+	g.readsAfter = 1
+	g.secondReading = GearReading{GearBlocks: 3, FullBlocks: 8}
+	a := New(newFake(), WithGearSource(g))
+	a.tables.(*fakeTables).tokenTime = 4e-6
+	d := a.Decide(gearInput("replica-r1"))
+	if d.Action != ActionRetrieve {
+		t.Fatalf("action = %v, want 取回", d.Action)
+	}
+	if !almostEq(d.RetrieveSec, 0.01+1e-4+128000000.0/480000000.0) {
+		t.Errorf("retrieve = %v, want 0.2767667 with single ratio 0.75", d.RetrieveSec)
+	}
+	if n := g.reads.Load(); n != 1 {
+		t.Errorf("gear reads = %d, want 1 snapshot per decision", n)
+	}
+}
+
+// TestDecideRecomputeIgnoresGearDiscount 覆盖重算账不经档位折扣（R79）：
+// 比例 6/48 = 0.125 把取回账放大到 0.01 + 1e-4 + 128000000/80000000 = 1.6101，
+// 裸比较输出重算；重算 = 128000 × 2e-6 × 1.5 = 0.384 与满额口径一致，
+// 候选全部缺行的重算输出同样不受档位影响。
+func TestDecideRecomputeIgnoresGearDiscount(t *testing.T) {
+	g := newFakeGear()
+	g.set("replica-r1", GearReading{GearBlocks: 6, FullBlocks: 48})
+	a := New(newFake(), WithGearSource(g))
+	d := a.Decide(gearInput("replica-r1"))
+	if d.Action != ActionRecompute || d.Reason != ReasonArithmetic {
+		t.Fatalf("action/reason = %v/%q, want 重算/算术判重算", d.Action, d.Reason)
+	}
+	if !almostEq(d.RecomputeSec, 0.384) {
+		t.Errorf("recompute = %v, want 0.384 untouched by gear", d.RecomputeSec)
+	}
+	// 取回账算过：输出重算（迟滞翻转）时读数仍随当次算账记录（D116）。
+	if d.GearBlocks != 6 || d.FullBlocks != 48 {
+		t.Errorf("decision gear reading = %d/%d, want 6/48", d.GearBlocks, d.FullBlocks)
+	}
+	missing := gearInput("replica-r1")
+	missing.Blocks[0].Replicas = []Replica{{Layer: PathTCPRemote, Node: "node-2"}}
+	miss := a.Decide(missing)
+	if !almostEq(miss.RecomputeSec, 0.384) {
+		t.Errorf("missing-row recompute = %v, want 0.384 untouched by gear", miss.RecomputeSec)
+	}
+	// 候选全部缺行没有取回账：读数不随重算输出记录（D116 当次算账口径）。
+	if miss.GearBlocks != 0 || miss.FullBlocks != 0 {
+		t.Errorf("missing-row gear reading = %d/%d, want zero", miss.GearBlocks, miss.FullBlocks)
+	}
+}
+
+// TestDecideGearChangeTakesEffectNextDecision 覆盖档位变化在下一次决策生效
+// （D116、R79 决策面）：满额下取回 0.2101 与重算 0.24 的差距落在迟滞带内沿用
+// 取回；降档上报（12/48，比例 0.25）后下一次决策取回 = 0.01 + 1e-4 + 0.8 =
+// 0.8101 带外翻转输出重算，档位折扣把决策压向重算一侧（R79）。
+func TestDecideGearChangeTakesEffectNextDecision(t *testing.T) {
+	g := newFakeGear()
+	a := New(newFake(), WithGearSource(g))
+	f := a.tables.(*fakeTables)
+	f.tokenTime = 2e-6 // 重算 0.384，裸比较输出取回 0.2101
+	if d := a.Decide(gearInput("replica-r1")); d.Action != ActionRetrieve {
+		t.Fatalf("first action = %v, want 取回", d.Action)
+	}
+	f.tokenTime = 1.25e-6 // 重算 0.24，带内比 0.2101/0.24 ≥ 0.8 沿用取回
+	if d := a.Decide(gearInput("replica-r1")); d.Action != ActionRetrieve {
+		t.Fatalf("second action = %v, want kept 取回", d.Action)
+	}
+	g.set("replica-r1", GearReading{GearBlocks: 12, FullBlocks: 48}) // 降档变更上报
+	d := a.Decide(gearInput("replica-r1"))
+	if d.Action != ActionRecompute || d.Reason != ReasonArithmetic {
+		t.Errorf("action/reason = %v/%q, want 重算 pressed by gear discount", d.Action, d.Reason)
+	}
+	if !almostEq(d.RetrieveSec, 0.01+1e-4+128000000.0/160000000.0) {
+		t.Errorf("retrieve = %v, want 0.8101 by new ratio", d.RetrieveSec)
+	}
+}

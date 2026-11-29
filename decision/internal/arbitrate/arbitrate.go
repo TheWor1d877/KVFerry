@@ -4,6 +4,7 @@ package arbitrate
 
 import (
 	"sort"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,6 +61,29 @@ type Tables interface {
 	HysteresisBand() float64
 }
 
+// GearReading 是一个副本档位槽的单次快照读数（D117）：档位块数与满额块数取
+// 该槽最新值；读数缺失（零值）由调用方按满额缺省计（D116）。
+type GearReading struct {
+	GearBlocks int64
+	FullBlocks int64
+}
+
+// GearSource 是档位读数源（D116、D117）：装配把按副本标识取槽的读数源注入
+// 仲裁，仲裁按请求携带的副本标识取对应槽读数；接口只暴露单次快照读取，读数
+// 更新在下一次决策生效，进行中的决策用进入时的读数（D116）。
+type GearSource interface {
+	GearOf(replicaID string) GearReading
+}
+
+// Option 注入算术器的装配依赖。
+type Option func(*Arbiter)
+
+// WithGearSource 注入档位读数源（D117）：未注入或读数源对请求副本标识无槽时
+// 按满额缺省（D116）。
+func WithGearSource(g GearSource) Option {
+	return func(a *Arbiter) { a.gears = g }
+}
+
 // Snapshot 是取回算术引用的运行时快照读数：排队延迟与在途占用比例进耗时公式，
 // decode 批、prefill 段量与拟发在飞块数是 T3 查表坐标；等待队列长度与近期平均
 // decode 步时间进块期限算式（D71）。
@@ -87,13 +111,15 @@ type HitBlock struct {
 }
 
 // Input 是一次决策算术的输入（D67）：前缀哈希链既定迟滞键也定块顺序，
-// 命中块由调用方定位后传入，能否分块取回取自形态索引（D70）。
+// 命中块由调用方定位后传入，能否分块取回取自形态索引（D70）。副本标识随请求
+// 携带（D67），仲裁按它取对应槽的档位读数（D117），空标识按满额缺省（D116）。
 type Input struct {
 	PrefixHashes  []string
 	Blocks        []HitBlock
 	Snapshot      Snapshot
 	FormChunked   bool
 	BytesPerToken int64
+	ReplicaID     string
 }
 
 // SourceBlocks 是来源层块列表的一个分组（D68）：按来源层路径与来源节点分组，
@@ -113,35 +139,47 @@ type Decision struct {
 	RetrieveSec      float64        // 取回估计耗时，供决策记录（D84）
 	RecomputeSec     float64        // 重算估计耗时，供决策记录（D84）
 	LookupOverheadMs float64        // 查表算术自测耗时（D75）
+	GearBlocks       int64          // 本次算账用的档位块数读数（D116），读数缺失为零
+	FullBlocks       int64          // 本次算账取比例的满额块数基数（D116），读数缺失为零
 }
 
 // Arbiter 是决策算术与迟滞：查表算术在迟滞临界区外完成，临界区只做读比较写回。
 type Arbiter struct {
-	tables Tables
-	hyst   *hysteresis
-	nowMs  func() int64 // 决策时刻读数，单调毫秒（R54）；测试注入固定值，缺省读本机单调时钟
+	tables   Tables
+	gears    GearSource   // 档位读数源（D117），未注入时按满额缺省（D116）
+	lastGear atomic.Value // 最近一次算账用的 GearReading，供打点对账（D116）
+	hyst     *hysteresis
+	nowMs    func() int64 // 决策时刻读数，单调毫秒（R54）；测试注入固定值，缺省读本机单调时钟
 }
 
-// New 建立算术器：tables 为代价表装载后的表值入口（D27）。
-func New(tables Tables) *Arbiter {
-	return &Arbiter{tables: tables, hyst: newHysteresis(), nowMs: monotonicMs}
+// New 建立算术器：tables 为代价表装载后的表值入口（D27），依赖经 Option 注入。
+func New(tables Tables, opts ...Option) *Arbiter {
+	a := &Arbiter{tables: tables, hyst: newHysteresis(), nowMs: monotonicMs}
+	for _, opt := range opts {
+		opt(a)
+	}
+	return a
 }
 
 // Decide 对给定前缀算两笔耗时并按迟滞输出动作（D62、D72）：
 // 命中形态不支持分块取回时直接输出不可取回，不查表（D70）。
-// 动作是取回时按 D71 算式填块期限：决策时刻加等待队列长度乘近期平均 decode
-// 步时间乘保守系数加命中段重算时间，重算时间复用本次决策的重算耗时（D71）。
+// 档位折扣比例在仲裁进入时读一次，本次算术全程用同一值（D116、D117）：候选选路
+// 与层汇总两处合成用同一比例，读数之间新上报到达不改变本次账。动作是取回时按
+// D71 算式填块期限：决策时刻加等待队列长度乘近期平均 decode 步时间乘保守系数加
+// 命中段重算时间，重算时间复用本次决策的重算耗时（D71）。
 func (a *Arbiter) Decide(in Input) Decision {
 	start := time.Now()
 	if !in.FormChunked {
 		return Decision{Action: ActionNotRetrievable, LookupOverheadMs: elapsedMs(start)}
 	}
-	retrieve, groups, ok := a.retrieveCost(in)
+	gear := a.gearOf(in.ReplicaID)
+	a.lastGear.Store(gear)
+	retrieve, groups, ok := a.retrieveCost(in, gearRatio(gear))
 	recompute := a.recomputeCost(in)
 	if !ok {
 		// 登记路径全部缺行：该前缀退回重算，缺行事件由调用方记（D92）；
 		// 取回耗时无表值依据，本结果不进迟滞比较也不写迟滞表（R62）；
-		// 重算无指令，期限不填（D71）。
+		// 重算无指令，期限不填（D71）；重算账不经档位折扣（R79）。
 		return Decision{
 			Action:           ActionRecompute,
 			Reason:           ReasonArithmetic,
@@ -155,6 +193,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 		RetrieveSec:      retrieve,
 		RecomputeSec:     recompute,
 		LookupOverheadMs: elapsedMs(start),
+		GearBlocks:       gear.GearBlocks,
+		FullBlocks:       gear.FullBlocks,
 	}
 	if action == ActionRetrieve {
 		d.Layers = groups
@@ -166,6 +206,31 @@ func (a *Arbiter) Decide(in Input) Decision {
 	return d
 }
 
+// gearOf 取请求副本标识对应槽的读数（D117）：读数源未注入或空标识按满额缺省，
+// 返回零值读数由 gearRatio 折算成满额比例（D116）。
+func (a *Arbiter) gearOf(replicaID string) GearReading {
+	if a.gears == nil || replicaID == "" {
+		return GearReading{}
+	}
+	return a.gears.GearOf(replicaID)
+}
+
+// gearRatio 把档位读数换算成折扣比例（D116）：比例取档位块数除满额块数；读数
+// 缺失（零值）按满额比例计。
+func gearRatio(g GearReading) float64 {
+	if g.GearBlocks <= 0 || g.FullBlocks <= 0 {
+		return 1
+	}
+	return float64(g.GearBlocks) / float64(g.FullBlocks)
+}
+
+// LastGear 返回最近一次算账用的档位读数（D116）：供装配侧打点与对账取当次
+// 算账读数，并发决策下取完成时间最近一次的读数。
+func (a *Arbiter) LastGear() (gearBlocks, fullBlocks int64) {
+	g, _ := a.lastGear.Load().(GearReading)
+	return g.GearBlocks, g.FullBlocks
+}
+
 // OverheadWithinLimit 判定决策开销是否落限内（D75）：查表算术自测耗时与调用方
 // 上报的上一次回调耗时合计，对照当前 decode 步时间的 1%；越线后的退回由调用方处理。
 func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs float64) bool {
@@ -175,8 +240,10 @@ func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs float64) bool {
 // retrieveCost 按逐层混合口径算取回总耗时（D62）：每块从登记层位按本层路径口径计
 // 排队延迟、固定开销与字节项，固定开销按来源节点一次计，同节点的各层共用一次。
 // 同块多份副本按各候选的本层带宽项比耗时取最小者作来源层（D89）。
+// 档位折扣比例乘进取回侧有效带宽合成（R78、D116）：候选选路与层汇总两处用调用方
+// 读入的同一比例，本次算术全程一致。
 // 任一块的全部候选路径缺行时返回 false（D92）。
-func (a *Arbiter) retrieveCost(in Input) (totalSec float64, groups []SourceBlocks, ok bool) {
+func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64, groups []SourceBlocks, ok bool) {
 	snap := in.Snapshot
 	discount := a.tables.ForwardDiscount(snap.DecodeBatch, snap.PrefillTokens)
 	keep := 1 - snap.InflightRatio
@@ -198,7 +265,7 @@ func (a *Arbiter) retrieveCost(in Input) (totalSec float64, groups []SourceBlock
 			if !has {
 				continue // 候选路径缺行不参与选路（D92）
 			}
-			eff := bw * discount * keep
+			eff := bw * discount * keep * gearRatioVal
 			if eff <= 0 {
 				continue // 折扣与占用把有效带宽压到零时该候选不可用
 			}
@@ -233,7 +300,7 @@ func (a *Arbiter) retrieveCost(in Input) (totalSec float64, groups []SourceBlock
 	}
 	sort.Slice(layerPaths, func(i, j int) bool { return layerPaths[i] < layerPaths[j] })
 	for _, path := range layerPaths {
-		totalSec += layerBytes[path] / (layerBandwidth[path] * discount * keep)
+		totalSec += layerBytes[path] / (layerBandwidth[path] * discount * keep * gearRatioVal)
 	}
 
 	// 来源层块列表按来源层路径与来源节点分组，组内按前缀深度顺序（D68）。

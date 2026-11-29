@@ -14,7 +14,7 @@ _sym_db = _symbol_database.Default()
 from . import storage_pb2 as storage__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0e\x64\x65\x63ision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"W\n\x11WarmupInstruction\x12\x13\n\x0bsource_node\x18\x01 \x01(\t\x12\x14\n\x0c\x62lock_hashes\x18\x02 \x03(\t\x12\x17\n\x0frate_limit_mbps\x18\x03 \x01(\x03\"F\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\x13\n\x0b\x64\x65\x61\x64line_ms\x18\x02 \x01(\x03\x12\x0f\n\x07node_id\x18\x03 \x01(\t\"m\n\x0bLayerBlocks\x12-\n\x05layer\x18\x01 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12/\n\x06\x62locks\x18\x02 \x03(\x0b\x32\x1f.kvferry.decision.v1.BlockEntry\"\xe6\x01\n\x14\x44\x65\x63isionQueryRequest\x12\x10\n\x08trace_id\x18\x01 \x01(\t\x12\x12\n\nrequest_id\x18\x02 \x01(\t\x12\x0f\n\x07session\x18\x03 \x01(\t\x12\x15\n\rprefix_hashes\x18\x04 \x03(\t\x12\x14\n\x0cqueue_length\x18\x05 \x01(\x03\x12\x18\n\x10last_callback_ms\x18\x06 \x01(\x03\x12\x18\n\x10last_avg_step_ms\x18\x07 \x01(\x03\x12\x19\n\x11last_decode_batch\x18\x08 \x01(\x03\x12\x1b\n\x13last_prefill_tokens\x18\t \x01(\x03\"\xcc\x01\n\x15\x44\x65\x63isionQueryResponse\x12\x33\n\x06\x61\x63tion\x18\x01 \x01(\x0e\x32#.kvferry.decision.v1.DecisionAction\x12\x36\n\x0clayer_blocks\x18\x02 \x03(\x0b\x32 .kvferry.decision.v1.LayerBlocks\x12\x0e\n\x06reason\x18\x03 \x01(\t\x12\x36\n\x06warmup\x18\x04 \x03(\x0b\x32&.kvferry.decision.v1.WarmupInstruction\"f\n\x17ReportCompletionRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x14\n\x0c\x63ompleted_ms\x18\x02 \x01(\x03\x12\x0f\n\x07ttft_ms\x18\x03 \x01(\x03\x12\x10\n\x08\x66\x65tch_ok\x18\x04 \x01(\x08\",\n\x18ReportCompletionResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"q\n\x11ReportGearRequest\x12\x12\n\nreplica_id\x18\x01 \x01(\t\x12\x13\n\x0bgear_blocks\x18\x02 \x01(\x03\x12\x13\n\x0b\x66ull_blocks\x18\x03 \x01(\x03\x12\x0f\n\x07\x63hanged\x18\x04 \x01(\x08\x12\r\n\x05ts_ms\x18\x05 \x01(\x03\"&\n\x12ReportGearResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08*\x93\x01\n\x0e\x44\x65\x63isionAction\x12\x1f\n\x1b\x44\x45\x43ISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n\x18\x44\x45\x43ISION_ACTION_RETRIEVE\x10\x01\x12\x1d\n\x19\x44\x45\x43ISION_ACTION_RECOMPUTE\x10\x02\x12#\n\x1f\x44\x45\x43ISION_ACTION_NOT_RETRIEVABLE\x10\x03\x32\xc7\x02\n\rDecisionQuery\x12\x66\n\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n\nReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a\'.kvferry.decision.v1.ReportGearResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0e\x64\x65\x63ision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"W\n\x11WarmupInstruction\x12\x13\n\x0bsource_node\x18\x01 \x01(\t\x12\x14\n\x0c\x62lock_hashes\x18\x02 \x03(\t\x12\x17\n\x0frate_limit_mbps\x18\x03 \x01(\x03\"F\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\x13\n\x0b\x64\x65\x61\x64line_ms\x18\x02 \x01(\x03\x12\x0f\n\x07node_id\x18\x03 \x01(\t\"m\n\x0bLayerBlocks\x12-\n\x05layer\x18\x01 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12/\n\x06\x62locks\x18\x02 \x03(\x0b\x32\x1f.kvferry.decision.v1.BlockEntry\"\xfa\x01\n\x14\x44\x65\x63isionQueryRequest\x12\x10\n\x08trace_id\x18\x01 \x01(\t\x12\x12\n\nrequest_id\x18\x02 \x01(\t\x12\x0f\n\x07session\x18\x03 \x01(\t\x12\x15\n\rprefix_hashes\x18\x04 \x03(\t\x12\x14\n\x0cqueue_length\x18\x05 \x01(\x03\x12\x18\n\x10last_callback_ms\x18\x06 \x01(\x03\x12\x18\n\x10last_avg_step_ms\x18\x07 \x01(\x03\x12\x19\n\x11last_decode_batch\x18\x08 \x01(\x03\x12\x1b\n\x13last_prefill_tokens\x18\t \x01(\x03\x12\x12\n\nreplica_id\x18\n \x01(\t\"\xcc\x01\n\x15\x44\x65\x63isionQueryResponse\x12\x33\n\x06\x61\x63tion\x18\x01 \x01(\x0e\x32#.kvferry.decision.v1.DecisionAction\x12\x36\n\x0clayer_blocks\x18\x02 \x03(\x0b\x32 .kvferry.decision.v1.LayerBlocks\x12\x0e\n\x06reason\x18\x03 \x01(\t\x12\x36\n\x06warmup\x18\x04 \x03(\x0b\x32&.kvferry.decision.v1.WarmupInstruction\"f\n\x17ReportCompletionRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x14\n\x0c\x63ompleted_ms\x18\x02 \x01(\x03\x12\x0f\n\x07ttft_ms\x18\x03 \x01(\x03\x12\x10\n\x08\x66\x65tch_ok\x18\x04 \x01(\x08\",\n\x18ReportCompletionResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"q\n\x11ReportGearRequest\x12\x12\n\nreplica_id\x18\x01 \x01(\t\x12\x13\n\x0bgear_blocks\x18\x02 \x01(\x03\x12\x13\n\x0b\x66ull_blocks\x18\x03 \x01(\x03\x12\x0f\n\x07\x63hanged\x18\x04 \x01(\x08\x12\r\n\x05ts_ms\x18\x05 \x01(\x03\"&\n\x12ReportGearResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08*\x93\x01\n\x0e\x44\x65\x63isionAction\x12\x1f\n\x1b\x44\x45\x43ISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n\x18\x44\x45\x43ISION_ACTION_RETRIEVE\x10\x01\x12\x1d\n\x19\x44\x45\x43ISION_ACTION_RECOMPUTE\x10\x02\x12#\n\x1f\x44\x45\x43ISION_ACTION_NOT_RETRIEVABLE\x10\x03\x32\xc7\x02\n\rDecisionQuery\x12\x66\n\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n\nReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a\'.kvferry.decision.v1.ReportGearResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3')
 
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'decision_pb2', globals())
@@ -22,8 +22,8 @@ if _descriptor._USE_C_DESCRIPTORS == False:
 
   DESCRIPTOR._options = None
   DESCRIPTOR._serialized_options = b'Z+github.com/TheWor1d877/KVFerry/decision/api'
-  _DECISIONACTION._serialized_start=1072
-  _DECISIONACTION._serialized_end=1219
+  _DECISIONACTION._serialized_start=1092
+  _DECISIONACTION._serialized_end=1239
   _WARMUPINSTRUCTION._serialized_start=54
   _WARMUPINSTRUCTION._serialized_end=141
   _BLOCKENTRY._serialized_start=143
@@ -31,17 +31,17 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _LAYERBLOCKS._serialized_start=215
   _LAYERBLOCKS._serialized_end=324
   _DECISIONQUERYREQUEST._serialized_start=327
-  _DECISIONQUERYREQUEST._serialized_end=557
-  _DECISIONQUERYRESPONSE._serialized_start=560
-  _DECISIONQUERYRESPONSE._serialized_end=764
-  _REPORTCOMPLETIONREQUEST._serialized_start=766
-  _REPORTCOMPLETIONREQUEST._serialized_end=868
-  _REPORTCOMPLETIONRESPONSE._serialized_start=870
-  _REPORTCOMPLETIONRESPONSE._serialized_end=914
-  _REPORTGEARREQUEST._serialized_start=916
-  _REPORTGEARREQUEST._serialized_end=1029
-  _REPORTGEARRESPONSE._serialized_start=1031
-  _REPORTGEARRESPONSE._serialized_end=1069
-  _DECISIONQUERY._serialized_start=1222
-  _DECISIONQUERY._serialized_end=1549
+  _DECISIONQUERYREQUEST._serialized_end=577
+  _DECISIONQUERYRESPONSE._serialized_start=580
+  _DECISIONQUERYRESPONSE._serialized_end=784
+  _REPORTCOMPLETIONREQUEST._serialized_start=786
+  _REPORTCOMPLETIONREQUEST._serialized_end=888
+  _REPORTCOMPLETIONRESPONSE._serialized_start=890
+  _REPORTCOMPLETIONRESPONSE._serialized_end=934
+  _REPORTGEARREQUEST._serialized_start=936
+  _REPORTGEARREQUEST._serialized_end=1049
+  _REPORTGEARRESPONSE._serialized_start=1051
+  _REPORTGEARRESPONSE._serialized_end=1089
+  _DECISIONQUERY._serialized_start=1242
+  _DECISIONQUERY._serialized_end=1569
 # @@protoc_insertion_point(module_scope)

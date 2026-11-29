@@ -251,10 +251,11 @@ func (x *LayerBlocks) GetBlocks() []*BlockEntry {
 	return nil
 }
 
-// D67：决策查询请求。业务三项为前缀哈希链、当前引擎等待队列长度与上一次决策回调耗时；
-// trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本请求（D67）。
-// 钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批与最近 prefill
-// 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。
+// D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
+// 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
+// 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
+// 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。副本标识
+// 用于档位读数取槽（D117），空标识按满额缺省（D116）。
 type DecisionQueryRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	TraceId           string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
@@ -266,6 +267,7 @@ type DecisionQueryRequest struct {
 	LastAvgStepMs     int64                  `protobuf:"varint,7,opt,name=last_avg_step_ms,json=lastAvgStepMs,proto3" json:"last_avg_step_ms,omitempty"`           // D88：近期平均 decode 步时间，毫秒，0 表示无数据
 	LastDecodeBatch   int64                  `protobuf:"varint,8,opt,name=last_decode_batch,json=lastDecodeBatch,proto3" json:"last_decode_batch,omitempty"`       // D88：最近一次上报的 decode 批，0 表示无数据
 	LastPrefillTokens int64                  `protobuf:"varint,9,opt,name=last_prefill_tokens,json=lastPrefillTokens,proto3" json:"last_prefill_tokens,omitempty"` // D88：最近一次上报的 prefill 段量，0 表示无数据
+	ReplicaId         string                 `protobuf:"bytes,10,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`                           // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -361,6 +363,13 @@ func (x *DecisionQueryRequest) GetLastPrefillTokens() int64 {
 		return x.LastPrefillTokens
 	}
 	return 0
+}
+
+func (x *DecisionQueryRequest) GetReplicaId() string {
+	if x != nil {
+		return x.ReplicaId
+	}
+	return ""
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
@@ -690,7 +699,7 @@ const file_decision_proto_rawDesc = "" +
 	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
-	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xe1\x02\n" +
+	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\x80\x03\n" +
 	"\x14DecisionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
@@ -701,7 +710,10 @@ const file_decision_proto_rawDesc = "" +
 	"\x10last_callback_ms\x18\x06 \x01(\x03R\x0elastCallbackMs\x12'\n" +
 	"\x10last_avg_step_ms\x18\a \x01(\x03R\rlastAvgStepMs\x12*\n" +
 	"\x11last_decode_batch\x18\b \x01(\x03R\x0flastDecodeBatch\x12.\n" +
-	"\x13last_prefill_tokens\x18\t \x01(\x03R\x11lastPrefillTokens\"\xf1\x01\n" +
+	"\x13last_prefill_tokens\x18\t \x01(\x03R\x11lastPrefillTokens\x12\x1d\n" +
+	"\n" +
+	"replica_id\x18\n" +
+	" \x01(\tR\treplicaId\"\xf1\x01\n" +
 	"\x15DecisionQueryResponse\x12;\n" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +

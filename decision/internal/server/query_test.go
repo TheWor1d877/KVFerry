@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
@@ -370,8 +371,8 @@ func TestReportGearRoundTrip(t *testing.T) {
 	if !resp.GetAccepted() {
 		t.Error("accepted = false, want true")
 	}
-	if got := svc.gearBlocks.Load(); got != 12 {
-		t.Errorf("gear reading = %d, want 12", got)
+	if got := svc.gears.GearOf("replica-1"); got.GearBlocks != 12 || got.FullBlocks != 48 {
+		t.Errorf("gear reading = %+v, want gear 12 full 48", got)
 	}
 	if _, err := client.ReportGear(ctx, &api.ReportGearRequest{GearBlocks: 1}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("missing replica_id should be InvalidArgument, got %v", err)
@@ -389,5 +390,190 @@ func TestReportGearRoundTrip(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("gear report log with five D106 fields not found, got %+v", fields)
+	}
+}
+// TestReportGearPerReplicaSlots 覆盖档位读数按副本分槽（D117）：两副本各槽互不
+// 串扰，同副本后到消息覆盖旧值，最新值生效。
+func TestReportGearPerReplicaSlots(t *testing.T) {
+	svc := NewDecisionService()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := svc.ReportGear(ctx, &api.ReportGearRequest{ReplicaId: "replica-1", GearBlocks: 12, FullBlocks: 48}); err != nil {
+		t.Fatalf("report gear replica-1: %v", err)
+	}
+	if _, err := svc.ReportGear(ctx, &api.ReportGearRequest{ReplicaId: "replica-2", GearBlocks: 6, FullBlocks: 48}); err != nil {
+		t.Fatalf("report gear replica-2: %v", err)
+	}
+	if got := svc.gears.GearOf("replica-1"); got.GearBlocks != 12 || got.FullBlocks != 48 {
+		t.Errorf("replica-1 slot = %+v, want gear 12 full 48", got)
+	}
+	if got := svc.gears.GearOf("replica-2"); got.GearBlocks != 6 || got.FullBlocks != 48 {
+		t.Errorf("replica-2 slot = %+v, want gear 6 full 48", got)
+	}
+	if _, err := svc.ReportGear(ctx, &api.ReportGearRequest{ReplicaId: "replica-1", GearBlocks: 24, FullBlocks: 48}); err != nil {
+		t.Fatalf("report gear replica-1 again: %v", err)
+	}
+	if got := svc.gears.GearOf("replica-1"); got.GearBlocks != 24 {
+		t.Errorf("replica-1 slot after update = %+v, want gear 24", got)
+	}
+}
+
+// TestGearSlotsResetOnNewService 覆盖槽在服务重启后归零（D117）：新建服务实例
+// 即重启形态，进程内存清零，同副本读数为零值按满额缺省（D116）。
+func TestGearSlotsResetOnNewService(t *testing.T) {
+	first := NewDecisionService()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := first.ReportGear(ctx, &api.ReportGearRequest{ReplicaId: "replica-1", GearBlocks: 12, FullBlocks: 48}); err != nil {
+		t.Fatalf("report gear: %v", err)
+	}
+	if got := first.gears.GearOf("replica-1"); got.GearBlocks != 12 {
+		t.Fatalf("first service slot = %+v, want gear 12", got)
+	}
+	restarted := NewDecisionService()
+	if got := restarted.gears.GearOf("replica-1"); got.GearBlocks != 0 || got.FullBlocks != 0 {
+		t.Errorf("restarted service slot = %+v, want zero reading", got)
+	}
+}
+
+// TestQueryDecisionReplicaIdOptional 覆盖副本标识校验口径（D67、D116）：带标识
+// 与空标识都合法，空标识按满额缺省取槽，不按 InvalidArgument 拒绝。
+func TestQueryDecisionReplicaIdOptional(t *testing.T) {
+	client, _ := startDecision(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		ReplicaId:    "replica-1",
+	}); err != nil {
+		t.Errorf("query with replica_id: %v", err)
+	}
+	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}}); err != nil {
+		t.Errorf("query with empty replica_id: %v", err)
+	}
+}
+
+// gearStubArbiter 是带当次算账档位读数出口的裁决桩（D116）：固定输出不可取回，
+// LastGear 回放注入读数供打点断言。
+type gearStubArbiter struct{ gear, full int64 }
+
+func (gearStubArbiter) Decide(_ context.Context, _ *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
+}
+
+func (a gearStubArbiter) LastGear() (int64, int64) { return a.gear, a.full }
+
+// TestQueryDecisionGearBlocksLogged 覆盖决策查询返回打点带当次算账档位读数
+// （9.1 日志节、D116）：读数从仲裁出口取值；占位裁决未提供出口时打点不带档位
+// 字段。
+func TestQueryDecisionGearBlocksLogged(t *testing.T) {
+	logs := &logCapture{}
+	client, _ := startDecision(t,
+		WithArbiter(gearStubArbiter{gear: 12, full: 48}),
+		WithDecisionLog(telemetry.NewWithHook(logs.hook)),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, ReplicaId: "replica-1"}); err != nil {
+		t.Fatalf("query decision: %v", err)
+	}
+	levels, fields := logs.snapshot()
+	found := false
+	for i, f := range fields {
+		if levels[i] == "info" && f.GearBlocks == 12 && f.FullBlocks == 48 && f.Result == "ok" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("decision query log with gear_blocks/full_blocks not found, got %+v", fields)
+	}
+
+	plain := &logCapture{}
+	bare, _ := startDecision(t, WithDecisionLog(telemetry.NewWithHook(plain.hook)))
+	if _, err := bare.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}}); err != nil {
+		t.Fatalf("query decision on placeholder: %v", err)
+	}
+	_, pfields := plain.snapshot()
+	for _, f := range pfields {
+		if f.GearBlocks != 0 || f.FullBlocks != 0 {
+			t.Errorf("placeholder decision log carries gear fields: %+v", f)
+		}
+	}
+}
+
+// okTables 是健康表状态桩（D74）：表已装载且版本校验通过，代价表判据不触发。
+type okTables struct{}
+
+func (okTables) Healthy() bool  { return true }
+func (okTables) Version() string { return "t-2026" }
+
+// actionStubArbiter 输出可切换的固定动作，模拟档位折扣把取回账压向重算的输出面
+// （R79）：动作切换不经退回状态机。
+type actionStubArbiter struct {
+	mu     sync.Mutex
+	action api.DecisionAction
+}
+
+func (a *actionStubArbiter) set(action api.DecisionAction) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.action = action
+}
+
+func (a *actionStubArbiter) Decide(_ context.Context, _ *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return &api.DecisionQueryResponse{Action: a.action}
+}
+
+// TestReportGearDoesNotAdvanceFallback 覆盖档位变化不推进退回状态机（D74、R79）：
+// 档位变更上报前后退回状态保持正常、输出覆盖不生效；档位降档把取回账压向重算
+// 的输出由仲裁承担，退回触发判据保持三类不变。
+func TestReportGearDoesNotAdvanceFallback(t *testing.T) {
+	stub := &actionStubArbiter{action: api.DecisionAction_DECISION_ACTION_RETRIEVE}
+	m := fallback.New(fallback.Config{}, fallback.WithTables(okTables{}))
+	svc := NewDecisionService(WithArbiter(stub), WithFallback(m))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, ReplicaId: "replica-1"})
+	if err != nil {
+		t.Fatalf("query decision: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v, want retrieve untouched", resp.GetAction())
+	}
+	if m.State() != fallback.StateNormal || m.Fallbacked() {
+		t.Fatalf("state = %q fallbacked = %v, want normal before gear report", m.State(), m.Fallbacked())
+	}
+
+	// 档位降档变更上报（D99）：变更即报，读数更新到对应槽。
+	if _, err := svc.ReportGear(ctx, &api.ReportGearRequest{
+		ReplicaId:  "replica-1",
+		GearBlocks: 6,
+		FullBlocks: 48,
+		Changed:    true,
+		TsMs:       9000,
+	}); err != nil {
+		t.Fatalf("report gear: %v", err)
+	}
+	if m.State() != fallback.StateNormal || m.Fallbacked() {
+		t.Errorf("state = %q fallbacked = %v after gear change, want normal (R79)", m.State(), m.Fallbacked())
+	}
+
+	// 档位折扣把决策压向重算（R79）：仲裁输出重算也不进退回窗口。
+	stub.set(api.DecisionAction_DECISION_ACTION_RECOMPUTE)
+	resp, err = svc.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, ReplicaId: "replica-1"})
+	if err != nil {
+		t.Fatalf("query decision after gear change: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Errorf("action = %v, want recompute from arbiter", resp.GetAction())
+	}
+	if m.State() != fallback.StateNormal || m.Fallbacked() {
+		t.Errorf("state = %q fallbacked = %v with recompute output, want normal (D74)", m.State(), m.Fallbacked())
 	}
 }

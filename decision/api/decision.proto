@@ -35,10 +35,11 @@ message LayerBlocks {
   repeated BlockEntry blocks = 2;
 }
 
-// D67：决策查询请求。业务三项为前缀哈希链、当前引擎等待队列长度与上一次决策回调耗时；
-// trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本请求（D67）。
-// 钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批与最近 prefill
-// 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。
+// D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
+// 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
+// 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
+// 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。副本标识
+// 用于档位读数取槽（D117），空标识按满额缺省（D116）。
 message DecisionQueryRequest {
   string trace_id = 1;
   string request_id = 2;
@@ -49,6 +50,7 @@ message DecisionQueryRequest {
   int64 last_avg_step_ms = 7;        // D88：近期平均 decode 步时间，毫秒，0 表示无数据
   int64 last_decode_batch = 8;       // D88：最近一次上报的 decode 批，0 表示无数据
   int64 last_prefill_tokens = 9;     // D88：最近一次上报的 prefill 段量，0 表示无数据
+  string replica_id = 10;            // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；

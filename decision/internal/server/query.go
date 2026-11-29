@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -119,6 +119,40 @@ type CostSource interface {
 	LastCosts() (retrieveSec, recomputeSec float64)
 }
 
+// GearCostSource 是仲裁实现可选提供的当次算账档位读数出口（D116）：返回最近
+// 一次裁决实际使用的档位块数与满额块数读数，决策查询返回打点带 gear_blocks
+// 读数对账；占位裁决未提供，打点不带档位字段。
+type GearCostSource interface {
+	LastGear() (gearBlocks, fullBlocks int64)
+}
+
+// gearSlots 是档位读数按副本标识分槽（D117）：每副本一槽存最新读数，后到的
+// 消息覆盖同槽旧值；槽在服务重启后随进程内存归零，对应副本首条消息到达前无槽，
+// 读数按满额缺省（D116）。零值安全：读数为空映射返回零值，由消费侧折算满额。
+type gearSlots struct {
+	mu    sync.Mutex
+	slots map[string]arbitrate.GearReading
+}
+
+func newGearSlots() *gearSlots {
+	return &gearSlots{slots: make(map[string]arbitrate.GearReading)}
+}
+
+// store 把读数更新到副本对应槽，最新值生效（D117）。
+func (g *gearSlots) store(replicaID string, r arbitrate.GearReading) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.slots[replicaID] = r
+}
+
+// GearOf 取副本对应槽最新读数（D117）：实现 arbitrate.GearSource，装配把本值
+// 注入仲裁按请求副本标识取槽（D116）；无槽副本返回零值读数按满额缺省（D116）。
+func (g *gearSlots) GearOf(replicaID string) arbitrate.GearReading {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.slots[replicaID]
+}
+
 // tableStatus 把 costtable 装载结果适配成退回判据与记录行的表版本来源（D74、
 // D84）：装载成功即版本校验已通过（D30 装载链拒绝版本不一致），版本号取公开
 // 字段。
@@ -138,14 +172,14 @@ func (s tableStatus) Version() string {
 // 接收档位上报（D99、D106）。
 type DecisionService struct {
 	api.UnimplementedDecisionQueryServer
-	timeout    time.Duration
-	arbiter    Arbiter
-	log        *telemetry.Logger
-	rec        *record.Writer
-	fb         *fallback.Machine
-	tbl        fallback.TableStatusSource
-	warm       WarmupDecider
-	gearBlocks atomic.Int64
+	timeout time.Duration
+	arbiter Arbiter
+	log     *telemetry.Logger
+	rec     *record.Writer
+	fb      *fallback.Machine
+	tbl     fallback.TableStatusSource
+	warm    WarmupDecider
+	gears   *gearSlots // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
@@ -155,6 +189,7 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 		timeout: DefaultTimeoutMs * time.Millisecond,
 		arbiter: placeholderArbiter{},
 		log:     telemetry.New(),
+		gears:   newGearSlots(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -162,9 +197,10 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 	return s
 }
 
-// QueryDecision 校验请求三项（D67）后在时限内执行裁决（D69）：时限内返回透传结果并打
+// QueryDecision 校验请求四项（D67）后在时限内执行裁决（D69）：时限内返回透传结果并打
 // 查询日志；超时按重算处理（D69、R58），响应原因留空（D68 的原因两值不含超时），触发
-// 原因记超时日志。参数非法按 InvalidArgument 拒绝。
+// 原因记超时日志。参数非法按 InvalidArgument 拒绝；副本标识空值是缺省满额口径（D116、
+// D117），不作非法拒绝，仲裁按它取槽无读数时按满额缺省。
 func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, error) {
 	if len(req.GetPrefixHashes()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "prefix_hashes is required")
@@ -259,8 +295,9 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			})
 		}
 	}
-	// prefix_depth 以 Entries 记命中深度块数（D67）。
-	s.log.Info("decision query", telemetry.Fields{
+	// prefix_depth 以 Entries 记命中深度块数（D67）；档位读数从仲裁取当次算账
+	// 用的读数（D116），占位裁决未提供 GearCostSource 时不带档位字段。
+	logFields := telemetry.Fields{
 		TraceID:    req.GetTraceId(),
 		RequestID:  req.GetRequestId(),
 		Session:    req.GetSession(),
@@ -268,7 +305,11 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 		Entries:    int64(len(req.GetPrefixHashes())),
 		DurationMs: dur,
 		Result:     "ok",
-	})
+	}
+	if gs, ok := s.arbiter.(GearCostSource); ok {
+		logFields.GearBlocks, logFields.FullBlocks = gs.LastGear()
+	}
+	s.log.Info("decision query", logFields)
 	return resp, nil
 }
 
@@ -297,10 +338,11 @@ func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportC
 	return &api.ReportCompletionResponse{Accepted: true}, nil
 }
 
-// ReportGear 接收档位上报（D99、D106）：更新当前档位读数并在日志落档位记录，
-// 仍回确认。读数单点保存最新一条的档位块数，服务重启后归零，首条消息到达前
-// 按满额缺省；读数消费（档位折扣进两笔账）属决策侧热切换，未接线前只作记录
-// 与对账。副本标识缺失或块数为负按 InvalidArgument 拒绝。
+// ReportGear 接收档位上报（D99、D106）：按消息副本标识把档位读数更新到对应槽
+// （D117）并在日志落档位记录，仍回确认。读数按副本分槽保存、每副本一槽存最新值，
+// 槽在服务重启后随进程内存归零，对应副本首条消息到达前按满额缺省；读数消费
+// （档位折扣进取回侧有效带宽合成）由装配把槽注入仲裁（D116、R78）。副本标识缺失
+// 或块数为负按 InvalidArgument 拒绝。
 func (s *DecisionService) ReportGear(ctx context.Context, req *api.ReportGearRequest) (*api.ReportGearResponse, error) {
 	start := time.Now()
 	if req.GetReplicaId() == "" {
@@ -309,7 +351,10 @@ func (s *DecisionService) ReportGear(ctx context.Context, req *api.ReportGearReq
 	if req.GetGearBlocks() < 0 || req.GetFullBlocks() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "gear_blocks and full_blocks must not be negative")
 	}
-	s.gearBlocks.Store(req.GetGearBlocks())
+	s.gears.store(req.GetReplicaId(), arbitrate.GearReading{
+		GearBlocks: req.GetGearBlocks(),
+		FullBlocks: req.GetFullBlocks(),
+	})
 	s.log.Info("gear report", telemetry.Fields{
 		ReplicaID:   req.GetReplicaId(),
 		GearBlocks:  req.GetGearBlocks(),
