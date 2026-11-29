@@ -4,6 +4,10 @@
 并受 pinned 空闲槽数约束。撤读与完成事件可能同时到达，二者用请求级锁串行化：
 撤读先改请求状态再扫块表，迟到完成按请求状态丢弃。计时与到期判定都在本模块
 完成，不依赖上游调度器（R41）。
+
+M4 期限提前改判（D100、R69）：tick 出队阶段按窗口速率估算剩余块完成时刻，
+估算晚于块期限的请求把未发起块改判重算，改判先于到期撤读发生，撤读兜底口径
+不变；改判后迟到回执按请求状态丢弃。
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from dataclasses import dataclass
 
 from .buffer import PinnedPool, Slot
 from .config import TransferConfig
+from .flip import RateWindow, estimate_finish_ms
 from .state import BlockRecord, BlockState, BlockTable, RequestState
 
 logger = logging.getLogger(__name__)
@@ -75,12 +80,19 @@ class _RequestTrack:
 # 期限队列入队项：(绝对期限, 块序, 请求 id, 块 id)。块序作同请求内的次序键。
 _HeapEntry = tuple[float, int, str, str]
 
+# 搬运速率滑动窗口缺省时长（D100）：窗口口径未定契约不进配置键（M4 无新键），
+# 构造参数可覆盖；速率乘窗口时间跨度即窗口实测完成字节，供对账。
+_RATE_WINDOW_MS = 1000
+
 
 class Scheduler:
     """期限队列、在飞额度与撤读状态的调度器。
 
     构造参数 cap 是标定产出的在飞块数上限；配置里显式给了 inflight_blocks_cap
-    时以配置为准。tick 非阻塞：额度或空闲槽不足时直接返回，由调用方再次驱动。
+    时以配置为准。该值即满额（D96）：构造后档位为满额，运行期经 set_gear_frac
+    按满额比例调整，只约束后续出队。tick 非阻塞：额度或空闲槽不足时直接返回，
+    由调用方再次驱动。tick 先做提前改判判定再做到期撤读，改判先于撤读发生
+    （D100）；rate_window_ms 是搬运速率滑动窗口时长（D100）。
     """
 
     def __init__(
@@ -93,6 +105,8 @@ class Scheduler:
         on_abort: Callable[[AbortEvent], None],
         on_request_done: Callable[[RequestDoneEvent], None],
         cap: int,
+        *,
+        rate_window_ms: int = _RATE_WINDOW_MS,
     ) -> None:
         if cap <= 0:
             raise ValueError(f"cap must be positive, got {cap}")
@@ -101,6 +115,10 @@ class Scheduler:
         if self._cap <= 0:
             raise ValueError(f"effective inflight cap must be positive, got {self._cap}")
         self._cfg = cfg
+        # 满额与档位（D96）：满额取构造期生效上限，档位比例满额起步；运行期
+        # 经 set_gear_frac 调整，_cap 与 _gear_frac 只在本类互斥锁内读写。
+        self._full_cap = self._cap
+        self._gear_frac = 1.0
         self._table = table
         self._buffer = buffer
         self._clock = clock
@@ -109,7 +127,8 @@ class Scheduler:
         self._on_request_done = on_request_done
 
         # 队列与额度用一把锁，块状态与请求状态的竞态用各请求自己的锁；
-        # 两把锁从不同时持有，避免撤读与调度互相等待。
+        # 两把锁从不同时持有，避免撤读与调度互相等待。档位 setter 与 tick
+        # 出队共用本锁：调度线程读额度与调档线程写额度经同一把锁串行（D96）。
         self._lock = threading.Lock()
         self._pending: list[_HeapEntry] = []
         self._inflight_heap: list[_HeapEntry] = []
@@ -118,6 +137,9 @@ class Scheduler:
         self._requests: dict[str, _RequestTrack] = {}
         # 完成与失败回调只带块 id，用它反查所属请求再访问块表。
         self._block_request: dict[str, str] = {}
+        # 搬运速率滑动窗口（D100）：每完成一个块计入完成时刻与字节，提前
+        # 改判判定按窗口速率估算剩余块完成时刻。
+        self._rate = RateWindow(rate_window_ms)
 
     # ------------------------------------------------------------------ 入队
 
@@ -255,10 +277,13 @@ class Scheduler:
     # ------------------------------------------------------------------ 调度
 
     def tick(self) -> None:
-        """推进一次调度。到期先撤读，再在额度与空闲槽允许时尽量多发块。
+        """推进一次调度。先提前改判，再到期撤读，再在额度允许时尽量多发块。
 
-        不阻塞：额度或槽不足时返回，测试与调度线程可自行决定下一次驱动时机。
+        提前改判（D100）挂在出队阶段最前：估算赶不上块期限的请求先把未发起
+        块改判重算，改判先于到期撤读发生，撤读兜底口径不变。不阻塞：额度或槽
+        不足时返回，测试与调度线程可自行决定下一次驱动时机。
         """
+        self._flip_ahead()
         while True:
             action = self._next_action()
             if action is None:
@@ -404,6 +429,9 @@ class Scheduler:
                     transferred_bytes=nbytes,
                 )
                 track.transferred_bytes += nbytes
+                # 首次收满即一次有效搬运：完成时刻与字节进速率窗口（D100）。
+                # 重复确认（已收或已装配再收）不进窗口，避免虚增速率。
+                self._rate.record(self._clock(), nbytes)
             else:
                 self._table.transition(
                     request_id,
@@ -572,6 +600,85 @@ class Scheduler:
         self._on_abort(abort_event)
         self._on_request_done(done_event)
 
+    # ------------------------------------------------------------------ 提前改判
+
+    def _flip_ahead(self) -> None:
+        """期限提前改判（D100）：估算赶不上块期限的请求把未发起块改判重算。
+
+        按当前窗口速率估算请求剩余未完成块（在飞与未发起）的完成时刻，估算
+        晚于块期限即触发改判。只迁移未发起块（R69）：未发起块置失败即改判
+        重算，改判块不再回期限队列、不再获得额度与槽，零带宽消耗；在飞块与
+        已收未装配块照常等待完成。改判不改请求级状态：仍有非终态块时请求
+        保持取回中，期限到期撤读兜底；改判后全部块终态时按既有口径产请求级
+        事件。速率未知（窗口样本不足）时不判定，等样本积累，撤读兜底不受
+        影响。改判与撤读共用请求级锁串行化：撤读先到时请求已非取回中，改判
+        跳过；改判先到时撤读按既有口径扫块表，改判块已在失败态不重复迁移。
+        改判后迟到回执按请求状态丢弃（8.x 口径）：请求取回中在飞回执照常
+        接受，请求已撤读回执丢弃。
+        """
+        with self._lock:
+            now = self._clock()
+            rate = self._rate.rate_bytes_per_ms(now)
+        if rate is None:
+            return
+        block_bytes = self._buffer.block_bytes
+        for request_id, track in list(self._requests.items()):
+            flipped: list[str] = []
+            remaining_bytes = 0
+            deadline: int | None = None
+            remaining_blocks = 0
+            est_finish: int | float = now
+            done_event: RequestDoneEvent | None = None
+            with track.lock:
+                if track.state is not RequestState.FETCHING:
+                    continue
+                for block_id in track.block_ids():
+                    record = self._table.get(request_id, block_id)
+                    if record is None:
+                        continue
+                    if record.deadline_ms is not None and (
+                        deadline is None or record.deadline_ms < deadline
+                    ):
+                        # 同请求各块期限同值（D56），取最早期限保守判定。
+                        deadline = record.deadline_ms
+                    if record.state is BlockState.NOT_SENT:
+                        flipped.append(block_id)
+                        remaining_bytes += block_bytes
+                    elif record.state is BlockState.INFLIGHT:
+                        remaining_bytes += block_bytes
+                if not flipped or deadline is None:
+                    continue
+                est_finish = estimate_finish_ms(now, remaining_bytes, rate)
+                if est_finish <= deadline:
+                    continue
+                for block_id in flipped:
+                    self._table.transition(request_id, block_id, BlockState.FAILED)
+                remaining_blocks = 0
+                for block_id in track.block_ids():
+                    record = self._table.get(request_id, block_id)
+                    if record is not None and record.state not in (
+                        BlockState.ASSEMBLED,
+                        BlockState.FAILED,
+                    ):
+                        remaining_blocks += 1
+                if self._all_terminal_locked(track):
+                    done_event = self._build_done_locked(track)
+                    track.state = RequestState.ENDED
+                    track.done_emitted = True
+            # 提前改判打点（D100）：每次改判一条 warn，字段对齐 10.1 打点表。
+            logger.warning(
+                "transfer flip-ahead request_id=%s flipped=%d remaining=%d "
+                "est_finish_ms=%d deadline_ms=%d rate_bytes_per_ms=%.6f",
+                request_id,
+                len(flipped),
+                remaining_blocks,
+                est_finish,
+                deadline,
+                rate,
+            )
+            if done_event is not None:
+                self._on_request_done(done_event)
+
     # ------------------------------------------------------------------ 判定
 
     def request_done(self, request_id: str) -> bool:
@@ -585,6 +692,40 @@ class Scheduler:
             if track.state is RequestState.ENDED:
                 return True
             return self._all_terminal_locked(track)
+
+    # ------------------------------------------------------------------ 档位
+
+    def set_gear_frac(self, target_frac: float) -> tuple[int, float]:
+        """运行时调整并发档位（D96）：target_frac 为满额比例的档位目标。
+
+        单次调整幅度收口到一个档位步进 concurrency_step_frac，档位下限取
+        concurrency_min_frac（R67 逐级、D97 参数组）；块数按满额乘比例向下
+        取整且至少 1 块。调整只写后续出队额度，在飞块不撤销不减额度（D96）。
+        并发保护复用调度器互斥锁：调度线程在 tick 内读额度、调档线程经本方法
+        写额度，同一把锁串行，避免读到半写入值（D96）。返回 (块数, 生效比例)。
+        """
+        if not math.isfinite(target_frac):
+            raise ValueError(f"gear frac must be finite, got {target_frac}")
+        step = self._cfg.concurrency_step_frac
+        lowest = self._cfg.concurrency_min_frac
+        with self._lock:
+            delta = target_frac - self._gear_frac
+            if abs(delta) > step:
+                target_frac = self._gear_frac + (step if delta > 0 else -step)
+            target_frac = min(1.0, max(lowest, target_frac))
+            self._gear_frac = target_frac
+            self._cap = max(1, math.floor(self._full_cap * target_frac))
+            return self._cap, self._gear_frac
+
+    def gear(self) -> tuple[int, float]:
+        """当前档位读数：生效块数与满额比例（D96）。"""
+        with self._lock:
+            return self._cap, self._gear_frac
+
+    def full_cap(self) -> int:
+        """满额块数读数：档位与上报消息的满额字段直读此值（D99）。"""
+        with self._lock:
+            return self._full_cap
 
     # ------------------------------------------------------------------ 内部
 

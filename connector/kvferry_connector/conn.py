@@ -1,12 +1,16 @@
 """数据通道连接，与 Go 侧 storage/internal/transfer/conn.go 对应（D58）。
 
-只做连接建立、整帧收发与错误分类，不做业务逻辑；块状态、期限与撤读在 M4 起接入。
+只做连接建立、整帧收发与错误分类，不做业务逻辑；块状态、期限与撤读在 M4
+起接入。decode 步时间的 stats 聚合点（StepStatsHub）也在本模块：vllm 侧
+get_kv_connector_stats 的接线转发经此进回路窗口，回路口径见 control.py。
 """
 
 from __future__ import annotations
 
 import socket
+from collections.abc import Callable
 
+from .control import ControlLoop
 from .frame import (
     FRAME_HEADER_SIZE,
     Frame,
@@ -70,3 +74,28 @@ def recv_frame(sock: socket.socket, max_block_bytes: int) -> Frame:
         raise FrameTooLargeError(f"frame length {length} exceeds max {max_block_bytes}")
     body = _recv_exact(sock, length) if length else b""
     return decode_frame(head + body, max_block_bytes)
+
+class StepStatsHub:
+    """get_kv_connector_stats 的 connector 侧聚合点（99.0 stats 接线项）。
+
+    vllm 适配器（upstream.py，并行线进行中，本线不改动）实现
+    get_kv_connector_stats 时经本聚合点转发：每步读一次注入的步时间测量
+    喂进回路窗口，读数透传返回调用方。测量接口可注入：生产接线接引擎
+    decode 计时（与 request decode time 同口径，10.1 decode 步时间挂点），
+    测试桩注入可控序列（10.3 注入装置）；单位秒，与基线表值同口径（D94）。
+    """
+
+    def __init__(
+        self,
+        loop: ControlLoop,
+        measure: Callable[[], float | None],
+    ) -> None:
+        self._loop = loop
+        self._measure = measure
+
+    def collect(self) -> float | None:
+        """读一次步时间测量：非 None 喂进回路窗口，读数透传给调用方。"""
+        step_time_s = self._measure()
+        if step_time_s is not None:
+            self._loop.record_step(step_time_s)
+        return step_time_s

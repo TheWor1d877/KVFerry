@@ -14,11 +14,16 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class TransferConfig:
-    """六个配置键，缺省值按 D60。
+    """传输配置键：引擎六键缺省按 D60，档位与控制律七键缺省按 D97。
 
     inflight_blocks_cap 为 None 表示尚未标定，装配时读取标定产出的并发上限；
     取整数时表示显式指定在飞块数上限。pinned_fallback 为 True 时，中转区
-    pinned 分配失败退 pageable 内存继续取回（R52）。
+    pinned 分配失败退 pageable 内存继续取回（R52）。七键口径：decode_gate_pct
+    是 decode 步时间增幅降档阈值，与标定干扰闸门同值同口径；decode_recover_pct
+    是增幅回落升档阈值；control_window_steps 是观测窗口步数；
+    control_debounce_windows 是连续越阈窗口数；concurrency_step_frac 是升降档
+    步进占满额比例；concurrency_min_frac 是最低档占满额比例；
+    gear_report_heartbeat_ms 是档位心跳间隔（D97）。
     """
 
     transfer_path: str = "tcp"
@@ -27,6 +32,14 @@ class TransferConfig:
     lookup_timeout_ms: int = 500
     recv_buffer_mib: int = 64
     pinned_fallback: bool = True
+    # 档位与控制律七键（D97），10.0 口径表逐键对应。
+    decode_gate_pct: float = 5.0
+    decode_recover_pct: float = 2.0
+    control_window_steps: int = 20
+    control_debounce_windows: int = 3
+    concurrency_step_frac: float = 0.25
+    concurrency_min_frac: float = 0.125
+    gear_report_heartbeat_ms: int = 1000
 
 
 def validate_config(cfg: TransferConfig) -> None:
@@ -52,4 +65,33 @@ def validate_config(cfg: TransferConfig) -> None:
     if not isinstance(cfg.pinned_fallback, bool):
         raise ConfigError(
             f"pinned_fallback must be a bool, got {cfg.pinned_fallback!r}"
+        )    # 七键校验（D97）：阈值与窗口数为正，步进与最低档比例落在 (0, 1] 且
+    # 最低档不超过步进，否则降到最低档的单步调整会超步进。
+    if cfg.decode_gate_pct <= 0:
+        raise ConfigError(
+            f"decode_gate_pct must be positive, got {cfg.decode_gate_pct}"
+        )
+    if cfg.decode_recover_pct <= 0:
+        raise ConfigError(
+            f"decode_recover_pct must be positive, got {cfg.decode_recover_pct}"
+        )
+    if cfg.control_window_steps <= 0:
+        raise ConfigError(
+            f"control_window_steps must be positive, got {cfg.control_window_steps}"
+        )
+    if cfg.control_debounce_windows <= 0:
+        raise ConfigError(
+            f"control_debounce_windows must be positive, "
+            f"got {cfg.control_debounce_windows}"
+        )
+    if not (0 < cfg.concurrency_min_frac <= cfg.concurrency_step_frac <= 1.0):
+        raise ConfigError(
+            "concurrency_step_frac and concurrency_min_frac must satisfy "
+            "0 < min_frac <= step_frac <= 1.0, got "
+            f"step_frac={cfg.concurrency_step_frac} min_frac={cfg.concurrency_min_frac}"
+        )
+    if cfg.gear_report_heartbeat_ms <= 0:
+        raise ConfigError(
+            f"gear_report_heartbeat_ms must be positive, "
+            f"got {cfg.gear_report_heartbeat_ms}"
         )

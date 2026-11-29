@@ -200,7 +200,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     tier = config.normalize_tier(args.tier)
     group = config.resolve_group(args.group)
     if group == "all":
-        raise ValueError("run 的 --group 只能取单个组；六组请分别执行")
+        raise ValueError("run 的 --group 只能取单个组；各组请分别执行")
     dependency_error = config.group_dependency_error(group)
     if dependency_error:
         _print_error(dependency_error)
@@ -342,12 +342,34 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "hit_collected": False,
                 "fetch": 0,
                 "fetch_collected": False,
+                "overlap_ratio": [],
+                "overlap_ratio_pageable": [],
+                "ttft_pinned": [],
+                "ttft_pageable": [],
             },
         )
         bucket["reps"] += 1
         bucket["ttft"].extend(
             float(value)
             for value in (metrics.get("ttft_ms") or [])
+            if value is not None
+        )
+        # 重叠执行列（D101/D102）：占比收各轮轮值取均值，首 token 时间收逐
+        # 请求值重算分位，pinned 主口径与 pageable 降级口径分开。
+        if metrics.get("overlap_ratio") is not None:
+            bucket["overlap_ratio"].append(float(metrics["overlap_ratio"]))
+        if metrics.get("overlap_ratio_pageable") is not None:
+            bucket["overlap_ratio_pageable"].append(
+                float(metrics["overlap_ratio_pageable"])
+            )
+        bucket["ttft_pinned"].extend(
+            float(value)
+            for value in (metrics.get("ttft_pinned_ms") or [])
+            if value is not None
+        )
+        bucket["ttft_pageable"].extend(
+            float(value)
+            for value in (metrics.get("ttft_pageable_ms") or [])
             if value is not None
         )
         if metrics.get("hit_collected") and metrics.get("cached_tokens") is not None:
@@ -386,9 +408,20 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "prompt_tokens": bucket["hit_input"] if bucket["hit_collected"] else None,
                 "cached_tokens": bucket["cached"] if bucket["hit_collected"] else None,
                 "fetch_bytes": bucket["fetch"] if bucket["fetch_collected"] else None,
+                "overlap_ratio": _mean(bucket["overlap_ratio"]),
+                "overlap_ratio_pageable": _mean(bucket["overlap_ratio_pageable"]),
+                "ttft_p50_pinned_ms": _percentile(bucket["ttft_pinned"], 50),
+                "ttft_p50_pageable_ms": _percentile(bucket["ttft_pageable"], 50),
             }
         )
     return rows
+
+
+def _mean(values: list[float]) -> float | None:
+    """多轮轮值的简单均值；无值返回 None（未采集口径，D102）。"""
+    if not values:
+        return None
+    return sum(values) / len(values)
 
 
 def _percentile(values: list[float], percent: float) -> float | None:
@@ -431,6 +464,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     _fmt(row["prompt_tokens"]),
                     _fmt(row["cached_tokens"]),
                     _fmt(row["fetch_bytes"]),
+                    _fmt(row["overlap_ratio"], 6),
+                    _fmt(row["overlap_ratio_pageable"], 6),
+                    _fmt(row["ttft_p50_pinned_ms"], 3),
+                    _fmt(row["ttft_p50_pageable_ms"], 3),
                 ]
             )
     print(f"写入 {len(rows)} 行: {path}")
