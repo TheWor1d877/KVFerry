@@ -3,3 +3,4 @@
 __pycache__/
 survey/results/
 issue/
+docs/*.4-*.md
