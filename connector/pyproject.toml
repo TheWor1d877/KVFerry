@@ -1,6 +1,6 @@
 [tool.ruff]
 target-version = "py312"
-extend-exclude = ["**/storage_pb2.py"]
+extend-exclude = ["**/*_pb2*.py"]
 force-exclude = true
 
 [tool.ruff.lint]
