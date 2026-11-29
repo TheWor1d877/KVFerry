@@ -241,6 +241,26 @@ def test_request_carries_decision_fields():
     assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "arithmetic"
 
 
+def test_request_carries_hook_aggregates():
+    """钩子聚合三项随请求携带（D88）：显式值直填，缺省零值表示无数据。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    client = DecisionClient(call)
+    client.query(
+        prefix_hashes=["h1"],
+        queue_length=1,
+        last_avg_step_ms=50,
+        last_decode_batch=8,
+        last_prefill_tokens=1024,
+    )
+    request = call.requests[0]
+    assert request.last_avg_step_ms == 50
+    assert request.last_decode_batch == 8
+    assert request.last_prefill_tokens == 1024
+    client.query(prefix_hashes=["h2"], queue_length=1)
+    request = call.requests[1]
+    assert (request.last_avg_step_ms, request.last_decode_batch, request.last_prefill_tokens) == (0, 0, 0)
+
+
 def test_callback_duration_lags_one_beat():
     clock = FakeClock(1000)
     calls: list = []

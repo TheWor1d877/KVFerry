@@ -4,11 +4,14 @@ import (
 	"context"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
+	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
+	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
@@ -56,6 +59,39 @@ func WithRecorder(r *record.Writer) QueryOption {
 	return func(s *DecisionService) { s.rec = r }
 }
 
+// WithFallback 注入退回状态机（D74）：仲裁结果经状态机仲裁后返回，退回窗口内
+// 一律覆盖为重算。
+func WithFallback(m *fallback.Machine) QueryOption {
+	return func(s *DecisionService) { s.fb = m }
+}
+
+// WithTableStatus 注入代价表状态来源（D74、D84）：表版本经 costtable 装载链
+// 提供，供决策记录行取值；未注入时记录行表版本留空。
+func WithTableStatus(t fallback.TableStatusSource) QueryOption {
+	return func(s *DecisionService) { s.tbl = t }
+}
+
+// CostSource 是仲裁实现可选提供的估计耗时出口（D84）：返回最近一次裁决的取回
+// 与重算估计耗时。arbitrate.Arbiter 装配适配时实现本接口，占位裁决未提供，
+// 记录行两字段保持零值。
+type CostSource interface {
+	LastCosts() (retrieveSec, recomputeSec float64)
+}
+
+// tableStatus 把 costtable 装载结果适配成退回判据与记录行的表版本来源（D74、
+// D84）：装载成功即版本校验已通过（D30 装载链拒绝版本不一致），版本号取公开
+// 字段。
+type tableStatus struct{ t *costtable.Tables }
+
+func (s tableStatus) Healthy() bool { return s.t != nil }
+
+func (s tableStatus) Version() string {
+	if s.t == nil {
+		return ""
+	}
+	return s.t.Version
+}
+
 // DecisionService 实现 kvferry.decision.v1.DecisionQuery（D73）：QueryDecision 限时执行
 // 动作裁决并打查询与超时日志，ReportCompletion 接收取回完成回填（D85）。
 type DecisionService struct {
@@ -64,6 +100,8 @@ type DecisionService struct {
 	arbiter Arbiter
 	log     *telemetry.Logger
 	rec     *record.Writer
+	fb      *fallback.Machine
+	tbl     fallback.TableStatusSource
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
@@ -93,9 +131,14 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if req.GetLastCallbackMs() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "last_callback_ms must not be negative")
 	}
+	// 钩子聚合三项随请求携带（D88）：零值表示无数据，负值非法拒绝（D67 校验口径）。
+	if req.GetLastAvgStepMs() < 0 || req.GetLastDecodeBatch() < 0 || req.GetLastPrefillTokens() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "hook aggregates must not be negative")
+	}
 	tctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	start := time.Now()
+	trigger := triggerMs() // 触发时点取单调毫秒（R54、D84）
 	done := make(chan *api.DecisionQueryResponse, 1)
 	go func() { done <- s.arbiter.Decide(tctx, req) }()
 	var resp *api.DecisionQueryResponse
@@ -103,10 +146,11 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	case resp = <-done:
 	case <-tctx.Done():
 	}
-	dur := time.Since(start).Milliseconds()
+	elapsedMs := time.Since(start).Seconds() * 1000
+	dur := int64(elapsedMs)
 	if resp == nil {
-		// 超时按重算处理，退回事件记入退回与降级事件表，事件写入通路由退回状态机与
-		// 记录链路接线（D74、D86），当前阶段以超时打点代记。
+		// 超时按重算处理（D69、R58）：超时以打点代记，不进退回与降级事件表
+		// （D86 记账口径为退回进入与恢复、测量异常），也不推进退回状态机。
 		s.log.Warn("decision query timeout", telemetry.Fields{
 			TraceID:    req.GetTraceId(),
 			RequestID:  req.GetRequestId(),
@@ -115,6 +159,37 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			Result:     "timeout",
 		})
 		return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}, nil
+	}
+	// 仲裁结果先经退回状态机仲裁（D74）：三类触发判据随本次决策推进一次，退回
+	// 窗口内覆盖为重算再返回；开销判据以本次裁决自测耗时（D75 自测口径）与请求
+	// 上报的上一次回调耗时（D67）为实测输入。
+	if s.fb != nil {
+		s.fb.Evaluate(elapsedMs, float64(req.GetLastCallbackMs()))
+		resp = s.fb.Override(resp)
+	}
+	// 决策记录行（D84、D93）：仲裁后写完整一行，实际取回完成时刻与 TTFT 留空等
+	// 回填（D85）；写失败打点不回错（R55）。
+	if s.rec != nil {
+		rec := record.Record{
+			Session:      req.GetSession(),
+			RequestID:    req.GetRequestId(),
+			HitDepth:     int64(len(req.GetPrefixHashes())),
+			Layer:        layerOf(resp),
+			Action:       recordAction(resp.GetAction()),
+			Reason:       resp.GetReason(),
+			TriggerMs:    trigger,
+			Confidence:   "", // 置信档当前无来源，传空值；升温与保留侧的置信档接线归 M11/M10 已有产物（D78、D84）
+			TableVersion: s.tableVersion(),
+		}
+		if cs, ok := s.arbiter.(CostSource); ok {
+			rec.RetrieveSec, rec.RecomputeSec = cs.LastCosts() // 估计耗时从仲裁结果取（D84）
+		}
+		if err := s.rec.Add(rec); err != nil {
+			s.log.Warn("decision record add", telemetry.Fields{
+				RequestID: req.GetRequestId(),
+				Result:    "error",
+			})
+		}
 	}
 	// prefix_depth 以 Entries 记命中深度块数（D67）。
 	s.log.Info("decision query", telemetry.Fields{
@@ -165,6 +240,65 @@ func actionLabel(a api.DecisionAction) string {
 		return "not_retrievable"
 	default:
 		return "unspecified"
+	}
+}
+
+// recordAction 把决策动作枚举转成记录取值（D68、D84）。
+func recordAction(a api.DecisionAction) string {
+	switch a {
+	case api.DecisionAction_DECISION_ACTION_RETRIEVE:
+		return record.ActionRetrieve
+	case api.DecisionAction_DECISION_ACTION_RECOMPUTE:
+		return record.ActionRecompute
+	case api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE:
+		return record.ActionNotRetrievable
+	default:
+		return ""
+	}
+}
+
+// layerOf 取首个来源层组的层位作为记录层位（D68、D84）：层位是单字段，多来源
+// 层时记首组；无块列表时留空。
+func layerOf(resp *api.DecisionQueryResponse) string {
+	for _, lb := range resp.GetLayerBlocks() {
+		switch lb.GetLayer() {
+		case storageapi.BlockLayer_BLOCK_LAYER_LOCAL:
+			return "local"
+		case storageapi.BlockLayer_BLOCK_LAYER_REMOTE:
+			return "remote"
+		}
+	}
+	return ""
+}
+
+// tableVersion 取注入的表版本来源（D84）：未注入时记录行表版本留空。
+func (s *DecisionService) tableVersion() string {
+	if s.tbl == nil {
+		return ""
+	}
+	return s.tbl.Version()
+}
+
+// triggerMs 返回触发时点读数，单调毫秒（R54），与块期限时钟同源（D56）。
+func triggerMs() int64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return time.Now().UnixMilli()
+	}
+	return ts.Sec*1000 + ts.Nsec/1e6
+}
+
+// SnapshotFromRequest 把决策查询请求的快照输入字段填进仲裁快照（D67、D88）：
+// 等待队列长度进期限算式（D71）；钩子聚合三项随请求携带（D88）——近期平均
+// decode 步时间毫秒换算秒域，最近 decode 批与最近 prefill 段量进 T3 查表坐标
+// （D28）。聚合值零值表示无数据，期限算式按保守缺省计（D71、D88）。排队延迟、
+// 在途占用比例与在飞块数不随请求携带，由装配适配补齐，本函数不填。
+func SnapshotFromRequest(req *api.DecisionQueryRequest) arbitrate.Snapshot {
+	return arbitrate.Snapshot{
+		QueueLength:      int(req.GetQueueLength()),
+		AvgDecodeStepSec: float64(req.GetLastAvgStepMs()) / 1000,
+		DecodeBatch:      int(req.GetLastDecodeBatch()),
+		PrefillTokens:    int(req.GetLastPrefillTokens()),
 	}
 }
 

@@ -228,16 +228,21 @@ func (x *LayerBlocks) GetBlocks() []*BlockEntry {
 
 // D67：决策查询请求。业务三项为前缀哈希链、当前引擎等待队列长度与上一次决策回调耗时；
 // trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本请求（D67）。
+// 钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批与最近 prefill
+// 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。
 type DecisionQueryRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	TraceId        string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
-	RequestId      string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Session        string                 `protobuf:"bytes,3,opt,name=session,proto3" json:"session,omitempty"`
-	PrefixHashes   []string               `protobuf:"bytes,4,rep,name=prefix_hashes,json=prefixHashes,proto3" json:"prefix_hashes,omitempty"`          // D67：前缀哈希链，按前缀深度顺序
-	QueueLength    int64                  `protobuf:"varint,5,opt,name=queue_length,json=queueLength,proto3" json:"queue_length,omitempty"`            // D67：当前引擎等待队列长度
-	LastCallbackMs int64                  `protobuf:"varint,6,opt,name=last_callback_ms,json=lastCallbackMs,proto3" json:"last_callback_ms,omitempty"` // D67：上一次决策回调耗时，毫秒，首请求为 0
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	TraceId           string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	RequestId         string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Session           string                 `protobuf:"bytes,3,opt,name=session,proto3" json:"session,omitempty"`
+	PrefixHashes      []string               `protobuf:"bytes,4,rep,name=prefix_hashes,json=prefixHashes,proto3" json:"prefix_hashes,omitempty"`                   // D67：前缀哈希链，按前缀深度顺序
+	QueueLength       int64                  `protobuf:"varint,5,opt,name=queue_length,json=queueLength,proto3" json:"queue_length,omitempty"`                     // D67：当前引擎等待队列长度
+	LastCallbackMs    int64                  `protobuf:"varint,6,opt,name=last_callback_ms,json=lastCallbackMs,proto3" json:"last_callback_ms,omitempty"`          // D67：上一次决策回调耗时，毫秒，首请求为 0
+	LastAvgStepMs     int64                  `protobuf:"varint,7,opt,name=last_avg_step_ms,json=lastAvgStepMs,proto3" json:"last_avg_step_ms,omitempty"`           // D88：近期平均 decode 步时间，毫秒，0 表示无数据
+	LastDecodeBatch   int64                  `protobuf:"varint,8,opt,name=last_decode_batch,json=lastDecodeBatch,proto3" json:"last_decode_batch,omitempty"`       // D88：最近一次上报的 decode 批，0 表示无数据
+	LastPrefillTokens int64                  `protobuf:"varint,9,opt,name=last_prefill_tokens,json=lastPrefillTokens,proto3" json:"last_prefill_tokens,omitempty"` // D88：最近一次上报的 prefill 段量，0 表示无数据
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *DecisionQueryRequest) Reset() {
@@ -308,6 +313,27 @@ func (x *DecisionQueryRequest) GetQueueLength() int64 {
 func (x *DecisionQueryRequest) GetLastCallbackMs() int64 {
 	if x != nil {
 		return x.LastCallbackMs
+	}
+	return 0
+}
+
+func (x *DecisionQueryRequest) GetLastAvgStepMs() int64 {
+	if x != nil {
+		return x.LastAvgStepMs
+	}
+	return 0
+}
+
+func (x *DecisionQueryRequest) GetLastDecodeBatch() int64 {
+	if x != nil {
+		return x.LastDecodeBatch
+	}
+	return 0
+}
+
+func (x *DecisionQueryRequest) GetLastPrefillTokens() int64 {
+	if x != nil {
+		return x.LastPrefillTokens
 	}
 	return 0
 }
@@ -504,7 +530,7 @@ const file_decision_proto_rawDesc = "" +
 	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
-	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xdc\x01\n" +
+	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xe1\x02\n" +
 	"\x14DecisionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
@@ -512,7 +538,10 @@ const file_decision_proto_rawDesc = "" +
 	"\asession\x18\x03 \x01(\tR\asession\x12#\n" +
 	"\rprefix_hashes\x18\x04 \x03(\tR\fprefixHashes\x12!\n" +
 	"\fqueue_length\x18\x05 \x01(\x03R\vqueueLength\x12(\n" +
-	"\x10last_callback_ms\x18\x06 \x01(\x03R\x0elastCallbackMs\"\xf1\x01\n" +
+	"\x10last_callback_ms\x18\x06 \x01(\x03R\x0elastCallbackMs\x12'\n" +
+	"\x10last_avg_step_ms\x18\a \x01(\x03R\rlastAvgStepMs\x12*\n" +
+	"\x11last_decode_batch\x18\b \x01(\x03R\x0flastDecodeBatch\x12.\n" +
+	"\x13last_prefill_tokens\x18\t \x01(\x03R\x11lastPrefillTokens\"\xf1\x01\n" +
 	"\x15DecisionQueryResponse\x12;\n" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +

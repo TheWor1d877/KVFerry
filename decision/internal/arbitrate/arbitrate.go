@@ -70,7 +70,7 @@ type Snapshot struct {
 	PrefillTokens    int     // 每步 prefill 段量
 	InflightBlocks   int     // 本次决策拟发的在飞块数
 	QueueLength      int     // 当前引擎等待队列长度（D67），来源：决策查询请求携带项，取回组件读引擎等待队列填入
-	AvgDecodeStepSec float64 // 近期平均 decode 步时间，秒；来源：D88 钩子 step 推进上报（接线前无上报方），缺省零值按保守缺省计（D71）
+	AvgDecodeStepSec float64 // 近期平均 decode 步时间，秒；来源：决策查询请求携带的钩子聚合值（D88 聚合随查询携带），钩子关闭或无数据时零值按保守缺省计（D71、D88）
 }
 
 // Replica 是命中块的一份登记候选：来源层路径与来源节点（D62）。

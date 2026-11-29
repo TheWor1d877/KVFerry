@@ -115,7 +115,8 @@ func TestQueryDecisionResponseFields(t *testing.T) {
 	}
 }
 
-// TestQueryDecisionInvalidRequest 覆盖请求三项非法按 InvalidArgument 拒绝（D67）。
+// TestQueryDecisionInvalidRequest 覆盖请求三项非法按 InvalidArgument 拒绝（D67）：
+// 钩子聚合三项随请求携带（D88），负值同样拒绝，零值表示无数据（D88）。
 func TestQueryDecisionInvalidRequest(t *testing.T) {
 	client, _ := startDecision(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -125,10 +126,41 @@ func TestQueryDecisionInvalidRequest(t *testing.T) {
 		{PrefixHashes: nil},
 		{PrefixHashes: []string{"hash-a"}, QueueLength: -1},
 		{PrefixHashes: []string{"hash-a"}, LastCallbackMs: -1},
+		{PrefixHashes: []string{"hash-a"}, LastAvgStepMs: -1},
+		{PrefixHashes: []string{"hash-a"}, LastDecodeBatch: -1},
+		{PrefixHashes: []string{"hash-a"}, LastPrefillTokens: -1},
 	} {
 		if _, err := client.QueryDecision(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("invalid request %v should be InvalidArgument, got %v", req, err)
 		}
+	}
+}
+
+// TestSnapshotFromRequest 覆盖请求快照输入填进仲裁快照（D67、D88）：等待队列
+// 长度直填（D71），钩子聚合三项随请求携带（D88）——步时间毫秒换算秒域，decode
+// 批与 prefill 段量进 T3 查表坐标（D28）。零值请求产出零快照，期限算式按保守
+// 缺省计（D71、D88），缺省路径由 deadline_test.go 覆盖。
+func TestSnapshotFromRequest(t *testing.T) {
+	req := &api.DecisionQueryRequest{
+		QueueLength:       4,
+		LastAvgStepMs:     50,
+		LastDecodeBatch:   8,
+		LastPrefillTokens: 1024,
+	}
+	snap := SnapshotFromRequest(req)
+	if snap.QueueLength != 4 {
+		t.Errorf("queue_length = %d, want 4", snap.QueueLength)
+	}
+	if snap.AvgDecodeStepSec != 0.05 {
+		t.Errorf("avg step sec = %v, want 0.05", snap.AvgDecodeStepSec)
+	}
+	if snap.DecodeBatch != 8 || snap.PrefillTokens != 1024 {
+		t.Errorf("batch/prefill = %d/%d, want 8/1024", snap.DecodeBatch, snap.PrefillTokens)
+	}
+	empty := SnapshotFromRequest(&api.DecisionQueryRequest{QueueLength: 4})
+	if empty.AvgDecodeStepSec != 0 || empty.DecodeBatch != 0 || empty.PrefillTokens != 0 {
+		t.Errorf("empty aggregates = %v/%d/%d, want zeros",
+			empty.AvgDecodeStepSec, empty.DecodeBatch, empty.PrefillTokens)
 	}
 }
 

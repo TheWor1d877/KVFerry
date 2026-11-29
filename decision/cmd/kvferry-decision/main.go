@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
@@ -63,6 +64,13 @@ func run(args []string) int {
 	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。
 	svc := server.NewDecisionService(server.WithTimeout(time.Duration(*queryTimeout) * time.Millisecond))
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
+
+	// 健康端点（D87）：就绪判据挂重建窗口关闭，窗口开着对外报不健康；失联四态
+	// 并存（D51），存在失联节点同样不健康。复用既有 gRPC server 同监听（D73）。
+	hs := health.NewGrpcServer(func() bool {
+		return !rb.Open() && !tracker.Unhealthy()
+	})
+	grpc_health_v1.RegisterHealthServer(gsrv, hs)
 
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {

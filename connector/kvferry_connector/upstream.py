@@ -1,4 +1,4 @@
-"""上游适配与命中装配（M7，D56/D59/D61/R41/R42/R37）。
+"""上游适配与命中装配（M7/M8，D56/D59/D61/D85/R41/R42/R37）。
 
 scheduler 侧（SCHEDULER 角色）做四件事：查询外部命中并登记候选、确认块槽位
 映射后把传输登记进 M6 调度器、把装配计划经 build_connector_meta 下发给
@@ -52,7 +52,15 @@ from .decision import (
     DecisionClient,
     GrpcDecisionClient,
 )
+from .hooks import (
+    HookAggregator,
+    HookReporter,
+    emit_chunk_boundaries,
+    emit_step,
+    report_enabled,
+)
 from .lookup import GrpcLookupClient, LookupResult
+from .report import GrpcReportClient, ReportClient
 from .scheduler import RequestDoneEvent, Scheduler
 
 logger = logging.getLogger(__name__)
@@ -560,6 +568,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         *,
         lookup: LookupProtocol | None = None,
         decision: DecisionClient | None = None,
+        report: ReportClient | None = None,
+        hooks: HookAggregator | None = None,
         queue_length_provider: Callable[[], int] | None = None,
         decide: Callable[[Any, int], int] | None = None,
         deadline_provider: Callable[[int], int] | None = None,
@@ -586,6 +596,14 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._decision = (
             decision if decision is not None else self._build_decision(extra)
         )
+        # 完成上报客户端（M8，D85）：与决策查询同地址同监听（D73）。
+        self._report = report if report is not None else self._build_report(extra)
+        # 钩子聚合与打点（D88）：聚合随查询携带，聚合器作为打点器的 sink，
+        # 开关按 extra_config 的 hook_report_enabled 解析（缺省 true）。
+        self._hooks = hooks if hooks is not None else HookAggregator()
+        self._hook_reporter = HookReporter(
+            sink=self._hooks.feed, enabled=report_enabled(extra), clock=self._clock
+        )
         self._queue_length = queue_length_provider or (lambda: 0)
         self._decide = decide or self._default_decide
         self._deadline_provider = deadline_provider or (
@@ -596,6 +614,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         # scheduler 侧状态：一次命中登记的生命周期，全部留在本实例内。
         self._bindings: dict[str, Binding] = {}
         self._bindings_lock = threading.Lock()
+        # 已回填的请求 id：每请求一次回填调用（M8 计划条目，D85）。
+        self._completion_reported: set[str] = set()
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
         self._finished_recving: set[str] = set()
@@ -678,6 +698,23 @@ class KVFerryConnector(KVConnectorBase_V1):
             extra.get("decision_rpc_timeout_ms", DEFAULT_DECISION_RPC_TIMEOUT_MS)
         )
         return GrpcDecisionClient(
+            grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
+        )
+
+    @staticmethod
+    def _build_report(extra: dict[str, Any]) -> ReportClient | None:
+        """配置 decision_addr 时建完成上报客户端，与决策查询同监听（D73）。
+
+        未配置决策地址时没有决策服务也就没有决策记录可回填（D93），返回
+        None 不上报。
+        """
+        address = extra.get("decision_addr")
+        if not address:
+            return None
+        timeout_ms = int(
+            extra.get("decision_rpc_timeout_ms", DEFAULT_DECISION_RPC_TIMEOUT_MS)
+        )
+        return GrpcReportClient(
             grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
         )
 
@@ -771,6 +808,10 @@ class KVFerryConnector(KVConnectorBase_V1):
             request_id=request_id,
             session=self._session_of(request),
             trace_id=self._trace_id_of(request, request_id),
+            # 钩子聚合三项随查询携带（D88）：零值表示无数据（D88）。
+            last_avg_step_ms=self._hooks.avg_step_ms(),
+            last_decode_batch=self._hooks.decode_batch(),
+            last_prefill_tokens=self._hooks.prefill_tokens(),
         )
         if outcome.action != ACTION_RETRIEVE:
             logger.info(
@@ -1070,7 +1111,15 @@ class KVFerryConnector(KVConnectorBase_V1):
         return mappings, None
 
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
-        """构建本 step 的装配计划 meta，经 vLLM 通道传给 worker。"""
+        """构建本 step 的装配计划 meta，经 vLLM 通道传给 worker。
+
+        调度循环挂点是本回调：每 step 打一条 step 推进上报喂进聚合器，chunk
+        边界按调度输出判定后各打一条（D88）；开关关闭时不打点不聚合（D88）。
+        """
+        emit_step(self._hook_reporter, scheduler_output, now_ms=self._clock())
+        emit_chunk_boundaries(
+            self._hook_reporter, scheduler_output, now_ms=self._clock()
+        )
         plans: list[LoadPlan] = []
         with self._bindings_lock:
             for binding in self._bindings.values():
@@ -1108,6 +1157,31 @@ class KVFerryConnector(KVConnectorBase_V1):
             failed_hashes=failed,
         )
 
+    def _report_completion(self, request_id: str, completed_ms: int) -> None:
+        """经 report.py 回填一次取回完成（D85），每请求一次，失败静默。
+
+        时机口径：上报点选在请求级终态落定处一次携带 D85 三字段（终态一次
+        上报），依据有二——M8 计划条目「每条请求级事件对应一次回填调用」；
+        D93 回填按请求 id 定位重写整行，completed_ms 与 ttft_ms 同次落盘，拆
+        两次上报会把中间态 TTFT 写成占位假值。TTFT 产生晚于装配完成（首
+        token 在 prefill 之后），connector 钩子集内拿不到引擎首 token 时刻
+        （vLLM v1 的 TTFT 统计不在 Request 对象上），ttft_ms 以 0 占位，待
+        进度钩子（D88，M9）接入后在此触发点补齐。
+        """
+        if self._report is None or request_id in self._completion_reported:
+            return
+        self._completion_reported.add(request_id)
+        # 时刻取单调时钟毫秒（R54）。上报失败静默（D85、R55）：ReportClient
+        # 内部吞 RPC 异常，这里再兜底一层，上报旁路不影响取回链路。
+        try:
+            self._report.report(request_id, completed_ms, 0)
+        except Exception as exc:
+            logger.warning(
+                "kvferry report completion request_id=%s reason=%s result=failed",
+                request_id,
+                exc,
+            )
+
     def on_request_done(self, event: RequestDoneEvent) -> None:
         """接收 M6 的 D61 请求级事件（传输线程回调），登记请求级终态。
 
@@ -1138,6 +1212,8 @@ class KVFerryConnector(KVConnectorBase_V1):
             event.prefix_depth,
             event.transferred_bytes,
         )
+        # 请求级事件（D61）后触发回填（D85）：completed_ms 取终态落定时刻。
+        self._report_completion(event.request_id, self._clock())
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """消费 worker 回流：把已上报终态的请求在 scheduler 侧落终态。
@@ -1148,6 +1224,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         recved = set(connector_output.finished_recving or ())
         failed = set(connector_output.failed_recving or ())
         for request_id in recved:
+            settled_failed = False
             with self._bindings_lock:
                 binding = self._bindings.get(request_id)
                 if binding is None or binding.phase is not BindingPhase.TRANSFERRING:
@@ -1155,12 +1232,16 @@ class KVFerryConnector(KVConnectorBase_V1):
                 binding.phase = (
                     BindingPhase.FAILED if request_id in failed else BindingPhase.DONE
                 )
+                settled_failed = request_id in failed
             logger.info(
                 "kvferry upstream recv settled request_id=%s failed=%s result=%s",
                 request_id,
-                request_id in failed,
-                "worker_failed" if request_id in failed else "worker_done",
+                settled_failed,
+                "worker_failed" if settled_failed else "worker_done",
             )
+            # worker 回执终态兜底触发回填（D64→D85）：跨进程两段式回执下
+            # D61 事件不经本实例时，回流落终态是唯一终态信号。
+            self._report_completion(request_id, self._clock())
 
     def request_finished(
         self, request: Any, block_ids: list[int]
@@ -1170,6 +1251,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         with self._bindings_lock:
             self._bindings.pop(request_id, None)
         self._async.pop(request_id, None)
+        self._completion_reported.discard(request_id)
         logger.info(
             "kvferry upstream request finished request_id=%s blocks=%d result=cleanup",
             request_id,

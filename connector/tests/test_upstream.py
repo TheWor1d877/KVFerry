@@ -19,6 +19,8 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.request import Request
 
 import kvferry_connector.upstream as upstream
+from kvferry_connector import decision_pb2, storage_pb2
+from kvferry_connector.decision import DecisionClient
 from kvferry_connector.lookup import LookupResult
 from kvferry_connector.scheduler import RequestDoneEvent
 from kvferry_connector.upstream import (
@@ -142,6 +144,8 @@ def _make_connector(
     deadline_provider=None,
     registrar=None,
     lookup=None,
+    decision=None,
+    report=None,
 ) -> tuple[KVFerryConnector, FakeLookup | None]:
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
@@ -164,6 +168,8 @@ def _make_connector(
         KVConnectorRole.SCHEDULER,
         kv_cache_config,
         lookup=lookup,
+        decision=decision,
+        report=report,
         decide=decide,
         deadline_provider=deadline_provider,
         registrar=registrar,
@@ -693,3 +699,284 @@ def test_miss_lookup_records_calls():
     lookup = _MissLookup()
     assert lookup.lookup(["aa"]) == [LookupResult(block_hash="aa", found=False)]
     assert lookup.calls == [["aa"]]
+
+# --------------------------------------------------------------- 完成上报（M8，D85）
+
+
+class FakeReport:
+    """注入的完成上报桩：记录 (request_id, completed_ms, ttft_ms)。"""
+
+    def __init__(self, error=None) -> None:
+        self.calls: list[tuple[str, int, int]] = []
+        self.error = error
+
+    def report(self, request_id, completed_ms, ttft_ms):
+        self.calls.append((request_id, completed_ms, ttft_ms))
+        if self.error is not None:
+            raise self.error
+
+
+def _d61(
+    request_id: str, keys: list[str], failed: tuple[str, ...] = ()
+) -> RequestDoneEvent:
+    """构造 D61 请求级事件：失败集合默认为空，前缀深度按连续完成块数。"""
+    return RequestDoneEvent(
+        request_id=request_id,
+        completed_block_ids=frozenset(k for k in keys if k not in failed),
+        failed_block_ids=frozenset(failed),
+        prefix_depth=len(keys) - len(failed),
+        transferred_bytes=4,
+    )
+
+
+def _hit_and_register(connector: KVFerryConnector, request, block_ids: list[int]):
+    """命中查询并确认块槽位映射，回到 TRANSFERRING。"""
+    tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
+    assert (tokens, is_async) == (len(block_ids) * BLOCK_SIZE, True)
+    connector.update_state_after_alloc(request, _real_blocks(block_ids), tokens)
+
+
+def test_d61_event_triggers_completion_report(hub):
+    """D61 请求级事件后触发一次回填，completed_ms 取终态落定时刻（D85）。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(7000)
+    report = FakeReport()
+    connector, _ = _make_connector(set(keys), clock=clock, report=report)
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7, 8])
+
+    connector.on_request_done(_d61("r1", keys, failed=(keys[1],)))
+
+    # 终态一次上报（D85、D93）：三字段一次携带，ttft_ms 占位待进度钩子（D88）。
+    assert report.calls == [("r1", 7000, 0)]
+
+
+def test_completion_reported_once_per_request(hub):
+    """每请求一次回填调用：回流兜底与迟到的 D61 事件都不重报（D85）。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(1)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(1000)
+    report = FakeReport()
+    connector, _ = _make_connector(set(keys), clock=clock, report=report)
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7])
+
+    output = SimpleNamespace(finished_recving={"r1"}, failed_recving=set())
+    connector.update_connector_output(output)
+    clock.advance(10)
+    connector.on_request_done(_d61("r1", keys))
+    clock.advance(10)
+    connector.update_connector_output(output)
+    connector.on_request_done(_d61("r1", keys))
+
+    assert report.calls == [("r1", 1000, 0)]
+
+
+def test_worker_settle_triggers_completion_report(hub):
+    """worker 回执终态兜底触发回填（D64→D85）：跨进程两段式回执链路。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(1)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(9000)
+    report = FakeReport()
+    connector, _ = _make_connector(set(keys), clock=clock, report=report)
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7])
+
+    output = SimpleNamespace(finished_recving={"r1"}, failed_recving=set())
+    connector.update_connector_output(output)
+
+    assert connector._bindings["r1"].phase is BindingPhase.DONE
+    assert report.calls == [("r1", 9000, 0)]
+
+
+def test_completion_report_failure_keeps_load_path(hub):
+    """上报失败静默：终态计划与失败回流不受影响（D85、R55）。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    report = FakeReport(error=RuntimeError("decision down"))
+    connector, _ = _make_connector(set(keys), clock=FakeClock(1000), report=report)
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7, 8])
+
+    connector.on_request_done(_d61("r1", keys, failed=(keys[1],)))
+
+    meta = connector.build_connector_meta(None)
+    plan = meta.loads[0]
+    assert plan.done is True
+    assert plan.failed_hashes == (keys[1],)
+    assert connector._bindings["r1"].phase is BindingPhase.DONE
+
+
+def test_report_skipped_without_decision_addr(hub):
+    """未配置决策地址时无决策记录可回填（D93），不上报也不报错。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(1)
+    keys = [h.hex() for h in hashes]
+    connector, _ = _make_connector(set(keys), clock=FakeClock(1000))
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7])
+
+    connector.on_request_done(_d61("r1", keys))
+
+    assert connector._report is None
+    assert connector._completion_reported == set()
+
+
+# --------------------------------------------------------------- 决策挂接（9.3 计划 test_upstream 行）
+
+
+class FakeDecisionCall:
+    """注入的决策调用：回放预设响应，记录请求。"""
+
+    def __init__(self, response=None) -> None:
+        self.response = response
+        self.requests: list = []
+
+    def __call__(self, request, timeout):
+        self.requests.append(request)
+        return self.response
+
+
+def _decision_response(action, groups=()):
+    resp = decision_pb2.DecisionQueryResponse(action=action)
+    for layer, blocks in groups:
+        entry_group = resp.layer_blocks.add(layer=layer)
+        for block_hash, deadline_ms in blocks:
+            entry = entry_group.blocks.add()
+            entry.block_hash = block_hash
+            entry.deadline_ms = deadline_ms
+    return resp
+
+
+def test_hit_query_goes_through_decision_client(hub):
+    """配置 decision_addr 后命中查询经决策客户端发出，不再直查存储节点（D67、D68）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    lookup = FakeLookup({keys[0]})
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=lookup,
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    assert lookup.calls == []
+    assert call.requests[0].prefix_hashes == keys
+
+
+def test_hbm_hit_prefix_not_in_decision_query(hub):
+    """HBM 已命中的前缀不进决策查询（D67）：查询只带剩余前缀。"""
+    _arm_hub(hub)
+    hashes = _hashes(3)
+    keys = [h.hex() for h in hashes]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[1], 5000), (keys[2], 5000))),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, BLOCK_SIZE) == (8, True)
+
+    assert call.requests[0].prefix_hashes == keys[1:]
+
+
+# --------------------------------------------------------------- 期限撤读改重算（D71/D59/D61）
+
+
+def test_deadline_expiry_retract_flows_to_recompute(hub):
+    """期限错过撤读改重算端到端（connector 侧可测部分，D71、D59、D61、R41）。
+
+    真 M6 调度器接登记回调：命中登记进期限队列，时钟越过期限后 tick 撤读
+    （R41），D61 失败集合落 binding 终态并触发回填（D85），meta 下发 done
+    计划（失败哈希即截断点），worker 对 done 计划直报失败进 failed_recving
+    与 invalid_block_ids，kv_load_failure_policy=recompute 由引擎从截断点
+    重算（8.x 既有放行语义，本用例核对衔接）。
+    """
+    from kvferry_connector.buffer import PinnedPool
+    from kvferry_connector.config import TransferConfig
+    from kvferry_connector.scheduler import Scheduler
+    from kvferry_connector.state import BlockTable
+    from kvferry_connector.upstream import KVFerryConnectorMetadata
+
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(1000)
+    block_bytes = 64
+    table = BlockTable()
+    pool = PinnedPool(4 * block_bytes, block_bytes)
+    sent: list[str] = []
+    report = FakeReport()
+    connector, _ = _make_connector(
+        set(keys),
+        clock=clock,
+        deadline_provider=lambda now: now + 500,
+        report=report,
+    )
+    sched = Scheduler(
+        TransferConfig(inflight_blocks_cap=8),
+        table,
+        pool,
+        clock,
+        lambda block: sent.append(block.block_id),
+        lambda abort: None,
+        connector.on_request_done,
+        8,
+    )
+    connector.set_registrar(SchedulerRegistrar(sched, source_node="nodeA"))
+
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7, 8])
+    assert sent == keys
+
+    clock.advance(500)
+    sched.tick()
+
+    # 期限错过撤读（D71、D59）：失败集合非空、前缀深度 0，回填随事件触发一次。
+    binding = connector._bindings["r1"]
+    assert binding.phase is BindingPhase.DONE
+    assert binding.done_event.failed_block_ids == frozenset(keys)
+    assert binding.done_event.prefix_depth == 0
+    assert report.calls == [("r1", 1500, 0)]
+
+    meta = connector.build_connector_meta(None)
+    plan = meta.loads[0]
+    assert plan.done is True
+    # 失败集合是集合语义（D61），不承诺顺序。
+    assert set(plan.failed_hashes) == set(keys)
+    assert plan.vllm_block_ids == (7, 8)
+
+    # worker 对 done 计划直报失败：进 failed_recving 与 invalid_block_ids，
+    # 引擎按 kv_load_failure_policy=recompute 从截断点重算。
+    worker = _worker_connector(hub, _worker_kv_cache_config())
+    worker.register_kv_caches({"layer0": torch.zeros(8, block_bytes, dtype=torch.uint8)})
+    worker.bind_connector_metadata(KVFerryConnectorMetadata(loads=(plan,)))
+    worker.start_load_kv(None)
+
+    results = worker.get_transfer_results(set())
+    assert results.finished_recving == {"r1"}
+    assert results.failed_recving == {"r1"}
+    assert worker.get_block_ids_with_load_errors() == {7, 8}

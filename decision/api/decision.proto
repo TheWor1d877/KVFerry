@@ -33,6 +33,8 @@ message LayerBlocks {
 
 // D67：决策查询请求。业务三项为前缀哈希链、当前引擎等待队列长度与上一次决策回调耗时；
 // trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本请求（D67）。
+// 钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批与最近 prefill
+// 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。
 message DecisionQueryRequest {
   string trace_id = 1;
   string request_id = 2;
@@ -40,6 +42,9 @@ message DecisionQueryRequest {
   repeated string prefix_hashes = 4; // D67：前缀哈希链，按前缀深度顺序
   int64 queue_length = 5;            // D67：当前引擎等待队列长度
   int64 last_callback_ms = 6;        // D67：上一次决策回调耗时，毫秒，首请求为 0
+  int64 last_avg_step_ms = 7;        // D88：近期平均 decode 步时间，毫秒，0 表示无数据
+  int64 last_decode_batch = 8;       // D88：最近一次上报的 decode 批，0 表示无数据
+  int64 last_prefill_tokens = 9;     // D88：最近一次上报的 prefill 段量，0 表示无数据
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；

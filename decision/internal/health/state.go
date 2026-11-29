@@ -150,6 +150,19 @@ func (t *Tracker) Skip(node string) bool {
 	return t.evaluate(node).state != StateNormal
 }
 
+// Unhealthy 报告是否存在失联节点（D51）：任一已知节点处于疑似、判死或滞回返回
+// true，求值与 Skip 同源做惰性迁移。健康端点把它与重建窗口判据并存（D87）。
+func (t *Tracker) Unhealthy() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for node := range t.nodes {
+		if t.evaluate(node).state != StateNormal {
+			return true
+		}
+	}
+	return false
+}
+
 // evaluate 在锁内做惰性迁移与打点（D51）：判死打 warn 记疑似持续时长，
 // 复活打 info 记滞回持续时长。
 func (t *Tracker) evaluate(node string) *nodeHealth {

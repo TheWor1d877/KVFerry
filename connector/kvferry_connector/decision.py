@@ -120,8 +120,16 @@ class DecisionClient:
         request_id: str = "",
         session: str = "",
         trace_id: str = "",
+        last_avg_step_ms: int = 0,
+        last_decode_batch: int = 0,
+        last_prefill_tokens: int = 0,
     ) -> DecisionOutcome:
-        """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。"""
+        """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。
+
+        last_avg_step_ms、last_decode_batch 与 last_prefill_tokens 是钩子
+        聚合三项，随请求携带（D88），零值表示无数据，期限估计退回等待队列
+        长度口径（D88）。
+        """
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
             request_id=request_id,
@@ -129,6 +137,9 @@ class DecisionClient:
             prefix_hashes=list(prefix_hashes),
             queue_length=int(queue_length),
             last_callback_ms=self._last_callback_ms,
+            last_avg_step_ms=max(0, int(last_avg_step_ms)),
+            last_decode_batch=max(0, int(last_decode_batch)),
+            last_prefill_tokens=max(0, int(last_prefill_tokens)),
         )
         started = self._clock()
         try:
