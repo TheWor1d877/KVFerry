@@ -38,3 +38,10 @@
 (kvferry-agent)： [C] 升温事件字段定名统一：Go 侧 Event.Bytes 与 bench/record.py 的 restored_bytes 语义同源，统一为 RestoredBytes 或补定名说明（9.3 缺口表已登记）
 
 (kvferry-agent)： [C] 失败请求决策记录口径扩展：装配前置失败（BindingPhase.FAILED）的请求无失败语义标记、completed_ms 为终态时刻而非成功时刻，先扩 D85/D84 契约加取回结果成败字段，契约定案后在 connector 失败路径补回填（9.3 缺口表已登记）
+(kvferry-agent)： [C] decision 侧 ReportGear 消息与接收落记录：decision/api/decision.proto 新增 ReportGear、决策服务接收方法落档位记录，connector 侧 gear_reporter.py 的 serialize_report 与 GrpcGearReportTransport 两处预留接线点待 proto 定型后一行接入，待与决策线归属对齐后动（10.2 D99）
+(kvferry-agent)： [C] upstream.py 的 get_kv_connector_stats 一行转发：StepStatsHub 已在 conn.py 就绪，upstream.py 处于并行线占用期间未接线，引擎接线项（10.1 decode 步时间挂点节）
+(kvferry-agent)： [C] 启动即报一条初始档位的口径裁决：现实现无上报历史不发首条心跳，决策侧首条消息前无档位信息按满额缺省，裁决是否启动即报（10.2 D99）
+(kvferry-agent)： [C] D100 速率窗口 1000ms 是否补 config 键：现为 flip.py 模块常量 _RATE_WINDOW_MS，标定产出窗口值后再定契约（10.2 D100）
+(kvferry-agent)： [C] D96 满额基准口径裁决：配置 inflight_blocks_cap 覆盖标定注入时谁是满额，D96 文字与配置覆盖场景有张力，现实现取构造期生效值（10.2 D96）
+(kvferry-agent)： [C] D97 阈值键 float 口径写进 10.2 契约：代码以 float 落（5.0/2.0），契约文字写整数形式未定类型（10.2 D97）
+(kvferry-agent)： [C] bench 两表四列同步 4.x 文档：overlap.jsonl 与 steps.jsonl 两表及 SUMMARY_COLUMNS 四列（占比两列、分口径 TTFT 两列）已落地，4.x 零提及（10.2 D101、D102）
