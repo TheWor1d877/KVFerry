@@ -1,4 +1,4 @@
-"""干扰对测、开销实测与定值扫描，产出 T3、T4 与 tuned（D28、D31、R19）。
+"""干扰对测、开销实测与定值扫描，产出 T3、T4 与 tuned（D28、D31、D94、R19、R64）。
 
 引擎客户端经 set_engine 装配（run 装配三条标定链路）：标定注入真实客户端，
 单测注入假客户端。真实客户端除协议两方法外另实现 clear_kv_pool，供每格
@@ -23,7 +23,7 @@ import tables
 
 DECODE_BATCH_LADDER = (1, 2, 4, 8, 16, 32)
 PREFILL_CHUNK_LADDER_TOKENS = (512, 1024, 2048, 4096)
-INFIGHT_BLOCKS_LADDER = (1, 2, 4, 8, 16)
+INFIGHT_BLOCKS_LADDER = (0, 1, 2, 4, 8, 16)  # 0 行是基线行，存无干扰步时间（D94）
 REVERSE_PROBE_PATH = "nvme-direct"
 GATE_PCT = 5.0
 HYSTERESIS_LADDER = (0.6, 0.7, 0.8, 0.9, 1.0)
@@ -42,7 +42,7 @@ _REPLAY_FETCH_PATH = REVERSE_PROBE_PATH  # 重放取回账固定一条可复现�
 _REPLAY_MODE = "mixed"  # 重算账取混批口径：决策语境引擎常驻 decode
 _D28_FORWARD_COLUMNS = (0, 512, 1024, 2048, 4096)
 _D28_DECODE_BATCH = (1, 2, 4, 8, 16, 32)
-_D28_INFIGHT_BLOCKS = (1, 2, 4, 8, 16)
+_CONTRACT_INFIGHT_BLOCKS = (0, 1, 2, 4, 8, 16)  # 反向行阶梯含 0 基线行（D28、D94）
 
 _engine: recompbench.EngineClient | None = None
 _BLOCK_FILES: dict[int, Path] = {}
@@ -70,20 +70,27 @@ def measure_forward_discount(
     return _median(tuple(loaded)) / base
 
 
+def measure_decode_baseline_s(decode_batch: int) -> float:
+    # D94：无干扰 decode 步时间基线，测 5 次取中位数，单位秒；
+    # 基线中位数由 build_t3 落反向子表 0 行；增幅测量自行重测基线，不读落表值
+    if _engine is None:
+        raise RuntimeError("引擎客户端未装配，decode 基线测量不可用")
+    baseline = [_engine.decode_batch(decode_batch, 0) for _ in range(_MEASURE_REPS)]
+    base = _median(tuple(baseline))
+    if base <= 0:
+        raise RuntimeError("decode 基线步时间非正")
+    return base
+
+
 def measure_reverse_amplification(decode_batch: int, infight_blocks: int) -> float:
     # 先单独跑 decode_batch 路 decode 记步时间基线，再叠加 infight_blocks 个
     # 在飞块传输重记步时间，两者之差除以基线得增幅（D28）；传输固定走
     # REVERSE_PROBE_PATH 一条路径，路径间带宽差异由 T1 承担
-    if _engine is None:
-        raise RuntimeError("引擎客户端未装配，反向增幅测量不可用")
-    baseline = [_engine.decode_batch(decode_batch, 0) for _ in range(_MEASURE_REPS)]
+    base = measure_decode_baseline_s(decode_batch)
     loaded = [
         _decode_step_under_transfers(decode_batch, infight_blocks)
         for _ in range(_MEASURE_REPS)
     ]
-    base = _median(tuple(baseline))
-    if base <= 0:
-        raise RuntimeError("decode 基线步时间非正")
     return (_median(tuple(loaded)) - base) / base
 
 
@@ -131,7 +138,8 @@ def build_t3(
     path: str,
 ) -> tuple[dict[int, dict[int, float]], dict[int, dict[int, float]]]:
     # 正向行是 decode 批、列是 prefill 段量加纯计算列，在飞块数维度不进
-    # 正向子表（R19）；反向行是在飞块数、列是 decode 批（D28）。
+    # 正向子表（R19）；反向行是在飞块数、列是 decode 批，行阶梯含 0 基线行
+    # （D28、D94）。
     # 格间按行优先固定顺序，每格测前清一次引擎 KV 池，保证重跑可对账
     forward: dict[int, dict[int, float]] = {}
     for batch in DECODE_BATCH_LADDER:
@@ -145,7 +153,12 @@ def build_t3(
         row = {}
         for batch in DECODE_BATCH_LADDER:
             _clear_engine_kv_pool()
-            row[batch] = measure_reverse_amplification(batch, blocks)
+            if blocks == 0:
+                # D94：0 行是基线行，存该 decode 批无干扰步时间中位数（秒），
+                # 不经增幅测量；1 及以上行格才存增幅比值
+                row[batch] = measure_decode_baseline_s(batch)
+            else:
+                row[batch] = measure_reverse_amplification(batch, blocks)
         reverse[blocks] = row
     _verify_t3_shape(forward, reverse)
     return forward, reverse
@@ -159,10 +172,10 @@ def _verify_t3_shape(
         set(row) != set(_D28_FORWARD_COLUMNS) for row in forward.values()
     ):
         raise RuntimeError(f"正向子表行列与 D28 不符: {sorted(forward)}")
-    if set(reverse) != set(_D28_INFIGHT_BLOCKS) or any(
+    if set(reverse) != set(_CONTRACT_INFIGHT_BLOCKS) or any(
         set(row) != set(_D28_DECODE_BATCH) for row in reverse.values()
     ):
-        raise RuntimeError(f"反向子表行列与 D28 不符: {sorted(reverse)}")
+        raise RuntimeError(f"反向子表行列与 D28、D94 不符: {sorted(reverse)}")
 
 
 def _clear_engine_kv_pool() -> None:
@@ -208,7 +221,8 @@ def _replay_once(
 
 def _concurrency_cap(tables: tables.CostTables) -> float:
     # 正向网格取带宽不低于空载 90% 的最高负载格的 decode 批，反向网格取
-    # 行内所有 decode 批增幅都不超过闸门的最高在飞块数，两者取较小值（D31）
+    # 行内所有 decode 批增幅都不超过闸门的最高在飞块数，两者取较小值（D31）；
+    # 反向拐点跳过 0 行：基线行存步时间不是增幅（D94）
     if not tables.t3_forward or not tables.t3_reverse:
         raise RuntimeError("正向或反向子表为空，并发上限无从判定")
     bandwidth_floor = 1.0 / _SATURATION_BANDWIDTH_RATIO
@@ -224,7 +238,7 @@ def _concurrency_cap(tables: tables.CostTables) -> float:
     reverse_rows = [
         blocks
         for blocks, row in tables.t3_reverse.items()
-        if row and max(row.values()) <= GATE_PCT / 100.0
+        if blocks > 0 and row and max(row.values()) <= GATE_PCT / 100.0
     ]
     if not reverse_rows:
         raise RuntimeError("反向网格没有增幅不超过闸门的在飞块数")

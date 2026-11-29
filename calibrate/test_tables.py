@@ -218,6 +218,21 @@ def test_write_failure_leaves_no_staging(tmp_path, monkeypatch):
     assert list(root.iterdir()) == []
 
 
+def test_load_roundtrip_reverse_baseline_row(tmp_path):
+    # D94/R64：反向子表 0 行基线键落盘与加载后还原为 int 0 与步时间值
+    source = _make_tables()
+    source.t3_reverse = {
+        0: {batch: 5e-5 for batch in interbench.DECODE_BATCH_LADDER},
+        **source.t3_reverse,
+    }
+    root = tmp_path / "tables"
+    final = tables.write_version(root, source)
+    loaded = tables.CostTables.load(root, final.name)
+    assert 0 in loaded.t3_reverse
+    assert loaded.t3_reverse[0] == source.t3_reverse[0]
+    assert loaded.t3_reverse == source.t3_reverse
+
+
 def test_lookup_fetch_uses_p25_and_min_block():
     source = _make_tables()
     gib = 1024**3

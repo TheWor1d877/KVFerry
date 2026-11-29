@@ -68,7 +68,7 @@ class CostTables:
     ]  # 外层键为 decode 批，内层键为 prefill 段量（token 数，0 为纯计算列），值为折扣
     t3_reverse: dict[
         int, dict[int, float]
-    ]  # 外层键为在飞块数，内层键为 decode 批，值为增幅
+    ]  # 外层键为在飞块数（0 为基线行，存无干扰 decode 步时间秒，D94），内层键为 decode 批，值为增幅
     t4: dict[str, float]  # lookup_s 与 rpc_s 两键
     tuned: dict[str, float]  # hysteresis、gate_pct、concurrency_cap 三键
     t1_write: dict[str, PathFit] = field(
@@ -134,6 +134,7 @@ class CostTables:
             int(batch): {int(chunk): float(value) for chunk, value in row.items()}
             for batch, row in t3_payload["t3_forward"].items()
         }
+        # 0 行基线键与增幅行同构，经同一 int 转换还原（D94）
         t3_reverse = {
             int(blocks): {int(batch): float(value) for batch, value in row.items()}
             for blocks, row in t3_payload["t3_reverse"].items()

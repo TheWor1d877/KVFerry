@@ -97,6 +97,9 @@ def test_build_t3_shape_and_order(monkeypatch):
 
     monkeypatch.setattr(interbench, "measure_forward_discount", fake_forward)
     monkeypatch.setattr(interbench, "measure_reverse_amplification", fake_reverse)
+    monkeypatch.setattr(
+        interbench, "measure_decode_baseline_s", lambda batch: 5e-5
+    )
     monkeypatch.setattr(interbench, "_clear_engine_kv_pool", lambda: cleared.append(1))
     forward, reverse = interbench.build_t3("nvme-direct")
     forward_columns = {*interbench.PREFILL_CHUNK_LADDER_TOKENS, 0}
@@ -106,12 +109,15 @@ def test_build_t3_shape_and_order(monkeypatch):
     assert set(reverse) == set(interbench.INFIGHT_BLOCKS_LADDER)
     for row in reverse.values():
         assert set(row) == set(interbench.DECODE_BATCH_LADDER)
+    assert all(value == 5e-5 for value in reverse[0].values())  # 0 行存基线步时间（D94）
     total_cells = len(interbench.DECODE_BATCH_LADDER) * len(forward_columns) + len(
         interbench.INFIGHT_BLOCKS_LADDER
     ) * len(interbench.DECODE_BATCH_LADDER)
     assert len(cleared) == total_cells  # 每格测前清一次引擎 KV 池
     forward_calls = [c for c in calls if c[0] == "f"]
     reverse_calls = [c for c in calls if c[0] == "r"]
+    # 0 行走基线测量，增幅测量只覆盖 1 及以上在飞块数（D94）
+    assert all(c[2] >= 1 for c in reverse_calls)
     # 行优先固定顺序：列按 prefill 梯子扫完再收纯计算列
     assert forward_calls[0] == ("f", 1, 512)
     assert forward_calls[4] == ("f", 1, 0)
@@ -128,10 +134,50 @@ def test_build_t3_rejects_shape_drift(monkeypatch):
     monkeypatch.setattr(
         interbench, "measure_reverse_amplification", lambda batch, blocks: 0.1
     )
+    monkeypatch.setattr(interbench, "measure_decode_baseline_s", lambda batch: 5e-5)
     monkeypatch.setattr(interbench, "_clear_engine_kv_pool", lambda: None)
     monkeypatch.setattr(interbench, "PREFILL_CHUNK_LADDER_TOKENS", (512, 999))
     with pytest.raises(RuntimeError, match="D28"):
         interbench.build_t3("nvme-direct")
+
+
+def test_decode_baseline_takes_median(monkeypatch):
+    # D94：基线取 5 次无干扰 decode 步时间测量的中位数
+    class FakeEngine:
+        def __init__(self, values):
+            self.values = iter(values)
+
+        def decode_batch(self, batch, prompt_tokens):
+            return next(self.values)
+
+    monkeypatch.setattr(
+        interbench, "_engine", FakeEngine([1e-5, 3e-5, 2e-5, 5e-5, 4e-5])
+    )
+    assert interbench.measure_decode_baseline_s(1) == pytest.approx(3e-5)
+
+
+def test_decode_baseline_requires_engine(monkeypatch):
+    monkeypatch.setattr(interbench, "_engine", None)
+    with pytest.raises(RuntimeError):
+        interbench.measure_decode_baseline_s(1)
+
+
+def test_build_t3_baseline_row_stores_step_time(monkeypatch):
+    # D94/R64：反向子表 0 行存无干扰 decode 步时间中位数（秒），不是增幅
+    monkeypatch.setattr(
+        interbench, "measure_forward_discount", lambda path, batch, chunk: 1.0
+    )
+    monkeypatch.setattr(interbench, "measure_decode_baseline_s", lambda batch: 5e-5)
+    monkeypatch.setattr(
+        interbench, "measure_reverse_amplification", lambda batch, blocks: 0.1
+    )
+    monkeypatch.setattr(interbench, "_clear_engine_kv_pool", lambda: None)
+    _, reverse = interbench.build_t3("nvme-direct")
+    assert set(reverse[0]) == set(interbench.DECODE_BATCH_LADDER)
+    assert all(value == 5e-5 for value in reverse[0].values())
+    for blocks in interbench.INFIGHT_BLOCKS_LADDER:
+        if blocks > 0:
+            assert all(value == 0.1 for value in reverse[blocks].values())
 
 
 def test_decision_overhead_keys(monkeypatch):
@@ -195,8 +241,12 @@ def _full_grid(value_by_batch=None, value=1.0):
 
 def _full_reverse_grid(value):
     return {
-        blocks: {batch: value for batch in interbench.DECODE_BATCH_LADDER}
-        for blocks in interbench.INFIGHT_BLOCKS_LADDER
+        0: {batch: 5e-5 for batch in interbench.DECODE_BATCH_LADDER},
+        **{
+            blocks: {batch: value for batch in interbench.DECODE_BATCH_LADDER}
+            for blocks in interbench.INFIGHT_BLOCKS_LADDER
+            if blocks > 0
+        },
     }
 
 
@@ -204,10 +254,7 @@ def test_concurrency_cap_limited_by_forward_grid(monkeypatch, tmp_path):
     # decode 批 16 与 32 下带宽折扣超出空载 90% 保底，正向拐点落在 decode 批 8；
     # 反向各行增幅都在闸门内，反向拐点为在飞块数 16，取较小值（D31、R19）
     forward = _full_grid(value_by_batch={16: 1.2, 32: 1.2})
-    reverse = {
-        blocks: {batch: 0.02 for batch in interbench.DECODE_BATCH_LADDER}
-        for blocks in interbench.INFIGHT_BLOCKS_LADDER
-    }
+    reverse = _full_reverse_grid(0.02)
     tables_obj = _make_tables(t3_forward=forward, t3_reverse=reverse)
     trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
     result = interbench.sweep_tuned(trace, tables_obj)
@@ -218,14 +265,30 @@ def test_concurrency_cap_limited_by_reverse_grid(monkeypatch, tmp_path):
     # 正向折扣全部保住 90% 带宽，正向拐点为 decode 批 32；
     # 在飞块数 8 起增幅超过 5% 闸门，反向拐点为在飞块数 4，取较小值（D31）
     forward = _full_grid()
-    reverse = {}
+    reverse = {0: {batch: 5e-5 for batch in interbench.DECODE_BATCH_LADDER}}
     for blocks in interbench.INFIGHT_BLOCKS_LADDER:
+        if blocks == 0:
+            continue
         value = 0.03 if blocks <= 4 else 0.08
         reverse[blocks] = {batch: value for batch in interbench.DECODE_BATCH_LADDER}
     tables_obj = _make_tables(t3_forward=forward, t3_reverse=reverse)
     trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
     result = interbench.sweep_tuned(trace, tables_obj)
     assert result["concurrency_cap"] == 4.0
+
+
+def test_concurrency_cap_skips_baseline_row(monkeypatch, tmp_path):
+    # D94/R64：0 行是基线步时间不是增幅，全部增幅行超闸门时拐点判定不因
+    # 0 行步时间落在闸门内而产出在飞块数 0
+    forward = _full_grid()
+    reverse = {0: {batch: 1e-5 for batch in interbench.DECODE_BATCH_LADDER}}
+    for blocks in interbench.INFIGHT_BLOCKS_LADDER:
+        if blocks > 0:
+            reverse[blocks] = {batch: 0.08 for batch in interbench.DECODE_BATCH_LADDER}
+    tables_obj = _make_tables(t3_forward=forward, t3_reverse=reverse)
+    trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
+    with pytest.raises(RuntimeError, match="闸门"):
+        interbench.sweep_tuned(trace, tables_obj)
 
 
 def test_sweep_rejects_empty_trace(tmp_path):
@@ -247,3 +310,4 @@ def test_reverse_amplification_requires_engine(monkeypatch):
     monkeypatch.setattr(interbench, "_engine", None)
     with pytest.raises(RuntimeError):
         interbench.measure_reverse_amplification(1, 1)
+
