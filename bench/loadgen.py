@@ -102,7 +102,7 @@ def check_gateway(endpoint: str | None) -> str:
     try:
         response = __import__("httpx").get(f"{base}/health", timeout=5.0)
     except Exception as exc:
-        raise GatewayError(f"网关端点不可达: {base}（{type(exc).__name__}: {exc}）")
+        raise GatewayError(f"网关端点不可达: {base}（{type(exc).__name__}: {exc}）") from exc
     if response.status_code >= 400:
         raise GatewayError(
             f"网关端点健康检查失败: {base}/health 返回 HTTP {response.status_code}"
@@ -113,14 +113,14 @@ def check_gateway(endpoint: str | None) -> str:
 def load_trace(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not path.is_file():
         raise EngineError(f"轨迹文件不存在: {path}")
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         lines = [line for line in handle if line.strip()]
     if not lines:
         raise EngineError(f"轨迹文件为空: {path}")
     try:
         meta = json.loads(lines[0])
     except json.JSONDecodeError as exc:
-        raise EngineError(f"轨迹元数据不是合法 JSON: {path}（{exc}）")
+        raise EngineError(f"轨迹元数据不是合法 JSON: {path}（{exc}）") from exc
     missing = [name for name in TRACE_META_FIELDS if name not in meta]
     if missing:
         raise EngineError(f"轨迹元数据缺字段: {', '.join(missing)}")
@@ -129,7 +129,7 @@ def load_trace(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         try:
             request = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise EngineError(f"轨迹第 {index + 2} 行不是合法 JSON: {exc}")
+            raise EngineError(f"轨迹第 {index + 2} 行不是合法 JSON: {exc}") from exc
         missing = [name for name in TRACE_REQUEST_FIELDS if name not in request]
         if missing:
             raise EngineError(f"轨迹第 {index + 2} 行缺字段: {', '.join(missing)}")
@@ -205,7 +205,7 @@ def load_registry(tier: str) -> dict[str, Any] | None:
     path = config.procs_path(tier)
     if not path.is_file():
         return None
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         return json.load(handle)
 
 
@@ -570,7 +570,7 @@ async def _sample_loop(
         logger.emit("sample", **sample)
         try:
             await asyncio.wait_for(stop.wait(), timeout=config.SAT_SAMPLE_INTERVAL_S)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
 
@@ -1036,7 +1036,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
 
 
 def warmup_round(spec: RoundSpec) -> int:
-    gateway = check_gateway(spec.gateway)
+    check_gateway(spec.gateway)
     _probe_component_endpoints(spec.group)
     trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)

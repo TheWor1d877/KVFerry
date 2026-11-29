@@ -456,7 +456,7 @@ def group_dependency_error(group: str) -> str | None:
 
 
 def seed_for_cell(seed: int, cell_id: str) -> int:
-    digest = hashlib.sha256(f"{seed}:{cell_id}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"{seed}:{cell_id}".encode()).digest()
     return int.from_bytes(digest[:8], "big")
 
 

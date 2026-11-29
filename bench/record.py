@@ -6,8 +6,9 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import config
 
@@ -64,7 +65,7 @@ def write_run_meta(run_dir: Path, meta: dict[str, Any]) -> Path:
 
 def read_run_meta(source: Path) -> dict[str, Any]:
     path = source / "run_meta.json" if source.is_dir() else source
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         return json.load(handle)
 
 

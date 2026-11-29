@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
 import random
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import config
 
@@ -64,7 +64,7 @@ def _to_prefix_key(value: Any) -> tuple[str, ...] | None:
 def load_base_trace(path: Path) -> BaseTrace:
     raw: list[tuple[float, int, str | None, tuple[str, ...] | None]] = []
     dropped = 0
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         for line in handle:
             line = line.strip()
             if not line:
@@ -159,7 +159,7 @@ def scale_arrivals(
 
 def load_corpus(path: Path) -> list[str]:
     lines: list[str] = []
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         for line in handle:
             text = line.strip()
             if text:
