@@ -30,3 +30,11 @@ def test_numeric_validation():
         validate_config(TransferConfig(lookup_timeout_ms=0))
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(recv_buffer_mib=0))
+
+def test_pinned_fallback_default_true():
+    assert TransferConfig().pinned_fallback is True
+
+
+def test_pinned_fallback_must_be_bool():
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(pinned_fallback="yes"))  # type: ignore[arg-type]

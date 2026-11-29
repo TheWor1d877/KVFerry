@@ -1,10 +1,11 @@
 """pinned 接收池的槽数与迁移测试（M4，8.1 数据帧与缓冲）。"""
 
+import gc
 import socket
 
 import pytest
 
-from kvferry_connector.buffer import PinnedPool, SlotState
+from kvferry_connector.buffer import PinnedPool, SharedPinnedAllocator, SlotState
 
 
 def _pair():
@@ -138,3 +139,59 @@ def test_mark_copied_from_wrong_state_raises():
     assert slot is not None
     with pytest.raises(ValueError):
         pool.mark_copied(slot)
+
+def test_shared_allocator_slices_by_offset():
+    alloc = SharedPinnedAllocator(128, pinned_fallback=True)
+    first = second = None
+    try:
+        first = alloc.allocate(64)
+        second = alloc.allocate(64)
+        assert first.nbytes == 64
+        assert second.nbytes == 64
+        assert bytes(first) == bytes(64)
+        with pytest.raises(RuntimeError):
+            alloc.allocate(1)
+    finally:
+        for view in (first, second):
+            if view is not None:
+                view.release()
+        alloc.close()
+        alloc.unlink()
+
+
+def test_shared_allocator_drives_pool():
+    alloc = SharedPinnedAllocator(128, pinned_fallback=True)
+    pool = None
+    try:
+        pool = PinnedPool(128, 64, allocator=alloc.allocate)
+        assert pool.slot_count == 2
+        slot = pool.acquire()
+        assert slot is not None
+        assert pool.free_count == 1
+    finally:
+        if pool is not None:
+            for slot in pool._slots:
+                try:
+                    slot.view.release()
+                except (BufferError, ValueError):
+                    pass
+        del pool
+        gc.collect()
+        alloc.close()
+        alloc.unlink()
+
+
+def test_worker_attach_maps_same_region():
+    alloc = SharedPinnedAllocator(64, pinned_fallback=True)
+    try:
+        attached = SharedPinnedAllocator.worker_attach(
+            alloc.name, pinned_fallback=True
+        )
+        try:
+            assert attached.view.nbytes == 64
+            assert attached.view.readonly
+        finally:
+            attached.close()
+    finally:
+        alloc.close()
+        alloc.unlink()

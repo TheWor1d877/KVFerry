@@ -1,4 +1,4 @@
-"""块状态表与请求状态（M4，R42）。
+"""块状态表与请求状态（M4，R42/D64）。
 
 块状态只向前推进；请求状态由 M6 的撤读与竞态处理使用。本模块只提供状态迁移与
 快照，不决定调度顺序，也不做撤读判定。块表以 (request_id, block_id) 为键，
@@ -12,12 +12,18 @@ from enum import StrEnum
 
 
 class BlockState(StrEnum):
-    """块四态（R42），取稳定字符串作日志与比较的标识。"""
+    """块五态（R42），取稳定字符串作日志与比较的标识。
+
+    已收由数据面完成驱动，已装配由 worker 回执驱动（D64），已装配与失败均为
+    终态。COMPLETED 是已收的旧名，作为同值别名保留。
+    """
 
     NOT_SENT = "not_sent"
     INFLIGHT = "inflight"
-    COMPLETED = "completed"
+    RECEIVED = "received"
+    ASSEMBLED = "assembled"
     FAILED = "failed"
+    COMPLETED = "received"
 
 
 class RequestState(StrEnum):
@@ -30,17 +36,24 @@ class RequestState(StrEnum):
 
 
 # 允许的前向迁移集合；同态自迁移表示重复确认，只累计字节、不改状态。
-# 已完成不再改回失败，失败也不能复活成分组完成。
+# 已收可进已装配，撤读时也可并入失败；已装配与失败都不复活；失败块收到
+# 装配回执按迟到事件丢弃。
 _ALLOWED = {
     BlockState.NOT_SENT: frozenset(
         {BlockState.INFLIGHT, BlockState.FAILED, BlockState.NOT_SENT}
     ),
     BlockState.INFLIGHT: frozenset(
-        {BlockState.COMPLETED, BlockState.FAILED, BlockState.INFLIGHT}
+        {BlockState.RECEIVED, BlockState.FAILED, BlockState.INFLIGHT}
     ),
-    BlockState.COMPLETED: frozenset({BlockState.COMPLETED}),
+    BlockState.RECEIVED: frozenset(
+        {BlockState.ASSEMBLED, BlockState.FAILED, BlockState.RECEIVED}
+    ),
+    BlockState.ASSEMBLED: frozenset({BlockState.ASSEMBLED}),
     BlockState.FAILED: frozenset({BlockState.FAILED}),
 }
+
+# 完成口径：只有已装配计入完成集合与前缀深度，已收未装配不计（D61）。
+_DONE = frozenset({BlockState.ASSEMBLED})
 
 
 @dataclass
@@ -117,12 +130,16 @@ class BlockTable:
         """推进块状态并累计已传字节，返回迁移后的状态。
 
         非法迁移抛 ValueError；重复确认（同态自迁移）只累加字节，状态保持不变。
+        已并入失败集合的块再收到装配回执属迟到事件（R42），丢弃不迁移，返回
+        当前状态。
         """
         record = self._records.get((request_id, block_id))
         if record is None:
             raise KeyError(
                 f"block {block_id!r} is not registered for request {request_id!r}"
             )
+        if record.state is BlockState.FAILED and to_state is BlockState.ASSEMBLED:
+            return record.state
         if to_state not in _ALLOWED[record.state]:
             raise ValueError(
                 f"illegal transition {record.state.value}->{to_state.value} "
@@ -136,21 +153,21 @@ class BlockTable:
     def snapshot(self, request_id: str) -> BlockSnapshot:
         """返回指定请求的完成块集合、失败块集合与按块序的连续前缀深度。
 
-        前缀从块序 0 起连续数出现完成的块，遇到第一个非完成块（含失败与未完成）
-        停止，中间失败会截断前缀。不同请求各自成表，前缀深度不跨请求混算。
+        完成集合按已装配计，已收未装配的块不计；失败集合记失败态的块。前缀
+        从块序 0 起连续数出已装配的块，遇到第一个非已装配块（含失败、已收
+        未装配、在飞与未发起）停止，中间失败会截断前缀。不同请求各自成表，
+        前缀深度不跨请求混算。
         """
         records = [
             r for r in self._records.values() if r.request_id == request_id
         ]
-        completed = frozenset(
-            r.block_id for r in records if r.state is BlockState.COMPLETED
-        )
+        completed = frozenset(r.block_id for r in records if r.state in _DONE)
         failed = frozenset(r.block_id for r in records if r.state is BlockState.FAILED)
         by_seq = {r.block_seq: r for r in records}
         depth = 0
         while True:
             record = by_seq.get(depth)
-            if record is None or record.state is not BlockState.COMPLETED:
+            if record is None or record.state not in _DONE:
                 break
             depth += 1
         return BlockSnapshot(

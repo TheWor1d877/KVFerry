@@ -354,9 +354,11 @@ class Scheduler:
 
     # -------------------------------------------------------------- 完成与失败
 
-    def on_block_done(self, block_id: str, nbytes: int) -> None:
-        """块完成回调：置已完成、释放额度与槽、累加已传字节。
+    def on_block_done(self, block_id: str, nbytes: int, *, assembled: bool = True) -> None:
+        """数据面完成回调：置已收并累计已传字节；同步模式下一并置已装配。
 
+        跨进程异步装配时传 assembled=False：只置已收，槽与额度保留，等装配
+        回执经 on_block_assembled 置已装配后才释放并产请求级终态（D56/D64）。
         请求已撤读或已结束时直接丢弃，不改块状态、不写装配区，也不计完成集合。
         """
         if nbytes < 0:
@@ -383,21 +385,73 @@ class Scheduler:
             current = self._table.get(request_id, block_id)
             if current is None:
                 return
-            if current.state is BlockState.COMPLETED:
+            if current.state is BlockState.ASSEMBLED:
                 # 重复结束确认按 R42 只累计块字节，不重复计入请求级已传字节。
                 self._table.transition(
                     request_id,
                     block_id,
-                    BlockState.COMPLETED,
+                    BlockState.ASSEMBLED,
                     transferred_bytes=nbytes,
                 )
                 return
-            if current.state is not BlockState.INFLIGHT:
+            if current.state not in (BlockState.INFLIGHT, BlockState.RECEIVED):
                 return
-            self._table.transition(
-                request_id, block_id, BlockState.COMPLETED, transferred_bytes=nbytes
-            )
-            track.transferred_bytes += nbytes
+            if current.state is BlockState.INFLIGHT:
+                self._table.transition(
+                    request_id,
+                    block_id,
+                    BlockState.RECEIVED,
+                    transferred_bytes=nbytes,
+                )
+                track.transferred_bytes += nbytes
+            else:
+                self._table.transition(
+                    request_id,
+                    block_id,
+                    BlockState.RECEIVED,
+                    transferred_bytes=nbytes,
+                )
+            if assembled:
+                self._table.transition(request_id, block_id, BlockState.ASSEMBLED)
+                if self._all_terminal_locked(track):
+                    done_event = self._build_done_locked(track)
+                    track.state = RequestState.ENDED
+                    track.done_emitted = True
+
+        if assembled:
+            self._release_block_resources(block_id)
+        logger.info(
+            "transfer block done block_id=%s request_id=%s state_from=%s "
+            "state_to=%s bytes=%d",
+            block_id,
+            track.request_id,
+            BlockState.INFLIGHT.value,
+            BlockState.ASSEMBLED.value if assembled else BlockState.RECEIVED.value,
+            nbytes,
+        )
+        if done_event is not None:
+            self._on_request_done(done_event)
+
+    def on_block_assembled(self, request_id: str, block_id: str) -> None:
+        """装配完成回执：已收块置已装配，释放额度与槽，必要时产请求级终态。
+
+        重复或迟到的回执不重复释放、不改状态（D64）。
+        """
+        record = self._table.get(request_id, block_id)
+        if record is None:
+            return
+        track = self._requests.get(request_id)
+        if track is None:
+            return
+
+        done_event: RequestDoneEvent | None = None
+        with track.lock:
+            if track.state in (RequestState.ABORTED, RequestState.ENDED):
+                return
+            current = self._table.get(request_id, block_id)
+            if current is None or current.state is not BlockState.RECEIVED:
+                return
+            self._table.transition(request_id, block_id, BlockState.ASSEMBLED)
             if self._all_terminal_locked(track):
                 done_event = self._build_done_locked(track)
                 track.state = RequestState.ENDED
@@ -405,13 +459,12 @@ class Scheduler:
 
         self._release_block_resources(block_id)
         logger.info(
-            "transfer block done block_id=%s request_id=%s state_from=%s "
-            "state_to=%s bytes=%d",
+            "transfer block assembled block_id=%s request_id=%s state_from=%s "
+            "state_to=%s",
             block_id,
-            track.request_id,
-            BlockState.INFLIGHT.value,
-            BlockState.COMPLETED.value,
-            nbytes,
+            request_id,
+            BlockState.RECEIVED.value,
+            BlockState.ASSEMBLED.value,
         )
         if done_event is not None:
             self._on_request_done(done_event)
@@ -434,7 +487,7 @@ class Scheduler:
                 return
             current = self._table.get(request_id, block_id)
             if current is None or current.state in (
-                BlockState.COMPLETED,
+                BlockState.ASSEMBLED,
                 BlockState.FAILED,
             ):
                 return
@@ -460,8 +513,8 @@ class Scheduler:
     def abort_request(self, request_id: str, reason: str = "deadline") -> None:
         """撤读整个请求，产出 D59 撤读事件与 D61 请求级集合。
 
-        重复撤读幂等；请求已结束时不产事件。已完成块收进完成集合，未发起与
-        在飞块置失败并归还额度与槽。
+        重复撤读幂等；请求已结束时不产事件。已装配块收进完成集合，未发起、已收
+        未装配与在飞块置失败并归还额度与槽。
         """
         track = self._requests.get(request_id)
         if track is None:
@@ -481,9 +534,9 @@ class Scheduler:
                 record = self._table.get(request_id, block_id)
                 if record is None:
                     continue
-                if record.state in (BlockState.COMPLETED, BlockState.FAILED):
+                if record.state in (BlockState.ASSEMBLED, BlockState.FAILED):
                     continue
-                if record.state is BlockState.INFLIGHT:
+                if record.state in (BlockState.INFLIGHT, BlockState.RECEIVED):
                     to_release.append(block_id)
                 self._table.transition(request_id, block_id, BlockState.FAILED)
             snapshot = self._table.snapshot(request_id)
@@ -539,7 +592,7 @@ class Scheduler:
         for block_id in track.block_ids():
             record = self._table.get(track.request_id, block_id)
             if record is None or record.state not in (
-                BlockState.COMPLETED,
+                BlockState.ASSEMBLED,
                 BlockState.FAILED,
             ):
                 return False

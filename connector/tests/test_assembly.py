@@ -234,3 +234,43 @@ def test_crc_failure_keeps_stream_sync():
     finally:
         a.close()
         b.close()
+
+def test_defer_slot_release_two_stage_completion():
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    copies: list[tuple[bytes, str, int]] = []
+    data_events: list = []
+    assembly_events: list = []
+
+    asm = Assembly(
+        pool,
+        lambda view, block_id, offset: copies.append((bytes(view), block_id, offset)),
+        lambda event: None,
+        on_data_complete=data_events.append,
+        on_assembly_complete=assembly_events.append,
+        defer_slot_release=True,
+    )
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+
+        assert ok is True
+        # 两段式下接收端不拷贝，拷贝由 worker 从共享中转区完成。
+        assert copies == []
+        assert len(data_events) == 1
+        assert data_events[0].stage == "data"
+        assert data_events[0].block_id == "blk1"
+        assert assembly_events == []
+        assert pool.free_count == 0
+
+        # 回执到达：释放槽并发出装配完成事件。
+        assert asm.complete_assembly("r1", "blk1") is True
+        assert pool.free_count == 1
+        assert len(assembly_events) == 1
+        assert assembly_events[0].stage == "assembled"
+        # 迟到或重复回执不二次释放。
+        assert asm.complete_assembly("r1", "blk1") is False
+        assert pool.free_count == 1
+    finally:
+        a.close()
+        b.close()

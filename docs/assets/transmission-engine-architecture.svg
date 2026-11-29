@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="800" viewBox="0 0 1560 800" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="950" viewBox="0 0 1560 950" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
   <title id="title">传输引擎架构</title>
-  <desc id="desc">决策层下发取回指令，传输引擎向存储节点批量查询块地址，经独立 TCP 通道把块搬回副本并逐块回报完成事件；期限由引擎侧计时，超期块按失败集合上报。</desc>
+  <desc id="desc">决策层下发取回指令，传输引擎向存储节点批量查询块地址，经独立 TCP 通道把块收进共享 pinned 中转区，worker 进程再异步拷进 HBM 并捎回装配完成回执；期限由引擎侧计时，超期块按失败集合上报。</desc>
   <defs>
     <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4F46E5"/></marker>
     <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
@@ -18,13 +18,13 @@
     </style>
   </defs>
 
-  <rect width="1560" height="840" fill="#FFFFFF"/>
+  <rect width="1560" height="950" fill="#FFFFFF"/>
 
   <g id="zones">
     <rect x="36" y="36" width="420" height="500" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
     <rect x="52" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
     <text x="66" y="62" class="zone">① 引擎副本侧</text>
-    <text x="66" y="80" class="zone-sub">GPU 主机 · 块在 HBM 装配</text>
+    <text x="66" y="80" class="zone-sub">GPU 主机 · 块经中转区装配</text>
 
     <rect x="480" y="36" width="580" height="500" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.3"/>
     <rect x="496" y="50" width="4" height="15" rx="2" fill="#0D9488"/>
@@ -40,6 +40,11 @@
     <rect x="52" y="574" width="4" height="15" rx="2" fill="#2563EB"/>
     <text x="66" y="586" class="zone">④ 决策与控制</text>
     <text x="66" y="604" class="zone-sub">指令下发 · 完成事件 · 失败集合</text>
+
+    <rect x="36" y="770" width="1488" height="150" rx="13" fill="#FDF2F8" stroke="#FBCFE8" stroke-width="1.3"/>
+    <rect x="52" y="784" width="4" height="15" rx="2" fill="#DB2777"/>
+    <text x="66" y="796" class="zone">⑤ worker 进程（副本推理进程）</text>
+    <text x="66" y="814" class="zone-sub">HBM 装配执行 · 回执捎带</text>
   </g>
 
   <g id="replica">
@@ -52,21 +57,21 @@
     <rect x="60" y="246" width="372" height="110" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
     <text x="78" y="274" class="card-title">取回组件（副本进程内）</text>
     <text x="78" y="300" class="card-body">命中查询调决策</text>
-    <text x="78" y="322" class="card-body">收完成事件报调度器</text>
+    <text x="78" y="322" class="card-body">收数据面完成，读装配回执</text>
     <text x="78" y="344" class="card-body">超期块按失败集合上报</text>
 
     <rect x="60" y="380" width="372" height="110" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
-    <text x="78" y="408" class="card-title">pinned 接收缓冲</text>
-    <text x="78" y="434" class="card-body">启动时预分配</text>
+    <text x="78" y="408" class="card-title">共享 pinned 中转区</text>
+    <text x="78" y="434" class="card-body">启动时预分配共享内存</text>
     <text x="78" y="456" class="card-body">recv_into 直收整块</text>
-    <text x="78" y="478" class="card-body">memcpy 进 HBM 装配区</text>
+    <text x="78" y="478" class="card-body">worker 异步拷进 HBM</text>
   </g>
 
   <g id="engine-core">
     <rect x="504" y="112" width="260" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
     <text x="522" y="140" class="card-title">块状态表</text>
-    <text x="522" y="166" class="card-body">未发起 · 在飞</text>
-    <text x="522" y="188" class="card-body">已完成 · 失败</text>
+    <text x="522" y="166" class="card-body">未发起 · 在飞 · 已收</text>
+    <text x="522" y="188" class="card-body">已装配 · 失败</text>
     <text x="522" y="210" class="card-body">按块 id 记账</text>
 
     <rect x="504" y="246" width="260" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
@@ -85,7 +90,7 @@
     <text x="806" y="140" class="card-title">指令与完成事件</text>
     <text x="806" y="166" class="card-body">块 id 数组 · 来源</text>
     <text x="806" y="188" class="card-body">块序 · 期限</text>
-    <text x="806" y="210" class="card-body">逐块回块 id 与时刻</text>
+    <text x="806" y="210" class="card-body">数据面完成逐块回 id 与时刻</text>
 
     <rect x="788" y="246" width="248" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
     <text x="806" y="274" class="card-title">撤读判定</text>
@@ -128,13 +133,21 @@
 
     <rect x="540" y="645" width="440" height="85" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
     <text x="558" y="670" class="card-title">完成事件回传</text>
-    <text x="558" y="694" class="card-body">逐块完成事件进取回组件</text>
+    <text x="558" y="694" class="card-body">收数据面完成，读装配回执</text>
     <text x="558" y="716" class="card-body">超期块并入失败集合</text>
 
     <rect x="1020" y="645" width="440" height="85" rx="10" fill="#FCFAFF" stroke="#C4B5FD" stroke-width="1.2" stroke-dasharray="6 5"/>
     <text x="1038" y="670" class="card-title">RDMA 路径</text>
     <text x="1038" y="694" class="card-body">只换数据通道实现</text>
     <text x="1038" y="716" class="card-body">指令与完成事件不变</text>
+  </g>
+
+  <g id="worker-side">
+    <rect x="540" y="800" width="440" height="110" rx="10" fill="#FFFFFF" stroke="#DB2777" stroke-width="1.2"/>
+    <text x="558" y="828" class="card-title">装配执行</text>
+    <text x="558" y="854" class="card-body">mmap 中转区并注册 pinned</text>
+    <text x="558" y="876" class="card-body">独立传输 stream 异步拷进 HBM</text>
+    <text x="558" y="898" class="card-body">CUDA event 感知后捎回装配回执</text>
   </g>
 
   <g id="flows">
@@ -155,5 +168,12 @@
     <text x="256" y="480" class="label">命中查询</text>
 
     <path class="control" d="M 540 688 L 500 688"/>
+    <text x="497" y="680" class="label">失败集合</text>
+
+    <path class="data" d="M 340 490 L 340 510 L 516 510 L 516 835 L 540 835"/>
+    <text x="356" y="528" class="label">异步拷贝</text>
+
+    <path class="control" d="M 540 815 L 528 815 L 528 566 L 470 566 L 470 300 L 432 300"/>
+    <text x="380" y="584" class="label">装配回执</text>
   </g>
 </svg>

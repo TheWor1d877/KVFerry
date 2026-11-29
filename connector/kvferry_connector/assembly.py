@@ -2,6 +2,11 @@
 
 对应 D56/D58 与 8.1 的「数据帧与缓冲」。只处理数据帧，不做调度与撤读；日志里
 块状态前后值固定为 inflight→completed/failed，真实迁移由上层用 BlockTable 驱动。
+
+完成事件分两级（D56）：数据面完成在数据帧收满校验通过、回 ok 之后；装配完成在
+worker 把槽内数据拷进 HBM 之后。单进程同步拷贝两级同时发生，只发装配完成一级；
+跨进程异步拷贝时以 defer_slot_release 打开两段式，装配完成由 worker 侧的拷贝
+回调调用 complete_assembly 触发，槽在那一刻才回池（R48/D64）。
 """
 
 from __future__ import annotations
@@ -31,10 +36,14 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class BlockCompleteEvent:
-    """块完成事件（D56）。时刻取传输引擎单调时钟毫秒。"""
+    """块完成事件（D56）。时刻取传输引擎单调时钟毫秒。
+
+    stage 取 data 表示数据面完成，assembled 表示 worker 已把数据拷进 HBM。
+    """
 
     block_id: str
     completed_at_ms: int
+    stage: str = "assembled"
 
 
 class Assembly:
@@ -43,6 +52,9 @@ class Assembly:
     copy_to_hbm(slot_view, block_id, offset) 由上层注入，负责把槽里的字节拷进
     HBM 装配区；on_complete(event) 接收块完成事件。装配器自身不持有 GPU 或网络
     资源，槽池与 socket 都由调用方提供。
+
+    defer_slot_release 为 True 时进入两段式：收满校验后只发数据面完成并保留槽
+    占用，等 worker 侧拷贝完成后调用 complete_assembly 释放槽并发装配完成事件。
     """
 
     def __init__(
@@ -50,10 +62,19 @@ class Assembly:
         pool: PinnedPool,
         copy_to_hbm: Callable[[memoryview, str, int], None],
         on_complete: Callable[[BlockCompleteEvent], None],
+        *,
+        on_data_complete: Callable[[BlockCompleteEvent], None] | None = None,
+        on_assembly_complete: Callable[[BlockCompleteEvent], None] | None = None,
+        defer_slot_release: bool = False,
     ) -> None:
         self._pool = pool
         self._copy_to_hbm = copy_to_hbm
         self._on_complete = on_complete
+        self._on_data_complete = on_data_complete
+        self._on_assembly_complete = on_assembly_complete
+        self._defer_slot_release = defer_slot_release
+        # 两段式下已收未装配的块到槽的映射，装配回执按块 id 释放（D64）。
+        self._pending_slots: dict[str, object] = {}
 
     def receive_data(
         self, sock: socket.socket, request_id: str, source_node: str
@@ -112,16 +133,49 @@ class Assembly:
             self._log(request_id, block_id, source_node, got, "failed", "crc_mismatch")
             return False
 
+        if self._defer_slot_release:
+            # 两段式：拷贝由 worker 从共享中转区完成；接收端只记已收并保留槽。
+            self._pending_slots[(request_id, block_id)] = slot
+            self._send_ack(sock, block_id, RESULT_OK)
+            now_ms = time.monotonic_ns() // 1_000_000
+            if self._on_data_complete is not None:
+                self._on_data_complete(
+                    BlockCompleteEvent(
+                        block_id=block_id, completed_at_ms=now_ms, stage="data"
+                    )
+                )
+            self._log(request_id, block_id, source_node, length, "completed", "ok")
+            return True
+
         self._copy_to_hbm(payload, block_id, offset)
         self._pool.mark_copied(slot)
         self._send_ack(sock, block_id, RESULT_OK)
-        self._on_complete(
-            BlockCompleteEvent(
-                block_id=block_id,
-                completed_at_ms=time.monotonic_ns() // 1_000_000,
-            )
+        event = BlockCompleteEvent(
+            block_id=block_id,
+            completed_at_ms=time.monotonic_ns() // 1_000_000,
         )
+        self._on_complete(event)
         self._log(request_id, block_id, source_node, length, "completed", "ok")
+        return True
+
+    def complete_assembly(self, request_id: str, block_id: str) -> bool:
+        """worker 侧拷贝完成后按请求与块调用：释放槽并发装配完成事件（D64）。
+
+        键取 (request_id, block_id)，同一块 id 属于不同请求时互不覆盖。已并入
+        失败或重复回执的块不在此映射里，返回 False 由调用方按迟到事件忽略。
+        """
+        slot = self._pending_slots.pop((request_id, block_id), None)
+        if slot is None:
+            return False
+        self._pool.mark_copied(slot)  # type: ignore[arg-type]
+        if self._on_assembly_complete is not None:
+            self._on_assembly_complete(
+                BlockCompleteEvent(
+                    block_id=block_id,
+                    completed_at_ms=time.monotonic_ns() // 1_000_000,
+                    stage="assembled",
+                )
+            )
         return True
 
     def _send_ack(self, sock: socket.socket, block_id: str, result: int) -> None:

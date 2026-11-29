@@ -158,6 +158,22 @@ class LoadPlan:
 
 
 @dataclass
+class _AsyncLoad:
+    """一个请求的异步装配在飞状态（worker 侧）。
+
+    submitted 记录已提交拷贝的块槽位，避免每 step 重复提交；remaining 是尚未
+    回调的拷贝数；waiting 为真表示还有块没到终态、本 step 先等下一 step。
+    """
+
+    plan: LoadPlan
+    submitted: set[int] = field(default_factory=set)
+    remaining: int = 0
+    failed: list[str] = field(default_factory=list)
+    waiting: bool = True
+    index: dict[int, str] = field(default_factory=dict)
+
+
+@dataclass
 class KVFerryConnectorMetadata(KVConnectorMetadata):
     """scheduler 到 worker 的 meta：本 step 的装配计划集合。
 
@@ -211,6 +227,8 @@ class AssemblyHub:
         self._lookup: LookupProtocol | None = None
         self._scheduler_connector: weakref.ref | None = None
         self._worker_connector: weakref.ref | None = None
+        self._copy_executor: Callable[..., Any] | None = None
+        self._shared_region_name: str | None = None
 
     # ------------------------------------------------------------- 绑定
 
@@ -261,6 +279,8 @@ class AssemblyHub:
             self._lookup = None
             self._scheduler_connector = None
             self._worker_connector = None
+            self._copy_executor = None
+            self._shared_region_name = None
 
     def note_scheduler_connector(self, connector: KVFerryConnector) -> None:
         with self._lock:
@@ -286,6 +306,31 @@ class AssemblyHub:
     def transfer_ready(self) -> bool:
         with self._lock:
             return self._registrar is not None and self._fetch is not None
+
+    @property
+    def shared_ready(self) -> bool:
+        """共享 pinned 中转区是否已就绪（跨进程装配前置，D63）。"""
+        with self._lock:
+            return self._shared_region_name is not None
+
+    def note_shared_region(self, name: str) -> None:
+        """登记共享 pinned 中转区名，供命中守卫判定装配前置就绪。"""
+        with self._lock:
+            self._shared_region_name = name
+
+    def set_copy_executor(self, executor: Callable[..., Any] | None) -> None:
+        """注入 worker 侧异步拷贝执行器（签名见 write_block_async）。
+
+        执行器为 None 时装配走同步拷贝；注入后装配走传输 stream 异步拷贝，
+        回调驱动装配完成（R49）。
+        """
+        with self._lock:
+            self._copy_executor = executor
+
+    @property
+    def copy_executor(self) -> Callable[..., Any] | None:
+        with self._lock:
+            return self._copy_executor
 
     @property
     def registrar(self) -> Callable[[Binding], None] | None:
@@ -346,6 +391,24 @@ class AssemblyHub:
             src = torch.frombuffer(bytearray(segment), dtype=torch.int8)
             region.tensor[vllm_block_id].copy_(src)
         return True
+
+    def write_block_async(
+        self,
+        vllm_block_id: int,
+        data: memoryview | bytes,
+        on_done: Callable[[int, bool], None],
+    ) -> Any:
+        """异步写入一个块，拷贝完成后回调 on_done(块槽位, 是否成功)。
+
+        没有注入执行器时退回同步 write_block 并立即回调，行为与同步路径一致；
+        注入执行器时由执行器在传输 stream 上拷贝并按 CUDA event 完成回调（R49）。
+        """
+        executor = self._copy_executor
+        if executor is None:
+            ok = self.write_block(vllm_block_id, data)
+            on_done(vllm_block_id, ok)
+            return None
+        return executor(vllm_block_id, memoryview(data), on_done)
 
     def _block_span(self) -> int | None:
         if not self._regions:
@@ -499,6 +562,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._finished_recving: set[str] = set()
         self._failed_reqs: set[str] = set()
         self._failed_blocks: set[int] = set()
+        self._async: dict[str, _AsyncLoad] = {}
 
         if role == KVConnectorRole.SCHEDULER:
             self._hub.note_scheduler_connector(self)
@@ -592,7 +656,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             return "registrar"
         if self._hub.fetch is None:
             return "fetch"
-        if not self._hub.worker_ready:
+        if not (self._hub.worker_ready or self._hub.shared_ready):
             return "assembly"
         return None
 
@@ -947,6 +1011,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         request_id = self._request_id(request)
         with self._bindings_lock:
             self._bindings.pop(request_id, None)
+        self._async.pop(request_id, None)
         logger.info(
             "kvferry upstream request finished request_id=%s blocks=%d result=cleanup",
             request_id,
@@ -987,10 +1052,18 @@ class KVFerryConnector(KVConnectorBase_V1):
             return
         for plan in meta.loads:
             self._process_plan(plan)
+        executor = self._hub.copy_executor
+        poll = getattr(executor, "poll", None)
+        if callable(poll):
+            # 事件式执行器按 step 轮询完成情况，驱动拷贝回调。
+            poll()
 
     def _process_plan(self, plan: LoadPlan) -> None:
         request_id = plan.request_id
         if request_id in self._reported:
+            return
+        if self._hub.copy_executor is not None:
+            self._process_plan_async(plan)
             return
         if plan.done:
             # scheduler 侧已知的请求级终态（D61 或装配前置失败），直接上报。
@@ -1016,16 +1089,101 @@ class KVFerryConnector(KVConnectorBase_V1):
                 return
         self._finalize(plan, tuple(failed))
 
-    def _finalize(self, plan: LoadPlan, failed_hashes: tuple[str, ...]) -> None:
+    def _process_plan_async(self, plan: LoadPlan) -> None:
+        """异步装配分支：逐块提交传输 stream 拷贝，回调到齐后落定请求。"""
+        request_id = plan.request_id
+        if plan.done:
+            # 请求级终态先到：丢弃未完成异步记录，避免迟到回调重复落定。
+            self._async.pop(request_id, None)
+            self._finalize(plan, plan.failed_hashes)
+            return
+        fetch = self._hub.fetch
+        if fetch is None:
+            return
+        record = self._async.get(request_id)
+        if record is None:
+            record = _AsyncLoad(plan=plan)
+            self._async[request_id] = record
+        record.index.update(
+            zip(plan.block_hashes, plan.vllm_block_ids, strict=False)
+        )
+        for block_hash, vllm_block_id in zip(
+            plan.block_hashes, plan.vllm_block_ids, strict=False
+        ):
+            if vllm_block_id in record.submitted:
+                continue
+            state = fetch.state(request_id, block_hash)
+            if state == "done":
+                data = fetch.data(block_hash)
+                if data is None:
+                    record.submitted.add(vllm_block_id)
+                    record.failed.append(block_hash)
+                    continue
+                record.submitted.add(vllm_block_id)
+                record.remaining += 1
+                self._hub.write_block_async(
+                    vllm_block_id,
+                    data,
+                    self._make_copy_callback(request_id),
+                )
+            elif state == "failed":
+                record.submitted.add(vllm_block_id)
+                record.failed.append(block_hash)
+            else:
+                # 还有块在途：本 step 先等下一 step 再提交剩余块。
+                return
+        record.waiting = False
+        self._maybe_finalize_async(request_id)
+
+    def _make_copy_callback(
+        self, request_id: str
+    ) -> Callable[[int, bool], None]:
+        def _done(vllm_block_id: int, ok: bool) -> None:
+            record = self._async.get(request_id)
+            if record is None:
+                return
+            record.remaining -= 1
+            if not ok:
+                block_hash = next(
+                    (h for h, slot in record.index.items() if slot == vllm_block_id),
+                    None,
+                )
+                if block_hash is not None:
+                    record.failed.append(block_hash)
+            self._maybe_finalize_async(request_id)
+
+        return _done
+
+    def _maybe_finalize_async(self, request_id: str) -> None:
+        if request_id in self._reported:
+            return
+        record = self._async.get(request_id)
+        if record is None or record.waiting or record.remaining > 0:
+            return
+        self._async.pop(request_id, None)
+        self._finalize(
+            record.plan, tuple(record.failed), index=record.index
+        )
+
+    def _finalize(
+        self,
+        plan: LoadPlan,
+        failed_hashes: tuple[str, ...],
+        index: dict[int, str] | None = None,
+    ) -> None:
         """请求级终态落定：完成集合与失败集合进入 worker 上报通道。"""
         request_id = plan.request_id
         self._reported.add(request_id)
         self._finished_recving.add(request_id)
         if failed_hashes:
             self._failed_reqs.add(request_id)
-            index = dict(zip(plan.block_hashes, plan.vllm_block_ids, strict=False))
+            mapping = (
+                index
+                if index is not None
+                else dict(zip(plan.block_hashes, plan.vllm_block_ids, strict=False))
+            )
             for block_hash in failed_hashes:
-                block_id = index.get(block_hash)
+                block_id = mapping.get(block_hash)
                 if block_id is not None:
                     self._failed_blocks.add(block_id)
             logger.warning(
@@ -1103,4 +1261,5 @@ class KVFerryConnector(KVConnectorBase_V1):
         return errors
 
     def shutdown(self) -> None:
+        self._async.clear()
         self._hub.unbind_worker()

@@ -14,10 +14,11 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class TransferConfig:
-    """五个配置键，缺省值按 D60。
+    """六个配置键，缺省值按 D60。
 
     inflight_blocks_cap 为 None 表示尚未标定，装配时读取标定产出的并发上限；
-    取整数时表示显式指定在飞块数上限。
+    取整数时表示显式指定在飞块数上限。pinned_fallback 为 True 时，中转区
+    pinned 分配失败退 pageable 内存继续取回（R52）。
     """
 
     transfer_path: str = "tcp"
@@ -25,6 +26,7 @@ class TransferConfig:
     rate_limit_mbps: int = 0
     lookup_timeout_ms: int = 500
     recv_buffer_mib: int = 64
+    pinned_fallback: bool = True
 
 
 def validate_config(cfg: TransferConfig) -> None:
@@ -47,3 +49,7 @@ def validate_config(cfg: TransferConfig) -> None:
         )
     if cfg.recv_buffer_mib <= 0:
         raise ConfigError(f"recv_buffer_mib must be positive, got {cfg.recv_buffer_mib}")
+    if not isinstance(cfg.pinned_fallback, bool):
+        raise ConfigError(
+            f"pinned_fallback must be a bool, got {cfg.pinned_fallback!r}"
+        )

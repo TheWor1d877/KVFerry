@@ -1,4 +1,4 @@
-"""块状态四态与快照测试（M4，R42/D61）。"""
+"""块状态五态与快照测试（M4，R42/D61）。"""
 
 import pytest
 
@@ -16,6 +16,14 @@ def _table_with_four_blocks() -> BlockTable:
     return table
 
 
+def _assemble(table: BlockTable, request_id: str, block_id: str, nbytes: int = 0):
+    """把一个在飞块推进到已装配：先已收，再装配完成。"""
+    table.transition(
+        request_id, block_id, BlockState.RECEIVED, transferred_bytes=nbytes
+    )
+    table.transition(request_id, block_id, BlockState.ASSEMBLED)
+
+
 def test_register_defaults_to_not_sent():
     table = _table_with_four_blocks()
     record = table.get("r1", "b0")
@@ -31,7 +39,7 @@ def test_duplicate_register_raises():
         table.register("r1", "b0", 0, "nodeA")
 
 
-def test_forward_migration_not_sent_to_inflight_to_completed():
+def test_forward_migration_not_sent_to_inflight_to_received():
     table = _table_with_four_blocks()
     table.transition("r1", "b0", BlockState.INFLIGHT)
     assert table.get("r1", "b0").state is BlockState.INFLIGHT
@@ -53,7 +61,7 @@ def test_failure_from_not_sent_and_inflight():
 @pytest.mark.parametrize(
     ("from_state", "to_state"),
     [
-        (BlockState.COMPLETED, BlockState.FAILED),
+
         (BlockState.COMPLETED, BlockState.INFLIGHT),
         (BlockState.FAILED, BlockState.COMPLETED),
         (BlockState.INFLIGHT, BlockState.NOT_SENT),
@@ -84,13 +92,10 @@ def test_duplicate_confirm_only_accumulates_bytes():
 
 def test_snapshot_completed_failed_sets():
     table = _table_with_four_blocks()
-    table.transition("r1", "b0", BlockState.INFLIGHT)
-    table.transition("r1", "b0", BlockState.COMPLETED)
-    table.transition("r1", "b1", BlockState.INFLIGHT)
-    table.transition("r1", "b1", BlockState.COMPLETED)
+    for block_id in ("b0", "b1", "b3"):
+        table.transition("r1", block_id, BlockState.INFLIGHT)
+        _assemble(table, "r1", block_id)
     table.transition("r1", "b2", BlockState.FAILED)
-    table.transition("r1", "b3", BlockState.INFLIGHT)
-    table.transition("r1", "b3", BlockState.COMPLETED)
 
     snap = table.snapshot("r1")
     assert snap.completed_block_ids == frozenset({"b0", "b1", "b3"})
@@ -101,10 +106,10 @@ def test_prefix_depth_stops_at_middle_failure():
     table = _table_with_four_blocks()
     for block_id in ("b0", "b1", "b3"):
         table.transition("r1", block_id, BlockState.INFLIGHT)
-        table.transition("r1", block_id, BlockState.COMPLETED)
+        _assemble(table, "r1", block_id)
     table.transition("r1", "b2", BlockState.FAILED)
 
-    # b0、b1 连续完成，b2 失败截断，b3 虽完成也不计入前缀。
+    # b0、b1 连续装配完成，b2 失败截断，b3 虽完成也不计入前缀。
     assert table.snapshot("r1").prefix_depth == 2
 
 
@@ -113,7 +118,7 @@ def test_prefix_depth_all_completed():
     for seq in range(4):
         block_id = f"b{seq}"
         table.transition("r1", block_id, BlockState.INFLIGHT)
-        table.transition("r1", block_id, BlockState.COMPLETED)
+        _assemble(table, "r1", block_id)
     assert table.snapshot("r1").prefix_depth == 4
 
 
@@ -149,7 +154,7 @@ def test_snapshot_isolated_across_requests_sharing_block_ids():
     table.register("r2", "b1", 0, "nodeB")
 
     table.transition("r1", "b0", BlockState.INFLIGHT)
-    table.transition("r1", "b0", BlockState.COMPLETED)
+    _assemble(table, "r1", "b0")
     table.transition("r2", "b0", BlockState.FAILED)
 
     snap1 = table.snapshot("r1")
@@ -175,3 +180,57 @@ def test_unknown_block_transition_raises():
     table = BlockTable()
     with pytest.raises(KeyError):
         table.transition("r1", "missing", BlockState.INFLIGHT)
+
+
+def test_completed_alias_is_received():
+    assert BlockState.COMPLETED is BlockState.RECEIVED
+
+
+def test_received_then_assembled_forward():
+    table = _table_with_four_blocks()
+    table.transition("r1", "b0", BlockState.INFLIGHT)
+    table.transition("r1", "b0", BlockState.RECEIVED, transferred_bytes=8)
+    assert table.get("r1", "b0").state is BlockState.RECEIVED
+    table.transition("r1", "b0", BlockState.ASSEMBLED)
+    record = table.get("r1", "b0")
+    assert record.state is BlockState.ASSEMBLED
+    assert record.transferred_bytes == 8
+
+
+def test_assembled_is_terminal():
+    table = _table_with_four_blocks()
+    table.transition("r1", "b0", BlockState.INFLIGHT)
+    _assemble(table, "r1", "b0")
+    for to_state in (BlockState.FAILED, BlockState.INFLIGHT, BlockState.NOT_SENT):
+        with pytest.raises(ValueError):
+            table.transition("r1", "b0", to_state)
+
+
+def test_received_can_fail_on_abort():
+    table = _table_with_four_blocks()
+    table.transition("r1", "b0", BlockState.INFLIGHT)
+    table.transition("r1", "b0", BlockState.RECEIVED)
+    table.transition("r1", "b0", BlockState.FAILED)
+    assert table.get("r1", "b0").state is BlockState.FAILED
+
+
+def test_late_assembled_after_failed_is_dropped():
+    table = _table_with_four_blocks()
+    table.transition("r1", "b0", BlockState.INFLIGHT)
+    table.transition("r1", "b0", BlockState.FAILED)
+    table.transition("r1", "b0", BlockState.ASSEMBLED)
+    assert table.get("r1", "b0").state is BlockState.FAILED
+
+
+def test_snapshot_counts_only_assembled_as_done():
+    table = _table_with_four_blocks()
+    table.transition("r1", "b0", BlockState.INFLIGHT)
+    table.transition("r1", "b0", BlockState.RECEIVED)
+    table.transition("r1", "b1", BlockState.INFLIGHT)
+    _assemble(table, "r1", "b1")
+    table.transition("r1", "b2", BlockState.INFLIGHT)
+
+    snap = table.snapshot("r1")
+    # 已收未装配不计入完成集合，前缀在 b0 处停止。
+    assert snap.completed_block_ids == frozenset({"b1"})
+    assert snap.prefix_depth == 0
