@@ -11,7 +11,6 @@
 
 (thewor1d877)： [C] 取回组件落地后 rpc_s 改测真实块读请求，替换 D38 的单块查询占位口径
 
-(thewor1d877)： [C] 下沉触发源替换：当前 Sink 以 pin 变更为触发源，保留决策指定下沉的块后再触发，替换 main.go 的 sinkOnPin 编排
 
 (thewor1d877)： [C] GDS 直连路径实现，先试真实 GDS 不通再降级 cuFile compat 模式，GDS 与 pinned 两条直连口径各自出实测数字
 
