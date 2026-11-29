@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="950" viewBox="0 0 1560 950" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
+  <title id="title">重叠执行架构</title>
+  <desc id="desc">搬运与计算两条时间线叠加：块经共享 pinned 中转区异步装配，等待装配的窗口内其余请求照常计算。干扰回路观测 decode 步时间与基线的偏离，逐级调整并发档位；档位变化与心跳经独立 rpc 报给决策服务，决策服务按档位折扣有效带宽后再算取回与重算的账。期限赶不上时未发起块提前改判重算，硬期限到期按撤读收尾。三组时间戳随请求记录，bench 新增重叠与串行两组对照，重叠占比进报告。</desc>
+  <defs>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4F46E5"/></marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#2563EB"/></marker>
+    <style>
+      text{font-synthesis:none;}
+      .zone{font-size:15px;font-weight:700;fill:#0F172A;}
+      .zone-sub{font-size:11.5px;font-weight:500;fill:#64748B;}
+      .card-title{font-size:14px;font-weight:700;fill:#0F172A;}
+      .card-body{font-size:11.5px;font-weight:500;fill:#64748B;}
+      .label{font-size:11.5px;font-weight:600;fill:#334155;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.5px;stroke-linejoin:round;}
+      .main{fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;}
+      .control{fill:none;stroke:#2563EB;stroke-width:.8;stroke-dasharray:6 5;stroke-linecap:round;stroke-linejoin:round;marker-end:url(#arrow-blue);}
+      .data{fill:none;stroke:#0D9488;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;marker-end:url(#arrow-teal);}
+    </style>
+  </defs>
+
+  <rect width="1560" height="950" fill="#FFFFFF"/>
+
+  <g id="zones">
+    <rect x="36" y="36" width="420" height="480" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
+    <rect x="52" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
+    <text x="66" y="62" class="zone">① 引擎副本侧</text>
+    <text x="66" y="80" class="zone-sub">调度 · 中转 · 异步装配</text>
+
+    <rect x="480" y="36" width="520" height="480" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.3"/>
+    <rect x="496" y="50" width="4" height="15" rx="2" fill="#0D9488"/>
+    <text x="510" y="62" class="zone">② 两条时间线叠加</text>
+    <text x="510" y="80" class="zone-sub">计算步推进与块装配在时间上重叠</text>
+
+    <rect x="1024" y="36" width="500" height="480" rx="13" fill="#F6F2FE" stroke="#DDD0F5" stroke-width="1.3"/>
+    <rect x="1040" y="50" width="4" height="15" rx="2" fill="#7C3AED"/>
+    <text x="1054" y="62" class="zone">③ 控制回路与改判</text>
+    <text x="1054" y="80" class="zone-sub">增幅观测 · 基线 · 提前改判</text>
+
+    <rect x="36" y="560" width="1488" height="190" rx="13" fill="#F0F5FE" stroke="#BFDBFE" stroke-width="1.3"/>
+    <rect x="52" y="574" width="4" height="15" rx="2" fill="#2563EB"/>
+    <text x="66" y="586" class="zone">④ 档位上报与决策</text>
+    <text x="66" y="604" class="zone-sub">独立 rpc · 按档位折扣带宽</text>
+
+    <rect x="36" y="770" width="1488" height="150" rx="13" fill="#FDF2F8" stroke="#FBCFE8" stroke-width="1.3"/>
+    <rect x="52" y="784" width="4" height="15" rx="2" fill="#DB2777"/>
+    <text x="66" y="796" class="zone">⑤ 度量与对照</text>
+    <text x="66" y="814" class="zone-sub">bench 两组对照 · 占比进报告</text>
+  </g>
+
+  <g id="replica-side">
+    <rect x="60" y="112" width="372" height="116" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="78" y="140" class="card-title">调度器与并发档位</text>
+    <text x="78" y="164" class="card-body">并发上限运行时可调</text>
+    <text x="78" y="186" class="card-body">档位以满额比例表达</text>
+    <text x="78" y="208" class="card-body">逐级升降，最低满额八分之一</text>
+
+    <rect x="60" y="252" width="372" height="116" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="78" y="280" class="card-title">共享 pinned 中转区</text>
+    <text x="78" y="304" class="card-body">整块收进槽位</text>
+    <text x="78" y="326" class="card-body">pinned 失败退 pageable</text>
+    <text x="78" y="348" class="card-body">槽位账本单点</text>
+
+    <rect x="60" y="392" width="372" height="116" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="78" y="420" class="card-title">worker 异步装配</text>
+    <text x="78" y="444" class="card-body">独立传输 stream 拷进 HBM</text>
+    <text x="78" y="466" class="card-body">CUDA event 标记拷贝完成</text>
+    <text x="78" y="488" class="card-body">完成集合只认已装配</text>
+  </g>
+
+  <g id="timeline">
+    <text x="504" y="112" class="card-title">计算时间线（decode 步连续推进）</text>
+    <rect x="504" y="132" width="472" height="44" rx="8" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <rect x="510" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+    <rect x="569" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+    <rect x="628" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+    <rect x="687" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+    <rect x="746" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+    <rect x="805" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+    <rect x="864" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+    <rect x="923" y="138" width="53" height="32" rx="4" fill="#0D9488" opacity="0.8"/>
+
+    <text x="504" y="212" class="card-title">装配时间线（块逐个装配完成）</text>
+    <rect x="504" y="224" width="472" height="44" rx="8" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <rect x="556" y="230" width="8" height="32" rx="2" fill="#4F46E5"/>
+    <rect x="640" y="230" width="8" height="32" rx="2" fill="#4F46E5"/>
+    <rect x="724" y="230" width="8" height="32" rx="2" fill="#4F46E5"/>
+    <rect x="808" y="230" width="8" height="32" rx="2" fill="#4F46E5"/>
+    <rect x="892" y="230" width="8" height="32" rx="2" fill="#4F46E5"/>
+    <rect x="952" y="230" width="8" height="32" rx="2" fill="#4F46E5"/>
+
+    <rect x="630" y="120" width="200" height="164" rx="8" fill="#FEF3C7" opacity="0.55" stroke="#F59E0B" stroke-width="1.1" stroke-dasharray="5 4"/>
+    <text x="642" y="140" class="label">重叠窗口</text>
+
+    <rect x="504" y="392" width="472" height="116" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="522" y="420" class="card-title">等待与放行</text>
+    <text x="522" y="444" class="card-body">窗口内其余请求照常计算</text>
+    <text x="522" y="466" class="card-body">放行以装配完成为准</text>
+    <text x="522" y="488" class="card-body">串行组窗口内没有计算步</text>
+  </g>
+
+  <g id="loop-side">
+    <rect x="1048" y="112" width="452" height="116" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1066" y="140" class="card-title">干扰回路</text>
+    <text x="1066" y="164" class="card-body">decode 步时间与基线比增幅</text>
+    <text x="1066" y="186" class="card-body">20 步窗口，连续 3 窗越阈降档</text>
+    <text x="1066" y="208" class="card-body">回落 2% 以下升档，迟滞区不动</text>
+
+    <rect x="1048" y="252" width="452" height="116" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1066" y="280" class="card-title">基线三处分工</text>
+    <text x="1066" y="304" class="card-body">初值读反向子表基线行</text>
+    <text x="1066" y="326" class="card-body">日常运行时自估，干扰嫌疑冻结</text>
+    <text x="1066" y="348" class="card-body">偏离异常退静态值记事件</text>
+
+    <rect x="1048" y="392" width="452" height="116" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1066" y="420" class="card-title">期限提前改判</text>
+    <text x="1066" y="444" class="card-body">速率估算晚于期限即改判</text>
+    <text x="1066" y="466" class="card-body">未发起块改重算，零带宽浪费</text>
+    <text x="1066" y="488" class="card-body">在飞不撤，硬期限兜底撤读</text>
+  </g>
+
+  <g id="report-plane">
+    <rect x="60" y="645" width="440" height="90" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="78" y="672" class="card-title">档位上报</text>
+    <text x="78" y="694" class="card-body">变化立即上报</text>
+    <text x="78" y="716" class="card-body">档位不变时 1 秒心跳</text>
+
+    <rect x="540" y="645" width="440" height="90" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="558" y="672" class="card-title">决策服务</text>
+    <text x="558" y="694" class="card-body">按档位折扣有效带宽</text>
+    <text x="558" y="716" class="card-body">再算取回与重算两笔账</text>
+
+    <rect x="1020" y="645" width="440" height="90" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="1038" y="672" class="card-title">三组时间戳</text>
+    <text x="1038" y="694" class="card-body">请求到达 · 取回发起</text>
+    <text x="1038" y="716" class="card-body">装配完成放行</text>
+  </g>
+
+  <g id="bench-plane">
+    <rect x="60" y="830" width="440" height="72" rx="10" fill="#FFFFFF" stroke="#DB2777" stroke-width="1.2"/>
+    <text x="78" y="854" class="card-title">bench 对照组</text>
+    <text x="78" y="878" class="card-body">六组之外加重叠与串行两组，共用同一批轨迹</text>
+
+    <rect x="540" y="830" width="440" height="72" rx="10" fill="#FFFFFF" stroke="#DB2777" stroke-width="1.2"/>
+    <text x="558" y="854" class="card-title">占比进报告</text>
+    <text x="558" y="878" class="card-body">逐请求记录，轮级聚合，TTFT 差同报告读出</text>
+
+    <rect x="1020" y="830" width="440" height="72" rx="10" fill="#FFFFFF" stroke="#DB2777" stroke-width="1.2"/>
+    <text x="1038" y="854" class="card-title">分报口径</text>
+    <text x="1038" y="878" class="card-body">pinned 与 pageable 分报，profiler 只做开发期排查</text>
+  </g>
+
+  <g id="flows">
+    <path class="data" d="M 246 368 L 246 392"/>
+    <text x="258" y="386" class="label">异步拷贝</text>
+
+    <path class="data" d="M 432 450 L 466 450 L 466 246 L 504 246"/>
+    <text x="474" y="336" class="label">装配落点</text>
+
+    <path class="control" d="M 976 154 L 1048 154"/>
+    <text x="980" y="200" class="label">decode 步时间</text>
+
+    <path class="control" d="M 1048 130 L 1000 130 L 1000 100 L 462 100 L 462 130 L 432 130"/>
+    <text x="640" y="94" class="label">档位调整</text>
+
+    <path class="control" d="M 60 170 L 46 170 L 46 628 L 280 628 L 280 645"/>
+    <text x="140" y="622" class="label">档位上报</text>
+
+    <path class="control" d="M 500 690 L 540 690"/>
+    <text x="508" y="682" class="label">rpc</text>
+
+    <path class="control" d="M 1048 450 L 990 450 L 990 528 L 476 528 L 476 190 L 432 190"/>
+    <text x="700" y="520" class="label">提前改判</text>
+
+    <path class="control" d="M 1240 735 L 1240 756 L 280 756 L 280 830"/>
+    <text x="620" y="750" class="label">时间戳进对照</text>
+  </g>
+</svg>

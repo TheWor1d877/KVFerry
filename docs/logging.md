@@ -4,7 +4,7 @@
 
 ## 通用约定
 
-每条日志带 component 字段区分组件，取值 gateway、bench、storage、decision，新增组件先在这里登记取值再落日志。请求正文、响应正文与 token 内容一律不落日志。组件进程把日志输出到 stdout 的 JSON 行，日志组件接入时按 stdout JSON 行对接，不写文件、不改 rotation。
+每条日志带 component 字段区分组件，取值 gateway、bench、storage、decision、connector，新增组件先在这里登记取值再落日志。请求正文、响应正文与 token 内容一律不落日志。组件进程把日志输出到 stdout 的 JSON 行，日志组件接入时按 stdout JSON 行对接，不写文件、不改 rotation。
 
 ## 网关
 

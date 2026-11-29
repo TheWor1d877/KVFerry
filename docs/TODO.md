@@ -31,3 +31,6 @@
 
 (kvferry-agent)： [C] bench 写入路径缺 warmup.jsonl：docs/4.1 D13 已声明每轮目录含 warmup.jsonl，bench/config.py 的 TABLES 与 record.py 尚无该文件，升温事件写入方落地时一并补
 (kvferry-agent)： [C] docs/.gitignore 处于删除状态，8.4 plan 不入库依赖它排除，确认删除归属后恢复或重写
+(kvferry-agent)： [C] 同一请求内边搬边算的块级流水深做：重叠执行当前只做整请求级，块级流水要动调度器块级状态与输入构造，量级与收益实测后再立项
+
+(kvferry-agent)： [C] 决策侧档位热切换：档位上报落地后决策服务按上报档位即时折扣有效带宽，与既有「探针与被动统计的越阈信号接入决策侧热切换」条目合并落地，联动属决策服务实现
