@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import math
 import mmap
 import os
 import socket
+import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -20,6 +23,7 @@ PATH_BLOCK_LADDERS: dict[str, tuple[int, ...]] = {
     "nvme-direct": (8, 64, 256, 1024, 4096),
     "nvme-staged": (8, 64, 256),
     "tcp-loopback": (8, 64, 256, 1024, 4096),
+    "tcp-remote": (8, 64, 256, 1024, 4096),
 }
 MIN_FIT_BLOCK_MIB = 8
 MEASURE_REPS = 5
@@ -33,6 +37,57 @@ _GAP_DEVIATION_LIMIT = 0.10  # 相邻档隐含带宽偏差阈值（D31）
 _NOMINAL_RATIO = 0.80  # 带宽低于标称 80% 记违规（D31）
 _FIXED_COST_LIMIT_S = 0.1  # 截距上限（D31）
 _REFINE_ROUNDS_MAX = 2  # 档位加密至多两轮（D31）
+_LEN_HEADER_BYTES = 8  # 远端 sink 协议的块长度头，网络字节序 uint64
+
+_REMOTE_SINK: tuple[str, int] | None = None  # tcp-remote 远端 sink 地址（D91）
+
+
+def set_remote_sink(addr: str | None) -> None:
+    """配置 tcp-remote 路径的远端 sink 地址（HOST:PORT），None 清除配置（D91）。"""
+    global _REMOTE_SINK
+    text = (addr or "").strip()
+    if not text:
+        _REMOTE_SINK = None
+        return
+    host, sep, port_text = text.rpartition(":")
+    if not sep or not host:
+        raise ValueError(f"远端 sink 地址须为 HOST:PORT: {addr!r}")
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise ValueError(f"远端 sink 端口不是整数: {addr!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"远端 sink 端口超出 1-65535: {addr!r}")
+    _REMOTE_SINK = (host, port)
+
+
+def serve_remote_sink(port: int) -> None:
+    """tcp-remote 远端 sink：监听 TCP，收满一块回一次确认，常驻服务多块连接（D91）。
+
+    双机标定时在远端机器运行本入口：发送端经 --remote-sink 指向本机端口，
+    协议为先 8 字节块长度（网络字节序）再块体，收满回 1 字节确认。
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", port))
+    listener.listen(1)
+    print(f"远端 sink 已监听 :{port}，等待发送端连接", file=sys.stderr)
+    try:
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError as exc:
+                # accept 偶发中断（如 ECONNABORTED）不终止常驻服务
+                print(f"远端 sink accept 失败，继续等待: {exc}", file=sys.stderr)
+                continue
+            with conn:
+                try:
+                    _sink_one_block(conn)
+                except (RuntimeError, OSError) as exc:
+                    # 单连接断流或头损坏只丢弃该连接，服务继续 accept（D91）
+                    print(f"远端 sink 丢弃一条异常连接: {exc}", file=sys.stderr)
+    finally:
+        listener.close()
 
 
 @dataclass(frozen=True)
@@ -61,6 +116,8 @@ def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockS
         times = _measure_nvme_direct(_block_file(block_mib), block_bytes, reps)
     elif path == "nvme-staged":
         times = _measure_nvme_staged(_block_file(block_mib), block_bytes, reps)
+    elif path == "tcp-remote":
+        times = _measure_tcp_remote(block_bytes, reps)
     else:
         times = _measure_tcp_loopback(block_bytes, reps)
     return BlockSample(path=path, block_mib=block_mib, elapsed_s=tuple(times))
@@ -134,6 +191,13 @@ def check_fit(
 def build_t1(nominal: dict[str, float] | None = None) -> dict[str, tables.PathFit]:
     result: dict[str, tables.PathFit] = {}
     for path, ladder in PATH_BLOCK_LADDERS.items():
+        if path == "tcp-remote" and _REMOTE_SINK is None:
+            # D91：单机装置跳过跨机行不产出表行，标定命令正常完成其余路径
+            print(
+                "跳过 tcp-remote：未配置远端 sink 地址，跨机行不产出（D91）",
+                file=sys.stderr,
+            )
+            continue
         result[path] = _calibrate_path(
             path, ladder, nominal.get(path) if nominal else None
         )
@@ -470,6 +534,53 @@ def _measure_tcp_loopback(block_bytes: int, reps: int) -> list[float]:
         thread.join(timeout=1)
 
 
+def _measure_tcp_remote(block_bytes: int, reps: int) -> list[float]:
+    # D91：跨机行经双机 socket 端到端计时，远端 sink 常驻（serve_remote_sink）；
+    # 未配置远端地址时 build_t1 已跳过该路径，直调 measure_block 在此报错提醒
+    if _REMOTE_SINK is None:
+        raise RuntimeError(
+            "tcp-remote 未配置远端 sink 地址，双机标定须先配 --remote-sink HOST:PORT（D91）"
+        )
+    host, port = _REMOTE_SINK
+    payload = bytearray(block_bytes)
+    _fill_buffer(payload, block_bytes)
+    view = memoryview(payload)
+    times: list[float] = []
+    for attempt in range(reps + 1):
+        with socket.create_connection((host, port)) as sender:
+            start = time.perf_counter()
+            sender.sendall(struct.pack(">Q", block_bytes))
+            sender.sendall(view)
+            if not sender.recv(1):
+                raise RuntimeError("远端 sink 未确认完整接收")
+            elapsed = time.perf_counter() - start
+        if attempt:
+            times.append(elapsed)
+    return times
+
+
+def _sink_one_block(conn: socket.socket) -> None:
+    header = _recv_exact(conn, _LEN_HEADER_BYTES)
+    block_bytes = struct.unpack(">Q", header)[0]
+    got = 0
+    while got < block_bytes:
+        data = conn.recv(min(_IO_CHUNK_BYTES, block_bytes - got))
+        if not data:
+            raise RuntimeError(f"远端 sink 收断流: {got}/{block_bytes}")
+        got += len(data)
+    conn.sendall(b"\x01")
+
+
+def _recv_exact(conn: socket.socket, want: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < want:
+        data = conn.recv(want - len(buf))
+        if not data:
+            raise RuntimeError("远端 sink 长度头断流")
+        buf.extend(data)
+    return bytes(buf)
+
+
 def _block_file(block_mib: int) -> Path:
     root = config.load_runtime_config().table_root  # D36：标定命令同样经该键定位表库根
     directory = root / _BENCH_DIR
@@ -487,3 +598,13 @@ def _block_file(block_mib: int) -> Path:
         handle.flush()
         os.fsync(handle.fileno())
     return target
+
+if __name__ == "__main__":
+    # 独立入口：python3 calibrate/fetchbench.py --port <port>，双机标定时在
+    # 远端机器常驻运行，发送端经标定命令的 --remote-sink 指向该地址（D91）
+    _serve_parser = argparse.ArgumentParser(
+        prog="fetchbench.py",
+        description="双机标定远端 sink：监听 TCP，收满一块回一次确认（D91）",
+    )
+    _serve_parser.add_argument("--port", type=int, required=True, help="监听端口")
+    serve_remote_sink(_serve_parser.parse_args().port)

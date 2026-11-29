@@ -11,6 +11,7 @@ import json
 import mmap
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -90,7 +91,13 @@ def measure_decision_overhead(
     tables: tables.CostTables, rpc_endpoint: str
 ) -> dict[str, float]:
     # lookup_s 循环查表取均值（进程内纯算术），每轮查 T1 与 T2 各一笔，
-    # 对应一次决策的查表算术；rpc_s 对端点发探测请求取中位数（D28）
+    # 对应一次决策的查表算术；rpc_s 对端点发探测请求取中位数（D28）。
+    # 对账代码按缺行跳过：取回路径无表值时警告一次，循环照常计时（D92、R62）
+    if tables.lookup_fetch(_REPLAY_FETCH_PATH, _OVERHEAD_FETCH_BYTES) is None:
+        print(
+            f"T1 无 {_REPLAY_FETCH_PATH} 行，lookup_s 计时不取回值（D92）",
+            file=sys.stderr,
+        )
     start = time.perf_counter()
     for _ in range(_LOOKUP_LOOP_N):
         tables.lookup_fetch(_REPLAY_FETCH_PATH, _OVERHEAD_FETCH_BYTES)
@@ -181,6 +188,11 @@ def _replay_once(
             _REPLAY_FETCH_PATH, tokens * _REPLAY_KV_BYTES_PER_TOKEN
         )
         recompute_s = tables.lookup_recompute(_REPLAY_MODE, tokens)
+        if fetch_s is None:
+            # D92/R62：重放路径缺行，退回重算不走取回分支；跳过决策与迟滞
+            # 基准更新，缺行输入不打断迟滞带对后续输入的沿用语义
+            ttft_sum += recompute_s
+            continue
         cheaper = "fetch" if fetch_s <= recompute_s else "recompute"
         gap = min(fetch_s, recompute_s) / max(fetch_s, recompute_s)
         if gap > hysteresis and last is not None:

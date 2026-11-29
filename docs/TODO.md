@@ -1,7 +1,7 @@
 
 (thewor1d877)： [C] 网关在 k8s 清单拉起与滚动升级时的摘除行为，集群部署后做一次副本升级演练
 
-(thewor1d877)： [C] 带宽表补 RDMA 行与 MR 注册时间标定，4060 单机只有 loopback 口径，跨机取回缺实测代价
+(thewor1d877)： [C] 带宽表补 RDMA 行与 MR 注册时间标定，跨机取回缺双机实测代价
 
 (thewor1d877)： [C] 反向干扰子表补 prefill 段量维度，传输拖慢 prefill 的量级要实测后才知道要不要加格
 
@@ -13,7 +13,7 @@
 
 (thewor1d877)： [C] 下沉触发源替换：当前 Sink 以 pin 变更为触发源，保留决策指定下沉的块后再触发，替换 main.go 的 sinkOnPin 编排
 
-(thewor1d877)： [C] GDS 直连路径实现，4060 先试真实 GDS 不通降级 cuFile compat 模式，GDS 与 pinned 两条直连口径各自出实测数字
+(thewor1d877)： [C] GDS 直连路径实现，先试真实 GDS 不通再降级 cuFile compat 模式，GDS 与 pinned 两条直连口径各自出实测数字
 
 (thewor1d877)： [C] 发送端段驱逐复用竞态：Lookup 拿到偏移后段被回收复用，发送前需比对段头块哈希与请求块哈希，不符按失败处理
 
@@ -31,3 +31,4 @@
 (thewor1d877)： [C] vLLM 引擎层部分完成撤读用例：prefix_depth 大于零的撤读在真实引擎下复跑，当前传输层已覆盖、引擎层只测过全失败撤读
 
 (kvferry-agent)： [C] bench 写入路径缺 warmup.jsonl：docs/4.1 D13 已声明每轮目录含 warmup.jsonl，bench/config.py 的 TABLES 与 record.py 尚无该文件，升温事件写入方落地时一并补
+(kvferry-agent)： [C] docs/.gitignore 处于删除状态，8.4 plan 不入库依赖它排除，确认删除归属后恢复或重写

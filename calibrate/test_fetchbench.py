@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import socket
+import struct
+import threading
+import time
+
 import fetchbench
 import pytest
 import tables
@@ -194,3 +199,93 @@ def test_remeasure_path_single_path(monkeypatch):
     assert fit.min_block_s_median == pytest.approx(0.023008, abs=1e-9)
     with pytest.raises(RuntimeError, match="未知传输路径"):
         fetchbench.remeasure_path("fc-direct", None)
+
+def test_build_t1_skips_tcp_remote_without_sink(monkeypatch, capsys):
+    # D91：单机装置未配置远端地址，tcp-remote 不产出表行，其余路径正常
+    fake, calls = _make_fake()
+    monkeypatch.setattr(fetchbench, "measure_block", fake)
+    monkeypatch.setattr(fetchbench, "_REMOTE_SINK", None)
+    t1 = fetchbench.build_t1(None)
+    assert "tcp-remote" not in t1
+    assert set(t1) == {"dram", "nvme-direct", "nvme-staged", "tcp-loopback"}
+    assert all(path != "tcp-remote" for path, _ in calls)
+    assert "tcp-remote" in capsys.readouterr().err
+
+
+def _serve_local_sink(listener: socket.socket, blocks: int) -> threading.Thread:
+    # 与 fetchbench.serve_remote_sink 同协议：先 8 字节块长度再块体，收满回确认
+    def run() -> None:
+        served = 0
+        while served < blocks:
+            conn, _ = listener.accept()
+            with conn:
+                header = bytearray()
+                while len(header) < fetchbench._LEN_HEADER_BYTES:
+                    chunk = conn.recv(fetchbench._LEN_HEADER_BYTES - len(header))
+                    if not chunk:
+                        return
+                    header.extend(chunk)
+                block_bytes = int.from_bytes(header, "big")
+                got = 0
+                while got < block_bytes:
+                    data = conn.recv(min(1024 * 1024, block_bytes - got))
+                    if not data:
+                        return
+                    got += len(data)
+                conn.sendall(b"\x01")
+            served += 1
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_measure_tcp_remote_end_to_end(monkeypatch):
+    # D91：配置远端地址后 tcp-remote 走端到端计时，sink 用本地线程模拟远端端点
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    sink_thread = _serve_local_sink(listener, blocks=2)  # 预热一次 + 实测一次
+    monkeypatch.setattr(
+        fetchbench, "_REMOTE_SINK", ("127.0.0.1", listener.getsockname()[1])
+    )
+    try:
+        sample = fetchbench.measure_block("tcp-remote", 8, reps=1)
+    finally:
+        listener.close()
+        sink_thread.join(timeout=5)
+    assert sample.path == "tcp-remote"
+    assert sample.block_mib == 8
+    assert len(sample.elapsed_s) == 1
+    assert sample.elapsed_s[0] > 0
+
+def test_serve_remote_sink_survives_broken_connection():
+    # 常驻语义：单连接半包断流只丢弃该连接，服务不退出，后续连接仍完成一块回确认
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    port = probe_sock.getsockname()[1]
+    probe_sock.close()
+    thread = threading.Thread(
+        target=fetchbench.serve_remote_sink, args=(port,), daemon=True
+    )
+    thread.start()
+    bad = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            bad = socket.create_connection(("127.0.0.1", port), timeout=1)
+            break
+        except OSError:
+            time.sleep(0.02)
+    assert bad is not None, "远端 sink 服务未就绪"
+    with bad:
+        # 半包断流：长度头声明 64 MiB 只发一小块即关闭连接
+        bad.sendall(struct.pack(">Q", 64 * 1024 * 1024))
+        bad.sendall(b"\0" * 4096)
+    body = bytes(range(256)) * 4096  # 1 MiB
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as good:
+        good.sendall(struct.pack(">Q", len(body)))
+        good.sendall(body)
+        assert good.recv(1) == b"\x01"
+    assert thread.is_alive()

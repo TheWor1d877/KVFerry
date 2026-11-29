@@ -156,11 +156,12 @@ class CostTables:
             t1_write=t1_write,
         )
 
-    # 查询统一走 p25（R16）；返回值不含排队延迟，排队延迟由调用方按快照叠加（R20）
-    def lookup_fetch(self, path: str, fetch_bytes: int) -> float:
+    # 查询统一走 p25（R16）；返回值不含排队延迟，排队延迟由调用方按快照叠加（R20）；
+    # 未标定路径返回 None，调用方按缺行把该路径登记块退回重算并记缺行事件（D92、R62）
+    def lookup_fetch(self, path: str, fetch_bytes: int) -> float | None:
         fit = self.t1.get(path)
         if fit is None:
-            raise RuntimeError(f"T1 无该路径: {path}")
+            return None
         min_block_bytes = fit.min_block_mib * _MIB_BYTES
         if fetch_bytes < min_block_bytes:
             return fit.min_block_s_p25 * (fetch_bytes / min_block_bytes)

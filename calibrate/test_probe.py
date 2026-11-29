@@ -240,6 +240,21 @@ def test_probe_once_scales_min_block_below_ladder(tmp_path, monkeypatch):
     assert deviation_pct == pytest.approx(25.0)
 
 
+def test_tick_skips_paths_missing_from_tables(tmp_path, monkeypatch):
+    # D91：单机装置的表缺 tcp-remote 行，探针整轮跳过该路径不抛错，其余路径正常比对
+    measure_calls: list[str] = []
+    recalib_calls: list[tuple] = []
+    loop, _, _ = _make_loop(
+        tmp_path, monkeypatch, _OK_S, measure_calls, [], recalib_calls
+    )
+    del loop._tables.t1["tcp-remote"]
+    loop._tick()
+    assert "tcp-remote" not in measure_calls
+    assert "tcp-remote" not in loop._consecutive
+    assert measure_calls  # 其余路径照常比对
+    assert recalib_calls == []
+
+
 def test_run_ticks_each_path_per_interval(tmp_path, monkeypatch):
     measure_calls: list[str] = []
     recalib_calls: list[tuple] = []

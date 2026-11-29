@@ -69,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--nominal-file", default=None, help="路径到标称带宽的 JSON 映射"
     )
+    parser.add_argument(
+        "--remote-sink",
+        default=None,
+        help="tcp-remote 双机标定远端 sink 地址 HOST:PORT（D91），未配置跳过跨机行",
+    )
     return parser
 
 
@@ -84,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
         # 引擎客户端先装配：端点缺失时早失败，不空跑 T1
         engine = _build_engine_client(args.engine)
         nominal = _load_nominal(args.nominal_file)
+        # D91：跨机行双机实测，远端地址未配置时 build_t1 跳过 tcp-remote 不产出表行
+        fetchbench.set_remote_sink(args.remote_sink)
         print("采口径字段", file=sys.stderr)
         provenance = config.collect_provenance(
             args.engine or "",

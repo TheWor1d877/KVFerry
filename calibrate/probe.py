@@ -45,6 +45,9 @@ class ProbeLoop:
             self._check_path(path)
 
     def _check_path(self, path: str) -> None:
+        if path not in self._tables.t1:
+            # D91：单机装置的表缺跨机行（tcp-remote），探针跳过该路径的比对
+            return
         if path in self._expired:
             # 过期态跳过常规比对直接重试重标，直到某次成功（D33）
             self._recalibrate(path)

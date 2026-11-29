@@ -7,6 +7,7 @@ import re
 from datetime import UTC, datetime
 
 import config
+import interbench
 import pytest
 import tables
 
@@ -225,8 +226,7 @@ def test_lookup_fetch_uses_p25_and_min_block():
         64 * mib / (19.0 * gib) + 1.1e-4
     )
     assert source.lookup_fetch("dram", 4 * mib) == pytest.approx(5.5e-4 * 0.5)
-    with pytest.raises(RuntimeError):
-        source.lookup_fetch("nope", 1024)
+    assert source.lookup_fetch("nope", 1024) is None
 
 
 def test_lookup_recompute_p25_ladder():
@@ -238,3 +238,21 @@ def test_lookup_recompute_p25_ladder():
     assert source.lookup_recompute("mixed", 70000) == pytest.approx(3.1e-5 * 70000)
     with pytest.raises(RuntimeError):
         source.lookup_recompute("nope", 1024)
+
+def test_lookup_fetch_missing_path_returns_none():
+    # D92/R62：未标定路径不抛异常，返回 None 由调用方按缺行退回重算
+    source = _make_tables()
+    assert source.lookup_fetch("tcp-remote", 4096 * 1024**2) is None
+    assert source.lookup_fetch("nope", 1024) is None
+
+
+def test_replay_missing_path_falls_back_to_recompute():
+    # D92/R62：重放路径缺行退回重算，不走取回分支，迟滞比较不进行
+    source = _make_tables()
+    inputs = [1024, 4096]
+    flips, ttft_sum = interbench._replay_once(0.8, source, inputs)
+    expected = source.lookup_recompute("mixed", 1024) + source.lookup_recompute(
+        "mixed", 4096
+    )
+    assert flips == 0
+    assert ttft_sum == pytest.approx(expected)
