@@ -46,6 +46,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 
+from .decision import (
+    ACTION_RETRIEVE,
+    DEFAULT_DECISION_RPC_TIMEOUT_MS,
+    DecisionClient,
+    GrpcDecisionClient,
+)
 from .lookup import GrpcLookupClient, LookupResult
 from .scheduler import RequestDoneEvent, Scheduler
 
@@ -134,6 +140,10 @@ class Binding:
     deadline_ms: int
     num_computed_tokens: int
     external_tokens: int
+    # 决策输出的逐块期限（D68）；空时统一用 deadline_ms（D56 同请求各块同值）。
+    block_deadlines: tuple[int, ...] = ()
+    # 决策输出的逐块来源节点（D68）；空串回退统一来源节点，跨节点拆条以此分组（D56）。
+    block_nodes: tuple[str, ...] = ()
     phase: BindingPhase = BindingPhase.PENDING
     mappings: list[BlockMapping] = field(default_factory=list)
     done_event: RequestDoneEvent | None = None
@@ -493,12 +503,34 @@ class SchedulerRegistrar:
 
     def __call__(self, binding: Binding) -> None:
         end = binding.start_block + binding.matched_blocks
-        blocks = [
-            (binding.block_hashes[seq], seq, binding.deadline_ms)
-            for seq in range(binding.start_block, end)
-        ]
+        deadlines = binding.block_deadlines
+        nodes = binding.block_nodes
         source_node = self._source_node or binding.source_node
-        self._scheduler.enqueue(binding.request_id, blocks, source_node)
+        if not nodes:
+            # 未配置决策地址的占位路径：单来源节点一条指令（D56）。
+            blocks = []
+            for offset, seq in enumerate(range(binding.start_block, end)):
+                deadline = (
+                    deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
+                )
+                # 块序即前缀深度顺序，逐块期限随块下发（D56、D68）。
+                blocks.append((binding.block_hashes[seq], seq, deadline))
+            self._scheduler.enqueue(binding.request_id, blocks, source_node)
+            self._scheduler.tick()
+            return
+        # 决策输出逐块带来源节点（D68）：按节点拆成多条指令，request_id 与各块
+        # 期限取同值，组内块序保持前缀深度顺序（D56、D71、D68）。
+        groups: dict[str, list] = {}
+        for offset, seq in enumerate(range(binding.start_block, end)):
+            node = nodes[offset] or source_node
+            deadline = (
+                deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
+            )
+            groups.setdefault(node, []).append(
+                (binding.block_hashes[seq], seq, deadline)
+            )
+        for node, blocks in groups.items():
+            self._scheduler.enqueue(binding.request_id, blocks, node)
         self._scheduler.tick()
 
 
@@ -527,6 +559,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         kv_cache_config: Any = None,
         *,
         lookup: LookupProtocol | None = None,
+        decision: DecisionClient | None = None,
+        queue_length_provider: Callable[[], int] | None = None,
         decide: Callable[[Any, int], int] | None = None,
         deadline_provider: Callable[[int], int] | None = None,
         registrar: Callable[[Binding], None] | None = None,
@@ -548,6 +582,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._hash_block_size = self._resolve_hash_block_size()
         self._num_groups = self._resolve_num_groups()
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
+        # 配置 decision_addr 时建决策客户端；未配置保持直查存储节点的既有行为。
+        self._decision = (
+            decision if decision is not None else self._build_decision(extra)
+        )
+        self._queue_length = queue_length_provider or (lambda: 0)
         self._decide = decide or self._default_decide
         self._deadline_provider = deadline_provider or (
             lambda now_ms: now_ms + self._deadline_ms
@@ -626,6 +665,22 @@ class KVFerryConnector(KVConnectorBase_V1):
         timeout_ms = int(extra.get("lookup_timeout_ms", 500))
         return GrpcLookupClient(grpc.insecure_channel(str(address)), timeout_ms=timeout_ms)
 
+    @staticmethod
+    def _build_decision(extra: dict[str, Any]) -> DecisionClient | None:
+        """配置 decision_addr 时建决策客户端；未配置返回 None。
+
+        decision_rpc_timeout_ms 缺省 100（D69），键与地址同在 extra_config。
+        """
+        address = extra.get("decision_addr")
+        if not address:
+            return None
+        timeout_ms = int(
+            extra.get("decision_rpc_timeout_ms", DEFAULT_DECISION_RPC_TIMEOUT_MS)
+        )
+        return GrpcDecisionClient(
+            grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
+        )
+
     def set_registrar(self, registrar: Callable[[Binding], None] | None) -> None:
         """构造后接入 M6 调度器，避免 connector 与 scheduler 的构造顺序成环。"""
         self._registrar = registrar
@@ -636,6 +691,125 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _default_decide(request: Any, matched_blocks: int) -> int:
         """默认决策：命中多少块就取回多少块。决策算术由后续里程碑接入。"""
         return matched_blocks
+
+    @staticmethod
+    def _session_of(request: Any) -> str:
+        return str(getattr(request, "session_id", "") or "")
+
+    @staticmethod
+    def _trace_id_of(request: Any, request_id: str) -> str:
+        return str(getattr(request, "trace_id", "") or "") or request_id
+
+    def _lookup_plan(
+        self,
+        request: Any,
+        request_id: str,
+        hashes: tuple[str, ...],
+        start_block: int,
+        block_size: int,
+        num_computed_tokens: int,
+    ) -> tuple[int, tuple[int, ...], tuple[str, ...], int] | None:
+        """未配置决策地址的既有路径：直查存储节点，命中多少取多少（占位）。"""
+        results = self._lookup.lookup(hashes)
+        matched = 0
+        for result in results[start_block:]:
+            if not result.found:
+                break
+            matched += 1
+
+        num_tokens = getattr(request, "num_tokens", None)
+        if isinstance(num_tokens, int) and num_tokens > 0:
+            remaining = max(0, num_tokens - num_computed_tokens)
+            matched = min(matched, remaining // block_size)
+
+        if matched <= 0:
+            logger.info(
+                "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
+                "external_tokens=0 prefix_depth=%d result=miss",
+                request_id,
+                len(hashes),
+                start_block,
+            )
+            return None
+
+        decided = int(self._decide(request, matched))
+        decided = min(max(decided, 0), matched)
+        if decided <= 0:
+            logger.info(
+                "kvferry upstream lookup request_id=%s blocks=%d matched=%d "
+                "external_tokens=0 prefix_depth=%d result=decision_zero",
+                request_id,
+                len(hashes),
+                matched,
+                start_block,
+            )
+            return None
+
+        deadline_ms = int(self._deadline_provider(self._clock()))
+        return decided, (), (), deadline_ms
+
+    def _decision_plan(
+        self,
+        request: Any,
+        request_id: str,
+        hashes: tuple[str, ...],
+        start_block: int,
+        block_size: int,
+        num_computed_tokens: int,
+    ) -> tuple[int, tuple[int, ...], tuple[str, ...], int] | None:
+        """决策查询路径：HBM 已命中前缀不进决策查询（D67），剩余前缀发查询。
+
+        动作是取回时块列表给出取回块序、逐块期限与来源节点（D68、D56）；动作是
+        重算或不可取回、以及超时降级时返回 None，请求走正常 prefill。
+        """
+        prefix = hashes[start_block:]
+        if not prefix:
+            return None
+        outcome = self._decision.query(
+            prefix_hashes=prefix,
+            queue_length=int(self._queue_length()),
+            request_id=request_id,
+            session=self._session_of(request),
+            trace_id=self._trace_id_of(request, request_id),
+        )
+        if outcome.action != ACTION_RETRIEVE:
+            logger.info(
+                "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
+                "external_tokens=0 prefix_depth=%d result=decision_%s reason=%s",
+                request_id,
+                len(hashes),
+                start_block,
+                outcome.action,
+                outcome.reason or "none",
+            )
+            return None
+        blocks = outcome.blocks
+        num_tokens = getattr(request, "num_tokens", None)
+        if isinstance(num_tokens, int) and num_tokens > 0:
+            remaining = max(0, num_tokens - num_computed_tokens)
+            blocks = blocks[: remaining // block_size]
+        if not blocks:
+            logger.info(
+                "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
+                "external_tokens=0 prefix_depth=%d result=decision_zero",
+                request_id,
+                len(hashes),
+                start_block,
+            )
+            return None
+        if tuple(b.block_hash for b in blocks) != tuple(prefix[: len(blocks)]):
+            # 块顺序即前缀深度顺序（D68）：对不上按重算，不装配错块。
+            logger.warning(
+                "kvferry upstream decision request_id=%s blocks=%d "
+                "prefix_depth=%d result=decision_hash_mismatch",
+                request_id,
+                len(blocks),
+                start_block,
+            )
+            return None
+        deadlines = tuple(b.deadline_ms for b in blocks)
+        nodes = tuple(b.node_id for b in blocks)
+        return len(blocks), deadlines, nodes, min(deadlines)
 
     @staticmethod
     def _request_id(request: Any) -> str:
@@ -719,51 +893,35 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return 0, False
 
-        results = self._lookup.lookup(hashes)
-        matched = 0
-        for result in results[start_block:]:
-            if not result.found:
-                break
-            matched += 1
-
-        num_tokens = getattr(request, "num_tokens", None)
-        if isinstance(num_tokens, int) and num_tokens > 0:
-            remaining = max(0, num_tokens - num_computed_tokens)
-            matched = min(matched, remaining // block_size)
-
-        if matched <= 0:
-            logger.info(
-                "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
-                "external_tokens=0 prefix_depth=%d result=miss",
+        if self._decision is not None:
+            # 配置 decision_addr：命中查询先调决策服务（D67），决策输出替代
+            # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。
+            plan = self._decision_plan(
+                request,
                 request_id,
-                len(hashes),
+                hashes,
                 start_block,
+                block_size,
+                num_computed_tokens,
             )
-            return 0, False
-
-        decided = int(self._decide(request, matched))
-        decided = min(max(decided, 0), matched)
-        if decided <= 0:
-            logger.info(
-                "kvferry upstream lookup request_id=%s blocks=%d matched=%d "
-                "external_tokens=0 prefix_depth=%d result=decision_zero",
-                request_id,
-                len(hashes),
-                matched,
-                start_block,
+        else:
+            plan = self._lookup_plan(
+                request, request_id, hashes, start_block, block_size, num_computed_tokens
             )
+        if plan is None:
             return 0, False
-
-        deadline_ms = int(self._deadline_provider(self._clock()))
-        external_tokens = decided * block_size
+        matched, deadlines, nodes, deadline_ms = plan
+        external_tokens = matched * block_size
         binding = Binding(
             request_id=request_id,
             block_hashes=hashes,
             block_size=block_size,
             start_block=start_block,
-            matched_blocks=decided,
+            matched_blocks=matched,
             source_node=self._source_node,
             deadline_ms=deadline_ms,
+            block_deadlines=deadlines,
+            block_nodes=nodes,
             num_computed_tokens=num_computed_tokens,
             external_tokens=external_tokens,
         )

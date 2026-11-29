@@ -112,11 +112,12 @@ func (*WarmupInstruction) Descriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{0}
 }
 
-// D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒。
+// D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
 type BlockEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
 	DeadlineMs    int64                  `protobuf:"varint,2,opt,name=deadline_ms,json=deadlineMs,proto3" json:"deadline_ms,omitempty"`
+	NodeId        string                 `protobuf:"bytes,3,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // D68：来源节点标识
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -163,6 +164,13 @@ func (x *BlockEntry) GetDeadlineMs() int64 {
 		return x.DeadlineMs
 	}
 	return 0
+}
+
+func (x *BlockEntry) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
 }
 
 // D68：按来源层分组的块列表，组内块顺序即前缀深度顺序。
@@ -486,13 +494,14 @@ var File_decision_proto protoreflect.FileDescriptor
 const file_decision_proto_rawDesc = "" +
 	"\n" +
 	"\x0edecision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\x13\n" +
-	"\x11WarmupInstruction\"L\n" +
+	"\x11WarmupInstruction\"e\n" +
 	"\n" +
 	"BlockEntry\x12\x1d\n" +
 	"\n" +
 	"block_hash\x18\x01 \x01(\tR\tblockHash\x12\x1f\n" +
 	"\vdeadline_ms\x18\x02 \x01(\x03R\n" +
-	"deadlineMs\"|\n" +
+	"deadlineMs\x12\x17\n" +
+	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
 	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xdc\x01\n" +

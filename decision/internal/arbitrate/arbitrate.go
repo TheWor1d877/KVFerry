@@ -1,5 +1,5 @@
 // Package arbitrate 实现决策算术与迟滞：形态裁决、逐层混合取回耗时、
-// 重算耗时与按前缀哈希的迟滞比较（D70、D62、D72、D89）。
+// 重算耗时、按前缀哈希的迟滞比较与块期限算式（D70、D62、D71、D72、D89）。
 package arbitrate
 
 import (
@@ -61,13 +61,16 @@ type Tables interface {
 }
 
 // Snapshot 是取回算术引用的运行时快照读数：排队延迟与在途占用比例进耗时公式，
-// decode 批、prefill 段量与拟发在飞块数是 T3 查表坐标。
+// decode 批、prefill 段量与拟发在飞块数是 T3 查表坐标；等待队列长度与近期平均
+// decode 步时间进块期限算式（D71）。
 type Snapshot struct {
-	QueueDelaySec  float64 // 排队延迟，秒；排队延迟归快照（R20）
-	InflightRatio  float64 // 在途取回带宽占用比例，区间 [0,1)
-	DecodeBatch    int     // decode 批
-	PrefillTokens  int     // 每步 prefill 段量
-	InflightBlocks int     // 本次决策拟发的在飞块数
+	QueueDelaySec    float64 // 排队延迟，秒；排队延迟归快照（R20）
+	InflightRatio    float64 // 在途取回带宽占用比例，区间 [0,1)
+	DecodeBatch      int     // decode 批
+	PrefillTokens    int     // 每步 prefill 段量
+	InflightBlocks   int     // 本次决策拟发的在飞块数
+	QueueLength      int     // 当前引擎等待队列长度（D67），来源：决策查询请求携带项，取回组件读引擎等待队列填入
+	AvgDecodeStepSec float64 // 近期平均 decode 步时间，秒；来源：D88 钩子 step 推进上报（接线前无上报方），缺省零值按保守缺省计（D71）
 }
 
 // Replica 是命中块的一份登记候选：来源层路径与来源节点（D62）。
@@ -105,7 +108,7 @@ type SourceBlocks struct {
 type Decision struct {
 	Action           Action
 	Layers           []SourceBlocks // 来源层块列表，组间按层路径与节点名升序；动作非取回时为空
-	DeadlineMs       int64          // 块期限绝对时刻（单调毫秒）；期限算式另行接线，当前恒零值占位（D71）
+	DeadlineMs       int64          // 块期限绝对时刻（单调毫秒），只随取回动作下发，同请求拆多条指令各指令同值（D71、D56、R54）
 	Reason           string         // 只在重算时有值（D68）
 	RetrieveSec      float64        // 取回估计耗时，供决策记录（D84）
 	RecomputeSec     float64        // 重算估计耗时，供决策记录（D84）
@@ -116,15 +119,18 @@ type Decision struct {
 type Arbiter struct {
 	tables Tables
 	hyst   *hysteresis
+	nowMs  func() int64 // 决策时刻读数，单调毫秒（R54）；测试注入固定值，缺省读本机单调时钟
 }
 
 // New 建立算术器：tables 为代价表装载后的表值入口（D27）。
 func New(tables Tables) *Arbiter {
-	return &Arbiter{tables: tables, hyst: newHysteresis()}
+	return &Arbiter{tables: tables, hyst: newHysteresis(), nowMs: monotonicMs}
 }
 
 // Decide 对给定前缀算两笔耗时并按迟滞输出动作（D62、D72）：
 // 命中形态不支持分块取回时直接输出不可取回，不查表（D70）。
+// 动作是取回时按 D71 算式填块期限：决策时刻加等待队列长度乘近期平均 decode
+// 步时间乘保守系数加命中段重算时间，重算时间复用本次决策的重算耗时（D71）。
 func (a *Arbiter) Decide(in Input) Decision {
 	start := time.Now()
 	if !in.FormChunked {
@@ -134,7 +140,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 	recompute := a.recomputeCost(in)
 	if !ok {
 		// 登记路径全部缺行：该前缀退回重算，缺行事件由调用方记（D92）；
-		// 取回耗时无表值依据，本结果不进迟滞比较也不写迟滞表（R62）。
+		// 取回耗时无表值依据，本结果不进迟滞比较也不写迟滞表（R62）；
+		// 重算无指令，期限不填（D71）。
 		return Decision{
 			Action:           ActionRecompute,
 			Reason:           ReasonArithmetic,
@@ -151,6 +158,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 	}
 	if action == ActionRetrieve {
 		d.Layers = groups
+		// 期限只随取回指令下发（D71、D56）；同请求拆多条指令共用本值（D56）。
+		d.DeadlineMs = computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, recompute)
 	} else {
 		d.Reason = ReasonArithmetic
 	}

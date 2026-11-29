@@ -115,8 +115,9 @@ func TestDecideSingleLayerMatchesWholeSegment(t *testing.T) {
 	if d.Reason != "" {
 		t.Errorf("reason = %q, want empty", d.Reason)
 	}
-	if d.DeadlineMs != 0 {
-		t.Errorf("deadline = %d, want zero placeholder", d.DeadlineMs)
+	// 期限随取回动作填入真实值，不再恒零占位（D71）。
+	if d.DeadlineMs <= 0 {
+		t.Errorf("deadline = %d, want positive on retrieve", d.DeadlineMs)
 	}
 	if len(d.Layers) != 1 || d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" {
 		t.Fatalf("layers = %+v, want dram/node-1", d.Layers)

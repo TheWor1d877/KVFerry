@@ -8,7 +8,10 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
+	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
+	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
 
 // DefaultTimeoutMs 是决策查询处理时限的缺省毫秒数（D69）：配置键 decision_rpc_timeout_ms
@@ -48,6 +51,11 @@ func WithDecisionLog(l *telemetry.Logger) QueryOption {
 	return func(s *DecisionService) { s.log = l }
 }
 
+// WithRecorder 注入决策记录写入器（D84、D93），回填报文写回对应记录行（D85、R55）。
+func WithRecorder(r *record.Writer) QueryOption {
+	return func(s *DecisionService) { s.rec = r }
+}
+
 // DecisionService 实现 kvferry.decision.v1.DecisionQuery（D73）：QueryDecision 限时执行
 // 动作裁决并打查询与超时日志，ReportCompletion 接收取回完成回填（D85）。
 type DecisionService struct {
@@ -55,6 +63,7 @@ type DecisionService struct {
 	timeout time.Duration
 	arbiter Arbiter
 	log     *telemetry.Logger
+	rec     *record.Writer
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
@@ -120,8 +129,9 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	return resp, nil
 }
 
-// ReportCompletion 接收取回完成回填（D85）：报文携带请求 id、实际取回完成时刻与 TTFT；
-// 写回决策记录的通路由记录模块接线（D84、R55），先回确认并打回填接收日志。
+// ReportCompletion 接收取回完成回填（D85）：报文携带请求 id、实际取回完成时刻与 TTFT，
+// 经记录写入器按请求 id 定位重写对应行（D84、D93、R55），仍回确认；写回失败打点
+// 不回错。
 func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportCompletionRequest) (*api.ReportCompletionResponse, error) {
 	start := time.Now()
 	if req.GetRequestId() == "" {
@@ -130,10 +140,16 @@ func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportC
 	if req.GetCompletedMs() < 0 || req.GetTtftMs() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "completed_ms and ttft_ms must not be negative")
 	}
+	result := "ok"
+	if s.rec != nil {
+		if err := s.rec.Update(req.GetRequestId(), req.GetCompletedMs(), req.GetTtftMs()); err != nil {
+			result = "error"
+		}
+	}
 	s.log.Info("completion report", telemetry.Fields{
 		RequestID:  req.GetRequestId(),
 		DurationMs: time.Since(start).Milliseconds(),
-		Result:     "ok",
+		Result:     result,
 	})
 	return &api.ReportCompletionResponse{Accepted: true}, nil
 }
@@ -149,5 +165,56 @@ func actionLabel(a api.DecisionAction) string {
 		return "not_retrievable"
 	default:
 		return "unspecified"
+	}
+}
+
+// FromArbitration 把仲裁输出转成决策查询响应（D68）：来源层块列表按（层路径，来源节点）
+// 分组，组内块序即前缀深度顺序，每块携带来源节点标识（D68），每块期限取同值（D71、D56、R54）。
+// 动作非取回时无块列表，原因随仲裁输出透传（D68）。
+func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
+	resp := &api.DecisionQueryResponse{
+		Action: actionFromArbitration(d.Action),
+		Reason: d.Reason,
+	}
+	if d.Action != arbitrate.ActionRetrieve {
+		return resp
+	}
+	for _, group := range d.Layers {
+		lb := &api.LayerBlocks{Layer: layerFromArbitration(group.Layer)}
+		for _, hash := range group.Hashes {
+			lb.Blocks = append(lb.Blocks, &api.BlockEntry{
+				BlockHash:  hash,
+				DeadlineMs: d.DeadlineMs,
+				NodeId:     group.Node,
+			})
+		}
+		resp.LayerBlocks = append(resp.LayerBlocks, lb)
+	}
+	return resp
+}
+
+// actionFromArbitration 把仲裁动作转成决策动作枚举（D68）。
+func actionFromArbitration(a arbitrate.Action) api.DecisionAction {
+	switch a {
+	case arbitrate.ActionRetrieve:
+		return api.DecisionAction_DECISION_ACTION_RETRIEVE
+	case arbitrate.ActionRecompute:
+		return api.DecisionAction_DECISION_ACTION_RECOMPUTE
+	case arbitrate.ActionNotRetrievable:
+		return api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE
+	default:
+		return api.DecisionAction_DECISION_ACTION_UNSPECIFIED
+	}
+}
+
+// layerFromArbitration 把来源层路径转成块层位（D68）：本机路径记近层，远端路径记远层。
+func layerFromArbitration(p arbitrate.Path) storageapi.BlockLayer {
+	switch p {
+	case arbitrate.PathDRAM, arbitrate.PathNVMeDirect, arbitrate.PathNVMeStaged:
+		return storageapi.BlockLayer_BLOCK_LAYER_LOCAL
+	case arbitrate.PathTCPRemote:
+		return storageapi.BlockLayer_BLOCK_LAYER_REMOTE
+	default:
+		return storageapi.BlockLayer_BLOCK_LAYER_UNSPECIFIED
 	}
 }

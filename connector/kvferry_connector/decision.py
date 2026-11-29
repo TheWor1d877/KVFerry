@@ -1,0 +1,202 @@
+"""决策查询客户端（M7，D67/D68/D69/R58）。
+
+无状态客户端：迟滞表、退回窗口与决策记录都在决策服务进程内，本模块只做请求
+组装、响应解析与超时降级。上一次回调耗时留在实例内随下一请求携带（D67、D75），
+滞后一拍：请求携带的是上一拍测得的耗时。
+
+decision_pb2 生成：protoc -I storage/api -I decision/api
+--python_out=connector/kvferry_connector storage/api/storage.proto
+decision/api/decision.proto，与 storage_pb2 同口径；生成后把 decision_pb2 的
+storage_pb2 导入行改成包内相对导入（与 lookup.py 同风格）。
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import grpc
+
+from . import decision_pb2, storage_pb2
+
+logger = logging.getLogger(__name__)
+
+# 决策调用超时配置键 decision_rpc_timeout_ms 的缺省值（D69）。
+DEFAULT_DECISION_RPC_TIMEOUT_MS = 100
+
+ACTION_RETRIEVE = "retrieve"
+ACTION_RECOMPUTE = "recompute"
+ACTION_NOT_RETRIEVABLE = "not_retrievable"
+
+_ACTIONS = {
+    decision_pb2.DECISION_ACTION_RETRIEVE: ACTION_RETRIEVE,
+    decision_pb2.DECISION_ACTION_RECOMPUTE: ACTION_RECOMPUTE,
+    decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE: ACTION_NOT_RETRIEVABLE,
+}
+
+_LAYERS = {
+    storage_pb2.BLOCK_LAYER_LOCAL: "local",
+    storage_pb2.BLOCK_LAYER_REMOTE: "remote",
+}
+
+
+def _monotonic_ms() -> int:
+    """与传输引擎、决策记录同用一台机器的单调时钟毫秒（R54）。"""
+    return time.monotonic_ns() // 1_000_000
+
+
+@dataclass(frozen=True)
+class DecisionBlock:
+    """决策响应的单个取回块：块哈希、块期限与来源节点，期限为绝对时刻（D68、D56、R54）。"""
+
+    block_hash: str
+    deadline_ms: int
+    node_id: str = ""
+
+
+@dataclass(frozen=True)
+class DecisionOutcome:
+    """决策查询的调用方视图（D68）。
+
+    action 取 retrieve、recompute、not_retrievable 三值；blocks 按前缀深度
+    顺序平铺来源层分组；layers 是块哈希到来源层（local/remote）的对应，供打点。
+    """
+
+    action: str
+    blocks: tuple[DecisionBlock, ...] = ()
+    reason: str = ""
+    layers: tuple[tuple[str, str], ...] = ()
+
+
+def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
+    action = _ACTIONS.get(response.action)
+    if action is None:
+        # 未知动作值按重算走引擎原生路径，不让异常响应阻塞请求（R58）。
+        return DecisionOutcome(ACTION_RECOMPUTE, reason="unknown_action")
+    blocks: list[DecisionBlock] = []
+    layers: list[tuple[str, str]] = []
+    for group in response.layer_blocks:
+        layer = _LAYERS.get(group.layer, "unspecified")
+        for entry in group.blocks:
+            blocks.append(DecisionBlock(entry.block_hash, int(entry.deadline_ms), entry.node_id))
+            layers.append((entry.block_hash, layer))
+    if action == ACTION_RETRIEVE and not blocks:
+        return DecisionOutcome(ACTION_RECOMPUTE, reason="empty_block_list")
+    return DecisionOutcome(action, tuple(blocks), response.reason, tuple(layers))
+
+
+class DecisionClient:
+    """决策查询客户端，call 可注入，便于测试与替换传输层。
+
+    timeout_ms 取配置键 decision_rpc_timeout_ms，缺省 100（D69）。
+    """
+
+    def __init__(
+        self,
+        call: Callable[
+            [decision_pb2.DecisionQueryRequest, float],
+            decision_pb2.DecisionQueryResponse,
+        ],
+        timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
+        self._call = call
+        self._timeout = timeout_ms / 1000.0
+        self._clock = clock or _monotonic_ms
+        self._last_callback_ms = 0
+
+    @property
+    def last_callback_ms(self) -> int:
+        """上一次决策回调耗时，随下一请求携带（D67、D75）。"""
+        return self._last_callback_ms
+
+    def query(
+        self,
+        *,
+        prefix_hashes: Sequence[str],
+        queue_length: int,
+        request_id: str = "",
+        session: str = "",
+        trace_id: str = "",
+    ) -> DecisionOutcome:
+        """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。"""
+        request = decision_pb2.DecisionQueryRequest(
+            trace_id=trace_id,
+            request_id=request_id,
+            session=session,
+            prefix_hashes=list(prefix_hashes),
+            queue_length=int(queue_length),
+            last_callback_ms=self._last_callback_ms,
+        )
+        started = self._clock()
+        try:
+            response = self._call(request, self._timeout)
+        except TimeoutError:
+            return self._degrade(trace_id, request_id, started, "timeout", "timeout")
+        except grpc.RpcError as exc:
+            code = exc.code() if hasattr(exc, "code") else None
+            if code is grpc.StatusCode.DEADLINE_EXCEEDED:
+                return self._degrade(trace_id, request_id, started, "timeout", "timeout")
+            if code is grpc.StatusCode.UNAVAILABLE:
+                return self._degrade(
+                    trace_id, request_id, started, "unavailable", "failed"
+                )
+            return self._degrade(trace_id, request_id, started, f"rpc:{code}", "failed")
+        duration_ms = max(0, self._clock() - started)
+        self._last_callback_ms = duration_ms
+        outcome = _parse(response)
+        layer_text = ",".join(dict.fromkeys(layer for _, layer in outcome.layers))
+        logger.info(
+            "kvferry decision query trace_id=%s request_id=%s session=%s action=%s "
+            "prefix_depth=%d layer=%s duration_ms=%d result=ok",
+            trace_id,
+            request_id,
+            session or "none",
+            outcome.action,
+            len(outcome.blocks),
+            layer_text or "none",
+            duration_ms,
+        )
+        return outcome
+
+    def _degrade(
+        self,
+        trace_id: str,
+        request_id: str,
+        started: int,
+        reason: str,
+        result: str,
+    ) -> DecisionOutcome:
+        # 超时或失败的回调耗时同样计入下一拍请求（D75）。
+        self._last_callback_ms = max(0, self._clock() - started)
+        logger.warning(
+            "kvferry decision timeout trace_id=%s request_id=%s reason=%s result=%s",
+            trace_id,
+            request_id,
+            reason,
+            result,
+        )
+        return DecisionOutcome(ACTION_RECOMPUTE, reason=reason)
+
+
+class GrpcDecisionClient(DecisionClient):
+    """基于 gRPC channel 的决策查询客户端，与存储节点上报同进程同监听（D73）。"""
+
+    def __init__(
+        self,
+        channel: grpc.Channel,
+        timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
+    ) -> None:
+        self._stub = channel.unary_unary(
+            "/kvferry.decision.v1.DecisionQuery/QueryDecision",
+            request_serializer=decision_pb2.DecisionQueryRequest.SerializeToString,
+            response_deserializer=decision_pb2.DecisionQueryResponse.FromString,
+        )
+        super().__init__(self._grpc_call, timeout_ms)
+
+    def _grpc_call(
+        self, request: decision_pb2.DecisionQueryRequest, timeout: float
+    ) -> decision_pb2.DecisionQueryResponse:
+        return self._stub(request, timeout=timeout)

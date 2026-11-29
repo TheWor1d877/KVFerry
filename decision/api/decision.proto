@@ -18,10 +18,11 @@ enum DecisionAction {
 message WarmupInstruction {
 }
 
-// D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒。
+// D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
 message BlockEntry {
   string block_hash = 1;
   int64 deadline_ms = 2;
+  string node_id = 3; // D68：来源节点标识
 }
 
 // D68：按来源层分组的块列表，组内块顺序即前缀深度顺序。

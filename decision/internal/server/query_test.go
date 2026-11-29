@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +18,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
@@ -230,5 +235,64 @@ func TestDecisionQueryCoexistsWithStorageReporter(t *testing.T) {
 	sr := storageapi.NewStorageReporterClient(conn)
 	if _, err := sr.Heartbeat(ctx, &storageapi.HeartbeatRequest{NodeId: "node-1", ShardIndex: 0, ShardTotal: 1}); err != nil {
 		t.Fatalf("heartbeat on shared server: %v", err)
+	}
+}
+
+// TestReportCompletionWritesRecordBackfill 覆盖回填报文写回决策记录行（D85、D93、R55）：
+// 注入记录写入器后，回填按请求 id 定位重写该行，填实际取回完成时刻与 TTFT，
+// 其余字段保持原值，仍每请求一条（D8）。
+func TestReportCompletionWritesRecordBackfill(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	if err := rec.Add(record.Record{
+		Session:   "sess-bf",
+		RequestID: "req-bf",
+		HitDepth:  3,
+		Layer:     "/mnt/nvme0",
+		Action:    record.ActionRetrieve,
+		TriggerMs: 1000,
+	}); err != nil {
+		t.Fatalf("add record: %v", err)
+	}
+	client, _ := startDecision(t, WithRecorder(rec))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId:   "req-bf",
+		CompletedMs: 1234,
+		TtftMs:      87,
+	})
+	if err != nil {
+		t.Fatalf("report completion: %v", err)
+	}
+	if !resp.GetAccepted() {
+		t.Error("accepted = false, want true")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read record file: %v", err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("record lines = %d, want 1", len(lines))
+	}
+	var got record.Record
+	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
+		t.Fatalf("unmarshal record: %v", err)
+	}
+	if got.CompletedMs == nil || *got.CompletedMs != 1234 || got.TTFTMs == nil || *got.TTFTMs != 87 {
+		t.Errorf("backfilled fields = %v/%v, want 1234/87", got.CompletedMs, got.TTFTMs)
+	}
+	if got.Session != "sess-bf" || got.HitDepth != 3 || got.TriggerMs != 1000 {
+		t.Errorf("updated line lost other fields: %+v", got)
 	}
 }
