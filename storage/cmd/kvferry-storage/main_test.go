@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -187,5 +189,25 @@ func TestPinChangeAppliesPinOnly(t *testing.T) {
 	s.Sink("b1")
 	if rem.calls() != 1 {
 		t.Fatalf("sink calls = %d, want 1 for decision-specified sink", rem.calls())
+	}
+}
+// TestRunFailsFastOnRDMAPath 覆盖 rdma 空实现装配期失败（D60）：transfer_path
+// 配 rdma 时 run 在启动早期（段区恢复与服务状态之前）退出，返回 1。
+func TestRunFailsFastOnRDMAPath(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cfg.yaml")
+	content := "node_id: node-1\n" +
+		"decision_endpoint: \"localhost:9200\"\n" +
+		"data_dir: " + dir + "\n" +
+		"capacity_bytes: 1073741824\n" +
+		"engine_endpoint: \"localhost:9300\"\n" +
+		"transfer_path: rdma\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	// 路径装配先于 spec 读取，spec 文件不存在不影响本用例。
+	if code := run([]string{"--config", cfgPath, "--spec-file", filepath.Join(dir, "spec.json")}); code != 1 {
+		t.Fatalf("run with transfer_path=rdma exit = %d, want 1", code)
 	}
 }

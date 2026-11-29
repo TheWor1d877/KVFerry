@@ -62,6 +62,19 @@ func run(args []string) int {
 
 	log := telemetry.New()
 
+	// 数据通道路径装配（D60）：启动最早期调用路径选择；rdma 当前是空实现，
+	// 在此失败退出（ErrRDMAUnavailable），不进段区恢复与服务状态。
+	path, err := transfer.ParsePath(cfg.TransferPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, fmt.Errorf("select transfer path: %w", err))
+		return 1
+	}
+	channel, err := transfer.Select(path, nil, log)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, fmt.Errorf("select transfer path: %w", err))
+		return 1
+	}
+
 	// 事件环形缓冲（D47）：五类事件共用一套节点内 seq，emit 回调接入缓冲，
 	// seq 高水位随段清单快照同频落盘。
 	buf := event.NewBuffer(cfg.NodeID, event.DefaultCapacity, cfg.DataDir, log)
@@ -238,7 +251,7 @@ func run(args []string) int {
 
 	// 数据通道发送端装配（M3/M5 最小接线）：与 gRPC 服务同进程（R36），段文件
 	// 句柄与 DRAM LRU 都在本进程内。限速按 rate_limit_mbps 注入，0 关闭（D60）；
-	// 路径选择接线属 TODO 项，本装配固定 TCP 行为，不受 transfer_path 开关影响。
+	// 路径选择在启动早期完成，rdma 已被拒退出，本装配只服务 tcp 通道。
 	transferMaxBytes := uint32(nodeSpec.BlockBytes)
 	if nodeSpec.BlockBytes <= 0 || int64(transferMaxBytes) != nodeSpec.BlockBytes {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("block_bytes %d out of transfer range", nodeSpec.BlockBytes))
@@ -265,6 +278,7 @@ func run(args []string) int {
 	}()
 	log.Info("transfer channel serving", telemetry.Fields{
 		Result: cfg.TransferListen,
+		Path:   string(channel.Path()),
 	})
 
 	var ready atomic.Bool

@@ -7,6 +7,7 @@ get_kv_connector_stats 的接线转发经此进回路窗口，回路口径见 co
 
 from __future__ import annotations
 
+import logging
 import socket
 from collections.abc import Callable
 
@@ -20,15 +21,27 @@ from .frame import (
     encode,
 )
 
+logger = logging.getLogger(__name__)
+
 # 默认连接与读超时。不设超时，对端不回帧时 recv 会永久阻塞，取回线程跟着挂住。
 DEFAULT_TIMEOUT_S = 10.0
 
 
-def connect(addr: str | tuple[str, int], timeout_s: float = DEFAULT_TIMEOUT_S) -> socket.socket:
-    """连接数据通道。addr 取 host:port 字符串或 (host, port) 元组。"""
+def connect(
+    addr: str | tuple[str, int],
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    *,
+    path: str | None = None,
+) -> socket.socket:
+    """连接数据通道。addr 取 host:port 字符串或 (host, port) 元组。
+
+    path 非空时记录一条带 path 字段的通道建立日志，取值来自装配期路径选择（D60）。
+    """
     host, port = _split_addr(addr)
     sock = socket.create_connection((host, port), timeout=timeout_s)
     sock.settimeout(timeout_s)
+    if path is not None:
+        logger.info("data channel connected: path=%s addr=%s:%d", path, host, port)
     return sock
 
 

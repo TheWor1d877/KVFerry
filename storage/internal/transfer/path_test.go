@@ -45,12 +45,10 @@ func TestSelectRoutesByPath(t *testing.T) {
 		t.Errorf("tcp channel path = %q, want tcp", tcpCh.Path())
 	}
 
-	rdmaCh, err := Select(PathRDMA, nil, nil)
-	if err != nil {
-		t.Fatalf("select rdma: %v", err)
-	}
-	if rdmaCh.Path() != PathRDMA {
-		t.Errorf("rdma channel path = %q, want rdma", rdmaCh.Path())
+	if ch, err := Select(PathRDMA, nil, nil); !errors.Is(err, ErrRDMAUnavailable) {
+		t.Errorf("select rdma err = %v, want ErrRDMAUnavailable", err)
+	} else if ch != nil {
+		t.Errorf("select rdma channel = %v, want nil", ch)
 	}
 
 	if _, err := Select(Path("udp"), nil, nil); !errors.Is(err, ErrUnknownPath) {
@@ -78,8 +76,28 @@ func TestSelectLogsPathField(t *testing.T) {
 		paths = append(paths, f.Path)
 	})
 
-	if _, err := Select(PathRDMA, nil, log); err != nil {
-		t.Fatalf("select rdma: %v", err)
+	if _, err := Select(PathTCP, nil, log); err != nil {
+		t.Fatalf("select tcp: %v", err)
+	}
+	if len(paths) != 1 || paths[0] != "tcp" {
+		t.Errorf("logged paths = %v, want [tcp]", paths)
+	}
+}
+
+// TestSelectRDMAFailsAtAssembly 覆盖 rdma 空实现装配期失败（D60）：Select 返回
+// ErrRDMAUnavailable 且不产出通道，Warn 日志带 path=rdma 字段。
+func TestSelectRDMAFailsAtAssembly(t *testing.T) {
+	var paths []string
+	log := telemetry.NewWithHook(func(_, _ string, f telemetry.Fields, _ []byte) {
+		paths = append(paths, f.Path)
+	})
+
+	ch, err := Select(PathRDMA, nil, log)
+	if !errors.Is(err, ErrRDMAUnavailable) {
+		t.Fatalf("select rdma err = %v, want ErrRDMAUnavailable", err)
+	}
+	if ch != nil {
+		t.Errorf("select rdma channel = %v, want nil", ch)
 	}
 	if len(paths) != 1 || paths[0] != "rdma" {
 		t.Errorf("logged paths = %v, want [rdma]", paths)

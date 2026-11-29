@@ -62,8 +62,9 @@ func (c *TCPChannel) Close() error {
 	return c.srv.Close()
 }
 
-// RDMAChannel 是 RDMA 数据通道的占位实现。真实收发留待后续章节，当前任何发送
-// 尝试都返回 ErrRDMAUnavailable，调用方按错误上报而不是挂起等待。
+// RDMAChannel 是 RDMA 数据通道的占位实现，真实收发留待后续章节。Select 在装配期
+// 就拒绝 rdma（ErrRDMAUnavailable），本类型不再经 Select 产出；Send/Recv 的运行期
+// 报错保留作防线，防止绕过装配直接使用。
 type RDMAChannel struct{}
 
 // Path 返回 rdma。
@@ -82,7 +83,8 @@ func (c *RDMAChannel) Recv() (Frame, error) {
 // Close 无资源可释放。
 func (c *RDMAChannel) Close() error { return nil }
 
-// Select 按路径返回数据通道：tcp 复用传入的发送端，rdma 返回空实现。
+// Select 按路径返回数据通道：tcp 复用传入的发送端；rdma 当前是空实现，装配期
+// 直接返回 ErrRDMAUnavailable，不静默退化成 TCP，避免配置与实际路径不一致。
 // log 非 nil 时打一条带 path 字段的选择日志，切换路径后日志字段随之变化；
 // 传入 nil 表示调用方自行记录。
 func Select(p Path, srv *Server, log *telemetry.Logger) (Channel, error) {
@@ -91,7 +93,14 @@ func Select(p Path, srv *Server, log *telemetry.Logger) (Channel, error) {
 	case PathTCP:
 		ch = &TCPChannel{srv: srv}
 	case PathRDMA:
-		ch = &RDMAChannel{}
+		if log != nil {
+			log.Warn("transfer path unavailable", telemetry.Fields{
+				Path:   string(p),
+				Result: "rdma_unavailable",
+				Reason: ErrRDMAUnavailable.Error(),
+			})
+		}
+		return nil, fmt.Errorf("%w: %q is a stub, refusing assembly", ErrRDMAUnavailable, p)
 	default:
 		if log != nil {
 			log.Warn("transfer path invalid", telemetry.Fields{
