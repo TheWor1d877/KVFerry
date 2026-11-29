@@ -15,19 +15,27 @@ import (
 // nodes、shards、duration_ms 与 result（D49、D53）；块内容不进日志。
 // TraceID 关联同一次链路，请求级打点必带，过程级打点可空。
 // FromState 与 ToState 记状态迁移前后值，Retry 记重试次数（D51）。
+// Session、RequestID、Action、Confidence、WastedBytes 是决策链路请求级字段（D68、D78、D86）：
+// session 标识会话，request_id 标识请求，action 记决策动作，confidence 记置信档，
+// wasted_bytes 记升温浪费字节。
 type Fields struct {
-	TraceID    string
-	NodeID     string
-	ShardIndex int64
-	Entries    int64
-	Nodes      int64
-	Shards     int64
-	DurationMs int64
-	Result     string
-	Reason     string
-	FromState  string
-	ToState    string
-	Retry      int64
+	TraceID     string
+	NodeID      string
+	Session     string
+	RequestID   string
+	Action      string
+	Confidence  string
+	ShardIndex  int64
+	Entries     int64
+	Nodes       int64
+	Shards      int64
+	DurationMs  int64
+	WastedBytes int64
+	Result      string
+	Reason      string
+	FromState   string
+	ToState     string
+	Retry       int64
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希或节点与分片序号加时间戳，
@@ -82,12 +90,27 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	if f.NodeID != "" {
 		attrs = append(attrs, slog.String("node_id", f.NodeID))
 	}
+	if f.Session != "" {
+		attrs = append(attrs, slog.String("session", f.Session))
+	}
+	if f.RequestID != "" {
+		attrs = append(attrs, slog.String("request_id", f.RequestID))
+	}
+	if f.Action != "" {
+		attrs = append(attrs, slog.String("action", f.Action))
+	}
+	if f.Confidence != "" {
+		attrs = append(attrs, slog.String("confidence", f.Confidence))
+	}
 	// shard_index、entries、shards 与 duration_ms 无条件输出：0 是首片序号、空片
 	// 条目数、重建开始已收分片数与瞬时查询耗时的合法值（D49）。
 	attrs = append(attrs, slog.Int64("shard_index", f.ShardIndex))
 	attrs = append(attrs, slog.Int64("entries", f.Entries))
 	attrs = append(attrs, slog.Int64("shards", f.Shards))
 	attrs = append(attrs, slog.Int64("duration_ms", f.DurationMs))
+	if f.WastedBytes > 0 {
+		attrs = append(attrs, slog.Int64("wasted_bytes", f.WastedBytes))
+	}
 	if f.Nodes > 0 {
 		attrs = append(attrs, slog.Int64("nodes", f.Nodes))
 	}

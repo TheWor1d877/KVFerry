@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
@@ -26,7 +27,12 @@ func run(args []string) int {
 	fs.SetOutput(os.Stderr)
 	listen := fs.String("listen", ":9200", "gRPC 监听地址")
 	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
+	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *queryTimeout < 0 {
+		fmt.Fprintln(os.Stderr, "decision_rpc_timeout_ms must not be negative")
 		return 2
 	}
 
@@ -53,6 +59,10 @@ func run(args []string) int {
 
 	gsrv := grpc.NewServer()
 	api.RegisterStorageReporterServer(gsrv, rep)
+
+	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。
+	svc := server.NewDecisionService(server.WithTimeout(time.Duration(*queryTimeout) * time.Millisecond))
+	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
 
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {

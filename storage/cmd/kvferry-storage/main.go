@@ -184,28 +184,26 @@ func run(args []string) int {
 		defer remoteClient.Close()
 	}
 
-	// 下沉触发来源（D50）：保留决策未实现前由 pin 变更触发——决策经心跳响应下发 pin，
-	// 节点把本机持有且被 pin 的块按环推远端，下沉成功后本机段按普通驱逐流程回收。
-	// 真实保留决策触发属决策服务实现，落地后替换本编排。
-	sinkOnPin := func(change *api.PinChange) {
-		if remoteClient == nil || !change.GetPinned() {
-			return
-		}
-		hash := change.GetBlockHash()
-		data, _, err := store.Get(hash)
-		if err != nil {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		outcome, err := remoteClient.Sink(ctx, hash, data)
-		if err != nil {
-			return
-		}
-		if outcome == remote.SinkRemote {
-			store.DropBlock(hash, reasonSinkDemoted)
-		}
+	// 下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。决策侧保留决策输出
+	// 沉远层时，块哈希经下发通路到达节点后调 sink.Sink：读本机块字节按环推远端，
+	// 下沉成功后本机段按普通驱逐流程回收（D50）。下发通路落地前本编排待接线，
+	// pin 变更仅走 pin 语义（R25），不再触发下沉。
+	sink := &sinkRunner{
+		getBlock: func(blockHash string) ([]byte, bool) {
+			data, _, err := store.Get(blockHash)
+			return data, err == nil
+		},
+		sink: func(ctx context.Context, blockHash string, data []byte) (remote.Outcome, error) {
+			if remoteClient == nil {
+				return 0, remote.ErrNoRing
+			}
+			return remoteClient.Sink(ctx, blockHash, data)
+		},
+		drop: func(blockHash string) {
+			store.DropBlock(blockHash, reasonSinkDemoted)
+		},
 	}
+	_ = sink
 
 	// 事件流客户端（D41、D47）：断线续传与重连补传，决策不可达时循环重试不阻塞服务（D51）。
 	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{})
@@ -225,28 +223,7 @@ func run(args []string) int {
 		Source: func() ([]manifest.Entry, float64, error) {
 			return scanEntries()
 		},
-		Pins: server.PinConsumerFunc(func(change *api.PinChange) {
-			log.Info("pin change received", telemetry.Fields{
-				NodeID:    cfg.NodeID,
-				BlockHash: change.GetBlockHash(),
-				Result:    "pin_received",
-			})
-			var err error
-			if change.GetPinned() {
-				err = pins.Add(change.GetBlockHash(), time.Duration(change.GetPinTtlS())*time.Second)
-			} else {
-				err = pins.Remove(change.GetBlockHash())
-			}
-			if err != nil {
-				log.Warn("pin change apply failed", telemetry.Fields{
-					NodeID:    cfg.NodeID,
-					BlockHash: change.GetBlockHash(),
-					Result:    "pin_apply_failed",
-					Reason:    err.Error(),
-				})
-			}
-			sinkOnPin(change)
-		}),
+		Pins: newPinConsumer(cfg.NodeID, pins, log),
 		OnFullRereport: func() {
 			rereport()
 			buf.ClearResync()
@@ -325,6 +302,63 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// sinkRunner 是下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。读本机块
+// 字节按环推远端，下沉成功后本机段按普通驱逐流程回收（D50）；远端写失败回退落本机
+// 由远端客户端处理（D51），该结果不回收本机段。pin 变更仅走 pin 语义（R25），
+// 不进本编排。
+type sinkRunner struct {
+	getBlock func(blockHash string) ([]byte, bool)
+	sink     func(ctx context.Context, blockHash string, data []byte) (remote.Outcome, error)
+	drop     func(blockHash string)
+}
+
+// Sink 处理一次保留决策指定的下沉（D76）：sink 未接线（未启用远端块服务）或本机
+// 无该块时直接返回。
+func (r *sinkRunner) Sink(blockHash string) {
+	if r.sink == nil {
+		return
+	}
+	data, ok := r.getBlock(blockHash)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	outcome, err := r.sink(ctx, blockHash, data)
+	if err != nil {
+		return
+	}
+	if outcome == remote.SinkRemote {
+		r.drop(blockHash)
+	}
+}
+
+// newPinConsumer 建立心跳响应 pin 变更消费者（R25、R34）：pin 变更仅走 pin 语义
+// 本身——写进 pin 表并落盘，不触发下沉。
+func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) server.PinConsumer {
+	return server.PinConsumerFunc(func(change *api.PinChange) {
+		log.Info("pin change received", telemetry.Fields{
+			NodeID:    nodeID,
+			BlockHash: change.GetBlockHash(),
+			Result:    "pin_received",
+		})
+		var err error
+		if change.GetPinned() {
+			err = pins.Add(change.GetBlockHash(), time.Duration(change.GetPinTtlS())*time.Second)
+		} else {
+			err = pins.Remove(change.GetBlockHash())
+		}
+		if err != nil {
+			log.Warn("pin change apply failed", telemetry.Fields{
+				NodeID:    nodeID,
+				BlockHash: change.GetBlockHash(),
+				Result:    "pin_apply_failed",
+				Reason:    err.Error(),
+			})
+		}
+	})
 }
 
 func readEngineSpec(path string) (spec.KVCacheSpec, error) {

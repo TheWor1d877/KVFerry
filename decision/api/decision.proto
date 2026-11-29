@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package kvferry.decision.v1;
+
+import "storage.proto";
+
+option go_package = "github.com/TheWor1d877/KVFerry/decision/api";
+
+// D68：决策动作三值。
+enum DecisionAction {
+  DECISION_ACTION_UNSPECIFIED = 0;
+  DECISION_ACTION_RETRIEVE = 1;        // 取回
+  DECISION_ACTION_RECOMPUTE = 2;       // 重算
+  DECISION_ACTION_NOT_RETRIEVABLE = 3; // 不可取回
+}
+
+// D68、R59：升温指令，有则随决策响应携带，无则空；指令本体字段由升温决策定义后补充。
+message WarmupInstruction {
+}
+
+// D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒。
+message BlockEntry {
+  string block_hash = 1;
+  int64 deadline_ms = 2;
+}
+
+// D68：按来源层分组的块列表，组内块顺序即前缀深度顺序。
+message LayerBlocks {
+  kvferry.storage.v1.BlockLayer layer = 1;
+  repeated BlockEntry blocks = 2;
+}
+
+// D67：决策查询请求。业务三项为前缀哈希链、当前引擎等待队列长度与上一次决策回调耗时；
+// trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本请求（D67）。
+message DecisionQueryRequest {
+  string trace_id = 1;
+  string request_id = 2;
+  string session = 3;
+  repeated string prefix_hashes = 4; // D67：前缀哈希链，按前缀深度顺序
+  int64 queue_length = 5;            // D67：当前引擎等待队列长度
+  int64 last_callback_ms = 6;        // D67：上一次决策回调耗时，毫秒，首请求为 0
+}
+
+// D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
+// 每块块期限由 BlockEntry 承载（D68、R54），原因仅在重算时取块期限不足或算术判重算，
+// 取回与不可取回为空。
+message DecisionQueryResponse {
+  DecisionAction action = 1;
+  repeated LayerBlocks layer_blocks = 2; // D68：按来源层分组，块顺序即前缀深度顺序
+  string reason = 3;                     // D68：仅重算时非空
+  WarmupInstruction warmup = 4;          // D68、R59：升温指令占位
+}
+
+// D85、R54：回填报文，携带请求 id、实际取回完成时刻与 TTFT，时刻取单调时钟毫秒。
+message ReportCompletionRequest {
+  string request_id = 1;
+  int64 completed_ms = 2;
+  int64 ttft_ms = 3;
+}
+
+// D85：回填响应，决策服务确认接收。
+message ReportCompletionResponse {
+  bool accepted = 1;
+}
+
+// D73：决策查询与取回完成回填，与存储节点上报同进程同监听并存的服务方法。
+service DecisionQuery {
+  rpc QueryDecision(DecisionQueryRequest) returns (DecisionQueryResponse);
+  rpc ReportCompletion(ReportCompletionRequest) returns (ReportCompletionResponse);
+}
