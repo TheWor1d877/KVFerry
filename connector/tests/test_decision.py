@@ -25,7 +25,9 @@ from kvferry_connector.decision import (
     ACTION_RETRIEVE,
     DEFAULT_DECISION_RPC_TIMEOUT_MS,
     DecisionClient,
+    DecisionWarmup,
     GrpcDecisionClient,
+    _parse,
 )
 from kvferry_connector.lookup import LookupResult
 from kvferry_connector.scheduler import ScheduledBlock
@@ -797,3 +799,28 @@ def test_scheduler_registrar_blocks_match_scheduled_block_shape():
     ]
     assert [s.block_seq for s in specs] == [1, 2]
     assert [s.deadline_ms for s in specs] == [5000, 5100]
+
+# ------------------------------------------------------- 升温指令解析（D103、9.3 缺口 M11）
+
+
+def test_warmup_instruction_parsed():
+    """响应携带的升温指令解析进 DecisionOutcome（D103、D65）：三字段逐项断言。
+
+    动作取重算：取回动作且块列表为空时 _parse 提前退回重算，不带 warmup。
+    """
+    resp = _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
+    item = resp.warmup.add()
+    item.source_node = "node-a"
+    item.block_hashes.extend(["aa", "bb"])
+    item.rate_limit_mbps = 300
+
+    outcome = _parse(resp)
+
+    assert outcome.warmup == (DecisionWarmup("node-a", ("aa", "bb"), 300),)
+
+
+def test_warmup_absent_parses_empty():
+    """响应不携带升温指令时解析为空序列（D68：有则携带，无则空）。"""
+    outcome = _parse(_response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="deadline_short"))
+
+    assert outcome.warmup == ()

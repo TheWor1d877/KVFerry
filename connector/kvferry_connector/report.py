@@ -1,13 +1,15 @@
 """完成上报客户端（M8，D85/D93/D73/R55）。
 
 无状态客户端：决策记录与回填写入都在决策服务进程内（D93），本模块只做报文
-组装与失败静默。回填报文一次携带 D85 三字段；触发时机与 TTFT 口径的取舍见
-upstream.py 的 _report_completion。上报与决策查询同进程同监听（D73），超时
-配置沿用 decision_rpc_timeout_ms（D69 缺省 100）。
+组装与失败静默。回填报文一次携带 D85 四字段（D107 取回产出标记）；触发时机
+与 TTFT 口径的取舍见 upstream.py 的 _report_completion。上报与决策查询同进程
+同监听（D73），超时配置沿用 decision_rpc_timeout_ms（D69 缺省 100）。
 
 decision_pb2 生成：protoc -I storage/api -I decision/api
 --python_out=connector/kvferry_connector storage/api/storage.proto
-decision/api/decision.proto，与 storage_pb2 同口径。
+decision/api/decision.proto，与 storage_pb2 同口径；生成后把 decision_pb2.py
+首部的 import storage_pb2 改回相对导入 from . import storage_pb2，包内
+绝对导入在包外不可解析。
 """
 
 from __future__ import annotations
@@ -41,8 +43,11 @@ class ReportClient:
         self._call = call
         self._timeout = timeout_ms / 1000.0
 
-    def report(self, request_id: str, completed_ms: int, ttft_ms: int) -> None:
-        """上报一条取回完成回填（D85）：请求 id、实际取回完成时刻与 TTFT。
+    def report(
+        self, request_id: str, completed_ms: int, ttft_ms: int, fetch_ok: bool
+    ) -> None:
+        """上报一条取回完成回填（D85）：请求 id、实际取回完成时刻、TTFT 与
+        取回产出标记（D107，真值表示完成块集合非空）。
 
         时刻取单调时钟毫秒（R54）。失败静默（D85、R55）。
         """
@@ -50,6 +55,7 @@ class ReportClient:
             request_id=request_id,
             completed_ms=int(completed_ms),
             ttft_ms=int(ttft_ms),
+            fetch_ok=bool(fetch_ok),
         )
         try:
             self._call(request, self._timeout)

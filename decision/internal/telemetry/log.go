@@ -18,9 +18,12 @@ import (
 // Session、RequestID、Action、Confidence、WastedBytes 是决策链路请求级字段（D68、D78、D86）：
 // session 标识会话，request_id 标识请求，action 记决策动作，confidence 记置信档，
 // wasted_bytes 记升温浪费字节。
+// ReplicaID、GearBlocks、FullBlocks、GearChanged、GearTsMs 是档位记录五字段（D106），
+// 只在档位上报打点里设置，档位块数大于零时随行输出。
 type Fields struct {
 	TraceID     string
 	NodeID      string
+	ReplicaID   string
 	Session     string
 	RequestID   string
 	Action      string
@@ -31,6 +34,10 @@ type Fields struct {
 	Shards      int64
 	DurationMs  int64
 	WastedBytes int64
+	GearBlocks  int64
+	FullBlocks  int64
+	GearTsMs    int64
+	GearChanged bool
 	Result      string
 	Reason      string
 	FromState   string
@@ -95,6 +102,17 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.RequestID != "" {
 		attrs = append(attrs, slog.String("request_id", f.RequestID))
+	}
+	if f.ReplicaID != "" {
+		attrs = append(attrs, slog.String("replica_id", f.ReplicaID))
+	}
+	if f.GearBlocks > 0 {
+		// 档位记录三字段随档位块数一起输出（D106）：gear_blocks 大于零即档位
+		// 上报打点，gear_changed 与 gear_ts_ms 是布尔与上报时刻的合法值域。
+		attrs = append(attrs, slog.Int64("gear_blocks", f.GearBlocks))
+		attrs = append(attrs, slog.Int64("full_blocks", f.FullBlocks))
+		attrs = append(attrs, slog.Bool("gear_changed", f.GearChanged))
+		attrs = append(attrs, slog.Int64("gear_ts_ms", f.GearTsMs))
 	}
 	if f.Action != "" {
 		attrs = append(attrs, slog.String("action", f.Action))

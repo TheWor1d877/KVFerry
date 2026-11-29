@@ -44,8 +44,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.v1.outputs import KVConnectorOutput
 
+from .conn import StepStatsHub
 from .decision import (
     ACTION_RETRIEVE,
     DEFAULT_DECISION_RPC_TIMEOUT_MS,
@@ -200,6 +202,47 @@ class KVFerryConnectorMetadata(KVConnectorMetadata):
     """
 
     loads: tuple[LoadPlan, ...] = ()
+
+
+class KVFerryConnectorStats(KVConnectorStats):
+    """decode 步时间容器（99.0 stats 接线、10.1 decode 步时间挂点）。
+
+    每步一个实例携带一步读数，引擎在调度器侧把 worker 与调度器两侧实例
+    aggregate 出区间累计，reduce 出区间均值。data 两键：
+    decode_step_time_seconds_sum 与 decode_step_count，单位秒，与反向子表
+    基线行同口径（D94）。
+    """
+
+    def __init__(self, step_time_s: float) -> None:
+        super().__init__(
+            data={
+                "decode_step_time_seconds_sum": float(step_time_s),
+                "decode_step_count": 1,
+            }
+        )
+
+    def reset(self) -> None:
+        self.data = {"decode_step_time_seconds_sum": 0.0, "decode_step_count": 0}
+
+    def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
+        merged = KVFerryConnectorStats.__new__(KVFerryConnectorStats)
+        merged.data = {
+            "decode_step_time_seconds_sum": self.data.get(
+                "decode_step_time_seconds_sum", 0.0
+            )
+            + other.data.get("decode_step_time_seconds_sum", 0.0),
+            "decode_step_count": self.data.get("decode_step_count", 0)
+            + other.data.get("decode_step_count", 0),
+        }
+        return merged
+
+    def reduce(self) -> dict[str, int | float]:
+        count = self.data.get("decode_step_count", 0)
+        total = self.data.get("decode_step_time_seconds_sum", 0.0)
+        return {"decode_step_time_seconds_avg": total / count if count else 0.0}
+
+    def is_empty(self) -> bool:
+        return self.data.get("decode_step_count", 0) == 0
 
 
 class FetchView(Protocol):
@@ -577,10 +620,15 @@ class KVFerryConnector(KVConnectorBase_V1):
         clock: Callable[[], int] | None = None,
         block_size: int | None = None,
         hash_to_id: Callable[[object], str] | None = None,
+        stats: StepStatsHub | None = None,
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
 
         self._hub = _ASSEMBLY_HUB
+        # stats 聚合点（99.0 stats 接线、10.1 decode 步时间挂点）：调度进程侧
+        # 装配时注入 StepStatsHub，worker 角色实例不装配，get_kv_connector_stats
+        # 返回 None。
+        self._stats = stats
         extra: dict[str, Any] = dict(
             getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
         )
@@ -1157,16 +1205,20 @@ class KVFerryConnector(KVConnectorBase_V1):
             failed_hashes=failed,
         )
 
-    def _report_completion(self, request_id: str, completed_ms: int) -> None:
+    def _report_completion(
+        self, request_id: str, completed_ms: int, *, fetch_ok: bool
+    ) -> None:
         """经 report.py 回填一次取回完成（D85），每请求一次，失败静默。
 
-        时机口径：上报点选在请求级终态落定处一次携带 D85 三字段（终态一次
+        时机口径：上报点选在请求级终态落定处一次携带 D85 四字段（终态一次
         上报），依据有二——M8 计划条目「每条请求级事件对应一次回填调用」；
         D93 回填按请求 id 定位重写整行，completed_ms 与 ttft_ms 同次落盘，拆
-        两次上报会把中间态 TTFT 写成占位假值。TTFT 产生晚于装配完成（首
-        token 在 prefill 之后），connector 钩子集内拿不到引擎首 token 时刻
-        （vLLM v1 的 TTFT 统计不在 Request 对象上），ttft_ms 以 0 占位，待
-        进度钩子（D88，M9）接入后在此触发点补齐。
+        两次上报会把中间态 TTFT 写成占位假值。取回产出标记按 D107：完成块
+        集合非空为真，装配前置失败与零产出失败为假，completed_ms 是终态
+        时刻，成败由产出标记区分。TTFT 产生晚于装配完成（首 token 在
+        prefill 之后），connector 钩子集内拿不到引擎首 token 时刻（vLLM v1
+        的 TTFT 统计不在 Request 对象上），ttft_ms 以 0 占位，待进度钩子
+        （D88，M9）接入后在此触发点补齐。
         """
         if self._report is None or request_id in self._completion_reported:
             return
@@ -1174,7 +1226,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 时刻取单调时钟毫秒（R54）。上报失败静默（D85、R55）：ReportClient
         # 内部吞 RPC 异常，这里再兜底一层，上报旁路不影响取回链路。
         try:
-            self._report.report(request_id, completed_ms, 0)
+            self._report.report(request_id, completed_ms, 0, fetch_ok)
         except Exception as exc:
             logger.warning(
                 "kvferry report completion request_id=%s reason=%s result=failed",
@@ -1212,8 +1264,27 @@ class KVFerryConnector(KVConnectorBase_V1):
             event.prefix_depth,
             event.transferred_bytes,
         )
-        # 请求级事件（D61）后触发回填（D85）：completed_ms 取终态落定时刻。
-        self._report_completion(event.request_id, self._clock())
+        # 请求级事件（D61）后触发回填（D85）：completed_ms 取终态落定时刻，
+        # 取回产出标记按完成块集合是否非空取值（D107）。
+        self._report_completion(
+            event.request_id,
+            self._clock(),
+            fetch_ok=bool(event.completed_block_ids),
+        )
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        """上报本步 decode 步时间（99.0 stats 接线、10.1 decode 步时间挂点）。
+
+        经 StepStatsHub.collect() 读一次步时间测量并喂进回路窗口（D97），
+        读数包装进 KVFerryConnectorStats 返回；hub 未装配或本步无读数返回
+        None，引擎侧按空 stats 跳过聚合。
+        """
+        if self._stats is None:
+            return None
+        step_s = self._stats.collect()
+        if step_s is None:
+            return None
+        return KVFerryConnectorStats(step_s)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """消费 worker 回流：把已上报终态的请求在 scheduler 侧落终态。
@@ -1240,8 +1311,11 @@ class KVFerryConnector(KVConnectorBase_V1):
                 "worker_failed" if settled_failed else "worker_done",
             )
             # worker 回执终态兜底触发回填（D64→D85）：跨进程两段式回执下
-            # D61 事件不经本实例时，回流落终态是唯一终态信号。
-            self._report_completion(request_id, self._clock())
+            # D61 事件不经本实例时，回流落终态是唯一终态信号。产出标记按
+            # D107：worker 回执失败的请求完成块集合为空，取假值。
+            self._report_completion(
+                request_id, self._clock(), fetch_ok=not settled_failed
+            )
 
     def request_finished(
         self, request: Any, block_ids: list[int]

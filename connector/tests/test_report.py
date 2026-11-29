@@ -49,18 +49,19 @@ class _RecordingChannel:
         return invoke
 
 
-def test_report_carries_three_fields():
+def test_report_carries_four_fields():
     call = FakeReportCall()
     client = ReportClient(call)
 
-    client.report("r1", 1234, 56)
+    client.report("r1", 1234, 56, True)
 
-    # 回填报文携带请求 id、实际取回完成时刻与 TTFT（D85）。
+    # 回填报文携带请求 id、实际取回完成时刻、TTFT 与取回产出标记（D85、D107）。
     assert len(call.requests) == 1
     request = call.requests[0]
     assert request.request_id == "r1"
     assert request.completed_ms == 1234
     assert request.ttft_ms == 56
+    assert request.fetch_ok is True
     # 上报与决策查询同服务同监听，超时键沿用 decision_rpc_timeout_ms 缺省 100（D69、D73）。
     assert call.timeouts == [0.1]
 
@@ -70,7 +71,7 @@ def test_report_rpc_error_is_silent():
     client = ReportClient(call)
 
     # 上报失败静默：不重试不抛出，不影响取回与放行链路（D85、R55）。
-    client.report("r1", 1234, 0)
+    client.report("r1", 1234, 0, False)
     assert len(call.requests) == 1
 
 
@@ -78,7 +79,7 @@ def test_report_unexpected_error_is_silent():
     call = FakeReportCall(error=RuntimeError("boom"))
     client = ReportClient(call)
 
-    client.report("r1", 1234, 0)
+    client.report("r1", 1234, 0, False)
     assert len(call.requests) == 1
 
 
@@ -86,7 +87,7 @@ def test_grpc_report_client_targets_report_method():
     channel = _RecordingChannel()
     client = GrpcReportClient(channel)
 
-    client.report("r1", 1234, 56)
+    client.report("r1", 1234, 56, True)
 
     # 与决策查询同进程同监听（D73），方法为 DecisionQuery/ReportCompletion。
     assert channel.methods == ["/kvferry.decision.v1.DecisionQuery/ReportCompletion"]
@@ -95,6 +96,7 @@ def test_grpc_report_client_targets_report_method():
     assert request.request_id == "r1"
     assert request.completed_ms == 1234
     assert request.ttft_ms == 56
+    assert request.fetch_ok is True
 
 
 def test_grpc_report_error_is_silent(monkeypatch):
@@ -106,7 +108,7 @@ def test_grpc_report_error_is_silent(monkeypatch):
     channel.unary_unary = lambda method, request_serializer=None, response_deserializer=None: invoke
     client = GrpcReportClient(channel)
 
-    client.report("r1", 1234, 0)
+    client.report("r1", 1234, 0, False)
 
 
 @pytest.mark.parametrize("completed_ms,ttft_ms", [(0, 0), (2**31, 2**31)])
@@ -114,7 +116,7 @@ def test_report_accepts_non_negative_moments(completed_ms, ttft_ms):
     call = FakeReportCall()
     client = ReportClient(call)
 
-    client.report("r1", completed_ms, ttft_ms)
+    client.report("r1", completed_ms, ttft_ms, True)
 
     assert call.requests[0].completed_ms == completed_ms
     assert call.requests[0].ttft_ms == ttft_ms

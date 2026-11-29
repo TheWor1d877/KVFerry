@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 import pytest
 
+from kvferry_connector import decision_pb2
 from kvferry_connector.baseline import StepTimeBaseline
 from kvferry_connector.buffer import PinnedPool
 from kvferry_connector.config import TransferConfig
@@ -101,6 +102,44 @@ def _feed_window(
     for _ in range(steps):
         loop.record_step(step_time_s)
     reporter.run_pending()
+
+
+# ------------------------------------------------------- 启动即报（D99）
+
+
+def test_emit_initial_reports_gear_once():
+    """启动即报一条当前档位建立基准（D99）：changed 取假值，不受心跳周期约束。"""
+    reporter, sink, clock = _make_reporter()
+
+    reporter.emit_initial()
+    assert sink.count == 0
+    assert reporter.run_pending() == 1
+
+    message = sink.messages[0]
+    assert message.replica_id == "replica-0"
+    assert message.gear_blocks == 6
+    assert message.full_blocks == 8
+    assert message.changed is False
+    assert message.ts_ms == 1000
+
+    # 幂等：重复调用不追加消息，泵也不再下发。
+    reporter.emit_initial()
+    assert reporter.run_pending() == 0
+    assert sink.count == 1
+
+
+def test_initial_report_establishes_heartbeat_baseline():
+    """启动即报建立心跳基准：距上次上报超过周期时按当前档位补心跳（D99）。"""
+    reporter, sink, clock = _make_reporter()
+    reporter.emit_initial()
+    reporter.run_pending()
+
+    clock.advance(1000)
+    assert reporter.run_pending() == 1
+
+    heartbeats = sink.heartbeats()
+    assert len(heartbeats) == 2
+    assert heartbeats[1].gear_blocks == 6
 
 
 # ------------------------------------------------------- 变化即报（D99）
@@ -248,10 +287,12 @@ def test_report_thread_does_not_block_gear_path():
         assert elapsed < 0.5
         gate.set()
         deadline = time.monotonic() + 5.0
-        while sink.count < 1 and time.monotonic() < deadline:
+        while sink.count < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert sink.count == 1  # 网络恢复后由上报线程送达
-        assert sink.messages[0].changed is True
+        # 网络恢复后由上报线程送达：启动即报先出队，变化即报随后（D99）。
+        assert sink.count == 2
+        assert sink.messages[0].changed is False
+        assert sink.messages[1].changed is True
     finally:
         reporter.stop()
 
@@ -266,16 +307,52 @@ def test_heartbeat_ms_must_be_positive():
         )
 
 
-# --------------------------------------------- gRPC 预留骨架（D99、R70）
+# --------------------------------------------- gRPC 通道（D99、R70）
 
 
-def test_serialize_report_reserved_until_proto_lands():
+def test_serialize_report_builds_five_field_request():
+    """serialize_report 按 D99 五字段组装报文并序列化（D106 接线完成）。"""
     message = GearReportMessage("replica-0", 6, 8, True, 1000)
-    with pytest.raises(NotImplementedError):
-        serialize_report(message)
+    payload = serialize_report(message)
+
+    request = decision_pb2.ReportGearRequest.FromString(payload)
+    assert request.replica_id == "replica-0"
+    assert request.gear_blocks == 6
+    assert request.full_blocks == 8
+    assert request.changed is True
+    assert request.ts_ms == 1000
 
 
-def test_grpc_transport_reserved_until_proto_lands():
-    transport = GrpcGearReportTransport(channel=object())
-    with pytest.raises(NotImplementedError):
-        transport.send(GearReportMessage("replica-0", 6, 8, True, 1000))
+class _RecordingGearChannel:
+    """记录 unary_unary 注册与方法调用的假 channel。"""
+
+    def __init__(self) -> None:
+        self.methods: list[str] = []
+        self.calls: list[tuple] = []
+
+    def unary_unary(self, method, request_serializer=None, response_deserializer=None):
+        self.methods.append(method)
+
+        def invoke(request, timeout=None):
+            self.calls.append((request, timeout))
+            return decision_pb2.ReportGearResponse(accepted=True)
+
+        return invoke
+
+
+def test_grpc_transport_sends_via_unary_stub():
+    """GrpcGearReportTransport 经独立一元方法下发（D99、R70）：方法名与
+    超时口径对齐 decision_rpc_timeout_ms 缺省值（D69）。"""
+    channel = _RecordingGearChannel()
+    transport = GrpcGearReportTransport(channel)
+
+    transport.send(GearReportMessage("replica-0", 6, 8, True, 1000))
+
+    assert channel.methods == ["/kvferry.decision.v1.DecisionQuery/ReportGear"]
+    request, timeout = channel.calls[0]
+    assert request.replica_id == "replica-0"
+    assert request.gear_blocks == 6
+    assert request.full_blocks == 8
+    assert request.changed is True
+    assert request.ts_ms == 1000
+    assert timeout == 0.1

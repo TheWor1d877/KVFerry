@@ -142,7 +142,7 @@ func TestUpdateRewritesSingleLineInPlace(t *testing.T) {
 	if err := w.Add(sampleRecord("req-2")); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if err := w.Update("req-2", 1234, 87); err != nil {
+	if err := w.Update("req-2", 1234, 87, true); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	lines := readLines(t, path)
@@ -156,12 +156,14 @@ func TestUpdateRewritesSingleLineInPlace(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if first.RequestID != "req-1" || first.CompletedMs != nil || first.TTFTMs != nil {
+	if first.RequestID != "req-1" || first.CompletedMs != nil || first.TTFTMs != nil || first.FetchOk != nil {
 		t.Errorf("unrelated line changed: %+v", first)
 	}
 	if second.CompletedMs == nil || *second.CompletedMs != 1234 ||
-		second.TTFTMs == nil || *second.TTFTMs != 87 {
-		t.Errorf("backfilled fields = %v/%v, want 1234/87", second.CompletedMs, second.TTFTMs)
+		second.TTFTMs == nil || *second.TTFTMs != 87 ||
+		second.FetchOk == nil || !*second.FetchOk {
+		t.Errorf("backfilled fields = %v/%v/%v, want 1234/87/true",
+			second.CompletedMs, second.TTFTMs, second.FetchOk)
 	}
 	if second.Session != "sess-1" || second.HitDepth != 7 || second.TriggerMs != 1000 ||
 		second.TableVersion != "t-v3" {
@@ -179,13 +181,13 @@ func TestUpdateMissingRequestIDLogsNotErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if err := w.Update("req-x", 1, 1); err != nil {
+	if err := w.Update("req-x", 1, 1, false); err != nil {
 		t.Fatalf("update on missing file should not error: %v", err)
 	}
 	if err := w.Add(sampleRecord("req-1")); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if err := w.Update("req-x", 1, 1); err != nil {
+	if err := w.Update("req-x", 1, 1, false); err != nil {
 		t.Fatalf("update on missing id should not error: %v", err)
 	}
 	levels, fields := logs.snapshot()
@@ -237,7 +239,7 @@ func TestConcurrentAddAndUpdate(t *testing.T) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			if err := w.Update(id, 500, 20); err != nil {
+			if err := w.Update(id, 500, 20, true); err != nil {
 				t.Errorf("update %s: %v", id, err)
 			}
 		}(id)

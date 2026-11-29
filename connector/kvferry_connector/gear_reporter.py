@@ -12,11 +12,10 @@
 上报时刻（传输引擎单调时钟毫秒）。上报失败不重试排队，消息丢弃记 warning，
 下一条心跳自然补上（10.1 档位上报通道节）。
 
-决策侧接收落记录（10.4 M3 第 2 条）归 decision 并行线，本批只做 connector
-侧上报端与进程内桩（10.3 注入装置：档位上报的 rpc 用进程内桩替换网络）。
-真实 gRPC 通道为预留骨架（GrpcGearReportTransport 与 serialize_report）：
-proto 侧 ReportGear 消息归 decision 并行线（decision/api/decision.proto 本批
-不动），接线点在该骨架内注释处，待归属对齐后一行接入生成模块。
+决策侧接收落记录（D106）：决策服务收到消息更新当前档位读数并在日志落档位
+记录。真实 gRPC 通道为 GrpcGearReportTransport：proto 侧 ReportGear 消息与
+独立一元方法已落 decision/api/decision.proto（D99、R70），serialize_report
+组装报文，send 经 unary_unary 下发，失败由 _dispatch 兜底丢弃。
 """
 
 from __future__ import annotations
@@ -28,6 +27,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
+
+from . import decision_pb2
+from .decision import DEFAULT_DECISION_RPC_TIMEOUT_MS
 
 logger = logging.getLogger(__name__)
 
@@ -107,61 +109,53 @@ class InProcessGearSink:
 
 
 def serialize_report(message: GearReportMessage) -> bytes:
-    """按 D99 五字段序列化上报消息（真实通道专用，预留接线点）。
+    """按 D99 五字段序列化上报消息（真实通道专用）。
 
-    接线点（D99、R70）：decision/api/decision.proto 新增 ReportGear 消息与
-    独立一元方法后（decision 侧归并行线，10.4 M3 第 2 条），在本函数体内
-    一行接入生成模块并替换占位实现：
-
-        from . import decision_pb2
-        return decision_pb2.ReportGearRequest(
-            replica_id=message.replica_id,
-            gear_blocks=message.gear_blocks,
-            full_blocks=message.full_blocks,
-            changed=message.changed,
-            ts_ms=message.ts_ms,
-        ).SerializeToString()
-
-    当前不 import 尚不存在的生成模块，直接报 NotImplementedError。
+    报文组装进 decision_pb2.ReportGearRequest（D106），序列化字节流经
+    unary_unary 的 request_serializer 下发（D99、R70）。
     """
-    raise NotImplementedError(
-        "ReportGear proto 由 decision 并行线落地（10.4 M3 第 2 条），"
-        "待归属对齐后按 D99 五字段映射接入（R70）"
-    )
+    return decision_pb2.ReportGearRequest(
+        replica_id=message.replica_id,
+        gear_blocks=message.gear_blocks,
+        full_blocks=message.full_blocks,
+        changed=message.changed,
+        ts_ms=message.ts_ms,
+    ).SerializeToString()
 
 
 class GrpcGearReportTransport:
-    """真实 gRPC 通道骨架（D99、R70 预留）。
+    """真实 gRPC 通道（D99、R70）。
 
     先例是存储节点 StorageReporter：独立 proto 服务与独立消息，与决策查询
     方法并存于同一 server（storage/api/reporter.proto，只读参考）。档位
-    上报走决策服务新增的独立一元方法 ReportGear，不搭请求级完成事件的
-    捎带车（R70：完成事件按请求节奏触发与档位不同步，心跳需要独立周期）。
+    上报走决策服务独立一元方法 ReportGear，不搭请求级完成事件的捎带车
+    （R70：完成事件按请求节奏触发与档位不同步，心跳需要独立周期）。
 
-    通道建立接线点：proto 侧新增消息后，在 __init__ 标注处按 decision.py
-    的 GrpcDecisionClient 同口径建 unary_unary，send 经 serialize_report
-    序列化下发。当前 stub 未接线，send 显式报 NotImplementedError。
+    超时沿用 decision_rpc_timeout_ms 缺省值（D69）；send 失败直接抛出，
+    由 GearReporter._dispatch 兜底记 warning 丢弃（10.1 第 55 行口径）。
     """
 
-    DEFAULT_METHOD = "/kvferry.decision.v1.DecisionService/ReportGear"
+    DEFAULT_METHOD = "/kvferry.decision.v1.DecisionQuery/ReportGear"
 
     def __init__(self, channel, method: str = DEFAULT_METHOD) -> None:
         self._channel = channel
-        self._method = method
-        # 接线点（D99、R70）：decision/api/decision.proto 新增 ReportGear
-        # 消息后一行接入生成模块并在此建 stub：
-        #     from . import decision_pb2
-        #     self._stub = channel.unary_unary(
-        #         method,
-        #         request_serializer=serialize_report,
-        #         response_deserializer=decision_pb2.ReportGearResponse.FromString,
-        #     )
+        self._stub = channel.unary_unary(
+            method,
+            request_serializer=serialize_report,
+            response_deserializer=decision_pb2.ReportGearResponse.FromString,
+        )
 
     def send(self, message: GearReportMessage) -> None:
-        """经独立一元方法下发；stub 接线前显式报未实现（D99、R70 预留）。"""
-        raise NotImplementedError(
-            "gRPC stub 未接线：proto 侧 ReportGear 归 decision 并行线"
-            "（10.4 M3 第 2 条），就绪后按 __init__ 接线点接入（D99、R70）"
+        """经独立一元方法下发（D99、R70）。"""
+        self._stub(
+            decision_pb2.ReportGearRequest(
+                replica_id=message.replica_id,
+                gear_blocks=message.gear_blocks,
+                full_blocks=message.full_blocks,
+                changed=message.changed,
+                ts_ms=message.ts_ms,
+            ),
+            timeout=DEFAULT_DECISION_RPC_TIMEOUT_MS / 1000.0,
         )
 
 
@@ -172,9 +166,10 @@ class GearReporter:
     (当前档位块数, 满额块数) 供心跳消息取当前读数，组装处经 scheduler.gear
     的换算包装注入；heartbeat_ms 取配置键 gear_report_heartbeat_ms（D97）；
     clock 注入单调毫秒时钟，测试手动推进（10.3 注入装置），缺省真实单调
-    时钟。心跳补发判定（10.1 主链路第 4 步）：距上次上报超过 heartbeat_ms
-    时补一条；无上次上报（从未上报）不判超期，首条消息由第一次变化即报
-    建立基准。
+    时钟。启动即报（D99）：emit_initial 在启动时组装一条当前档位建立基准，
+    start 启动的线程模式在 start 内调用，手动泵模式由调用方在构造后显式
+    调用；心跳补发判定（10.1 主链路第 4 步）：距上次上报超过 heartbeat_ms
+    时补一条。
 
     线程模型：变化即报（on_gear_change）只组装入队即返回；网络触点单点在
     run_pending（手动泵）或 start 启动的上报线程，调度线程与调档线程都不做
@@ -204,6 +199,7 @@ class GearReporter:
         self._state_lock = threading.Lock()
         self._last_report_ms: int | None = None
         self._last_change_ms: int | None = None
+        self._initial_sent = False
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -308,12 +304,27 @@ class GearReporter:
             since_change,
         )
 
+    # --------------------------------------------------------- 启动即报
+
+    def emit_initial(self) -> None:
+        """启动即报（D99）：组装一条当前档位消息入队，不受心跳周期约束。
+
+        幂等：只组装一次，重复调用不追加消息。手动泵模式（测试）在构造后
+        显式调用，start 启动的线程模式在 start 内调用。
+        """
+        with self._state_lock:
+            if self._initial_sent:
+                return
+            self._initial_sent = True
+        self._enqueue(self._build(changed=False))
+
     # --------------------------------------------------------- 线程模式
 
     def start(self) -> None:
-        """启动上报线程（生产模式）：下发与心跳由线程驱动，重复调用幂等。"""
+        """启动上报线程（生产模式）：启动即报后由线程驱动下发与心跳，重复调用幂等。"""
         if self._thread is not None:
             return
+        self.emit_initial()
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name="kvferry-gear-reporter", daemon=True

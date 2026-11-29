@@ -20,6 +20,7 @@ from vllm.v1.request import Request
 
 import kvferry_connector.upstream as upstream
 from kvferry_connector import decision_pb2, storage_pb2
+from kvferry_connector.conn import StepStatsHub
 from kvferry_connector.decision import DecisionClient
 from kvferry_connector.lookup import LookupResult
 from kvferry_connector.scheduler import RequestDoneEvent
@@ -146,6 +147,7 @@ def _make_connector(
     lookup=None,
     decision=None,
     report=None,
+    stats=None,
 ) -> tuple[KVFerryConnector, FakeLookup | None]:
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
@@ -174,6 +176,7 @@ def _make_connector(
         deadline_provider=deadline_provider,
         registrar=registrar,
         clock=clock,
+        stats=stats,
         block_size=block_size,
     )
     return connector, fake_lookup
@@ -704,14 +707,14 @@ def test_miss_lookup_records_calls():
 
 
 class FakeReport:
-    """注入的完成上报桩：记录 (request_id, completed_ms, ttft_ms)。"""
+    """注入的完成上报桩：记录 (request_id, completed_ms, ttft_ms, fetch_ok)。"""
 
     def __init__(self, error=None) -> None:
-        self.calls: list[tuple[str, int, int]] = []
+        self.calls: list[tuple[str, int, int, bool]] = []
         self.error = error
 
-    def report(self, request_id, completed_ms, ttft_ms):
-        self.calls.append((request_id, completed_ms, ttft_ms))
+    def report(self, request_id, completed_ms, ttft_ms, fetch_ok=False):
+        self.calls.append((request_id, completed_ms, ttft_ms, fetch_ok))
         if self.error is not None:
             raise self.error
 
@@ -749,8 +752,9 @@ def test_d61_event_triggers_completion_report(hub):
 
     connector.on_request_done(_d61("r1", keys, failed=(keys[1],)))
 
-    # 终态一次上报（D85、D93）：三字段一次携带，ttft_ms 占位待进度钩子（D88）。
-    assert report.calls == [("r1", 7000, 0)]
+    # 终态一次上报（D85、D93、D107）：四字段一次携带，部分完成产出标记为真，
+    # ttft_ms 占位待进度钩子（D88）。
+    assert report.calls == [("r1", 7000, 0, True)]
 
 
 def test_completion_reported_once_per_request(hub):
@@ -772,7 +776,7 @@ def test_completion_reported_once_per_request(hub):
     connector.update_connector_output(output)
     connector.on_request_done(_d61("r1", keys))
 
-    assert report.calls == [("r1", 1000, 0)]
+    assert report.calls == [("r1", 1000, 0, True)]
 
 
 def test_worker_settle_triggers_completion_report(hub):
@@ -790,7 +794,23 @@ def test_worker_settle_triggers_completion_report(hub):
     connector.update_connector_output(output)
 
     assert connector._bindings["r1"].phase is BindingPhase.DONE
-    assert report.calls == [("r1", 9000, 0)]
+    assert report.calls == [("r1", 9000, 0, True)]
+
+
+def test_zero_output_failure_reports_fetch_ok_false(hub):
+    """零产出失败回填报产出标记假值（D107）：完成块集合为空。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(1)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(7000)
+    report = FakeReport()
+    connector, _ = _make_connector(set(keys), clock=clock, report=report)
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7])
+
+    connector.on_request_done(_d61("r1", keys, failed=(keys[0],)))
+
+    assert report.calls == [("r1", 7000, 0, False)]
 
 
 def test_completion_report_failure_keeps_load_path(hub):
@@ -825,6 +845,50 @@ def test_report_skipped_without_decision_addr(hub):
 
     assert connector._report is None
     assert connector._completion_reported == set()
+
+
+# -------------------------------------------- decode 步时间挂点（99.0 stats 接线、10.1）
+
+
+class _RecordingLoop:
+    """记录 record_step 调用的回路替身：StepStatsHub 只依赖 record_step。"""
+
+    def __init__(self) -> None:
+        self.steps: list[float] = []
+
+    def record_step(self, step_time_s: float) -> None:
+        self.steps.append(step_time_s)
+
+
+def test_get_kv_connector_stats_forwards_step_stats(hub):
+    """get_kv_connector_stats 经 StepStatsHub 聚合转发（10.1 decode 步时间挂点）。
+
+    每步读数喂进回路窗口并包装进 KVFerryConnectorStats 返回（D94 秒口径）；
+    两步实例聚合出区间累计，reduce 出区间均值。
+    """
+    _arm_hub(hub)
+    loop = _RecordingLoop()
+    stats = StepStatsHub(loop, lambda: 0.5)
+    connector, _ = _make_connector(set(), stats=stats)
+
+    st = connector.get_kv_connector_stats()
+
+    assert loop.steps == [0.5]
+    assert st.data == {"decode_step_time_seconds_sum": 0.5, "decode_step_count": 1}
+    assert st.is_empty() is False
+
+    st2 = connector.get_kv_connector_stats()
+
+    assert loop.steps == [0.5, 0.5]
+    assert st.aggregate(st2).reduce() == {"decode_step_time_seconds_avg": 0.5}
+
+
+def test_get_kv_connector_stats_without_hub_returns_none(hub):
+    """hub 未装配（worker 角色或未注入）时返回 None，引擎按空 stats 跳过聚合。"""
+    _arm_hub(hub)
+    connector, _ = _make_connector(set())
+
+    assert connector.get_kv_connector_stats() is None
 
 
 # --------------------------------------------------------------- 决策挂接（9.3 计划 test_upstream 行）
@@ -960,7 +1024,7 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
     assert binding.phase is BindingPhase.DONE
     assert binding.done_event.failed_block_ids == frozenset(keys)
     assert binding.done_event.prefix_depth == 0
-    assert report.calls == [("r1", 1500, 0)]
+    assert report.calls == [("r1", 1500, 0, False)]
 
     meta = connector.build_connector_meta(None)
     plan = meta.loads[0]

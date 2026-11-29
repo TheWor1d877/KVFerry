@@ -21,16 +21,18 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	DecisionQuery_QueryDecision_FullMethodName    = "/kvferry.decision.v1.DecisionQuery/QueryDecision"
 	DecisionQuery_ReportCompletion_FullMethodName = "/kvferry.decision.v1.DecisionQuery/ReportCompletion"
+	DecisionQuery_ReportGear_FullMethodName       = "/kvferry.decision.v1.DecisionQuery/ReportGear"
 )
 
 // DecisionQueryClient is the client API for DecisionQuery service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// D73：决策查询与取回完成回填，与存储节点上报同进程同监听并存的服务方法。
+// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
 type DecisionQueryClient interface {
 	QueryDecision(ctx context.Context, in *DecisionQueryRequest, opts ...grpc.CallOption) (*DecisionQueryResponse, error)
 	ReportCompletion(ctx context.Context, in *ReportCompletionRequest, opts ...grpc.CallOption) (*ReportCompletionResponse, error)
+	ReportGear(ctx context.Context, in *ReportGearRequest, opts ...grpc.CallOption) (*ReportGearResponse, error)
 }
 
 type decisionQueryClient struct {
@@ -61,14 +63,25 @@ func (c *decisionQueryClient) ReportCompletion(ctx context.Context, in *ReportCo
 	return out, nil
 }
 
+func (c *decisionQueryClient) ReportGear(ctx context.Context, in *ReportGearRequest, opts ...grpc.CallOption) (*ReportGearResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReportGearResponse)
+	err := c.cc.Invoke(ctx, DecisionQuery_ReportGear_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DecisionQueryServer is the server API for DecisionQuery service.
 // All implementations must embed UnimplementedDecisionQueryServer
 // for forward compatibility.
 //
-// D73：决策查询与取回完成回填，与存储节点上报同进程同监听并存的服务方法。
+// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
 type DecisionQueryServer interface {
 	QueryDecision(context.Context, *DecisionQueryRequest) (*DecisionQueryResponse, error)
 	ReportCompletion(context.Context, *ReportCompletionRequest) (*ReportCompletionResponse, error)
+	ReportGear(context.Context, *ReportGearRequest) (*ReportGearResponse, error)
 	mustEmbedUnimplementedDecisionQueryServer()
 }
 
@@ -84,6 +97,9 @@ func (UnimplementedDecisionQueryServer) QueryDecision(context.Context, *Decision
 }
 func (UnimplementedDecisionQueryServer) ReportCompletion(context.Context, *ReportCompletionRequest) (*ReportCompletionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportCompletion not implemented")
+}
+func (UnimplementedDecisionQueryServer) ReportGear(context.Context, *ReportGearRequest) (*ReportGearResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReportGear not implemented")
 }
 func (UnimplementedDecisionQueryServer) mustEmbedUnimplementedDecisionQueryServer() {}
 func (UnimplementedDecisionQueryServer) testEmbeddedByValue()                       {}
@@ -142,6 +158,24 @@ func _DecisionQuery_ReportCompletion_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DecisionQuery_ReportGear_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReportGearRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DecisionQueryServer).ReportGear(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DecisionQuery_ReportGear_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DecisionQueryServer).ReportGear(ctx, req.(*ReportGearRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DecisionQuery_ServiceDesc is the grpc.ServiceDesc for DecisionQuery service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -156,6 +190,10 @@ var DecisionQuery_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportCompletion",
 			Handler:    _DecisionQuery_ReportCompletion_Handler,
+		},
+		{
+			MethodName: "ReportGear",
+			Handler:    _DecisionQuery_ReportGear_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -297,6 +297,7 @@ func TestReportCompletionWritesRecordBackfill(t *testing.T) {
 		RequestId:   "req-bf",
 		CompletedMs: 1234,
 		TtftMs:      87,
+		FetchOk:     true,
 	})
 	if err != nil {
 		t.Fatalf("report completion: %v", err)
@@ -321,10 +322,72 @@ func TestReportCompletionWritesRecordBackfill(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
 		t.Fatalf("unmarshal record: %v", err)
 	}
-	if got.CompletedMs == nil || *got.CompletedMs != 1234 || got.TTFTMs == nil || *got.TTFTMs != 87 {
-		t.Errorf("backfilled fields = %v/%v, want 1234/87", got.CompletedMs, got.TTFTMs)
+	if got.CompletedMs == nil || *got.CompletedMs != 1234 || got.TTFTMs == nil || *got.TTFTMs != 87 ||
+		got.FetchOk == nil || !*got.FetchOk {
+		t.Errorf("backfilled fields = %v/%v/%v, want 1234/87/true",
+			got.CompletedMs, got.TTFTMs, got.FetchOk)
 	}
 	if got.Session != "sess-bf" || got.HitDepth != 3 || got.TriggerMs != 1000 {
 		t.Errorf("updated line lost other fields: %+v", got)
+	}
+}
+
+// TestReportGearRoundTrip 覆盖档位上报与档位记录（D99、D106）：报文五字段齐全时
+// 更新档位读数并落档位记录日志，响应回确认；副本标识缺失与块数为负按
+// InvalidArgument 拒绝。
+func TestReportGearRoundTrip(t *testing.T) {
+	logs := &logCapture{}
+	lis := bufconn.Listen(1 << 20)
+	gsrv := grpc.NewServer()
+	svc := NewDecisionService(WithDecisionLog(telemetry.NewWithHook(logs.hook)))
+	api.RegisterDecisionQueryServer(gsrv, svc)
+	go func() { _ = gsrv.Serve(lis) }()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, s string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() {
+		conn.Close()
+		gsrv.Stop()
+	})
+	client := api.NewDecisionQueryClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.ReportGear(ctx, &api.ReportGearRequest{
+		ReplicaId:  "replica-1",
+		GearBlocks: 12,
+		FullBlocks: 48,
+		Changed:    true,
+		TsMs:       9000,
+	})
+	if err != nil {
+		t.Fatalf("report gear: %v", err)
+	}
+	if !resp.GetAccepted() {
+		t.Error("accepted = false, want true")
+	}
+	if got := svc.gearBlocks.Load(); got != 12 {
+		t.Errorf("gear reading = %d, want 12", got)
+	}
+	if _, err := client.ReportGear(ctx, &api.ReportGearRequest{GearBlocks: 1}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("missing replica_id should be InvalidArgument, got %v", err)
+	}
+	if _, err := client.ReportGear(ctx, &api.ReportGearRequest{ReplicaId: "replica-1", GearBlocks: -1}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("negative gear_blocks should be InvalidArgument, got %v", err)
+	}
+	levels, fields := logs.snapshot()
+	found := false
+	for i, f := range fields {
+		if levels[i] == "info" && f.ReplicaID == "replica-1" && f.GearBlocks == 12 &&
+			f.FullBlocks == 48 && f.GearChanged && f.GearTsMs == 9000 && f.Result == "ok" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("gear report log with five D106 fields not found, got %+v", fields)
 	}
 }

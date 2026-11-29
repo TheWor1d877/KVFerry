@@ -17,9 +17,9 @@ const (
 	ActionNotRetrievable = "not_retrievable"
 )
 
-// Record 是决策记录的字段全集（D84）：决策时写完整一行，实际取回完成时刻与
-// TTFT 两字段为空值（D93），回填后填值重写（D85）。触发时点与完成时刻同取
-// 单调毫秒（R54）。
+// Record 是决策记录的字段全集（D84）：决策时写完整一行，实际取回完成时刻、
+// TTFT 与取回产出标记三字段为空值（D93），回填后填值重写（D85、D107）。触发
+// 时点与完成时刻同取单调毫秒（R54）。
 type Record struct {
 	Session      string  `json:"session"`
 	RequestID    string  `json:"request_id"`
@@ -34,6 +34,7 @@ type Record struct {
 	TableVersion string  `json:"table_version"`
 	CompletedMs  *int64  `json:"completed_ms"`
 	TTFTMs       *int64  `json:"ttft_ms"`
+	FetchOk      *bool   `json:"fetch_ok"`
 }
 
 // Option 注入 Writer 依赖。
@@ -61,10 +62,10 @@ func Open(path string, opts ...Option) (*Writer, error) {
 	return w, nil
 }
 
-// Add 在决策时追加完整一行（D93）：实际取回完成时刻与 TTFT 写空值，调用方传入
-// 的同类取值不落盘。
+// Add 在决策时追加完整一行（D93）：实际取回完成时刻、TTFT 与取回产出标记写
+// 空值，调用方传入的同类取值不落盘。
 func (w *Writer) Add(rec Record) error {
-	rec.CompletedMs, rec.TTFTMs = nil, nil
+	rec.CompletedMs, rec.TTFTMs, rec.FetchOk = nil, nil, nil
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -80,9 +81,10 @@ func (w *Writer) Add(rec Record) error {
 	return err
 }
 
-// Update 按请求 id 定位重写该行（D85、D93）：填实际取回完成时刻与 TTFT 两字段，
-// 其余字段保持原值，保持每请求一条（D8）。未找到请求 id 时打点不报错（D85、R55）。
-func (w *Writer) Update(requestID string, completedMs, ttftMs int64) error {
+// Update 按请求 id 定位重写该行（D85、D93）：填实际取回完成时刻、TTFT 与取回
+// 产出标记三字段（D107），其余字段保持原值，保持每请求一条（D8）。未找到请求
+// id 时打点不报错（D85、R55）。
+func (w *Writer) Update(requestID string, completedMs, ttftMs int64, fetchOk bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	data, err := os.ReadFile(w.path)
@@ -104,7 +106,7 @@ func (w *Writer) Update(requestID string, completedMs, ttftMs int64) error {
 			rewritten = append(rewritten, line)
 			continue
 		}
-		rec.CompletedMs, rec.TTFTMs = &completedMs, &ttftMs
+		rec.CompletedMs, rec.TTFTMs, rec.FetchOk = &completedMs, &ttftMs, &fetchOk
 		b, err := json.Marshal(rec)
 		if err != nil {
 			return err

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -133,16 +134,18 @@ func (s tableStatus) Version() string {
 }
 
 // DecisionService 实现 kvferry.decision.v1.DecisionQuery（D73）：QueryDecision 限时执行
-// 动作裁决并打查询与超时日志，ReportCompletion 接收取回完成回填（D85）。
+// 动作裁决并打查询与超时日志，ReportCompletion 接收取回完成回填（D85），ReportGear
+// 接收档位上报（D99、D106）。
 type DecisionService struct {
 	api.UnimplementedDecisionQueryServer
-	timeout time.Duration
-	arbiter Arbiter
-	log     *telemetry.Logger
-	rec     *record.Writer
-	fb      *fallback.Machine
-	tbl     fallback.TableStatusSource
-	warm    WarmupDecider
+	timeout    time.Duration
+	arbiter    Arbiter
+	log        *telemetry.Logger
+	rec        *record.Writer
+	fb         *fallback.Machine
+	tbl        fallback.TableStatusSource
+	warm       WarmupDecider
+	gearBlocks atomic.Int64
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
@@ -269,9 +272,9 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	return resp, nil
 }
 
-// ReportCompletion 接收取回完成回填（D85）：报文携带请求 id、实际取回完成时刻与 TTFT，
-// 经记录写入器按请求 id 定位重写对应行（D84、D93、R55），仍回确认；写回失败打点
-// 不回错。
+// ReportCompletion 接收取回完成回填（D85）：报文携带请求 id、实际取回完成时刻、
+// TTFT 与取回产出标记（D107），经记录写入器按请求 id 定位重写对应行（D84、D93、R55），
+// 仍回确认；写回失败打点不回错。
 func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportCompletionRequest) (*api.ReportCompletionResponse, error) {
 	start := time.Now()
 	if req.GetRequestId() == "" {
@@ -282,7 +285,7 @@ func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportC
 	}
 	result := "ok"
 	if s.rec != nil {
-		if err := s.rec.Update(req.GetRequestId(), req.GetCompletedMs(), req.GetTtftMs()); err != nil {
+		if err := s.rec.Update(req.GetRequestId(), req.GetCompletedMs(), req.GetTtftMs(), req.GetFetchOk()); err != nil {
 			result = "error"
 		}
 	}
@@ -292,6 +295,31 @@ func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportC
 		Result:     result,
 	})
 	return &api.ReportCompletionResponse{Accepted: true}, nil
+}
+
+// ReportGear 接收档位上报（D99、D106）：更新当前档位读数并在日志落档位记录，
+// 仍回确认。读数单点保存最新一条的档位块数，服务重启后归零，首条消息到达前
+// 按满额缺省；读数消费（档位折扣进两笔账）属决策侧热切换，未接线前只作记录
+// 与对账。副本标识缺失或块数为负按 InvalidArgument 拒绝。
+func (s *DecisionService) ReportGear(ctx context.Context, req *api.ReportGearRequest) (*api.ReportGearResponse, error) {
+	start := time.Now()
+	if req.GetReplicaId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "replica_id is required")
+	}
+	if req.GetGearBlocks() < 0 || req.GetFullBlocks() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "gear_blocks and full_blocks must not be negative")
+	}
+	s.gearBlocks.Store(req.GetGearBlocks())
+	s.log.Info("gear report", telemetry.Fields{
+		ReplicaID:   req.GetReplicaId(),
+		GearBlocks:  req.GetGearBlocks(),
+		FullBlocks:  req.GetFullBlocks(),
+		GearChanged: req.GetChanged(),
+		GearTsMs:    req.GetTsMs(),
+		DurationMs:  time.Since(start).Milliseconds(),
+		Result:      "ok",
+	})
+	return &api.ReportGearResponse{Accepted: true}, nil
 }
 
 // actionLabel 把决策动作枚举转成日志标签。

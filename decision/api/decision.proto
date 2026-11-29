@@ -61,11 +61,13 @@ message DecisionQueryResponse {
   repeated WarmupInstruction warmup = 4; // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
 }
 
-// D85、R54：回填报文，携带请求 id、实际取回完成时刻与 TTFT，时刻取单调时钟毫秒。
+// D85、D107、R54：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回产出标记，
+// 时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。
 message ReportCompletionRequest {
   string request_id = 1;
   int64 completed_ms = 2;
   int64 ttft_ms = 3;
+  bool fetch_ok = 4; // D107：取回产出标记，装配前置失败与零产出失败取假值
 }
 
 // D85：回填响应，决策服务确认接收。
@@ -73,8 +75,23 @@ message ReportCompletionResponse {
   bool accepted = 1;
 }
 
-// D73：决策查询与取回完成回填，与存储节点上报同进程同监听并存的服务方法。
+// D106、R70：档位上报请求，五字段按 D99，上报时刻取传输引擎单调时钟毫秒。
+message ReportGearRequest {
+  string replica_id = 1; // D99：副本标识
+  int64 gear_blocks = 2; // D99：当前档位块数
+  int64 full_blocks = 3; // D99：满额块数
+  bool changed = 4;      // D99：变更触发标记，真值即变化即报
+  int64 ts_ms = 5;       // D99：上报时刻，传输引擎单调时钟毫秒
+}
+
+// D106：档位上报响应，决策服务确认接收。
+message ReportGearResponse {
+  bool accepted = 1;
+}
+
+// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
 service DecisionQuery {
   rpc QueryDecision(DecisionQueryRequest) returns (DecisionQueryResponse);
   rpc ReportCompletion(ReportCompletionRequest) returns (ReportCompletionResponse);
+  rpc ReportGear(ReportGearRequest) returns (ReportGearResponse);
 }

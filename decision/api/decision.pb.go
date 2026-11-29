@@ -434,12 +434,14 @@ func (x *DecisionQueryResponse) GetWarmup() []*WarmupInstruction {
 	return nil
 }
 
-// D85、R54：回填报文，携带请求 id、实际取回完成时刻与 TTFT，时刻取单调时钟毫秒。
+// D85、D107、R54：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回产出标记，
+// 时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。
 type ReportCompletionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	CompletedMs   int64                  `protobuf:"varint,2,opt,name=completed_ms,json=completedMs,proto3" json:"completed_ms,omitempty"`
 	TtftMs        int64                  `protobuf:"varint,3,opt,name=ttft_ms,json=ttftMs,proto3" json:"ttft_ms,omitempty"`
+	FetchOk       bool                   `protobuf:"varint,4,opt,name=fetch_ok,json=fetchOk,proto3" json:"fetch_ok,omitempty"` // D107：取回产出标记，装配前置失败与零产出失败取假值
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -495,6 +497,13 @@ func (x *ReportCompletionRequest) GetTtftMs() int64 {
 	return 0
 }
 
+func (x *ReportCompletionRequest) GetFetchOk() bool {
+	if x != nil {
+		return x.FetchOk
+	}
+	return false
+}
+
 // D85：回填响应，决策服务确认接收。
 type ReportCompletionResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -540,6 +549,128 @@ func (x *ReportCompletionResponse) GetAccepted() bool {
 	return false
 }
 
+// D106、R70：档位上报请求，五字段按 D99，上报时刻取传输引擎单调时钟毫秒。
+type ReportGearRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ReplicaId     string                 `protobuf:"bytes,1,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`     // D99：副本标识
+	GearBlocks    int64                  `protobuf:"varint,2,opt,name=gear_blocks,json=gearBlocks,proto3" json:"gear_blocks,omitempty"` // D99：当前档位块数
+	FullBlocks    int64                  `protobuf:"varint,3,opt,name=full_blocks,json=fullBlocks,proto3" json:"full_blocks,omitempty"` // D99：满额块数
+	Changed       bool                   `protobuf:"varint,4,opt,name=changed,proto3" json:"changed,omitempty"`                         // D99：变更触发标记，真值即变化即报
+	TsMs          int64                  `protobuf:"varint,5,opt,name=ts_ms,json=tsMs,proto3" json:"ts_ms,omitempty"`                   // D99：上报时刻，传输引擎单调时钟毫秒
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportGearRequest) Reset() {
+	*x = ReportGearRequest{}
+	mi := &file_decision_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportGearRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportGearRequest) ProtoMessage() {}
+
+func (x *ReportGearRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportGearRequest.ProtoReflect.Descriptor instead.
+func (*ReportGearRequest) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ReportGearRequest) GetReplicaId() string {
+	if x != nil {
+		return x.ReplicaId
+	}
+	return ""
+}
+
+func (x *ReportGearRequest) GetGearBlocks() int64 {
+	if x != nil {
+		return x.GearBlocks
+	}
+	return 0
+}
+
+func (x *ReportGearRequest) GetFullBlocks() int64 {
+	if x != nil {
+		return x.FullBlocks
+	}
+	return 0
+}
+
+func (x *ReportGearRequest) GetChanged() bool {
+	if x != nil {
+		return x.Changed
+	}
+	return false
+}
+
+func (x *ReportGearRequest) GetTsMs() int64 {
+	if x != nil {
+		return x.TsMs
+	}
+	return 0
+}
+
+// D106：档位上报响应，决策服务确认接收。
+type ReportGearResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportGearResponse) Reset() {
+	*x = ReportGearResponse{}
+	mi := &file_decision_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportGearResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportGearResponse) ProtoMessage() {}
+
+func (x *ReportGearResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportGearResponse.ProtoReflect.Descriptor instead.
+func (*ReportGearResponse) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ReportGearResponse) GetAccepted() bool {
+	if x != nil {
+		return x.Accepted
+	}
+	return false
+}
+
 var File_decision_proto protoreflect.FileDescriptor
 
 const file_decision_proto_rawDesc = "" +
@@ -575,22 +706,36 @@ const file_decision_proto_rawDesc = "" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12>\n" +
-	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\"t\n" +
+	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\"\x8f\x01\n" +
 	"\x17ReportCompletionRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +
 	"\fcompleted_ms\x18\x02 \x01(\x03R\vcompletedMs\x12\x17\n" +
-	"\attft_ms\x18\x03 \x01(\x03R\x06ttftMs\"6\n" +
+	"\attft_ms\x18\x03 \x01(\x03R\x06ttftMs\x12\x19\n" +
+	"\bfetch_ok\x18\x04 \x01(\bR\afetchOk\"6\n" +
 	"\x18ReportCompletionResponse\x12\x1a\n" +
+	"\baccepted\x18\x01 \x01(\bR\baccepted\"\xa3\x01\n" +
+	"\x11ReportGearRequest\x12\x1d\n" +
+	"\n" +
+	"replica_id\x18\x01 \x01(\tR\treplicaId\x12\x1f\n" +
+	"\vgear_blocks\x18\x02 \x01(\x03R\n" +
+	"gearBlocks\x12\x1f\n" +
+	"\vfull_blocks\x18\x03 \x01(\x03R\n" +
+	"fullBlocks\x12\x18\n" +
+	"\achanged\x18\x04 \x01(\bR\achanged\x12\x13\n" +
+	"\x05ts_ms\x18\x05 \x01(\x03R\x04tsMs\"0\n" +
+	"\x12ReportGearResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted*\x93\x01\n" +
 	"\x0eDecisionAction\x12\x1f\n" +
 	"\x1bDECISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18DECISION_ACTION_RETRIEVE\x10\x01\x12\x1d\n" +
 	"\x19DECISION_ACTION_RECOMPUTE\x10\x02\x12#\n" +
-	"\x1fDECISION_ACTION_NOT_RETRIEVABLE\x10\x032\xe8\x01\n" +
+	"\x1fDECISION_ACTION_NOT_RETRIEVABLE\x10\x032\xc7\x02\n" +
 	"\rDecisionQuery\x12f\n" +
 	"\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n" +
-	"\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3"
+	"\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n" +
+	"\n" +
+	"ReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a'.kvferry.decision.v1.ReportGearResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3"
 
 var (
 	file_decision_proto_rawDescOnce sync.Once
@@ -605,7 +750,7 @@ func file_decision_proto_rawDescGZIP() []byte {
 }
 
 var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_decision_proto_goTypes = []any{
 	(DecisionAction)(0),              // 0: kvferry.decision.v1.DecisionAction
 	(*WarmupInstruction)(nil),        // 1: kvferry.decision.v1.WarmupInstruction
@@ -615,23 +760,27 @@ var file_decision_proto_goTypes = []any{
 	(*DecisionQueryResponse)(nil),    // 5: kvferry.decision.v1.DecisionQueryResponse
 	(*ReportCompletionRequest)(nil),  // 6: kvferry.decision.v1.ReportCompletionRequest
 	(*ReportCompletionResponse)(nil), // 7: kvferry.decision.v1.ReportCompletionResponse
-	(api.BlockLayer)(0),              // 8: kvferry.storage.v1.BlockLayer
+	(*ReportGearRequest)(nil),        // 8: kvferry.decision.v1.ReportGearRequest
+	(*ReportGearResponse)(nil),       // 9: kvferry.decision.v1.ReportGearResponse
+	(api.BlockLayer)(0),              // 10: kvferry.storage.v1.BlockLayer
 }
 var file_decision_proto_depIdxs = []int32{
-	8, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
-	2, // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
-	0, // 2: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
-	3, // 3: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
-	1, // 4: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
-	4, // 5: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
-	6, // 6: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
-	5, // 7: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
-	7, // 8: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
-	7, // [7:9] is the sub-list for method output_type
-	5, // [5:7] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	10, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
+	2,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
+	0,  // 2: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
+	3,  // 3: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
+	1,  // 4: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
+	4,  // 5: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
+	6,  // 6: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
+	8,  // 7: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
+	5,  // 8: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
+	7,  // 9: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
+	9,  // 10: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
+	8,  // [8:11] is the sub-list for method output_type
+	5,  // [5:8] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_decision_proto_init() }
@@ -645,7 +794,7 @@ func file_decision_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_decision_proto_rawDesc), len(file_decision_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
