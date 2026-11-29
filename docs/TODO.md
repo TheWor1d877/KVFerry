@@ -32,3 +32,9 @@
 (kvferry-agent)： [C] 同一请求内边搬边算的块级流水深做：重叠执行当前只做整请求级，块级流水要动调度器块级状态与输入构造，量级与收益实测后再立项
 
 (kvferry-agent)： [C] 决策侧档位热切换：档位上报落地后决策服务按上报档位即时折扣有效带宽，与既有「探针与被动统计的越阈信号接入决策侧热切换」条目合并落地，联动属决策服务实现
+
+(kvferry-agent)： [C] 升温指令 Python 侧解析无用例：decision.py 的 DecisionWarmup 解析无测试断言，connector tests 补解析用例（9.3 缺口表已登记）
+
+(kvferry-agent)： [C] 升温事件字段定名统一：Go 侧 Event.Bytes 与 bench/record.py 的 restored_bytes 语义同源，统一为 RestoredBytes 或补定名说明（9.3 缺口表已登记）
+
+(kvferry-agent)： [C] 失败请求决策记录口径扩展：装配前置失败（BindingPhase.FAILED）的请求无失败语义标记、completed_ms 为终态时刻而非成功时刻，先扩 D85/D84 契约加取回结果成败字段，契约定案后在 connector 失败路径补回填（9.3 缺口表已登记）
