@@ -131,7 +131,8 @@ class Scheduler:
 
         blocks 每项可以是 ScheduledBlock，也可以是 (block_id, deadline_ms) 或
         (block_id, block_seq, deadline_ms)。二元组的下标即块序，对应 D56 的
-        block_ids 数组顺序。
+        block_ids 数组顺序；同一请求各块期限取同值，块分布在多个来源节点时
+        按来源节点拆成多条指令，各条指令 request_id 不变（D56）。
         """
         specs = [
             self._coerce_block(request_id, source_node, item, index)

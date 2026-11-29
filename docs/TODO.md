@@ -29,3 +29,5 @@
 (thewor1d877)： [C] 限速口径与代价表对齐：限速值与标定表带宽基线的对照口径，当前只有实测偏差 +17% 的记录
 
 (thewor1d877)： [C] vLLM 引擎层部分完成撤读用例：prefix_depth 大于零的撤读在真实引擎下复跑，当前传输层已覆盖、引擎层只测过全失败撤读
+
+(kvferry-agent)： [C] bench 写入路径缺 warmup.jsonl：docs/4.1 D13 已声明每轮目录含 warmup.jsonl，bench/config.py 的 TABLES 与 record.py 尚无该文件，升温事件写入方落地时一并补
