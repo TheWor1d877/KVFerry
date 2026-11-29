@@ -555,6 +555,26 @@ func (s *Store) SegmentDataCRC(segmentSeq int64) (uint32, bool) {
 	return h.DataCRC, true
 }
 
+// SegmentBlockHash 返回已写段段头记录的块哈希，供发送端在按段偏移直发前做
+// 归属校验：段被回收复用后同一段头会换成新块哈希。段号越界、段头不可读、
+// 解码失败或状态非已写时返回 ok=false。
+func (s *Store) SegmentBlockHash(segmentSeq int64) (string, bool) {
+	if segmentSeq < 0 || segmentSeq >= s.totalSegments {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	buf := make([]byte, HeaderSize)
+	if _, err := s.f.ReadAt(buf, s.offset(segmentSeq)); err != nil {
+		return "", false
+	}
+	h, err := Decode(buf)
+	if err != nil || h.State != StateWritten {
+		return "", false
+	}
+	return h.Hash, true
+}
+
 // touchLocked 刷新块的最后访问逻辑序号，调用方须持写锁。
 func (s *Store) touchLocked(blockHash string) {
 	s.accessGen++

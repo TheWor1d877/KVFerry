@@ -615,3 +615,38 @@ func TestExpiredPinReleasedThenNotFound(t *testing.T) {
 		t.Error("released expired block should be evicted as normal candidate")
 	}
 }
+// TestSegmentBlockHash 校验发送端归属校验的取数口径：已写段返回段头哈希，
+// 未写段与越界段号返回 ok=false；驱逐只摘键不清盘，段未被复用前段头哈希
+// 仍是原块，发送端据此放行数据尚未被覆盖的段。
+func TestSegmentBlockHash(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir, 256*4, nil)
+	data := make([]byte, 64)
+	if _, _, err := s.Put("hash-a", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	seq, _, _, ok := s.Lookup("hash-a")
+	if !ok {
+		t.Fatalf("lookup after put")
+	}
+	if h, ok := s.SegmentBlockHash(seq); !ok || h != "hash-a" {
+		t.Fatalf("SegmentBlockHash(%d) = %q, %v, want hash-a, true", seq, h, ok)
+	}
+
+	if h, ok := s.SegmentBlockHash(seq + 1); ok {
+		t.Fatalf("SegmentBlockHash on unwritten segment = %q, %v, want ok=false", h, ok)
+	}
+	if _, ok := s.SegmentBlockHash(-1); ok {
+		t.Fatal("SegmentBlockHash(-1) should be false")
+	}
+	if _, ok := s.SegmentBlockHash(s.TotalSegments()); ok {
+		t.Fatal("SegmentBlockHash(total) should be false")
+	}
+
+	if _, ok := s.DropBlock("hash-a", "test"); !ok {
+		t.Fatal("drop block")
+	}
+	if h, ok := s.SegmentBlockHash(seq); !ok || h != "hash-a" {
+		t.Fatalf("SegmentBlockHash after drop = %q, %v, want hash-a, true", h, ok)
+	}
+}

@@ -3,12 +3,14 @@ package transfer
 import (
 	"bytes"
 	"errors"
+
 	"hash/crc32"
 	"io"
 	"net"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
@@ -535,4 +537,457 @@ func TestZeroCopyCompletionReleasesPending(t *testing.T) {
 	if got := lru.RefCount(hash); got != 0 {
 		t.Fatalf("refcount after Close = %d, want 0", got)
 	}
+}
+
+// TestSendDataSlowReaderTimesOut 用真实回环 TCP 验证 DRAM 命中的普通写路径：
+// 对端设小接收缓冲且不读，socket 缓冲填满后 Write 阻塞，写期限到达后按
+// ErrSendTimeout 失败，goroutine 不得永久阻塞。
+func TestSendDataSlowReaderTimesOut(t *testing.T) {
+	dir := t.TempDir()
+	sp := spec.KVCacheSpec{BlockBytes: 4 << 20, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 4096}
+	st, err := segment.Open(dir, "node-1", sp, (4<<20)*2, segment.Options{})
+	if err != nil {
+		t.Fatalf("open segment store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	data := make([]byte, sp.BlockBytes)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	hash := "block-slow-read"
+	if _, _, err := st.Put(hash, data); err != nil {
+		t.Fatalf("put block: %v", err)
+	}
+	_, off, n, ok := st.Lookup(hash)
+	if !ok {
+		t.Fatalf("lookup block after put")
+	}
+	if n != int64(len(data)) {
+		t.Fatalf("lookup block bytes = %d, want %d", n, len(data))
+	}
+
+	lru := cache.New(int64(len(data)) * 2)
+	lru.Put(hash, data)
+	snd := NewSender(st, lru, 4<<20, telemetry.New())
+	// 禁用 zerocopy 会话，DRAM 命中确定性地走 writeDataFrame 普通写路径。
+	snd.newZeroCopyFn = func(*net.TCPConn, *cache.LRU) (zeroCopySession, error) {
+		return nil, ErrZeroCopyUnsupported
+	}
+	snd.writeTimeout = 200 * time.Millisecond
+
+	serverConn, clientConn := startBlockConn(t)
+	tcp, ok := clientConn.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("client conn type = %T, want *net.TCPConn", clientConn)
+	}
+	if err := tcp.SetReadBuffer(4096); err != nil {
+		t.Fatalf("set read buffer: %v", err)
+	}
+
+	const connID = "conn-slow-read"
+	snd.RegisterConn(connID, serverConn)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- snd.HandleFrame(connID, Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: off})
+	}()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrSendTimeout) {
+			t.Fatalf("HandleFrame error = %v, want ErrSendTimeout", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("HandleFrame did not return within 5s for a non-reading peer")
+	}
+}
+
+// TestWriteFullWithTimeoutHeaderTimeout 用 net.Pipe 验证帧头写的期限：对端不读
+// 时 Write 阻塞，期限到达后返回的错误包装为 ErrSendTimeout。
+func TestWriteFullWithTimeoutHeaderTimeout(t *testing.T) {
+	pipeA, pipeB := net.Pipe()
+	defer func() { _ = pipeA.Close() }()
+	defer func() { _ = pipeB.Close() }()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- writeFullWithTimeout(pipeA, make([]byte, FrameHeaderSize), 100*time.Millisecond)
+	}()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrSendTimeout) {
+			t.Fatalf("writeFullWithTimeout error = %v, want ErrSendTimeout", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("writeFullWithTimeout did not return within 2s on an unread pipe")
+	}
+}
+// reuseOnLookupSource 包装真实段存储，模拟 Lookup 拿到偏移后段被回收复用的
+// 竞态：Lookup 成功返回前执行 onLookup（驱逐旧块并写入新块），此后按段号的
+// 段头与 CRC 读取读到的是新块，段文件区间也是新块字节。
+type reuseOnLookupSource struct {
+	*segment.Store
+	onLookup func()
+}
+
+func (f *reuseOnLookupSource) Lookup(h string) (int64, int64, int64, bool) {
+	seq, off, n, ok := f.Store.Lookup(h)
+	if ok && f.onLookup != nil {
+		fn := f.onLookup
+		f.onLookup = nil
+		fn()
+	}
+	return seq, off, n, ok
+}
+
+// headHashSource 覆盖段头哈希读取，模拟段头不可读或已被其他块复写的段，
+// 其余能力委托真实段存储。
+type headHashSource struct {
+	*segment.Store
+	hash string
+	ok   bool
+}
+
+func (f *headHashSource) SegmentBlockHash(int64) (string, bool) { return f.hash, f.ok }
+
+// newReuseFixture 建容量恰一个段的存储并写入块 A，返回存储、A 的哈希与字节、
+// 数据偏移，以及将复用该段的块 B 的哈希与字节。A 被驱逐后位图只剩段 0，
+// 写 B 必然复用同一段。
+func newReuseFixture(t *testing.T) (*segment.Store, string, []byte, int64, string, []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	sp := spec.KVCacheSpec{BlockBytes: 4096, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 4096}
+	st, err := segment.Open(dir, "node-1", sp, 8192, segment.Options{})
+	if err != nil {
+		t.Fatalf("open segment store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	dataA := make([]byte, sp.BlockBytes)
+	for i := range dataA {
+		dataA[i] = byte(i % 251)
+	}
+	hashA := "block-a"
+	if _, _, err := st.Put(hashA, dataA); err != nil {
+		t.Fatalf("put block a: %v", err)
+	}
+	_, off, _, ok := st.Lookup(hashA)
+	if !ok {
+		t.Fatalf("lookup block a after put")
+	}
+	return st, hashA, dataA, off, "block-b", bytes.Repeat([]byte{0xBB}, int(sp.BlockBytes))
+}
+
+// reuseSegmentA 在 Lookup 之后驱逐块 A 并写入块 B，强制复用 A 的段；
+// 返回 B 是否确实落在了 A 的原段上。
+func reuseSegmentA(t *testing.T, st *segment.Store, hashA string, seqA int64, hashB string, dataB []byte) bool {
+	t.Helper()
+	if _, ok := st.DropBlock(hashA, "test_reuse"); !ok {
+		t.Errorf("drop block a: not found")
+		return false
+	}
+	seqB, _, err := st.Put(hashB, dataB)
+	if err != nil {
+		t.Errorf("put block b: %v", err)
+		return false
+	}
+	return seqB == seqA
+}
+
+// assertPeerGetsNoBytes 断言归属校验失败发生在任何字节发出之前：对端在期限
+// 内读不到任何字节，连数据帧头都没有。
+func assertPeerGetsNoBytes(t *testing.T, c net.Conn) {
+	t.Helper()
+	if err := c.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if _, rerr := io.ReadFull(c, make([]byte, 1)); rerr == nil {
+		t.Fatal("peer received a byte after rejected send")
+	}
+}
+
+// TestSendBlockRejectsSegmentReused 构造 Lookup 后同段被新块复用的竞态：请求
+// 指向块 A，Lookup 成功后块 A 被驱逐、块 B 复用同一段。发送端必须在任何字节
+// 发出之前按 ErrSegmentReused 失败，对端收不到块 B 的字节。
+func TestSendBlockRejectsSegmentReused(t *testing.T) {
+	st, hashA, _, offA, hashB, dataB := newReuseFixture(t)
+	seqA, _, _, ok := st.Lookup(hashA)
+	if !ok {
+		t.Fatalf("lookup block a")
+	}
+
+	reused := false
+	src := &reuseOnLookupSource{Store: st}
+	src.onLookup = func() {
+		reused = reuseSegmentA(t, st, hashA, seqA, hashB, dataB)
+	}
+
+	snd := NewSender(src, cache.New(0), 1<<20, telemetry.New())
+	serverConn, clientConn := startBlockConn(t)
+	req := Frame{Type: FrameRequest, BlockID: hashA, SegmentOffset: offA}
+	err := snd.sendBlock(serverConn, "conn-reuse", req)
+
+	if !reused {
+		t.Fatal("race not constructed: block b did not reuse segment of block a")
+	}
+	if !errors.Is(err, ErrSegmentReused) {
+		t.Fatalf("sendBlock error = %v, want ErrSegmentReused", err)
+	}
+	assertPeerGetsNoBytes(t, clientConn)
+}
+
+// TestSendBlockRejectsSegmentReusedOnDramFallback 同样的复用竞态叠加 DRAM
+// 长度不匹配：预置 LRU 里块 A 的截断数据触发回退 sendfile，该路径同样要在
+// 发出字节前做归属校验并按 ErrSegmentReused 失败。
+func TestSendBlockRejectsSegmentReusedOnDramFallback(t *testing.T) {
+	st, hashA, dataA, offA, hashB, dataB := newReuseFixture(t)
+	seqA, _, _, ok := st.Lookup(hashA)
+	if !ok {
+		t.Fatalf("lookup block a")
+	}
+
+	reused := false
+	src := &reuseOnLookupSource{Store: st}
+	src.onLookup = func() {
+		reused = reuseSegmentA(t, st, hashA, seqA, hashB, dataB)
+	}
+
+	lru := cache.New(int64(len(dataA)) * 4)
+	lru.Put(hashA, dataA[:len(dataA)-1])
+	snd := NewSender(src, lru, 1<<20, telemetry.New())
+
+	serverConn, clientConn := startBlockConn(t)
+	req := Frame{Type: FrameRequest, BlockID: hashA, SegmentOffset: offA}
+	err := snd.sendBlock(serverConn, "conn-reuse-fallback", req)
+
+	if !reused {
+		t.Fatal("race not constructed: block b did not reuse segment of block a")
+	}
+	if !errors.Is(err, ErrSegmentReused) {
+		t.Fatalf("sendBlock error = %v, want ErrSegmentReused", err)
+	}
+	assertPeerGetsNoBytes(t, clientConn)
+}
+
+// TestSendBlockFailsOnSegmentHeadUnavailable 覆盖归属校验的两个失败变体：
+// 段头不可读（ok=false）与段头哈希是别的块（已被复写）。两者都按
+// ErrSegmentReused 失败且不发任何字节。
+func TestSendBlockFailsOnSegmentHeadUnavailable(t *testing.T) {
+	st, hash, _, off, _ := newSegmentFixture(t)
+	for _, tc := range []struct {
+		name string
+		hash string
+		ok   bool
+	}{
+		{"unreadable head", "", false},
+		{"foreign hash", "block-other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &headHashSource{Store: st, hash: tc.hash, ok: tc.ok}
+			snd := NewSender(src, cache.New(0), 1<<20, telemetry.New())
+
+			serverConn, clientConn := startBlockConn(t)
+			req := Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: off}
+			err := snd.sendBlock(serverConn, "conn-head", req)
+			if !errors.Is(err, ErrSegmentReused) {
+				t.Fatalf("sendBlock error = %v, want ErrSegmentReused", err)
+			}
+			assertPeerGetsNoBytes(t, clientConn)
+		})
+	}
+}
+// pinMissZeroCopy 模拟 Pin 失败的 zerocopy 会话：Send 恒返回
+// ErrZeroCopyPinMiss 使发送回退普通写路径，Close 用一次性关闭的 channel
+// 记录回收调用。
+type pinMissZeroCopy struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newPinMissZeroCopy() *pinMissZeroCopy {
+	return &pinMissZeroCopy{closed: make(chan struct{})}
+}
+
+func (z *pinMissZeroCopy) Send(string, []byte, []byte) error { return ErrZeroCopyPinMiss }
+func (z *pinMissZeroCopy) Completed() int64                  { return 0 }
+func (z *pinMissZeroCopy) Close() {
+	z.once.Do(func() { close(z.closed) })
+}
+
+func (z *pinMissZeroCopy) wasClosed() bool {
+	select {
+	case <-z.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// newSlowReadSender 搭一个 4 MiB 块的发送端：块同时写进段存储与 LRU，
+// 注入毫秒级写期限并禁用 zerocopy，让发送确定性地走普通写路径，
+// 对端不读时按 ErrSendTimeout 失败。
+func newSlowReadSender(t *testing.T, hash string, writeTimeout time.Duration) (*Sender, int64) {
+	t.Helper()
+	dir := t.TempDir()
+	sp := spec.KVCacheSpec{BlockBytes: 4 << 20, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 4096}
+	st, err := segment.Open(dir, "node-1", sp, (4<<20)*2, segment.Options{})
+	if err != nil {
+		t.Fatalf("open segment store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	data := make([]byte, sp.BlockBytes)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	if _, _, err := st.Put(hash, data); err != nil {
+		t.Fatalf("put block: %v", err)
+	}
+	_, off, n, ok := st.Lookup(hash)
+	if !ok {
+		t.Fatalf("lookup block after put")
+	}
+	if n != int64(len(data)) {
+		t.Fatalf("lookup block bytes = %d, want %d", n, len(data))
+	}
+
+	lru := cache.New(int64(len(data)) * 2)
+	lru.Put(hash, data)
+	snd := NewSender(st, lru, 4<<20, telemetry.New())
+	snd.newZeroCopyFn = func(*net.TCPConn, *cache.LRU) (zeroCopySession, error) {
+		return nil, ErrZeroCopyUnsupported
+	}
+	snd.writeTimeout = writeTimeout
+	return snd, off
+}
+
+// assertConnClosedByServer 断言服务端已关闭连接。写超时会在服务端发送
+// 缓冲滞留少量块字节，FIN 排在滞留数据之后：先扩接收缓冲打开对端发送
+// 窗口，吸干在途字节后读到 FIN；连接未被关闭时 Read 只能以读超时告终，
+// 据此区分两种结局。
+func assertConnClosedByServer(t *testing.T, c net.Conn) {
+	t.Helper()
+	tcp, ok := c.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("client conn type = %T, want *net.TCPConn", c)
+	}
+	if err := tcp.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if err := tcp.SetReadBuffer(8 << 20); err != nil {
+		t.Fatalf("enlarge read buffer: %v", err)
+	}
+	buf := make([]byte, 1<<20)
+	for {
+		if _, err := c.Read(buf); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatalf("client read timed out, server did not close the conn: %v", err)
+			}
+			return
+		}
+	}
+}
+
+// waitRegisteredConn 等待 Server 把连接注册进 Sender，返回服务端侧连接。
+// 注册完成后把服务端发送缓冲缩小到与 client 接收缓冲同量级：写超时触发时
+// 滞留在发送缓冲的块字节只有十几 KiB，断链后 client 侧毫秒级吸干并读到
+// FIN，不依赖零窗口探测的长周期推进。
+func waitRegisteredConn(t *testing.T, snd *Sender) net.Conn {
+	t.Helper()
+	var conn net.Conn
+	waitFor(t, func() bool {
+		snd.mu.Lock()
+		defer snd.mu.Unlock()
+		for _, c := range snd.conns {
+			conn = c
+			return true
+		}
+		return false
+	})
+	if tcp, ok := conn.(*net.TCPConn); !ok {
+		t.Fatalf("server conn type = %T, want *net.TCPConn", conn)
+	} else if err := tcp.SetWriteBuffer(4096); err != nil {
+		t.Fatalf("shrink write buffer: %v", err)
+	}
+	return conn
+}
+
+// TestSendTimeoutDisconnectFullChain 端到端验证写超时后的断链处置行为链：
+// 真实 Server 接真实 Sender，client 端不读触发写超时，HandleFrame 返回
+// ErrSendTimeout 后由 readLoop 处置——断言 Sender 的连接注册被回收、
+// Server.ActiveConns 归零、client 侧感知连接关闭，且之后 Server.Close
+// 正常返回（serve goroutine 退出，wg.Wait 不悬挂）。
+func TestSendTimeoutDisconnectFullChain(t *testing.T) {
+	snd, off := newSlowReadSender(t, "block-disconnect", 200*time.Millisecond)
+	srv, ln, serveDone := startTestServer(t, 4<<20, snd)
+	client := dialTestServer(t, ln)
+	tcp, ok := client.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("client conn type = %T, want *net.TCPConn", client)
+	}
+	if err := tcp.SetReadBuffer(4096); err != nil {
+		t.Fatalf("set read buffer: %v", err)
+	}
+	waitRegisteredConn(t, snd)
+
+	// client 写请求帧后不再读，服务端发送阻塞至写期限。
+	if _, err := client.Write(mustEncode(t, Frame{Type: FrameRequest, BlockID: "block-disconnect", SegmentOffset: off})); err != nil {
+		t.Fatalf("write request frame: %v", err)
+	}
+
+	// 处置阶段：readLoop 关闭连接并回收注册，注册表与活跃连接清零。
+	waitFor(t, func() bool {
+		snd.mu.Lock()
+		defer snd.mu.Unlock()
+		return len(snd.conns) == 0 && len(snd.zcs) == 0
+	})
+	waitFor(t, func() bool { return srv.ActiveConns() == 0 })
+
+	// client 侧感知：连接被服务端关闭。
+	assertConnClosedByServer(t, client)
+
+	// 断链后关停不悬挂。
+	if err := srv.Close(); err != nil {
+		t.Fatalf("server close: %v", err)
+	}
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("serve returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not exit after close")
+	}
+}
+
+// TestSendTimeoutReclaimsZeroCopySession 覆盖注册表回收的 zerocopy 子项：
+// 会话在发送开始时注册进 zcs，Send 恒 Pin 失败回退普通写并超时，断链处置
+// 时 UnregisterConn 必须调用会话 Close 并清空 zcs 与 conns。
+func TestSendTimeoutReclaimsZeroCopySession(t *testing.T) {
+	snd, off := newSlowReadSender(t, "block-zc-reclaim", 200*time.Millisecond)
+	sess := newPinMissZeroCopy()
+	snd.newZeroCopyFn = func(*net.TCPConn, *cache.LRU) (zeroCopySession, error) {
+		return sess, nil
+	}
+	srv, ln, _ := startTestServer(t, 4<<20, snd)
+	client := dialTestServer(t, ln)
+	tcp, ok := client.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("client conn type = %T, want *net.TCPConn", client)
+	}
+	if err := tcp.SetReadBuffer(4096); err != nil {
+		t.Fatalf("set read buffer: %v", err)
+	}
+	waitRegisteredConn(t, snd)
+
+	if _, err := client.Write(mustEncode(t, Frame{Type: FrameRequest, BlockID: "block-zc-reclaim", SegmentOffset: off})); err != nil {
+		t.Fatalf("write request frame: %v", err)
+	}
+
+	// 会话 Close 被回收路径调用，注册表与活跃连接清零，client 感知断链。
+	waitFor(t, func() bool { return sess.wasClosed() })
+	waitFor(t, func() bool {
+		snd.mu.Lock()
+		defer snd.mu.Unlock()
+		return len(snd.zcs) == 0 && len(snd.conns) == 0
+	})
+	waitFor(t, func() bool { return srv.ActiveConns() == 0 })
+	assertConnClosedByServer(t, client)
 }

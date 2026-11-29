@@ -21,6 +21,7 @@ var (
 	ErrBadRequest          = errors.New("transfer: bad request frame")
 	ErrBlockNotFound       = errors.New("transfer: block not found")
 	ErrSegmentMeta         = errors.New("transfer: segment metadata unavailable")
+	ErrSegmentReused       = errors.New("transfer: segment reused for another block")
 	ErrNoConn              = errors.New("transfer: connection not registered")
 	ErrShortSend           = errors.New("transfer: send made no progress")
 	ErrSendTimeout         = errors.New("transfer: send wait timeout")
@@ -34,7 +35,7 @@ var (
 const sendWaitTimeout = 60 * time.Second
 
 // SegmentSource 是发送端从段层需要的只读能力（M3 最小接口）。
-// Store 实现 File、Lookup 与 SegmentDataCRC，本包不依赖段内部布局。
+// Store 实现 File、Lookup、SegmentDataCRC 与 SegmentBlockHash，本包不依赖段内部布局。
 type SegmentSource interface {
 	// File 返回段数据文件句柄，只读使用，调用方不得关闭。
 	File() *os.File
@@ -42,6 +43,9 @@ type SegmentSource interface {
 	Lookup(blockHash string) (segmentSeq int64, dataOffset int64, blockBytes int64, ok bool)
 	// SegmentDataCRC 返回已写段的块数据 CRC32C。
 	SegmentDataCRC(segmentSeq int64) (uint32, bool)
+	// SegmentBlockHash 返回已写段段头记录的块哈希；段号越界、段头不可读、
+	// 解码失败或状态非已写时 ok=false。发送端在按段偏移直发前据此做归属校验。
+	SegmentBlockHash(segmentSeq int64) (string, bool)
 }
 
 // zeroCopySession 是一条连接的 MSG_ZEROCOPY 发送会话，平台实现见
@@ -78,6 +82,10 @@ type Sender struct {
 	// limiter 只挂在数据帧发送前，nil 表示关闭限速（rate_limit_mbps=0）。
 	limiter *Limiter
 
+	// writeTimeout 是普通写路径的写期限。对端不读时 socket 缓冲填满，
+	// net.Conn.Write 会无限阻塞，期限到达后按 ErrSendTimeout 失败。
+	writeTimeout time.Duration
+
 	// 三个钩子默认取平台实现，测试注入后用来断言分派、短写与 fadvise 时机。
 	sendFileFn    func(conn net.Conn, file *os.File, off, length int64) (int64, error)
 	fadviseFn     func(fd int, off, length int64) error
@@ -100,6 +108,7 @@ func NewSender(segments SegmentSource, lru *cache.LRU, maxBlockBytes uint32, log
 		lru:           lru,
 		maxBlockBytes: maxBlockBytes,
 		log:           log,
+		writeTimeout:  sendWaitTimeout,
 		conns:         make(map[string]net.Conn),
 		zcs:           make(map[string]zeroCopySession),
 		zcDisabled:    make(map[string]bool),
@@ -288,6 +297,16 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 	}
 
 	// 未命中：从段文件按偏移直接发，不读进用户态 staging（R38）。
+	// Lookup 与 sendfile 之间该段可能被回收复用、同偏移写入别的块；段 CRC 是
+	// 写入时的元数据，复用后帧头会带上新块的 CRC，拦不住发错字节。发出任何
+	// 字节之前读段头块哈希做归属校验，不符按失败处理。校验与 sendfile 之间
+	// 仍留毫秒级窗口，按显著缩小窗口加失败兜底处理；DRAM 命中且长度匹配的
+	// zerocopy 路径数据来自带 Pin 保护的 LRU 内存，不经过本分支。
+	if headHash, ok := s.segments.SegmentBlockHash(seq); !ok || headHash != hash {
+		err := fmt.Errorf("%w: segment %d head hash %q", ErrSegmentReused, seq, headHash)
+		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
+		return err
+	}
 	crc, ok := s.segments.SegmentDataCRC(seq)
 	if !ok {
 		err := fmt.Errorf("%w: segment %d", ErrSegmentMeta, seq)
@@ -299,7 +318,7 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
 		return err
 	}
-	if err := writeFull(conn, header); err != nil {
+	if err := writeFullWithTimeout(conn, header, s.writeTimeout); err != nil {
 		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
 		return err
 	}
@@ -375,10 +394,10 @@ func (s *Sender) writeDataFrame(conn net.Conn, req Frame, crc uint32, data []byt
 	if err != nil {
 		return err
 	}
-	if err := writeFull(conn, header); err != nil {
+	if err := writeFullWithTimeout(conn, header, s.writeTimeout); err != nil {
 		return err
 	}
-	return writeFull(conn, data)
+	return writeFullWithTimeout(conn, data, s.writeTimeout)
 }
 
 func (s *Sender) zeroCopyFor(connID string, conn net.Conn) zeroCopySession {
@@ -503,6 +522,37 @@ func writeFull(w io.Writer, p []byte) error {
 	return nil
 }
 
+// deadlineWriter 是支持写期限的 Writer，net.Conn 都实现。
+type deadlineWriter interface {
+	SetWriteDeadline(t time.Time) error
+}
+
+// writeFullWithTimeout 先设写期限再写满 p，写完清除期限。对端不读导致缓冲
+// 填满时，Write 在期限到达后返回超时错误，包装为 ErrSendTimeout；不支持
+// 期限的 Writer 退回无期限写满。期限从本函数进入时起算，覆盖整块写出的
+// 补发循环。
+func writeFullWithTimeout(w io.Writer, p []byte, timeout time.Duration) error {
+	// 空载荷无字节可写，不设期限直接返回；writeFull 对空切片本就是 no-op，
+	// 这里保持同一语义，避免在未连接或测试注入的空连接上触碰期限接口。
+	if len(p) == 0 {
+		return nil
+	}
+	d, ok := w.(deadlineWriter)
+	if !ok || timeout <= 0 {
+		return writeFull(w, p)
+	}
+	if err := d.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	err := writeFull(w, p)
+	_ = d.SetWriteDeadline(time.Time{})
+	var ne net.Error
+	if err != nil && errors.As(err, &ne) && ne.Timeout() {
+		return fmt.Errorf("%w: %v", ErrSendTimeout, err)
+	}
+	return err
+}
+
 // readWriteRange 是非 sendfile 环境的回退：从段偏移读一块写向连接。
 // 只用于非 TCPConn 或非 linux 构建，linux sendfile 正常路径不会走到这里。
 func readWriteRange(conn net.Conn, file *os.File, off, length int64) (int64, error) {
@@ -515,11 +565,10 @@ func readWriteRange(conn net.Conn, file *os.File, off, length int64) (int64, err
 	}
 	n, rerr := file.ReadAt(buf, off)
 	if n > 0 {
-		w, werr := conn.Write(buf[:n])
-		if werr != nil {
-			return int64(w), werr
+		if werr := writeFullWithTimeout(conn, buf[:n], sendWaitTimeout); werr != nil {
+			return 0, werr
 		}
-		return int64(w), nil
+		return int64(n), nil
 	}
 	if rerr != nil {
 		return 0, rerr

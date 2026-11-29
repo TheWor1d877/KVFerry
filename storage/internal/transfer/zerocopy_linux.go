@@ -85,7 +85,7 @@ func (z *zeroCopySessionImpl) Send(hash string, header, data []byte) error {
 	if !z.lru.Pin(hash) {
 		return ErrZeroCopyPinMiss
 	}
-	if err := writeFull(z.conn, header); err != nil {
+	if err := writeFullWithTimeout(z.conn, header, sendWaitTimeout); err != nil {
 		z.lru.Unpin(hash)
 		return err
 	}
