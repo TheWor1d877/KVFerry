@@ -82,7 +82,18 @@ DEFAULT_CELL = "all"
 DEFAULT_MODE = "all"
 DEFAULT_GROUP = "native"
 
-TABLES = ("decision.jsonl", "fallback.jsonl", "evict.jsonl", "drill.jsonl")
+# 重叠执行两表（M5，D101/D102）：overlap.jsonl 是每请求三时刻与占比的逐请求
+# 表，steps.jsonl 是引擎逐步落盘的步时间表（占比分子来源，与钩子 step 上报
+# 同构）；既有组两表保持空表。
+TABLES = (
+    "decision.jsonl",
+    "fallback.jsonl",
+    "evict.jsonl",
+    "warmup.jsonl",
+    "drill.jsonl",
+    "overlap.jsonl",
+    "steps.jsonl",
+)
 
 GROUPS = (
     "native",
@@ -91,6 +102,8 @@ GROUPS = (
     "sticky-static",
     "connector",
     "kvferry",
+    "overlap",
+    "serial",
 )
 
 GROUP_SPEC: dict[str, dict[str, Any]] = {
@@ -136,6 +149,26 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "needs_connector_budget": False,
         "offload": None,
     },
+    # 重叠与串行两组（D102）：组配置与 kvferry 组一致，共用同一批轨迹与格子；
+    # 重叠执行开关承载在组配置 overlap_mode，不进 connector 配置键。串行组
+    # 关闭重叠执行：等待取回的请求占住调度器，窗口内不推进其他请求的计算步，
+    # 占比作口径对照点。
+    "overlap": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "overlap_mode": "on",
+    },
+    "serial": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "overlap_mode": "off",
+    },
 }
 
 COMPONENT_LABELS = {
@@ -153,9 +186,20 @@ GROUP_DEPENDENCIES = {
     "sticky-static": ("layered-storage", "fetch-engine"),
     "connector": ("vllm-offloading-connector",),
     "kvferry": ("kvferry-storage", "decision-service", "fetch-engine"),
+    # 两组依赖与 kvferry 一致（D102）。
+    "overlap": ("kvferry-storage", "decision-service", "fetch-engine"),
+    "serial": ("kvferry-storage", "decision-service", "fetch-engine"),
 }
 
-STORAGE_GROUPS = ("fetch-all", "recompute-all", "sticky-static", "kvferry")
+# 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列。
+STORAGE_GROUPS = (
+    "fetch-all",
+    "recompute-all",
+    "sticky-static",
+    "kvferry",
+    "overlap",
+    "serial",
+)
 
 SUMMARY_COLUMNS = (
     "tier",
@@ -169,6 +213,12 @@ SUMMARY_COLUMNS = (
     "prompt_tokens",
     "cached_tokens",
     "fetch_bytes",
+    # 重叠执行列（M5，D101/D102）：占比为各轮轮值（窗口时长加权）的均值，
+    # pinned 主口径与 pageable 降级口径分列，首 token 时间同口径分列。
+    "overlap_ratio",
+    "overlap_ratio_pageable",
+    "ttft_p50_pinned_ms",
+    "ttft_p50_pageable_ms",
 )
 
 
@@ -439,6 +489,10 @@ def group_launch_params(group: str) -> dict[str, Any]:
         params["storage"] = spec["storage"]
     if spec["offload"] is not None:
         params["offload"] = spec["offload"]
+    overlap_mode = spec.get("overlap_mode")
+    if overlap_mode is not None:
+        # 重叠执行开关经组启动参数传引擎副本（D102：开关承载在 bench 组配置）。
+        params["overlap-mode"] = overlap_mode
     return params
 
 

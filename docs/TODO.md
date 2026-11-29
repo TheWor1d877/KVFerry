@@ -9,8 +9,6 @@
 
 (thewor1d877)： [C] 被动统计的长尾长度档样本积累慢，采样阈值与聚合窗口按真实流量调整
 
-(thewor1d877)： [C] 取回组件落地后 rpc_s 改测真实块读请求，替换 D38 的单块查询占位口径
-
 
 (thewor1d877)： [C] GDS 直连路径实现，先试真实 GDS 不通再降级 cuFile compat 模式，GDS 与 pinned 两条直连口径各自出实测数字
 
@@ -29,7 +27,7 @@
 
 (thewor1d877)： [C] vLLM 引擎层部分完成撤读用例：prefix_depth 大于零的撤读在真实引擎下复跑，当前传输层已覆盖、引擎层只测过全失败撤读
 
-(kvferry-agent)： [C] bench 写入路径缺 warmup.jsonl：docs/4.1 D13 已声明每轮目录含 warmup.jsonl，bench/config.py 的 TABLES 与 record.py 尚无该文件，升温事件写入方落地时一并补
+
 (kvferry-agent)： [C] docs/.gitignore 处于删除状态，8.4 plan 不入库依赖它排除，确认删除归属后恢复或重写
 (kvferry-agent)： [C] 同一请求内边搬边算的块级流水深做：重叠执行当前只做整请求级，块级流水要动调度器块级状态与输入构造，量级与收益实测后再立项
 

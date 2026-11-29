@@ -75,9 +75,13 @@ func (DecisionAction) EnumDescriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{0}
 }
 
-// D68、R59：升温指令，有则随决策响应携带，无则空；指令本体字段由升温决策定义后补充。
+// D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
+// 结构口径（D65），按来源节点拆条随响应携带多条（D56、D103）。
 type WarmupInstruction struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	SourceNode    string                 `protobuf:"bytes,1,opt,name=source_node,json=sourceNode,proto3" json:"source_node,omitempty"`             // D103、D65：远端块服务节点（D56 source_node 口径）
+	BlockHashes   []string               `protobuf:"bytes,2,rep,name=block_hashes,json=blockHashes,proto3" json:"block_hashes,omitempty"`          // D103：块哈希列表按前缀深度顺序（D56 block_ids 口径）
+	RateLimitMbps int64                  `protobuf:"varint,3,opt,name=rate_limit_mbps,json=rateLimitMbps,proto3" json:"rate_limit_mbps,omitempty"` // D103、D66：限速值 Mbps，0 表示未携带按链路能力发送
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -110,6 +114,27 @@ func (x *WarmupInstruction) ProtoReflect() protoreflect.Message {
 // Deprecated: Use WarmupInstruction.ProtoReflect.Descriptor instead.
 func (*WarmupInstruction) Descriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *WarmupInstruction) GetSourceNode() string {
+	if x != nil {
+		return x.SourceNode
+	}
+	return ""
+}
+
+func (x *WarmupInstruction) GetBlockHashes() []string {
+	if x != nil {
+		return x.BlockHashes
+	}
+	return nil
+}
+
+func (x *WarmupInstruction) GetRateLimitMbps() int64 {
+	if x != nil {
+		return x.RateLimitMbps
+	}
+	return 0
 }
 
 // D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
@@ -346,7 +371,7 @@ type DecisionQueryResponse struct {
 	Action        DecisionAction         `protobuf:"varint,1,opt,name=action,proto3,enum=kvferry.decision.v1.DecisionAction" json:"action,omitempty"`
 	LayerBlocks   []*LayerBlocks         `protobuf:"bytes,2,rep,name=layer_blocks,json=layerBlocks,proto3" json:"layer_blocks,omitempty"` // D68：按来源层分组，块顺序即前缀深度顺序
 	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`                              // D68：仅重算时非空
-	Warmup        *WarmupInstruction     `protobuf:"bytes,4,opt,name=warmup,proto3" json:"warmup,omitempty"`                              // D68、R59：升温指令占位
+	Warmup        []*WarmupInstruction   `protobuf:"bytes,4,rep,name=warmup,proto3" json:"warmup,omitempty"`                              // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -402,7 +427,7 @@ func (x *DecisionQueryResponse) GetReason() string {
 	return ""
 }
 
-func (x *DecisionQueryResponse) GetWarmup() *WarmupInstruction {
+func (x *DecisionQueryResponse) GetWarmup() []*WarmupInstruction {
 	if x != nil {
 		return x.Warmup
 	}
@@ -519,8 +544,12 @@ var File_decision_proto protoreflect.FileDescriptor
 
 const file_decision_proto_rawDesc = "" +
 	"\n" +
-	"\x0edecision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\x13\n" +
-	"\x11WarmupInstruction\"e\n" +
+	"\x0edecision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\x7f\n" +
+	"\x11WarmupInstruction\x12\x1f\n" +
+	"\vsource_node\x18\x01 \x01(\tR\n" +
+	"sourceNode\x12!\n" +
+	"\fblock_hashes\x18\x02 \x03(\tR\vblockHashes\x12&\n" +
+	"\x0frate_limit_mbps\x18\x03 \x01(\x03R\rrateLimitMbps\"e\n" +
 	"\n" +
 	"BlockEntry\x12\x1d\n" +
 	"\n" +
@@ -546,7 +575,7 @@ const file_decision_proto_rawDesc = "" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12>\n" +
-	"\x06warmup\x18\x04 \x01(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\"t\n" +
+	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\"t\n" +
 	"\x17ReportCompletionRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +

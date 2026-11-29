@@ -20,18 +20,12 @@ import recompbench
 import tables
 import writebench
 
-# D38：rpc_s 的探测请求为对取回组件端点的一次取回查询请求（单块查询体），
-# HTTP POST、请求体含单块占位查询字段，发 100 次取中位数；取回组件落地后
-# 改测真实块读请求（D38）。路径与查询体写为模块常量，由 main 装配替换
-# interbench 的探测函数。
-_RPC_PROBE_PATH = "/fetch/probe"
-_RPC_PROBE_BLOCK_MIB = 64
-
+# D38：rpc_s 的探测请求为对 storage BlockStore 端点的一次真实块读（GetBlock），
+# 探测块口径与满块写入、往返计时都在 interbench，main 只装配块口径。
 _VLLM_COMPLETIONS_PATH = "/v1/completions"  # vLLM OpenAI 兼容 completions 端点
 _VLLM_SLEEP_PATH = "/sleep"  # vLLM dev 管理端点：睡眠并丢弃 KV cache
 _VLLM_WAKE_UP_PATH = "/wake_up"  # vLLM dev 管理端点：恢复推理服务
 _HTTP_TIMEOUT_S = 600
-_RPC_PROBE_TIMEOUT_S = 2
 _PREFILL_TOKEN_ID_LOW = 1000  # 随机 token id 区间下限，避开特殊 token 区段
 _PREFILL_TOKEN_ID_HIGH = 30000  # 区间上限取常见词表的安全范围
 
@@ -53,7 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="run.py", description="代价表标定命令（D31）")
     parser.add_argument("--out", required=True, help="表库根目录（D31）")
     parser.add_argument("--engine", default=None, help="引擎端点")
-    parser.add_argument("--fetch-endpoint", default=None, help="取回组件端点")
+    parser.add_argument(
+        "--fetch-endpoint",
+        default=None,
+        help="storage BlockStore gRPC 端点，rpc_s 真实块读探测用（D38）",
+    )
     parser.add_argument("--model-path", default=None, help="模型路径")
     parser.add_argument("--kv-precision", default="unknown", help="KV 精度口径")
     parser.add_argument(
@@ -110,8 +108,9 @@ def main(argv: list[str] | None = None) -> int:
         t2 = recompbench.build_t2(engine)
         print("T3 干扰对测", file=sys.stderr)
         interbench.set_engine(engine)
-        # D38：rpc_s 探测请求按单块取回查询形态装配进 interbench
-        interbench._probe_rpc_once = _probe_rpc_d38
+        # D38：rpc_s 探测改真实块读，探测块口径按标定参数装配，与 storage
+        # 节点 spec 一致才可读写（D44、D55）
+        interbench._rpc_probe_spec = _rpc_probe_spec(kv_bytes_per_token, args)
         # D37：定值扫描重放的两笔账按显式或推算的每 token KV 字节换算
         interbench._REPLAY_KV_BYTES_PER_TOKEN = kv_bytes_per_token
         t3_forward, t3_reverse = interbench.build_t3("nvme-direct")
@@ -222,14 +221,19 @@ class _VllmEngineClient:
         return self._endpoint + path
 
 
-def _probe_rpc_d38(endpoint: str) -> float:
-    # D38：对 rpc_endpoint 发一次单块取回查询请求（HTTP POST、请求体含单块
-    # 占位查询字段），计请求往返耗时；取回组件落地后改测真实块读请求（D38）
-    url = (endpoint or "").strip().rstrip("/") + _RPC_PROBE_PATH
-    payload = {"block_mib": _RPC_PROBE_BLOCK_MIB, "query": "probe"}
-    start = time.perf_counter()
-    _post_json(url, payload, _RPC_PROBE_TIMEOUT_S)
-    return time.perf_counter() - start
+def _rpc_probe_spec(
+    kv_bytes_per_token: float, args: argparse.Namespace
+) -> tuple[int, str, int, int]:
+    # D38：rpc_s 探测块按标定口径构造，块字节取 block_tokens 乘每 token KV
+    # 字节，对齐补齐标定侧无参数取 0；口径与 storage 节点 spec 不一致时由
+    # 探测请求的口径校验拒收（D44、D55）
+    bytes_per_token = int(kv_bytes_per_token)
+    return (
+        args.block_tokens * bytes_per_token,
+        args.kv_precision,
+        bytes_per_token,
+        0,
+    )
 
 
 def _post_json(url: str, payload: dict, timeout_s: float) -> dict:

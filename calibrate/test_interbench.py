@@ -4,12 +4,24 @@ T4 两键、迟滞五档扫描选档、并发上限拐点。"""
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 import config
 import interbench
 import pytest
 import recompbench
 import tables
+
+
+def _storage_pb2():
+    # kvferry_connector 在仓库 connector/ 下，注入目录后再导入生成代码
+    connector_dir = Path(__file__).resolve().parents[1] / "connector"
+    if str(connector_dir) not in sys.path:
+        sys.path.insert(0, str(connector_dir))
+    from kvferry_connector import storage_pb2
+
+    return storage_pb2
 
 
 def _make_provenance() -> config.Provenance:
@@ -183,12 +195,158 @@ def test_build_t3_baseline_row_stores_step_time(monkeypatch):
 def test_decision_overhead_keys(monkeypatch):
     monkeypatch.setattr(interbench, "_LOOKUP_LOOP_N", 200)
     probes = iter((index + 1) * 1e-6 for index in range(100))
-    monkeypatch.setattr(interbench, "_probe_rpc_once", lambda endpoint: next(probes))
-    result = interbench.measure_decision_overhead(_make_tables(), "http://127.0.0.1:1")
+    closed = []
+    seen_endpoint = []
+
+    class FakeProbe:
+        def prepare(self):
+            pass
+
+        def once(self):
+            return next(probes)
+
+        def close(self):
+            closed.append(1)
+
+    def fake_open(endpoint):
+        seen_endpoint.append(endpoint)
+        return FakeProbe()
+
+    monkeypatch.setattr(interbench, "_open_rpc_probe", fake_open)
+    result = interbench.measure_decision_overhead(_make_tables(), "127.0.0.1:1")
     assert set(result) == {"lookup_s", "rpc_s"}  # T4 两键（D28）
     assert result["lookup_s"] > 0
-    # 100 次探测取中位数：递增序列中位为第 51 个值
+    # 100 次真实块读取中位数：递增序列中位为第 51 个值
     assert result["rpc_s"] == pytest.approx(51e-6)
+    assert seen_endpoint == ["127.0.0.1:1"]
+    assert closed == [1]  # 探测结束关闭 channel
+
+
+def test_rpc_probe_puts_then_reads():
+    # D38：探测先 PutBlock 满块（计时外）再 GetBlock 计往返，块口径进请求 spec
+    storage_pb2 = _storage_pb2()
+
+    class FakeChannel:
+        def __init__(self, block_data):
+            self.methods = []
+            self.calls = []
+            self._block_data = block_data
+
+        def unary_unary(
+            self, method, request_serializer=None, response_deserializer=None
+        ):
+            self.methods.append(method)
+
+            def call(request, timeout=None):
+                self.calls.append((method, request, timeout))
+                if "PutBlock" in method:
+                    return storage_pb2.PutBlockResponse()
+                return storage_pb2.GetBlockResponse(block_data=self._block_data)
+
+            return call
+
+        def close(self):
+            pass
+
+    channel = FakeChannel(b"\x01" * 4096)
+    probe = interbench._RpcBlockProbe(
+        channel, storage_pb2, (4096, "fp16", 512, 0), timeout_s=1
+    )
+    assert set(channel.methods) == {
+        "/kvferry.storage.v1.BlockStore/PutBlock",
+        "/kvferry.storage.v1.BlockStore/GetBlock",
+    }
+    probe.prepare()
+    assert len(channel.calls) == 1
+    put = channel.calls[0][1]
+    assert put.block_hash == interbench._RPC_PROBE_HASH
+    assert len(put.block_data) == 4096  # 满块写入，半块会被校验拒收
+    assert put.spec.block_bytes == 4096
+    assert put.spec.kv_precision == "fp16"
+    assert put.spec.bytes_per_token == 512
+    assert put.spec.alignment_pad == 0
+    assert put.pin is True
+    elapsed = probe.once()
+    assert elapsed >= 0
+    assert len(channel.calls) == 2
+    method, get, timeout = channel.calls[1]
+    assert "GetBlock" in method
+    assert get.block_hash == interbench._RPC_PROBE_HASH
+    assert get.spec.block_bytes == 4096  # GetBlock 与 PutBlock 同一口径
+    assert timeout == 1
+
+
+def test_rpc_probe_rejects_short_response():
+    # 响应块数据长度与口径不符时抛错，不出 rpc_s 值
+    storage_pb2 = _storage_pb2()
+
+    class FakeChannel:
+        def unary_unary(
+            self, method, request_serializer=None, response_deserializer=None
+        ):
+            def call(request, timeout=None):
+                return storage_pb2.GetBlockResponse(block_data=b"\x01" * 100)
+
+            return call
+
+        def close(self):
+            pass
+
+    probe = interbench._RpcBlockProbe(
+        FakeChannel(), storage_pb2, (4096, "fp16", 512, 0), timeout_s=1
+    )
+    with pytest.raises(RuntimeError, match="长度不符"):
+        probe.once()
+
+
+def test_rpc_probe_rejects_nonpositive_spec():
+    # 块字节或每 token 字节数非正时构造即早失败，不发探测请求
+    storage_pb2 = _storage_pb2()
+
+    with pytest.raises(RuntimeError, match="块字节数非正"):
+        interbench._RpcBlockProbe(
+            _FakeClosedChannel(), storage_pb2, (0, "fp16", 512, 0), timeout_s=1
+        )
+    with pytest.raises(RuntimeError, match="每 token 字节数非正"):
+        interbench._RpcBlockProbe(
+            _FakeClosedChannel(), storage_pb2, (4096, "fp16", 0, 0), timeout_s=1
+        )
+
+
+class _FakeClosedChannel:
+    def unary_unary(
+        self, method, request_serializer=None, response_deserializer=None
+    ):
+        raise AssertionError("非正口径在构造期拒绝，不应建 stub")
+
+    def close(self):
+        pass
+
+
+def test_open_rpc_probe_rejects_empty_endpoint(monkeypatch):
+    monkeypatch.setattr(interbench, "_rpc_probe_spec", (4096, "fp16", 512, 0))
+    with pytest.raises(RuntimeError, match="端点未配置"):
+        interbench._open_rpc_probe("  ")
+
+
+def test_open_rpc_probe_rejects_missing_spec(monkeypatch):
+    monkeypatch.setattr(interbench, "_rpc_probe_spec", None)
+    with pytest.raises(RuntimeError, match="口径未装配"):
+        interbench._open_rpc_probe("127.0.0.1:1")
+
+
+def test_open_rpc_probe_builds_channel(monkeypatch):
+    # 端点与口径齐备时构造探测客户端：channel 惰性建立不发起连接，
+    # 请求体按装配口径组装，收发上限放开承载满块
+    monkeypatch.setattr(interbench, "_rpc_probe_spec", (4096, "fp16", 512, 0))
+    probe = interbench._open_rpc_probe("127.0.0.1:1")
+    try:
+        assert probe._block_bytes == 4096
+        assert probe._get_request.spec.kv_precision == "fp16"
+        assert probe._get_request.spec.bytes_per_token == 512
+        assert len(probe._put_request.block_data) == 4096
+    finally:
+        probe.close()
 
 
 def test_sweep_selects_min_flip_hysteresis(monkeypatch, tmp_path):

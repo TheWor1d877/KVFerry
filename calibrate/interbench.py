@@ -15,7 +15,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 import recompbench
@@ -35,6 +34,12 @@ _SATURATION_BANDWIDTH_RATIO = 0.9  # 并发上限的正向带宽保底：不低�
 _LOOKUP_LOOP_N = 100000  # lookup_s 的查表循环轮数（D28）
 _RPC_PROBE_N = 100  # rpc_s 的探测次数（D28）
 _RPC_TIMEOUT_S = 2
+_RPC_PROBE_HASH = "kvferry-calib-rpc-probe"  # 探测块哈希，固定键幂等覆盖（D38）
+_RPC_PROBE_NODE_ID = "calib"  # 探测块写入的节点 id，探测块仅本机标定用
+_RPC_PROBE_PIN_TTL_S = 600  # 探测块 pin 时长，保证探测期间不被水位驱逐
+_rpc_probe_spec: tuple[int, str, int, int] | None = None
+# rpc_s 探测块口径 (block_bytes, kv_precision, bytes_per_token, alignment_pad)，
+# 标定命令按标定参数装配，与 storage 节点 spec 一致才可读写（D44、D55）
 _OVERHEAD_FETCH_BYTES = 64 * 1024 * 1024
 _OVERHEAD_TOKENS = 4096
 _REPLAY_KV_BYTES_PER_TOKEN = 256 * 1024  # 重放 KV 字节换算，真机标定前需裁决口径
@@ -98,7 +103,8 @@ def measure_decision_overhead(
     tables: tables.CostTables, rpc_endpoint: str
 ) -> dict[str, float]:
     # lookup_s 循环查表取均值（进程内纯算术），每轮查 T1 与 T2 各一笔，
-    # 对应一次决策的查表算术；rpc_s 对端点发探测请求取中位数（D28）。
+    # 对应一次决策的查表算术；rpc_s 对端点发 _RPC_PROBE_N 次真实块读
+    # 取中位数（D28、D38）。
     # 对账代码按缺行跳过：取回路径无表值时警告一次，循环照常计时（D92、R62）
     if tables.lookup_fetch(_REPLAY_FETCH_PATH, _OVERHEAD_FETCH_BYTES) is None:
         print(
@@ -110,7 +116,12 @@ def measure_decision_overhead(
         tables.lookup_fetch(_REPLAY_FETCH_PATH, _OVERHEAD_FETCH_BYTES)
         tables.lookup_recompute(_REPLAY_MODE, _OVERHEAD_TOKENS)
     lookup_s = (time.perf_counter() - start) / _LOOKUP_LOOP_N
-    probes = [_probe_rpc_once(rpc_endpoint) for _ in range(_RPC_PROBE_N)]
+    probe = _open_rpc_probe(rpc_endpoint)
+    try:
+        probe.prepare()
+        probes = [probe.once() for _ in range(_RPC_PROBE_N)]
+    finally:
+        probe.close()
     return {"lookup_s": lookup_s, "rpc_s": _median(tuple(probes))}
 
 
@@ -446,12 +457,91 @@ def _tcp_loopback_s(block: int) -> float:
         return elapsed
 
 
-def _probe_rpc_once(endpoint: str) -> float:
-    url = (endpoint or "").rstrip("/") + "/health"
-    start = time.perf_counter()
-    with urllib.request.urlopen(url, timeout=_RPC_TIMEOUT_S) as resp:
-        resp.read()
-    return time.perf_counter() - start
+class _RpcBlockProbe:
+    """rpc_s 真实块读探测客户端（D38）：测前经 PutBlock 放一块满块，
+    once() 对 storage BlockStore 发一次 GetBlock 读回块字节计往返耗时，
+    全部探测共用一条 channel。"""
+
+    def __init__(self, channel, pb, spec: tuple[int, str, int, int], timeout_s: float):
+        block_bytes, kv_precision, bytes_per_token, alignment_pad = spec
+        if block_bytes <= 0:
+            raise RuntimeError(f"rpc_s 探测块字节数非正: {block_bytes}")
+        if bytes_per_token <= 0:
+            raise RuntimeError(f"rpc_s 探测块每 token 字节数非正: {bytes_per_token}")
+        self._channel = channel
+        self._timeout_s = timeout_s
+        self._block_bytes = block_bytes
+        self._spec = pb.KVSpec(
+            block_bytes=block_bytes,
+            kv_precision=kv_precision,
+            bytes_per_token=bytes_per_token,
+            alignment_pad=alignment_pad,
+        )
+        self._get_block = channel.unary_unary(
+            "/kvferry.storage.v1.BlockStore/GetBlock",
+            request_serializer=pb.GetBlockRequest.SerializeToString,
+            response_deserializer=pb.GetBlockResponse.FromString,
+        )
+        self._put_block = channel.unary_unary(
+            "/kvferry.storage.v1.BlockStore/PutBlock",
+            request_serializer=pb.PutBlockRequest.SerializeToString,
+            response_deserializer=pb.PutBlockResponse.FromString,
+        )
+        self._get_request = pb.GetBlockRequest(
+            block_hash=_RPC_PROBE_HASH, spec=self._spec
+        )
+        self._put_request = pb.PutBlockRequest(
+            node_id=_RPC_PROBE_NODE_ID,
+            block_hash=_RPC_PROBE_HASH,
+            spec=self._spec,
+            block_data=b"\x00" * block_bytes,
+            pin=True,
+            pin_ttl_s=_RPC_PROBE_PIN_TTL_S,
+        )
+
+    def prepare(self) -> None:
+        # 测前放探测满块（计时外）：不先写入，GetBlock 测到的是未命中路径
+        self._put_block(self._put_request, timeout=self._timeout_s)
+
+    def once(self) -> float:
+        start = time.perf_counter()
+        response = self._get_block(self._get_request, timeout=self._timeout_s)
+        elapsed = time.perf_counter() - start
+        if len(response.block_data) != self._block_bytes:
+            raise RuntimeError(
+                "rpc_s 块读响应长度不符: "
+                f"{len(response.block_data)} != {self._block_bytes}"
+            )
+        return elapsed
+
+    def close(self) -> None:
+        self._channel.close()
+
+
+def _open_rpc_probe(endpoint: str) -> _RpcBlockProbe:
+    # D38：按装配的块口径开真实块读探测；端点与口径缺一早失败，口径与
+    # storage 节点 spec 不一致由 PutBlock/GetBlock 的口径校验拒收（D44、D55）
+    if not (endpoint or "").strip():
+        raise RuntimeError("rpc_s 探测端点未配置，--fetch-endpoint 必填（D38）")
+    if _rpc_probe_spec is None:
+        raise RuntimeError("rpc_s 探测块口径未装配，决策开销测量不可用")
+    try:
+        import grpc
+    except ImportError as exc:
+        raise RuntimeError("rpc_s 真实块读探测需要 grpcio") from exc
+    connector_dir = Path(__file__).resolve().parents[1] / "connector"
+    if str(connector_dir) not in sys.path:
+        sys.path.insert(0, str(connector_dir))
+    from kvferry_connector import storage_pb2
+
+    channel = grpc.insecure_channel(
+        endpoint.strip(),
+        options=[
+            ("grpc.max_send_message_length", -1),
+            ("grpc.max_receive_message_length", -1),
+        ],
+    )
+    return _RpcBlockProbe(channel, storage_pb2, _rpc_probe_spec, _RPC_TIMEOUT_S)
 
 
 def _median(values: tuple[float, ...]) -> float:

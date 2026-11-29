@@ -1,12 +1,12 @@
 """命令退出码与落盘的单测（D31）：任一链路失败退出码 1 且不落目录、三重
 检查未过退出码 1、全部通过退出码 0 且五文件与 manifest 齐全——全部经注入
-假客户端与假测量实现，不触真实引擎与硬件；D37 推算、D38 探测请求形态与
+假客户端与假测量实现，不触真实引擎与硬件；D37 推算、D38 探测块口径装配与
 D39 写列装配一并覆盖。"""
 
 from __future__ import annotations
 
+import argparse
 import json
-import urllib.request
 
 import config
 import fetchbench
@@ -138,11 +138,11 @@ def _make_args(root, trace, model_path=None, kv_bytes=131072):
 
 def test_full_run_exit_0_writes_version_dir(tmp_path, monkeypatch):
     provenance = _patch_chain(monkeypatch)
-    # 主链路会改 interbench 模块常量与探测函数，测试后恢复
+    # 主链路会改 interbench 模块常量与探测块口径，测试后恢复
     monkeypatch.setattr(
         interbench, "_REPLAY_KV_BYTES_PER_TOKEN", interbench._REPLAY_KV_BYTES_PER_TOKEN
     )
-    monkeypatch.setattr(interbench, "_probe_rpc_once", interbench._probe_rpc_once)
+    monkeypatch.setattr(interbench, "_rpc_probe_spec", interbench._rpc_probe_spec)
     root = tmp_path / "tables"
     trace = tmp_path / "trace.jsonl"
     _write_trace(trace)
@@ -161,8 +161,9 @@ def test_full_run_exit_0_writes_version_dir(tmp_path, monkeypatch):
     assert loaded.t1_write == {"nvme-write": _WRITE_FIT}
     assert set(loaded.tuned) == {"hysteresis", "gate_pct", "concurrency_cap"}
     assert loaded.provenance == provenance
-    # 装配生效：rpc_s 探测函数替换为 D38 形态，重放 KV 字节按 D37 取值
-    assert interbench._probe_rpc_once is run._probe_rpc_d38
+    # 装配生效：rpc_s 探测块口径按标定参数装配（D38，块字节取 block_tokens
+    # 缺省 16 乘每 token KV 字节），重放 KV 字节按 D37 取值
+    assert interbench._rpc_probe_spec == (2097152, "unknown", 131072, 0)
     assert interbench._REPLAY_KV_BYTES_PER_TOKEN == 131072.0
 
 
@@ -190,7 +191,7 @@ def test_kv_bytes_explicit_passthrough(tmp_path, monkeypatch):
     monkeypatch.setattr(
         interbench, "_REPLAY_KV_BYTES_PER_TOKEN", interbench._REPLAY_KV_BYTES_PER_TOKEN
     )
-    monkeypatch.setattr(interbench, "_probe_rpc_once", interbench._probe_rpc_once)
+    monkeypatch.setattr(interbench, "_rpc_probe_spec", interbench._rpc_probe_spec)
     root = tmp_path / "tables"
     trace = tmp_path / "trace.jsonl"
     _write_trace(trace)
@@ -204,7 +205,8 @@ def test_kv_bytes_inferred_from_config(tmp_path, monkeypatch):
     monkeypatch.setattr(
         interbench, "_REPLAY_KV_BYTES_PER_TOKEN", interbench._REPLAY_KV_BYTES_PER_TOKEN
     )
-    monkeypatch.setattr(interbench, "_probe_rpc_once", interbench._probe_rpc_once)
+    monkeypatch.setattr(interbench, "_rpc_probe_spec", interbench._rpc_probe_spec)
+
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(
@@ -271,31 +273,8 @@ def test_kv_bytes_missing_model_path_exit_1(tmp_path, monkeypatch):
     assert run.main(argv) == 1
 
 
-def test_rpc_probe_d38_request_shape(monkeypatch):
-    captured: dict = {}
-
-    class FakeResponse:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return b"{}"
-
-    def fake_urlopen(request, timeout=None):
-        captured["url"] = request.full_url
-        captured["method"] = request.get_method()
-        captured["body"] = json.loads(request.data.decode("utf-8"))
-        captured["timeout"] = timeout
-        return FakeResponse()
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    elapsed = run._probe_rpc_d38("http://127.0.0.1:9/")
-    assert captured["method"] == "POST"
-    assert captured["url"] == "http://127.0.0.1:9" + run._RPC_PROBE_PATH
-    # 请求体含单块占位查询字段（D38）
-    assert captured["body"]["block_mib"] == run._RPC_PROBE_BLOCK_MIB
-    assert captured["body"]["query"] == "probe"
-    assert elapsed >= 0
+def test_rpc_probe_d38_spec_shape():
+    # D38：rpc_s 探测块口径按标定参数构造，块字节取 block_tokens 乘每 token
+    # KV 字节，精度透传，对齐补齐标定侧无参数取 0
+    args = argparse.Namespace(block_tokens=16, kv_precision="fp16")
+    assert run._rpc_probe_spec(131072.0, args) == (2097152, "fp16", 131072, 0)

@@ -57,17 +57,28 @@ class DecisionBlock:
 
 
 @dataclass(frozen=True)
+class DecisionWarmup:
+    """决策响应携带的升温指令（D103、D65）：来源节点、块哈希列表与限速值 Mbps。"""
+
+    source_node: str
+    block_hashes: tuple[str, ...] = ()
+    rate_limit_mbps: int = 0
+
+
+@dataclass(frozen=True)
 class DecisionOutcome:
     """决策查询的调用方视图（D68）。
 
     action 取 retrieve、recompute、not_retrievable 三值；blocks 按前缀深度
-    顺序平铺来源层分组；layers 是块哈希到来源层（local/remote）的对应，供打点。
+    顺序平铺来源层分组；layers 是块哈希到来源层（local/remote）的对应，供打点；
+    warmup 是升温指令按来源节点拆条的列表，有则携带无则空（D68、R59、D103）。
     """
 
     action: str
     blocks: tuple[DecisionBlock, ...] = ()
     reason: str = ""
     layers: tuple[tuple[str, str], ...] = ()
+    warmup: tuple[DecisionWarmup, ...] = ()
 
 
 def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
@@ -84,7 +95,11 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
             layers.append((entry.block_hash, layer))
     if action == ACTION_RETRIEVE and not blocks:
         return DecisionOutcome(ACTION_RECOMPUTE, reason="empty_block_list")
-    return DecisionOutcome(action, tuple(blocks), response.reason, tuple(layers))
+    warmup = tuple(
+        DecisionWarmup(i.source_node, tuple(i.block_hashes), int(i.rate_limit_mbps))
+        for i in response.warmup
+    )
+    return DecisionOutcome(action, tuple(blocks), response.reason, tuple(layers), warmup)
 
 
 class DecisionClient:

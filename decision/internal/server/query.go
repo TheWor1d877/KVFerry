@@ -14,6 +14,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
+	"github.com/TheWor1d877/KVFerry/decision/internal/warmup"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
 
@@ -71,6 +72,45 @@ func WithTableStatus(t fallback.TableStatusSource) QueryOption {
 	return func(s *DecisionService) { s.tbl = t }
 }
 
+// WarmupDecider 是升温判定注入点（R59、D103）：决策查询处理内调用，指令随响应
+// 填充；条件不满足输出空，响应升温字段置空（D68）。
+type WarmupDecider interface {
+	Judge(in warmup.Input) []warmup.Instruction
+}
+
+// WithWarmup 注入升温判定（R59）。
+func WithWarmup(w WarmupDecider) QueryOption {
+	return func(s *DecisionService) { s.warm = w }
+}
+
+// WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：远层按远端
+// 路径行、近层按本机 NVMe 直读路径行（D89 本机口径、R57），整批字节按线性加固定
+// 开销计秒；缺行返回 false（D92）。tables 为 nil 时两路查询都缺行。
+func WarmupCosts(tables *costtable.Tables) warmup.CostSource {
+	return warmupTables{tables}
+}
+
+type warmupTables struct{ t *costtable.Tables }
+
+func (w warmupTables) fetch(path arbitrate.Path, totalBytes int64) (float64, bool) {
+	if w.t == nil || totalBytes <= 0 {
+		return 0, false
+	}
+	bw, fixed, ok := w.t.FetchPath(path)
+	if !ok || bw <= 0 {
+		return 0, false
+	}
+	return fixed + float64(totalBytes)/bw, true
+}
+
+func (w warmupTables) RemoteFetchSec(totalBytes int64) (float64, bool) {
+	return w.fetch(arbitrate.PathTCPRemote, totalBytes)
+}
+
+func (w warmupTables) LocalFetchSec(totalBytes int64) (float64, bool) {
+	return w.fetch(arbitrate.PathNVMeDirect, totalBytes)
+}
+
 // CostSource 是仲裁实现可选提供的估计耗时出口（D84）：返回最近一次裁决的取回
 // 与重算估计耗时。arbitrate.Arbiter 装配适配时实现本接口，占位裁决未提供，
 // 记录行两字段保持零值。
@@ -102,6 +142,7 @@ type DecisionService struct {
 	rec     *record.Writer
 	fb      *fallback.Machine
 	tbl     fallback.TableStatusSource
+	warm    WarmupDecider
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
@@ -188,6 +229,30 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			s.log.Warn("decision record add", telemetry.Fields{
 				RequestID: req.GetRequestId(),
 				Result:    "error",
+			})
+		}
+	}
+	// 升温判断嵌在决策查询处理内（R59）：动作是取回时按响应里登记在远层的命中块
+	// 判升温（R57、D65），输出指令按来源节点拆条随响应携带（D103、D56）；条件不
+	// 满足置空（D68）。判定输入的块序沿用前缀深度顺序，升温时记录深度取命中深度（D83）。
+	if s.warm != nil && resp.GetAction() == api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		in := warmup.Input{
+			Session:  req.GetSession(),
+			HitDepth: int64(len(req.GetPrefixHashes())),
+		}
+		for _, lb := range resp.GetLayerBlocks() {
+			if lb.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_REMOTE {
+				continue
+			}
+			for _, e := range lb.GetBlocks() {
+				in.Blocks = append(in.Blocks, warmup.RemoteBlock{Hash: e.GetBlockHash(), Node: e.GetNodeId()})
+			}
+		}
+		for _, ins := range s.warm.Judge(in) {
+			resp.Warmup = append(resp.Warmup, &api.WarmupInstruction{
+				SourceNode:    ins.SourceNode,
+				BlockHashes:   ins.BlockHashes,
+				RateLimitMbps: ins.RateLimitMbps,
 			})
 		}
 	}

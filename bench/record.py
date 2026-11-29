@@ -47,6 +47,13 @@ def append_evict(run_dir: Path, record: dict[str, Any]) -> None:
     append_jsonl(run_dir / "evict.jsonl", record)
 
 
+def append_warmup(run_dir: Path, record: dict[str, Any]) -> None:
+    # 升温事件每块一条（D8），行字段为 session、block_hash、restored_bytes（搬回
+    # 字节）、duration_ms（耗时）、wasted_bytes（浪费字节）、misjudged（误判标记，
+    # D86）。
+    append_jsonl(run_dir / "warmup.jsonl", record)
+
+
 def append_drill(run_dir: Path, record: dict[str, Any]) -> None:
     append_jsonl(run_dir / "drill.jsonl", record)
 

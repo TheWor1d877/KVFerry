@@ -14,8 +14,12 @@ enum DecisionAction {
   DECISION_ACTION_NOT_RETRIEVABLE = 3; // 不可取回
 }
 
-// D68、R59：升温指令，有则随决策响应携带，无则空；指令本体字段由升温决策定义后补充。
+// D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
+// 结构口径（D65），按来源节点拆条随响应携带多条（D56、D103）。
 message WarmupInstruction {
+  string source_node = 1;            // D103、D65：远端块服务节点（D56 source_node 口径）
+  repeated string block_hashes = 2;  // D103：块哈希列表按前缀深度顺序（D56 block_ids 口径）
+  int64 rate_limit_mbps = 3;         // D103、D66：限速值 Mbps，0 表示未携带按链路能力发送
 }
 
 // D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
@@ -54,7 +58,7 @@ message DecisionQueryResponse {
   DecisionAction action = 1;
   repeated LayerBlocks layer_blocks = 2; // D68：按来源层分组，块顺序即前缀深度顺序
   string reason = 3;                     // D68：仅重算时非空
-  WarmupInstruction warmup = 4;          // D68、R59：升温指令占位
+  repeated WarmupInstruction warmup = 4; // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
 }
 
 // D85、R54：回填报文，携带请求 id、实际取回完成时刻与 TTFT，时刻取单调时钟毫秒。
