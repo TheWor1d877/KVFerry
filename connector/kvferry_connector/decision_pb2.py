@@ -11,10 +11,10 @@ from google.protobuf import symbol_database as _symbol_database
 _sym_db = _symbol_database.Default()
 
 
-from . import storage_pb2 as storage__pb2
+import storage_pb2 as storage__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0e\x64\x65\x63ision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"W\n\x11WarmupInstruction\x12\x13\n\x0bsource_node\x18\x01 \x01(\t\x12\x14\n\x0c\x62lock_hashes\x18\x02 \x03(\t\x12\x17\n\x0frate_limit_mbps\x18\x03 \x01(\x03\"F\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\x13\n\x0b\x64\x65\x61\x64line_ms\x18\x02 \x01(\x03\x12\x0f\n\x07node_id\x18\x03 \x01(\t\"m\n\x0bLayerBlocks\x12-\n\x05layer\x18\x01 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12/\n\x06\x62locks\x18\x02 \x03(\x0b\x32\x1f.kvferry.decision.v1.BlockEntry\"\xc6\x02\n\x14\x44\x65\x63isionQueryRequest\x12\x10\n\x08trace_id\x18\x01 \x01(\t\x12\x12\n\nrequest_id\x18\x02 \x01(\t\x12\x0f\n\x07session\x18\x03 \x01(\t\x12\x15\n\rprefix_hashes\x18\x04 \x03(\t\x12\x14\n\x0cqueue_length\x18\x05 \x01(\x03\x12\x18\n\x10last_callback_ms\x18\x06 \x01(\x03\x12\x18\n\x10last_avg_step_ms\x18\x07 \x01(\x03\x12\x19\n\x11last_decode_batch\x18\x08 \x01(\x03\x12\x1b\n\x13last_prefill_tokens\x18\t \x01(\x03\x12\x12\n\nreplica_id\x18\n \x01(\t\x12\x36\n\x0c\x66orce_action\x18\x0b \x01(\x0e\x32 .kvferry.decision.v1.ForceAction\x12\x12\n\nmust_fetch\x18\x0c \x01(\x08\"\xcc\x01\n\x15\x44\x65\x63isionQueryResponse\x12\x33\n\x06\x61\x63tion\x18\x01 \x01(\x0e\x32#.kvferry.decision.v1.DecisionAction\x12\x36\n\x0clayer_blocks\x18\x02 \x03(\x0b\x32 .kvferry.decision.v1.LayerBlocks\x12\x0e\n\x06reason\x18\x03 \x01(\t\x12\x36\n\x06warmup\x18\x04 \x03(\x0b\x32&.kvferry.decision.v1.WarmupInstruction\"\xe1\x01\n\x17ReportCompletionRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x14\n\x0c\x63ompleted_ms\x18\x02 \x01(\x03\x12\x0f\n\x07ttft_ms\x18\x03 \x01(\x03\x12\x10\n\x08\x66\x65tch_ok\x18\x04 \x01(\x08\x12\x36\n\x0c\x66\x65tch_status\x18\x05 \x01(\x0e\x32 .kvferry.decision.v1.FetchStatus\x12\x41\n\x12\x66\x65tch_failure_kind\x18\x06 \x01(\x0e\x32%.kvferry.decision.v1.FetchFailureKind\",\n\x18ReportCompletionResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"q\n\x11ReportGearRequest\x12\x12\n\nreplica_id\x18\x01 \x01(\t\x12\x13\n\x0bgear_blocks\x18\x02 \x01(\x03\x12\x13\n\x0b\x66ull_blocks\x18\x03 \x01(\x03\x12\x0f\n\x07\x63hanged\x18\x04 \x01(\x08\x12\r\n\x05ts_ms\x18\x05 \x01(\x03\"&\n\x12ReportGearResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"d\n\x17ReportProbeDriftRequest\x12\x12\n\nprobe_path\x18\x01 \x01(\t\x12\x0f\n\x07\x64rifted\x18\x02 \x01(\x08\x12\x15\n\rdeviation_pct\x18\x03 \x01(\x01\x12\r\n\x05ts_ms\x18\x04 \x01(\x03\",\n\x18ReportProbeDriftResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"d\n\x15RetentionQueryRequest\x12\x10\n\x08trace_id\x18\x01 \x01(\t\x12\x0f\n\x07session\x18\x02 \x01(\t\x12\x14\n\x0c\x62lock_hashes\x18\x03 \x03(\t\x12\x12\n\nnear_usage\x18\x04 \x01(\x01\"\xcb\x01\n\x12RetentionDirective\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\x34\n\x06\x61\x63tion\x18\x02 \x01(\x0e\x32$.kvferry.decision.v1.RetentionAction\x12<\n\nconfidence\x18\x03 \x01(\x0e\x32(.kvferry.decision.v1.RetentionConfidence\x12-\n\x05layer\x18\x04 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\"U\n\x16RetentionQueryResponse\x12;\n\ndirectives\x18\x01 \x03(\x0b\x32\'.kvferry.decision.v1.RetentionDirective*\x93\x01\n\x0e\x44\x65\x63isionAction\x12\x1f\n\x1b\x44\x45\x43ISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n\x18\x44\x45\x43ISION_ACTION_RETRIEVE\x10\x01\x12\x1d\n\x19\x44\x45\x43ISION_ACTION_RECOMPUTE\x10\x02\x12#\n\x1f\x44\x45\x43ISION_ACTION_NOT_RETRIEVABLE\x10\x03*b\n\x0b\x46orceAction\x12\x1c\n\x18\x46ORCE_ACTION_UNSPECIFIED\x10\x00\x12\x19\n\x15\x46ORCE_ACTION_RETRIEVE\x10\x01\x12\x1a\n\x16\x46ORCE_ACTION_RECOMPUTE\x10\x02*^\n\x0b\x46\x65tchStatus\x12\x1c\n\x18\x46\x45TCH_STATUS_UNSPECIFIED\x10\x00\x12\x18\n\x14\x46\x45TCH_STATUS_SUCCESS\x10\x01\x12\x17\n\x13\x46\x45TCH_STATUS_FAILED\x10\x02*\xd0\x01\n\x10\x46\x65tchFailureKind\x12\"\n\x1e\x46\x45TCH_FAILURE_KIND_UNSPECIFIED\x10\x00\x12&\n\"FETCH_FAILURE_KIND_DEADLINE_MISSED\x10\x01\x12%\n!FETCH_FAILURE_KIND_BINDING_FAILED\x10\x02\x12+\n\'FETCH_FAILURE_KIND_WORKER_REPORT_FAILED\x10\x03\x12\x1c\n\x18\x46\x45TCH_FAILURE_KIND_OTHER\x10\x04*\x91\x01\n\x0fRetentionAction\x12 \n\x1cRETENTION_ACTION_UNSPECIFIED\x10\x00\x12\x1f\n\x1bRETENTION_ACTION_KEEP_LOCAL\x10\x01\x12 \n\x1cRETENTION_ACTION_SINK_REMOTE\x10\x02\x12\x19\n\x15RETENTION_ACTION_DROP\x10\x03*\x96\x01\n\x13RetentionConfidence\x12$\n RETENTION_CONFIDENCE_UNSPECIFIED\x10\x00\x12\x1c\n\x18RETENTION_CONFIDENCE_LOW\x10\x01\x12\x1c\n\x18RETENTION_CONFIDENCE_MID\x10\x02\x12\x1d\n\x19RETENTION_CONFIDENCE_HIGH\x10\x03\x32\xa3\x04\n\rDecisionQuery\x12\x66\n\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n\nReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a\'.kvferry.decision.v1.ReportGearResponse\x12o\n\x10ReportProbeDrift\x12,.kvferry.decision.v1.ReportProbeDriftRequest\x1a-.kvferry.decision.v1.ReportProbeDriftResponse\x12i\n\x0eQueryRetention\x12*.kvferry.decision.v1.RetentionQueryRequest\x1a+.kvferry.decision.v1.RetentionQueryResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0e\x64\x65\x63ision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"W\n\x11WarmupInstruction\x12\x13\n\x0bsource_node\x18\x01 \x01(\t\x12\x14\n\x0c\x62lock_hashes\x18\x02 \x03(\t\x12\x17\n\x0frate_limit_mbps\x18\x03 \x01(\x03\"F\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\x13\n\x0b\x64\x65\x61\x64line_ms\x18\x02 \x01(\x03\x12\x0f\n\x07node_id\x18\x03 \x01(\t\"m\n\x0bLayerBlocks\x12-\n\x05layer\x18\x01 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12/\n\x06\x62locks\x18\x02 \x03(\x0b\x32\x1f.kvferry.decision.v1.BlockEntry\"\xdd\x02\n\x14\x44\x65\x63isionQueryRequest\x12\x10\n\x08trace_id\x18\x01 \x01(\t\x12\x12\n\nrequest_id\x18\x02 \x01(\t\x12\x0f\n\x07session\x18\x03 \x01(\t\x12\x15\n\rprefix_hashes\x18\x04 \x03(\t\x12\x14\n\x0cqueue_length\x18\x05 \x01(\x03\x12\x18\n\x10last_callback_ms\x18\x06 \x01(\x03\x12\x18\n\x10last_avg_step_ms\x18\x07 \x01(\x03\x12\x19\n\x11last_decode_batch\x18\x08 \x01(\x03\x12\x1b\n\x13last_prefill_tokens\x18\t \x01(\x03\x12\x12\n\nreplica_id\x18\n \x01(\t\x12\x36\n\x0c\x66orce_action\x18\x0b \x01(\x0e\x32 .kvferry.decision.v1.ForceAction\x12\x12\n\nmust_fetch\x18\x0c \x01(\x08\x12\x15\n\rlast_layer_no\x18\r \x01(\x03\"\xcc\x01\n\x15\x44\x65\x63isionQueryResponse\x12\x33\n\x06\x61\x63tion\x18\x01 \x01(\x0e\x32#.kvferry.decision.v1.DecisionAction\x12\x36\n\x0clayer_blocks\x18\x02 \x03(\x0b\x32 .kvferry.decision.v1.LayerBlocks\x12\x0e\n\x06reason\x18\x03 \x01(\t\x12\x36\n\x06warmup\x18\x04 \x03(\x0b\x32&.kvferry.decision.v1.WarmupInstruction\"\xe1\x01\n\x17ReportCompletionRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x14\n\x0c\x63ompleted_ms\x18\x02 \x01(\x03\x12\x0f\n\x07ttft_ms\x18\x03 \x01(\x03\x12\x10\n\x08\x66\x65tch_ok\x18\x04 \x01(\x08\x12\x36\n\x0c\x66\x65tch_status\x18\x05 \x01(\x0e\x32 .kvferry.decision.v1.FetchStatus\x12\x41\n\x12\x66\x65tch_failure_kind\x18\x06 \x01(\x0e\x32%.kvferry.decision.v1.FetchFailureKind\",\n\x18ReportCompletionResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"q\n\x11ReportGearRequest\x12\x12\n\nreplica_id\x18\x01 \x01(\t\x12\x13\n\x0bgear_blocks\x18\x02 \x01(\x03\x12\x13\n\x0b\x66ull_blocks\x18\x03 \x01(\x03\x12\x0f\n\x07\x63hanged\x18\x04 \x01(\x08\x12\r\n\x05ts_ms\x18\x05 \x01(\x03\"&\n\x12ReportGearResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"d\n\x17ReportProbeDriftRequest\x12\x12\n\nprobe_path\x18\x01 \x01(\t\x12\x0f\n\x07\x64rifted\x18\x02 \x01(\x08\x12\x15\n\rdeviation_pct\x18\x03 \x01(\x01\x12\r\n\x05ts_ms\x18\x04 \x01(\x03\",\n\x18ReportProbeDriftResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\"d\n\x15RetentionQueryRequest\x12\x10\n\x08trace_id\x18\x01 \x01(\t\x12\x0f\n\x07session\x18\x02 \x01(\t\x12\x14\n\x0c\x62lock_hashes\x18\x03 \x03(\t\x12\x12\n\nnear_usage\x18\x04 \x01(\x01\"\xcb\x01\n\x12RetentionDirective\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\x34\n\x06\x61\x63tion\x18\x02 \x01(\x0e\x32$.kvferry.decision.v1.RetentionAction\x12<\n\nconfidence\x18\x03 \x01(\x0e\x32(.kvferry.decision.v1.RetentionConfidence\x12-\n\x05layer\x18\x04 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\"U\n\x16RetentionQueryResponse\x12;\n\ndirectives\x18\x01 \x03(\x0b\x32\'.kvferry.decision.v1.RetentionDirective*\x93\x01\n\x0e\x44\x65\x63isionAction\x12\x1f\n\x1b\x44\x45\x43ISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n\x18\x44\x45\x43ISION_ACTION_RETRIEVE\x10\x01\x12\x1d\n\x19\x44\x45\x43ISION_ACTION_RECOMPUTE\x10\x02\x12#\n\x1f\x44\x45\x43ISION_ACTION_NOT_RETRIEVABLE\x10\x03*b\n\x0b\x46orceAction\x12\x1c\n\x18\x46ORCE_ACTION_UNSPECIFIED\x10\x00\x12\x19\n\x15\x46ORCE_ACTION_RETRIEVE\x10\x01\x12\x1a\n\x16\x46ORCE_ACTION_RECOMPUTE\x10\x02*^\n\x0b\x46\x65tchStatus\x12\x1c\n\x18\x46\x45TCH_STATUS_UNSPECIFIED\x10\x00\x12\x18\n\x14\x46\x45TCH_STATUS_SUCCESS\x10\x01\x12\x17\n\x13\x46\x45TCH_STATUS_FAILED\x10\x02*\xd0\x01\n\x10\x46\x65tchFailureKind\x12\"\n\x1e\x46\x45TCH_FAILURE_KIND_UNSPECIFIED\x10\x00\x12&\n\"FETCH_FAILURE_KIND_DEADLINE_MISSED\x10\x01\x12%\n!FETCH_FAILURE_KIND_BINDING_FAILED\x10\x02\x12+\n\'FETCH_FAILURE_KIND_WORKER_REPORT_FAILED\x10\x03\x12\x1c\n\x18\x46\x45TCH_FAILURE_KIND_OTHER\x10\x04*\x91\x01\n\x0fRetentionAction\x12 \n\x1cRETENTION_ACTION_UNSPECIFIED\x10\x00\x12\x1f\n\x1bRETENTION_ACTION_KEEP_LOCAL\x10\x01\x12 \n\x1cRETENTION_ACTION_SINK_REMOTE\x10\x02\x12\x19\n\x15RETENTION_ACTION_DROP\x10\x03*\x96\x01\n\x13RetentionConfidence\x12$\n RETENTION_CONFIDENCE_UNSPECIFIED\x10\x00\x12\x1c\n\x18RETENTION_CONFIDENCE_LOW\x10\x01\x12\x1c\n\x18RETENTION_CONFIDENCE_MID\x10\x02\x12\x1d\n\x19RETENTION_CONFIDENCE_HIGH\x10\x03\x32\xa3\x04\n\rDecisionQuery\x12\x66\n\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n\nReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a\'.kvferry.decision.v1.ReportGearResponse\x12o\n\x10ReportProbeDrift\x12,.kvferry.decision.v1.ReportProbeDriftRequest\x1a-.kvferry.decision.v1.ReportProbeDriftResponse\x12i\n\x0eQueryRetention\x12*.kvferry.decision.v1.RetentionQueryRequest\x1a+.kvferry.decision.v1.RetentionQueryResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3')
 
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'decision_pb2', globals())
@@ -22,18 +22,18 @@ if _descriptor._USE_C_DESCRIPTORS == False:
 
   DESCRIPTOR._options = None
   DESCRIPTOR._serialized_options = b'Z+github.com/TheWor1d877/KVFerry/decision/api'
-  _DECISIONACTION._serialized_start=1835
-  _DECISIONACTION._serialized_end=1982
-  _FORCEACTION._serialized_start=1984
-  _FORCEACTION._serialized_end=2082
-  _FETCHSTATUS._serialized_start=2084
-  _FETCHSTATUS._serialized_end=2178
-  _FETCHFAILUREKIND._serialized_start=2181
-  _FETCHFAILUREKIND._serialized_end=2389
-  _RETENTIONACTION._serialized_start=2392
-  _RETENTIONACTION._serialized_end=2537
-  _RETENTIONCONFIDENCE._serialized_start=2540
-  _RETENTIONCONFIDENCE._serialized_end=2690
+  _DECISIONACTION._serialized_start=1858
+  _DECISIONACTION._serialized_end=2005
+  _FORCEACTION._serialized_start=2007
+  _FORCEACTION._serialized_end=2105
+  _FETCHSTATUS._serialized_start=2107
+  _FETCHSTATUS._serialized_end=2201
+  _FETCHFAILUREKIND._serialized_start=2204
+  _FETCHFAILUREKIND._serialized_end=2412
+  _RETENTIONACTION._serialized_start=2415
+  _RETENTIONACTION._serialized_end=2560
+  _RETENTIONCONFIDENCE._serialized_start=2563
+  _RETENTIONCONFIDENCE._serialized_end=2713
   _WARMUPINSTRUCTION._serialized_start=54
   _WARMUPINSTRUCTION._serialized_end=141
   _BLOCKENTRY._serialized_start=143
@@ -41,27 +41,27 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _LAYERBLOCKS._serialized_start=215
   _LAYERBLOCKS._serialized_end=324
   _DECISIONQUERYREQUEST._serialized_start=327
-  _DECISIONQUERYREQUEST._serialized_end=653
-  _DECISIONQUERYRESPONSE._serialized_start=656
-  _DECISIONQUERYRESPONSE._serialized_end=860
-  _REPORTCOMPLETIONREQUEST._serialized_start=863
-  _REPORTCOMPLETIONREQUEST._serialized_end=1088
-  _REPORTCOMPLETIONRESPONSE._serialized_start=1090
-  _REPORTCOMPLETIONRESPONSE._serialized_end=1134
-  _REPORTGEARREQUEST._serialized_start=1136
-  _REPORTGEARREQUEST._serialized_end=1249
-  _REPORTGEARRESPONSE._serialized_start=1251
-  _REPORTGEARRESPONSE._serialized_end=1289
-  _REPORTPROBEDRIFTREQUEST._serialized_start=1291
-  _REPORTPROBEDRIFTREQUEST._serialized_end=1391
-  _REPORTPROBEDRIFTRESPONSE._serialized_start=1393
-  _REPORTPROBEDRIFTRESPONSE._serialized_end=1437
-  _RETENTIONQUERYREQUEST._serialized_start=1439
-  _RETENTIONQUERYREQUEST._serialized_end=1539
-  _RETENTIONDIRECTIVE._serialized_start=1542
-  _RETENTIONDIRECTIVE._serialized_end=1745
-  _RETENTIONQUERYRESPONSE._serialized_start=1747
-  _RETENTIONQUERYRESPONSE._serialized_end=1832
-  _DECISIONQUERY._serialized_start=2693
-  _DECISIONQUERY._serialized_end=3240
+  _DECISIONQUERYREQUEST._serialized_end=676
+  _DECISIONQUERYRESPONSE._serialized_start=679
+  _DECISIONQUERYRESPONSE._serialized_end=883
+  _REPORTCOMPLETIONREQUEST._serialized_start=886
+  _REPORTCOMPLETIONREQUEST._serialized_end=1111
+  _REPORTCOMPLETIONRESPONSE._serialized_start=1113
+  _REPORTCOMPLETIONRESPONSE._serialized_end=1157
+  _REPORTGEARREQUEST._serialized_start=1159
+  _REPORTGEARREQUEST._serialized_end=1272
+  _REPORTGEARRESPONSE._serialized_start=1274
+  _REPORTGEARRESPONSE._serialized_end=1312
+  _REPORTPROBEDRIFTREQUEST._serialized_start=1314
+  _REPORTPROBEDRIFTREQUEST._serialized_end=1414
+  _REPORTPROBEDRIFTRESPONSE._serialized_start=1416
+  _REPORTPROBEDRIFTRESPONSE._serialized_end=1460
+  _RETENTIONQUERYREQUEST._serialized_start=1462
+  _RETENTIONQUERYREQUEST._serialized_end=1562
+  _RETENTIONDIRECTIVE._serialized_start=1565
+  _RETENTIONDIRECTIVE._serialized_end=1768
+  _RETENTIONQUERYRESPONSE._serialized_start=1770
+  _RETENTIONQUERYRESPONSE._serialized_end=1855
+  _DECISIONQUERY._serialized_start=2716
+  _DECISIONQUERY._serialized_end=3263
 # @@protoc_insertion_point(module_scope)

@@ -80,11 +80,15 @@ def _monotonic_ms() -> int:
 
 @dataclass(frozen=True)
 class DecisionBlock:
-    """决策响应的单个取回块：块哈希、块期限与来源节点，期限为绝对时刻（D68、D56、R54）。"""
+    """决策响应的单个取回块：块哈希、块期限与来源节点，期限为绝对时刻（D68、D56、R54）。
+
+    layer_no 是块层序号（D108），决策响应不携带时为 None，层号由构造参数注入。
+    """
 
     block_hash: str
     deadline_ms: int
     node_id: str = ""
+    layer_no: int | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,7 @@ class DecisionClient:
         last_prefill_tokens: int = 0,
         force_action: int = decision_pb2.FORCE_ACTION_UNSPECIFIED,
         must_fetch: bool = False,
+        last_layer_no: int = 0,
     ) -> DecisionOutcome:
         """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。
 
@@ -209,7 +214,9 @@ class DecisionClient:
         聚合三项，随请求携带（D88），零值表示无数据，期限估计退回等待队列
         长度口径（D88）。force_action 是旁路动作（D125），非零即旁路，服务
         侧对非法值拒绝（D125）；must_fetch 是承诺标记（D126），随查询携带
-        进决策记录（D84），取回失败退回重算时按它判违约（D126）。
+        进决策记录（D84），取回失败退回重算时按它判违约（D126）。last_layer_no
+        是钩子聚合的层号读数（D110），层号从 0 起计数，零值表示 prefill
+        未推进（D110）。
         """
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
@@ -221,6 +228,7 @@ class DecisionClient:
             last_avg_step_ms=max(0, int(last_avg_step_ms)),
             last_decode_batch=max(0, int(last_decode_batch)),
             last_prefill_tokens=max(0, int(last_prefill_tokens)),
+            last_layer_no=max(0, int(last_layer_no)),
             replica_id=self._replica_id,
             force_action=int(force_action),
             must_fetch=bool(must_fetch),

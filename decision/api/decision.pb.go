@@ -520,8 +520,10 @@ func (x *LayerBlocks) GetBlocks() []*BlockEntry {
 // D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
 // 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
 // 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
-// 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。副本标识
-// 用于档位读数取槽（D117），空标识按满额缺省（D116）。
+// 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。层号读数
+// 随请求携带（D110）：最近通过的计算层号经非核心钩子聚合上报（D88），层号从 0 起计数，
+// 0 表示 prefill 未推进（D110）。副本标识用于档位读数取槽（D117），空标识按满额缺省
+// （D116）。
 type DecisionQueryRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	TraceId           string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
@@ -536,6 +538,7 @@ type DecisionQueryRequest struct {
 	ReplicaId         string                 `protobuf:"bytes,10,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`                                             // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
 	ForceAction       ForceAction            `protobuf:"varint,11,opt,name=force_action,json=forceAction,proto3,enum=kvferry.decision.v1.ForceAction" json:"force_action,omitempty"` // D125：旁路动作，非零时跳过仲裁算术直接输出指定动作（D125）
 	MustFetch         bool                   `protobuf:"varint,12,opt,name=must_fetch,json=mustFetch,proto3" json:"must_fetch,omitempty"`                                            // D126：must_fetch 策略随查询携带，承诺违约判定依据（D126）
+	LastLayerNo       int64                  `protobuf:"varint,13,opt,name=last_layer_no,json=lastLayerNo,proto3" json:"last_layer_no,omitempty"`                                    // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -652,6 +655,13 @@ func (x *DecisionQueryRequest) GetMustFetch() bool {
 		return x.MustFetch
 	}
 	return false
+}
+
+func (x *DecisionQueryRequest) GetLastLayerNo() int64 {
+	if x != nil {
+		return x.LastLayerNo
+	}
+	return 0
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
@@ -1300,7 +1310,7 @@ const file_decision_proto_rawDesc = "" +
 	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
-	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xe4\x03\n" +
+	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\x88\x04\n" +
 	"\x14DecisionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
@@ -1317,7 +1327,8 @@ const file_decision_proto_rawDesc = "" +
 	" \x01(\tR\treplicaId\x12C\n" +
 	"\fforce_action\x18\v \x01(\x0e2 .kvferry.decision.v1.ForceActionR\vforceAction\x12\x1d\n" +
 	"\n" +
-	"must_fetch\x18\f \x01(\bR\tmustFetch\"\xf1\x01\n" +
+	"must_fetch\x18\f \x01(\bR\tmustFetch\x12\"\n" +
+	"\rlast_layer_no\x18\r \x01(\x03R\vlastLayerNo\"\xf1\x01\n" +
 	"\x15DecisionQueryResponse\x12;\n" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +

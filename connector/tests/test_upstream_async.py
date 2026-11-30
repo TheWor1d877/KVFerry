@@ -111,12 +111,17 @@ def _worker_kv_cache_config(num_blocks: int = 8, span: int = 64):
 def _worker_connector(
     hub: AssemblyHub, kv_cache_config: object = None
 ) -> KVFerryConnector:
+    # 异步装配机制用例走 D113 主干 async 形态（回调到齐经 finished_recving
+    # 门禁上报）；层间流水同步放行形态（D112）的完成收尾不走上报集合。
     return KVFerryConnector(
         SimpleNamespace(
             kv_transfer_config=KVTransferConfig(
                 kv_connector="KVFerryConnector",
                 kv_role="kv_consumer",
-                kv_connector_extra_config={"block_size": BLOCK_SIZE},
+                kv_connector_extra_config={
+                    "block_size": BLOCK_SIZE,
+                    "layered_prefill_enabled": False,
+                },
             ),
             cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
         ),

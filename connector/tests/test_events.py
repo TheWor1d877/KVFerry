@@ -94,10 +94,16 @@ def hub(monkeypatch):
 
 
 def _worker_connector() -> KVFerryConnector:
+    # 上报链路用例走 D113 主干 async 形态（装配完成经 finished_recving 门禁
+    # 上报，与 vLLM WAITING_FOR_REMOTE_KVS 放行流程对账）；层间流水同步放行
+    # 形态（D112）的完成收尾不走上报集合，由层间流水用例覆盖。
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
-        kv_connector_extra_config={"block_size": BLOCK_SIZE},
+        kv_connector_extra_config={
+            "block_size": BLOCK_SIZE,
+            "layered_prefill_enabled": False,
+        },
     )
     vllm_config = SimpleNamespace(
         kv_transfer_config=cfg,
@@ -186,7 +192,7 @@ class Harness:
         )
 
         tokens, is_async = self.connector.get_num_new_matched_tokens(self.request, 0)
-        assert is_async is True
+        assert is_async is False  # D112 层间流水同步放行口径
         # 确认块槽位后 connector 经 registrar 登记 M6 并启动传输。
         self.connector.update_state_after_alloc(
             self.request, _real_blocks([10, 11]), tokens

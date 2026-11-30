@@ -39,6 +39,7 @@ def test_pinned_fallback_must_be_bool():
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(pinned_fallback="yes"))  # type: ignore[arg-type]
 
+
 def test_rate_window_ms_default_none():
     cfg = TransferConfig()
     # None 表示标定产出前不设窗口值，生效值回落构造注入（D100 契约键）。
@@ -52,3 +53,14 @@ def test_rate_window_ms_validation():
         validate_config(TransferConfig(rate_window_ms=0))
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(rate_window_ms=-1))
+
+
+def test_layered_prefill_default_true():
+    # D113 层间流水降级开关缺省 true。
+    assert TransferConfig().layered_prefill_enabled is True
+
+
+def test_layered_prefill_must_be_bool():
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(layered_prefill_enabled="on"))  # type: ignore[arg-type]
+

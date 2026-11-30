@@ -31,10 +31,10 @@ calibrate 不暴露指标端点：漂移与重标的观测走 D35 事件流，�
 
 候选指标族（命名按 `kferry_<模块>_<指标名>` 通用约定）：
 
-| 指标名                          | 类型    | 标签   | 含义                                     |
-|---------------------------------|---------|--------|------------------------------------------|
-| `kferry_storage_get_total`      | counter | result | 读回请求计数，result 五类取值见上表      |
-| `kferry_storage_put_total`      | counter | result | 写入计数，result 区分完成与拒收          |
-| `kferry_storage_evict_total`    | counter | reason | 驱逐计数，reason 记水位、pin 配额、抽读  |
-| `kferry_storage_used_segments`  | gauge   | node_id| 占用段数，容量水位按段总数换算           |
-| `kferry_storage_event_lag`      | gauge   | node_id| 事件缓冲中未确认的 seq 数                |
+| 指标名                         | 类型    | 标签    | 含义                                    |
+|--------------------------------|---------|---------|-----------------------------------------|
+| `kferry_storage_get_total`     | counter | result  | 读回请求计数，result 五类取值见上表     |
+| `kferry_storage_put_total`     | counter | result  | 写入计数，result 区分完成与拒收         |
+| `kferry_storage_evict_total`   | counter | reason  | 驱逐计数，reason 记水位、pin 配额、抽读 |
+| `kferry_storage_used_segments` | gauge   | node_id | 占用段数，容量水位按段总数换算          |
+| `kferry_storage_event_lag`     | gauge   | node_id | 事件缓冲中未确认的 seq 数               |

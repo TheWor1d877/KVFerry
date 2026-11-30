@@ -2,10 +2,10 @@
 
 引擎在 prefill chunk 边界与 step 推进时打点上报进度，供期限估计与干扰标定
 使用（D88）。通道是聚合随查询携带（D88）：本模块在 connector 侧打点并聚合，
-聚合器把近期钩子数据收敛为三项——近期平均 decode 步时间、最近 decode 批与
-最近 prefill 段量，决策客户端组装请求时把三项随决策查询请求携带（D67），
-不建独立上报通道。打点与投递只做进程内构造，sink 异常吞掉记一条 warning，
-请求路径不被钩子拖垮（R58）。
+聚合器把近期钩子数据收敛为四项——近期平均 decode 步时间、最近 decode 批、
+最近 prefill 段量与最近层号读数（D110），决策客户端组装请求时把四项随决策
+查询请求携带（D67），不建独立上报通道。打点与投递只做进程内构造，sink 异常
+吞掉记一条 warning，请求路径不被钩子拖垮（R58）。
 
 开关 hook_report_enabled 布尔缺省 true（D88），关闭后不构造也不投递上报，
 聚合器无数据，期限估计退回只用等待队列长度口径（D88）。干扰标定对钩子数据
@@ -28,9 +28,11 @@ logger = logging.getLogger(__name__)
 HOOK_REPORT_ENABLED_KEY = "hook_report_enabled"
 DEFAULT_HOOK_REPORT_ENABLED = True
 
-# 上报类别（D88）：prefill chunk 边界与 step 推进各打一条。
+# 上报类别（D88）：prefill chunk 边界与 step 推进各打一条；层号读数打点
+# 挂等待回调（D110）。
 HOOK_KIND_STEP = "step"
 HOOK_KIND_CHUNK = "chunk"
+HOOK_KIND_LAYER = "layer"
 
 
 def _monotonic_ms() -> int:
@@ -57,6 +59,9 @@ class HookReport:
     request_id: str = ""
     chunk_tokens: int = 0
     final_chunk: bool = False
+    # D110 层号读数：本条上报携带的最近层号，None 表示不携带；层号从 0 起
+    # 计数，零值表示 prefill 未推进。
+    layer_no: int | None = None
 
 
 class HookReporter:
@@ -77,6 +82,7 @@ class HookReporter:
         self._enabled = enabled
         self._clock = clock or _monotonic_ms
         self._last_step_ms: int | None = None
+        self._last_layer_ms: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -140,6 +146,39 @@ class HookReporter:
             )
         )
 
+    def on_layer_advance(
+        self,
+        *,
+        layer_no: int,
+        request_id: str = "",
+        now_ms: int | None = None,
+    ) -> None:
+        """层号读数打点（D110）：prefill 每层推进时在等待回调处记最近通过的
+        层序号，读数经聚合随决策查询上报（D110）。层号从 0 起计数，零值表示
+        prefill 未推进（D110）；距上层推进时长毫秒进层号读数打点行。关闭时
+        不构造不投递（D88）；sink 异常吞掉记 warning（R58）。"""
+        if not self._enabled:
+            return
+        now = self._clock() if now_ms is None else now_ms
+        delta_ms = 0
+        if self._last_layer_ms is not None:
+            delta_ms = max(0, now - self._last_layer_ms)
+        self._last_layer_ms = now
+        logger.debug(
+            "kvferry layer advance request_id=%s layer_no=%d delta_ms=%d",
+            request_id or "none",
+            layer_no,
+            delta_ms,
+        )
+        self._emit(
+            HookReport(
+                kind=HOOK_KIND_LAYER,
+                monotonic_ms=now,
+                request_id=request_id,
+                layer_no=layer_no,
+            )
+        )
+
     def _emit(self, report: HookReport) -> None:
         if self._sink is None:
             return
@@ -158,12 +197,13 @@ HOOK_STEP_WINDOW = 16
 
 
 class HookAggregator:
-    """进程内钩子聚合器（D88）：滑窗平均步时间、最近 decode 批与最近 prefill
-    段量。
+    """进程内钩子聚合器（D88）：滑窗平均步时间、最近 decode 批、最近 prefill
+    段量与最近层号读数（D110）。
 
-    作为 HookReporter 的 sink 经 feed 接线，三项读数由决策客户端组装请求时
+    作为 HookReporter 的 sink 经 feed 接线，四项读数由决策客户端组装请求时
     携带（D67）；零值表示无数据，期限估计退回等待队列长度口径（D88）。非正
-    样本忽略：零值与负值不是实测读数，不进窗口。
+    样本忽略：零值与负值不是实测读数，不进窗口。层号读数例外（D110）：层号
+    从 0 起计数，0 是合法读数，按上报原值记录。
     """
 
     def __init__(self, window: int = HOOK_STEP_WINDOW) -> None:
@@ -171,9 +211,11 @@ class HookAggregator:
         self._steps: deque[int] = deque(maxlen=window)
         self._batch = 0
         self._prefill = 0
+        self._layer_no = 0
 
     def feed(self, report: HookReport) -> None:
-        """接收一条上报（D88）：步时间进滑窗，批组成与 prefill 段量取最近。"""
+        """接收一条上报（D88）：步时间进滑窗，批组成与 prefill 段量取最近，
+        层号取最近携带值（D110）。"""
         with self._lock:
             if report.kind == HOOK_KIND_STEP and report.step_ms > 0:
                 self._steps.append(report.step_ms)
@@ -181,6 +223,8 @@ class HookAggregator:
                 self._batch = report.decode_batch
             if report.prefill_tokens > 0:
                 self._prefill = report.prefill_tokens
+            if report.layer_no is not None:
+                self._layer_no = report.layer_no
 
     def avg_step_ms(self) -> int:
         """近期平均 decode 步时间，毫秒；无样本返回 0（D88）。"""
@@ -198,6 +242,20 @@ class HookAggregator:
         """最近一次上报的 prefill 段量；无样本返回 0（D88）。"""
         with self._lock:
             return self._prefill
+
+    def last_layer_no(self) -> int:
+        """最近通过的计算层号读数（D110）：层号从 0 起计数，零值表示 prefill
+        未推进（D110）。"""
+        with self._lock:
+            return self._layer_no
+
+    def set_layer_no(self, layer_no: int) -> None:
+        """层号读数外部回填（D122 回流消费、D112 撤读收尾清零）：读数按
+        注入值记录，零值语义同 D110（prefill 未推进）。worker 侧读数经
+        stats 通道回流后由调度侧 connector 回填（D122），撤读收尾清零经
+        connector 的 on_request_abort 落（D112）。"""
+        with self._lock:
+            self._layer_no = int(layer_no)
 
 
 @dataclass(frozen=True)

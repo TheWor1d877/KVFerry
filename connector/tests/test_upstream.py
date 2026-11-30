@@ -23,6 +23,7 @@ from kvferry_connector import decision_pb2, storage_pb2
 from kvferry_connector.conn import StepStatsHub
 from kvferry_connector.decision import DecisionClient
 from kvferry_connector.lookup import LookupResult
+from kvferry_connector.path import RdmaUnavailable
 from kvferry_connector.report import (
     FETCH_FAILURE_KIND_BINDING_FAILED,
     FETCH_FAILURE_KIND_DEADLINE_MISSED,
@@ -239,7 +240,7 @@ def test_hit_works_when_assembly_is_ready(hub):
 
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
 
-    assert (tokens, is_async) == (8, True)
+    assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
 
 
 # --------------------------------------------------------------- 幂等与登记
@@ -255,7 +256,7 @@ def test_lookup_is_idempotent_per_request(hub):
     first = connector.get_num_new_matched_tokens(request, 0)
     second = connector.get_num_new_matched_tokens(request, 0)
 
-    assert first == (12, True)
+    assert first == (12, False)  # D112 层间流水同步放行口径
     assert second == first
     # 重复查询不重复发 lookup（D57 一次请求一次批量查询）。
     assert len(lookup.calls) == 1
@@ -297,7 +298,7 @@ def test_update_state_zero_external_clears_pending(hub):
     assert registrations == []
     # 回退后再次查询按新查询处理。
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
-    assert (tokens, is_async) == (8, True)
+    assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
 
 
 def test_settled_request_does_not_hit_again(hub):
@@ -543,14 +544,23 @@ def _worker_kv_cache_config(num_blocks: int = 8, block_span: int = 64):
 
 
 def _worker_connector(
-    hub: AssemblyHub, kv_cache_config: object = None
+    hub: AssemblyHub,
+    kv_cache_config: object = None,
+    *,
+    layered: bool = False,
 ) -> KVFerryConnector:
+    # 上报机制用例默认 D113 主干 async 形态（装配完成经 finished_recving
+    # 门禁上报）；层间流水同步放行形态（D112）下装配完成不上报完成集合，
+    # 失败经 invalid_block_ids 进重算通道，由层间流水线用例覆盖。
     return KVFerryConnector(
         SimpleNamespace(
             kv_transfer_config=KVTransferConfig(
                 kv_connector="KVFerryConnector",
                 kv_role="kv_consumer",
-                kv_connector_extra_config={"block_size": BLOCK_SIZE},
+                kv_connector_extra_config={
+                    "block_size": BLOCK_SIZE,
+                    "layered_prefill_enabled": layered,
+                },
             ),
             cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
         ),
@@ -755,7 +765,7 @@ def _d61(
 def _hit_and_register(connector: KVFerryConnector, request, block_ids: list[int]):
     """命中查询并确认块槽位映射，回到 TRANSFERRING。"""
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
-    assert (tokens, is_async) == (len(block_ids) * BLOCK_SIZE, True)
+    assert (tokens, is_async) == (len(block_ids) * BLOCK_SIZE, False)  # D112 同步放行口径
     connector.update_state_after_alloc(request, _real_blocks(block_ids), tokens)
 
 
@@ -1049,6 +1059,17 @@ def test_get_kv_connector_stats_collect_error_returns_none(hub):
     assert connector.get_kv_connector_stats() is None
 
 
+def test_get_kv_connector_stats_no_reading_returns_none(hub):
+    """hub 已装配但本步无读数（measure 返回 None）时返回 None，不喂窗口。"""
+    _arm_hub(hub)
+    loop = _RecordingLoop()
+    stats = StepStatsHub(loop, lambda: None)
+    connector, _ = _make_connector(set(), stats=stats)
+
+    assert connector.get_kv_connector_stats() is None
+    assert loop.steps == []
+
+
 # --------------------------------------------------------------- 决策挂接（9.3 计划 test_upstream 行）
 
 
@@ -1095,7 +1116,7 @@ def test_hit_query_goes_through_decision_client(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
 
     assert lookup.calls == []
     assert call.requests[0].prefix_hashes == keys
@@ -1120,7 +1141,7 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, BLOCK_SIZE) == (8, True)
+    assert connector.get_num_new_matched_tokens(request, BLOCK_SIZE) == (8, False)  # D112 层间流水同步放行口径
 
     assert call.requests[0].prefix_hashes == keys[1:]
 
@@ -1206,3 +1227,35 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
     assert results.finished_recving == {"r1"}
     assert results.failed_recving == {"r1"}
     assert worker.get_block_ids_with_load_errors() == {7, 8}
+
+# --------------------------------------------------------------- 路径装配
+
+
+def test_assembly_selects_transfer_path(hub):
+    """装配期调用路径选择（D60）：默认配置选出 tcp 并记进 connector。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    assert connector._transfer_path == "tcp"
+
+
+def test_assembly_rejects_rdma_path(hub):
+    """transfer_path=rdma 时装配期抛 RdmaUnavailable，取回组件不完成装配（D60）。"""
+    cfg = KVTransferConfig(
+        kv_connector="KVFerryConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "block_size": BLOCK_SIZE,
+            "transfer_path": "rdma",
+        },
+    )
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=cfg,
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
+    )
+    with pytest.raises(RdmaUnavailable):
+        KVFerryConnector(
+            vllm_config,
+            KVConnectorRole.SCHEDULER,
+            None,
+            lookup=FakeLookup(set()),
+            block_size=BLOCK_SIZE,
+        )

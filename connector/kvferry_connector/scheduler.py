@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from .buffer import PinnedPool, Slot
 from .config import TransferConfig
 from .flip import RateWindow, estimate_finish_ms
+from .layer import LayerAggregator, LayerEvent
 from .state import BlockRecord, BlockState, BlockTable, RequestState
 
 logger = logging.getLogger(__name__)
@@ -29,13 +30,17 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ScheduledBlock:
-    """期限队列里的块。deadline_ms 是绝对单调时钟毫秒，None 表示不设期限。"""
+    """期限队列里的块。deadline_ms 是绝对单调时钟毫秒，None 表示不设期限。
+
+    layer_no 是块层序号（D108），层号从 0 起按计算顺序编号，None 表示主干形态。
+    """
 
     block_id: str
     request_id: str
     block_seq: int
     source_node: str
     deadline_ms: int | None
+    layer_no: int | None = None
     state: BlockState = BlockState.NOT_SENT
 
 
@@ -71,14 +76,21 @@ class _RequestTrack:
         self.transferred_bytes = 0
         self.abort_emitted = False
         self.done_emitted = False
+        # 指令级层号基线读数（D108）：随指令批次刷新，批次之间不更新。
+        self.layer_baseline: int | None = None
 
     def block_ids(self) -> list[str]:
         """按块序返回块 id，前缀深度扫描依赖这个顺序。"""
         return [self.seq_to_block[seq] for seq in sorted(self.seq_to_block)]
 
 
-# 期限队列入队项：(绝对期限, 块序, 请求 id, 块 id)。块序作同请求内的次序键。
-_HeapEntry = tuple[float, int, str, str]
+# 期限队列入队项：基线内的带层号块键为 (形态桶, 层号, 绝对期限, 块序, 请求 id,
+# 块 id)，其余块（层号超过基线加一、层号缺席）的键为 (形态桶, 绝对期限, 块序,
+# 请求 id, 块 id)。形态桶把两种口径分开比较（R73）：基线内的带层号块提前出队，
+# 层号超过基线加一的块不按层号优先，与层号缺席的块按 (绝对期限, 块序) 混排；
+# 基线缺席的请求带层号块全部按层号桶（D108 基线缺省维持层序口径）。块序作同
+# 请求内的次序键。
+_HeapEntry = tuple[int, int, float, int, str, str] | tuple[int, float, int, str, str]
 
 # 搬运速率滑动窗口缺省时长（D100）：配置键 rate_window_ms 未显式指定时，
 # 生效值回落构造注入，注入缺省取本常量；速率乘窗口时间跨度即窗口实测完成
@@ -109,6 +121,7 @@ class Scheduler:
         cap: int,
         *,
         rate_window_ms: int = _RATE_WINDOW_MS,
+        layer_aggregator: LayerAggregator | None = None,
     ) -> None:
         if cap <= 0:
             raise ValueError(f"cap must be positive, got {cap}")
@@ -145,6 +158,9 @@ class Scheduler:
         self._rate = RateWindow(
             cfg.rate_window_ms if cfg.rate_window_ms is not None else rate_window_ms
         )
+        # 层事件聚合器（D109）：带层号的块经 enqueue 登记层块数，装配回执经
+        # on_block_done 与 on_block_assembled 喂入，层事件供等待回调消费（D111）。
+        self._layers = layer_aggregator if layer_aggregator is not None else LayerAggregator()
 
     # ------------------------------------------------------------------ 入队
 
@@ -153,13 +169,18 @@ class Scheduler:
         request_id: str,
         blocks: Sequence[ScheduledBlock | tuple],
         source_node: str,
+        *,
+        layer_no_baseline: int | None = None,
     ) -> None:
         """登记请求的块并进期限队列。
 
-        blocks 每项可以是 ScheduledBlock，也可以是 (block_id, deadline_ms) 或
-        (block_id, block_seq, deadline_ms)。二元组的下标即块序，对应 D56 的
-        block_ids 数组顺序；同一请求各块期限取同值，块分布在多个来源节点时
-        按来源节点拆成多条指令，各条指令 request_id 不变（D56）。
+        blocks 每项可以是 ScheduledBlock，也可以是 (block_id, deadline_ms)、
+        (block_id, block_seq, deadline_ms) 或 (block_id, block_seq, deadline_ms,
+        layer_no)。二元组的下标即块序，对应 D56 的 block_ids 数组顺序；同一
+        请求各块期限取同值，块分布在多个来源节点时按来源节点拆成多条指令，
+        各条指令 request_id 不变（D56）。layer_no 是块层序号（D108），None 表示
+        主干形态；layer_no_baseline 是指令级层号基线（D108），随指令批次刷新，
+        批次之间不更新。
         """
         specs = [
             self._coerce_block(request_id, source_node, item, index)
@@ -180,11 +201,17 @@ class Scheduler:
             track = _RequestTrack(request_id)
             self._requests[request_id] = track
 
+        baseline_changed = False
         with track.lock:
             if track.state not in (RequestState.REGISTERED, RequestState.FETCHING):
                 raise ValueError(
                     f"request {request_id!r} is {track.state.value}, cannot enqueue"
                 )
+            if layer_no_baseline is not None:
+                # D108 层号基线随指令批次刷新，批次之间不更新。
+                baseline_changed = track.layer_baseline != layer_no_baseline
+                track.layer_baseline = layer_no_baseline
+            baseline = track.layer_baseline
             for spec in specs:
                 if spec.block_seq in track.seq_to_block:
                     raise ValueError(
@@ -204,6 +231,7 @@ class Scheduler:
                     spec.block_seq,
                     spec.source_node,
                     spec.deadline_ms,
+                    spec.layer_no,
                 )
                 track.seq_to_block[spec.block_seq] = spec.block_id
                 self._block_request[spec.block_id] = spec.request_id
@@ -215,7 +243,18 @@ class Scheduler:
 
         with self._lock:
             for spec in specs:
-                heapq.heappush(self._pending, self._entry(spec))
+                heapq.heappush(self._pending, self._entry(spec, baseline))
+            if baseline_changed:
+                # R73 基线随批次刷新：基线外层号的堆项改按期限桶重排。
+                self._rebuild_pending_locked()
+
+        # D109 带层号的块按层登记块数，供层事件聚合判定层内块齐。
+        layer_counts: dict[int, int] = {}
+        for spec in specs:
+            if spec.layer_no is not None:
+                layer_counts[spec.layer_no] = layer_counts.get(spec.layer_no, 0) + 1
+        for layer_no, count in layer_counts.items():
+            self._layers.register(request_id, layer_no, count)
 
         logger.info(
             "transfer enqueue request_id=%s blocks=%d source_node=%s earliest_deadline_ms=%s",
@@ -245,17 +284,28 @@ class Scheduler:
                 )
             if item.block_seq < 0:
                 raise ValueError(f"block_seq must be non-negative, got {item.block_seq}")
+            if item.layer_no is not None and (
+                not isinstance(item.layer_no, int) or item.layer_no < 0
+            ):
+                raise ValueError(
+                    f"layer_no must be a non-negative int or None, got {item.layer_no!r}"
+                )
             return item
         if isinstance(item, (tuple, list)):
             if len(item) == 2:
                 block_id, deadline_ms = item
                 block_seq = index
+                layer_no = None
             elif len(item) == 3:
                 block_id, block_seq, deadline_ms = item
+                layer_no = None
+            elif len(item) == 4:
+                block_id, block_seq, deadline_ms, layer_no = item
             else:
                 raise TypeError(
-                    "block spec must be (block_id, deadline_ms) or "
-                    "(block_id, block_seq, deadline_ms)"
+                    "block spec must be (block_id, deadline_ms), "
+                    "(block_id, block_seq, deadline_ms) or "
+                    "(block_id, block_seq, deadline_ms, layer_no)"
                 )
             if not isinstance(block_id, str) or not block_id:
                 raise ValueError(f"block id must be a non-empty string, got {block_id!r}")
@@ -263,21 +313,87 @@ class Scheduler:
                 raise ValueError(f"block_seq must be non-negative int, got {block_seq!r}")
             if deadline_ms is not None and not isinstance(deadline_ms, int):
                 raise ValueError(f"deadline_ms must be int or None, got {deadline_ms!r}")
+            if layer_no is not None and (
+                not isinstance(layer_no, int) or layer_no < 0
+            ):
+                raise ValueError(
+                    f"layer_no must be a non-negative int or None, got {layer_no!r}"
+                )
             return ScheduledBlock(
                 block_id=block_id,
                 request_id=request_id,
                 block_seq=block_seq,
                 source_node=source_node,
                 deadline_ms=deadline_ms,
+                layer_no=layer_no,
             )
         raise TypeError(f"unsupported block spec {type(item)!r}")
 
     @staticmethod
-    def _entry(spec: ScheduledBlock) -> _HeapEntry:
+    def _entry_key(
+        *,
+        layer_no: int | None,
+        deadline_ms: int | None,
+        block_seq: int,
+        request_id: str,
+        block_id: str,
+        baseline: int | None,
+    ) -> _HeapEntry:
         # 绝对期限是同一单调时钟下的值，堆顶就是剩余时间最短的块；None 视为
-        # 永不到期。块序作次级键，保证同请求同期限时前缀深度小的先出。
-        key = math.inf if spec.deadline_ms is None else float(spec.deadline_ms)
-        return (key, spec.block_seq, spec.request_id, spec.block_id)
+        # 永不到期。层号不超过基线加一的带层号块提前出队，按层号升序、同层
+        # 按期限升序（D108、R73、R76）；层号超过基线加一的块不按层号优先，
+        # 与层号缺席的块同口径按 (绝对期限, 块序) 混排（R73）。基线缺席的
+        # 请求带层号块全部按层号桶（D108 基线缺省维持层序口径）。块序作次级
+        # 键，保证同请求同期限时前缀深度小的先出。
+        deadline = math.inf if deadline_ms is None else float(deadline_ms)
+        if layer_no is not None and (
+            baseline is None or layer_no <= baseline + 1
+        ):
+            return (
+                0,
+                layer_no,
+                deadline,
+                block_seq,
+                request_id,
+                block_id,
+            )
+        return (1, deadline, block_seq, request_id, block_id)
+
+    @classmethod
+    def _entry(cls, spec: ScheduledBlock, baseline: int | None = None) -> _HeapEntry:
+        return cls._entry_key(
+            layer_no=spec.layer_no,
+            deadline_ms=spec.deadline_ms,
+            block_seq=spec.block_seq,
+            request_id=spec.request_id,
+            block_id=spec.block_id,
+            baseline=baseline,
+        )
+
+    def _rebuild_pending_locked(self) -> None:
+        """基线刷新后重算 pending 堆项的形态桶（R73）：层号超过基线加一的块
+        移出层号桶，与层号缺席的块按期限混排；基线内层号移回层号桶。堆项以
+        (请求 id, 块 id) 结尾，经块表反查块序与期限后按各请求当前基线重算键；
+        基线读数是调度线程单写读数，堆重建持调度互斥锁，不嵌套请求锁。"""
+        rebuilt: list[_HeapEntry] = []
+        for entry in self._pending:
+            record = self._table.get(entry[-2], entry[-1])
+            if record is None:
+                continue
+            track = self._requests.get(record.request_id)
+            baseline = track.layer_baseline if track is not None else None
+            rebuilt.append(
+                self._entry_key(
+                    layer_no=record.layer_no,
+                    deadline_ms=record.deadline_ms,
+                    block_seq=record.block_seq,
+                    request_id=record.request_id,
+                    block_id=record.block_id,
+                    baseline=baseline,
+                )
+            )
+        heapq.heapify(rebuilt)
+        self._pending = rebuilt
 
     # ------------------------------------------------------------------ 调度
 
@@ -346,6 +462,7 @@ class Scheduler:
             block_seq=record.block_seq,
             source_node=record.source_node,
             deadline_ms=record.deadline_ms,
+            layer_no=record.layer_no,
             state=BlockState.INFLIGHT,
         )
         logger.debug(
@@ -371,7 +488,8 @@ class Scheduler:
         """弹掉已终态或已不在该状态的过期堆项，返回仍有效的堆顶。"""
         while heap:
             entry = heap[0]
-            record = self._table.get(entry[2], entry[3])
+            # 两种堆键形态都以 (请求 id, 块 id) 结尾，负索引反查块表。
+            record = self._table.get(entry[-2], entry[-1])
             if record is None or record.state is not allowed:
                 heapq.heappop(heap)
                 continue
@@ -404,6 +522,7 @@ class Scheduler:
             return
 
         done_event: RequestDoneEvent | None = None
+        layer_no: int | None = None
         with track.lock:
             if track.state in (RequestState.ABORTED, RequestState.ENDED):
                 logger.info(
@@ -446,6 +565,7 @@ class Scheduler:
                 )
             if assembled:
                 self._table.transition(request_id, block_id, BlockState.ASSEMBLED)
+                layer_no = current.layer_no
                 if self._all_terminal_locked(track):
                     done_event = self._build_done_locked(track)
                     track.state = RequestState.ENDED
@@ -453,6 +573,10 @@ class Scheduler:
 
         if assembled:
             self._release_block_resources(block_id)
+            # D109 装配回执喂层聚合，层内块齐才产生层事件；层号缺席不聚合。
+            self._log_layer_events(
+                self._layers.record(request_id, block_id, layer_no, self._clock())
+            )
         logger.info(
             "transfer block done block_id=%s request_id=%s state_from=%s "
             "state_to=%s bytes=%d",
@@ -478,6 +602,7 @@ class Scheduler:
             return
 
         done_event: RequestDoneEvent | None = None
+        layer_no: int | None = None
         with track.lock:
             if track.state in (RequestState.ABORTED, RequestState.ENDED):
                 return
@@ -485,12 +610,17 @@ class Scheduler:
             if current is None or current.state is not BlockState.RECEIVED:
                 return
             self._table.transition(request_id, block_id, BlockState.ASSEMBLED)
+            layer_no = current.layer_no
             if self._all_terminal_locked(track):
                 done_event = self._build_done_locked(track)
                 track.state = RequestState.ENDED
                 track.done_emitted = True
 
         self._release_block_resources(block_id)
+        # D109 装配回执喂层聚合，层内块齐才产生层事件；层号缺席不聚合。
+        self._log_layer_events(
+            self._layers.record(request_id, block_id, layer_no, self._clock())
+        )
         logger.info(
             "transfer block assembled block_id=%s request_id=%s state_from=%s "
             "state_to=%s",
@@ -602,6 +732,11 @@ class Scheduler:
             abort_event.prefix_depth,
             abort_event.transferred_bytes,
         )
+        # D112 撤读收尾清账：撤读事件到达时清空该请求的层事件账本；撤读后
+        # 剩余段重算、计算层号重新从 0 推进，清空滞后会让重新 prefill 的
+        # 等待回调等一个永不聚合齐的旧账本（99.1 层号回退分支）。层号读数
+        # 清零由 connector 侧 on_request_abort 落（D110 零值语义）。
+        self._layers.clear_request(request_id)
         self._on_abort(abort_event)
         self._on_request_done(done_event)
 
@@ -698,6 +833,19 @@ class Scheduler:
                 return True
             return self._all_terminal_locked(track)
 
+    @property
+    def layer_aggregator(self) -> LayerAggregator:
+        """层事件聚合器读数（D109）：快照与回调注册供等待回调消费（D111）。"""
+        return self._layers
+
+    def request_layer_baseline(self, request_id: str) -> int | None:
+        """请求的最新层号基线读数（D108）：随指令批次刷新，无基线返回 None。"""
+        track = self._requests.get(request_id)
+        if track is None:
+            return None
+        with track.lock:
+            return track.layer_baseline
+
     # ------------------------------------------------------------------ 档位
 
     def set_gear_frac(self, target_frac: float) -> tuple[int, float]:
@@ -753,6 +901,23 @@ class Scheduler:
             prefix_depth=snapshot.prefix_depth,
             transferred_bytes=track.transferred_bytes,
         )
+
+    def _log_layer_events(self, events: list[LayerEvent]) -> None:
+        """D109 层事件聚合完成打点：字段为请求 id、层号、层块数、聚合完成
+        时刻与档位块数，打点不改变业务行为。"""
+        if not events:
+            return
+        gear_blocks = self.gear()[0]
+        for event in events:
+            logger.debug(
+                "kvferry layer event request_id=%s layer_no=%d block_count=%d "
+                "assembled_ms=%d gear_blocks=%d",
+                event.request_id,
+                event.layer_no,
+                event.block_count,
+                event.last_assembled_ms,
+                gear_blocks,
+            )
 
     def _release_block_resources(self, block_id: str) -> None:
         """归还一个块的额度与槽。重复调用安全，槽只释放一次。"""

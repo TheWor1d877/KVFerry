@@ -25,7 +25,8 @@ class TransferConfig:
     步进占满额比例；concurrency_min_frac 是最低档占满额比例；
     gear_report_heartbeat_ms 是档位心跳间隔（D97）。rate_window_ms 是搬运速率
     滑动窗口时长（D100），None 表示尚未标定，生效值回落构造注入，取整数时
-    表示显式指定窗口时长。
+    表示显式指定窗口时长。layered_prefill_enabled 关闭时指令不带层序号字段，
+    按整请求交付（D113）。
     """
 
     transfer_path: str = "tcp"
@@ -34,6 +35,8 @@ class TransferConfig:
     lookup_timeout_ms: int = 500
     recv_buffer_mib: int = 64
     pinned_fallback: bool = True
+    # D113 层间流水降级开关，connector 自有配置键。
+    layered_prefill_enabled: bool = True
     # 档位与控制律七键（D97），10.0 口径表逐键对应。
     decode_gate_pct: float = 5.0
     decode_recover_pct: float = 2.0
@@ -70,6 +73,11 @@ def validate_config(cfg: TransferConfig) -> None:
     if not isinstance(cfg.pinned_fallback, bool):
         raise ConfigError(
             f"pinned_fallback must be a bool, got {cfg.pinned_fallback!r}"
+        )
+    if not isinstance(cfg.layered_prefill_enabled, bool):
+        raise ConfigError(
+            f"layered_prefill_enabled must be a bool, "
+            f"got {cfg.layered_prefill_enabled!r}"
         )    # 七键校验（D97）：阈值与窗口数为正，步进与最低档比例落在 (0, 1] 且
     # 最低档不超过步进，否则降到最低档的单步调整会超步进。
     if cfg.decode_gate_pct <= 0:

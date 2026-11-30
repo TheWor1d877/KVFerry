@@ -485,7 +485,7 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
 
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
 
-    assert (tokens, is_async) == (8, True)
+    assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
     # 命中查询先调决策服务，不再直查存储节点（D67、D68）。
     assert lookup.calls == []
     decision_request = call.requests[0]
@@ -518,7 +518,7 @@ def test_upstream_decision_excludes_hbm_hit_prefix(hub):
 
     tokens, is_async = connector.get_num_new_matched_tokens(request, BLOCK_SIZE)
 
-    assert (tokens, is_async) == (8, True)
+    assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
     # HBM 已命中的前缀不进决策查询（D67）：prefix 只含剩余两块。
     assert call.requests[0].prefix_hashes == keys[1:]
 
@@ -599,7 +599,7 @@ def test_upstream_decision_blocks_truncated_to_remaining_tokens(hub):
 
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
 
-    assert (tokens, is_async) == (8, True)
+    assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
 
 
 def test_upstream_decision_carries_per_block_nodes(hub):
@@ -623,7 +623,7 @@ def test_upstream_decision_carries_per_block_nodes(hub):
 
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
 
-    assert (tokens, is_async) == (12, True)
+    assert (tokens, is_async) == (12, False)  # D112 层间流水同步放行口径
     connector.update_state_after_alloc(request, _real_blocks([7, 8, 9]), 12)
 
     binding = connector._bindings["r1"]
@@ -646,7 +646,7 @@ def test_upstream_decision_carries_must_fetch_policy(hub):
     request = _real_request("r1", hashes)
     request.kv_transfer_params = {"n": "must_fetch"}
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
 
     assert call.requests[0].must_fetch is True
 
@@ -668,7 +668,7 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
         request = _real_request(f"r-{index}", hashes)
         if policy is not None:
             request.kv_transfer_params = {"n": policy}
-        assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+        assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
 
     assert [req.must_fetch for req in call.requests] == [False, False, False]
 
@@ -695,7 +695,7 @@ def test_upstream_decision_carries_force_action_from_extra_config(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
 
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RETRIEVE
 
@@ -718,7 +718,7 @@ def test_upstream_decision_carries_force_action_recompute_param(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
 
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RECOMPUTE
 
@@ -737,7 +737,7 @@ def test_upstream_decision_force_action_defaults_unspecified(hub):
     connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
 
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_UNSPECIFIED
 
@@ -840,7 +840,7 @@ def test_upstream_without_decision_addr_keeps_storage_lookup(hub):
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
 
     # 未配置 decision_addr：直查存储节点，占位决策命中多少取多少（向后兼容）。
-    assert (tokens, is_async) == (8, True)
+    assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
     assert lookup.calls == [keys]
     assert connector._decision is None
 
