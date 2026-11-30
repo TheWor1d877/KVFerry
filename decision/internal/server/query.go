@@ -131,7 +131,7 @@ func WithGearSlots(g *GearSlots) QueryOption {
 }
 
 // WithProbeSlots 注入探针偏差读数槽组（D130）：装配持有槽组并把它作为探针偏差
-// 信号源注入退回状态机（D74、D129），未注入时服务自建空槽组，偏差读数仍经
+// 信号源注入退回状态机（D74、D130、D131），未注入时服务自建空槽组，偏差读数仍经
 // ReportProbeDrift 写入。
 func WithProbeSlots(p *ProbeSlots) QueryOption {
 	return func(s *DecisionService) { s.probes = p }
