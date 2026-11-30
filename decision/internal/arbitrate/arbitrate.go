@@ -206,6 +206,34 @@ func (a *Arbiter) Decide(in Input) Decision {
 	return d
 }
 
+// EnumerateRetrieve 按既有选路与期限算式枚举取回块列表（D122）：供 force_action
+// 旁路强制取回调用，只旁路最终动作选择这一步比较，块枚举、来源节点与逐块期限
+// 计算仍走决策服务既有链路——候选选路与层汇总复用 retrieveCost，期限复用
+// computeDeadlineMs，与正常仲裁路径（Decide）共用同一算式，不另立算式。
+// 形态不支持分块取回（D70）或任一块候选路径缺行（D92）时输出不可取回，可行时
+// 输出取回动作、来源层块列表与块期限。不做迟滞比较，不读不写迟滞表；档位读数
+// 不写回 LastGear 出口，旁路打点与记录不消费当次读数（D116 槽查询由调用方按需取）。
+func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
+	if !in.FormChunked {
+		return Decision{Action: ActionNotRetrievable}, false
+	}
+	gear := a.gearOf(in.ReplicaID)
+	totalSec, groups, ok := a.retrieveCost(in, gearRatio(gear))
+	if !ok {
+		return Decision{Action: ActionNotRetrievable}, false
+	}
+	recompute := a.recomputeCost(in)
+	return Decision{
+		Action:       ActionRetrieve,
+		Layers:       groups,
+		DeadlineMs:   computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, recompute),
+		RetrieveSec:  totalSec,
+		RecomputeSec: recompute,
+		GearBlocks:   gear.GearBlocks,
+		FullBlocks:   gear.FullBlocks,
+	}, true
+}
+
 // gearOf 取请求副本标识对应槽的读数（D117）：读数源未注入或空标识按满额缺省，
 // 返回零值读数由 gearRatio 折算成满额比例（D116）。
 func (a *Arbiter) gearOf(replicaID string) GearReading {

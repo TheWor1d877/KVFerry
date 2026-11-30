@@ -23,6 +23,13 @@ from kvferry_connector import decision_pb2, storage_pb2
 from kvferry_connector.conn import StepStatsHub
 from kvferry_connector.decision import DecisionClient
 from kvferry_connector.lookup import LookupResult
+from kvferry_connector.report import (
+    FETCH_FAILURE_KIND_BINDING_FAILED,
+    FETCH_FAILURE_KIND_DEADLINE_MISSED,
+    FETCH_FAILURE_KIND_OTHER,
+    FETCH_FAILURE_KIND_WORKER_REPORT_FAILED,
+    FETCH_STATUS_FAILED,
+)
 from kvferry_connector.scheduler import RequestDoneEvent
 from kvferry_connector.upstream import (
     AssemblyHub,
@@ -707,14 +714,26 @@ def test_miss_lookup_records_calls():
 
 
 class FakeReport:
-    """注入的完成上报桩：记录 (request_id, completed_ms, ttft_ms, fetch_ok)。"""
+    """注入的完成上报桩：记录 (request_id, completed_ms, ttft_ms, fetch_ok,
+    fetch_status, fetch_failure_kind)，fetch_status 与 fetch_failure_kind 为
+    None 表示成败与细分未携带（D85 旧口径、D125 成功路径不携带）。"""
 
     def __init__(self, error=None) -> None:
-        self.calls: list[tuple[str, int, int, bool]] = []
+        self.calls: list[tuple[str, int, int, bool, int | None, int | None]] = []
         self.error = error
 
-    def report(self, request_id, completed_ms, ttft_ms, fetch_ok=False):
-        self.calls.append((request_id, completed_ms, ttft_ms, fetch_ok))
+    def report(
+        self,
+        request_id,
+        completed_ms,
+        ttft_ms,
+        fetch_ok=False,
+        fetch_status=None,
+        fetch_failure_kind=None,
+    ):
+        self.calls.append(
+            (request_id, completed_ms, ttft_ms, fetch_ok, fetch_status, fetch_failure_kind)
+        )
         if self.error is not None:
             raise self.error
 
@@ -752,9 +771,10 @@ def test_d61_event_triggers_completion_report(hub):
 
     connector.on_request_done(_d61("r1", keys, failed=(keys[1],)))
 
-    # 终态一次上报（D85、D93、D107）：四字段一次携带，部分完成产出标记为真，
-    # ttft_ms 占位待进度钩子（D88）。
-    assert report.calls == [("r1", 7000, 0, True)]
+    # 终态一次上报（D85、D93、D107）：字段一次携带，部分完成产出标记为真，
+    # 成败保持旧口径不携带（D85 未携带按旧口径只看产出标记），细分不携带
+    # （D125 成功路径），ttft_ms 占位待进度钩子（D88）。
+    assert report.calls == [("r1", 7000, 0, True, None, None)]
 
 
 def test_completion_reported_once_per_request(hub):
@@ -776,7 +796,7 @@ def test_completion_reported_once_per_request(hub):
     connector.update_connector_output(output)
     connector.on_request_done(_d61("r1", keys))
 
-    assert report.calls == [("r1", 1000, 0, True)]
+    assert report.calls == [("r1", 1000, 0, True, None, None)]
 
 
 def test_worker_settle_triggers_completion_report(hub):
@@ -794,11 +814,14 @@ def test_worker_settle_triggers_completion_report(hub):
     connector.update_connector_output(output)
 
     assert connector._bindings["r1"].phase is BindingPhase.DONE
-    assert report.calls == [("r1", 9000, 0, True)]
+    # worker 回执成功：产出真，成败保持旧口径不携带（D85、D107），细分不携带（D125）。
+    assert report.calls == [("r1", 9000, 0, True, None, None)]
 
 
 def test_zero_output_failure_reports_fetch_ok_false(hub):
-    """零产出失败回填报产出标记假值（D107）：完成块集合为空。"""
+    """零产出终态失败回填报产出标记假值与成败失败值（D107、D85、D123）。
+
+    终态时刻未过块期限的零产出失败非期限撤读，细分按其他携带（D125）。"""
     _arm_hub(hub, registrar=lambda binding: None)
     hashes = _hashes(1)
     keys = [h.hex() for h in hashes]
@@ -810,7 +833,10 @@ def test_zero_output_failure_reports_fetch_ok_false(hub):
 
     connector.on_request_done(_d61("r1", keys, failed=(keys[0],)))
 
-    assert report.calls == [("r1", 7000, 0, False)]
+    # 期限为命中时刻 7000 加缺省 1000：终态时刻 7000 未过期限，细分记其他（D125）。
+    assert report.calls == [
+        ("r1", 7000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_OTHER)
+    ]
 
 
 def test_completion_report_failure_keeps_load_path(hub):
@@ -845,6 +871,52 @@ def test_report_skipped_without_decision_addr(hub):
 
     assert connector._report is None
     assert connector._completion_reported == set()
+
+
+def test_assembly_prereq_failure_reports_fetch_status_failed(hub):
+    """装配前置失败（BindingPhase.FAILED）经 worker 回执兜底回填失败值（D85、D123）。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(4)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(4000)
+    report = FakeReport()
+    connector, _ = _make_connector(set(keys), clock=clock, report=report)
+    request = _real_request("r1", hashes)
+    connector.get_num_new_matched_tokens(request, BLOCK_SIZE)
+
+    # 块槽位数量不符：装配前置失败，无传输、无 D61 事件。
+    connector.update_state_after_alloc(request, _real_blocks([50, 51]), 12)
+    assert connector._bindings["r1"].phase is BindingPhase.FAILED
+
+    # 终态计划经 meta 下发，worker 对 done 计划直报失败回流，回流收口触发回填。
+    output = SimpleNamespace(finished_recving={"r1"}, failed_recving={"r1"})
+    connector.update_connector_output(output)
+
+    # 装配前置失败回流细分按装配前置失败携带（D125）。
+    assert report.calls == [
+        ("r1", 4000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_BINDING_FAILED)
+    ]
+
+
+def test_worker_failed_settle_reports_fetch_status_failed(hub):
+    """worker 回执失败（D61 未经本实例）回填请求级终态失败值（D85）。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(1)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(6000)
+    report = FakeReport()
+    connector, _ = _make_connector(set(keys), clock=clock, report=report)
+    request = _real_request("r1", hashes)
+    _hit_and_register(connector, request, [7])
+
+    output = SimpleNamespace(finished_recving={"r1"}, failed_recving={"r1"})
+    connector.update_connector_output(output)
+
+    assert connector._bindings["r1"].phase is BindingPhase.FAILED
+    # TRANSFERRING 回流失败细分按 worker 回执失败携带（D125）。
+    assert report.calls == [
+        ("r1", 6000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_WORKER_REPORT_FAILED)
+    ]
 
 
 # -------------------------------------------- decode 步时间挂点（99.0 stats 接线、10.1）
@@ -1019,12 +1091,16 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
     clock.advance(500)
     sched.tick()
 
-    # 期限错过撤读（D71、D59）：失败集合非空、前缀深度 0，回填随事件触发一次。
+    # 期限错过撤读（D71、D59）：失败集合非空、前缀深度 0，零产出终态失败
+    # 成败随回填报文携带失败值（D85、D123），终态时刻已过块期限细分记期限
+    # 错过（D125），promise_missed 的 deadline_missed 原因由此真实触发（D123）。
     binding = connector._bindings["r1"]
     assert binding.phase is BindingPhase.DONE
     assert binding.done_event.failed_block_ids == frozenset(keys)
     assert binding.done_event.prefix_depth == 0
-    assert report.calls == [("r1", 1500, 0, False)]
+    assert report.calls == [
+        ("r1", 1500, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_DEADLINE_MISSED)
+    ]
 
     meta = connector.build_connector_meta(None)
     plan = meta.loads[0]

@@ -268,7 +268,7 @@ func TestMissNoReactivateAbortsAndRecords(t *testing.T) {
 	if abort.Session != "sess-1" || abort.WastedBytes != 256 || !abort.Misjudged {
 		t.Errorf("abort fields = %+v, want session, wasted bytes 256, misjudged", abort)
 	}
-	if abort.BlockCount != 2 || abort.Bytes != 256 || abort.DurationMs != 3500 {
+	if abort.BlockCount != 2 || abort.RestoredBytes != 256 || abort.DurationMs != 3500 {
 		t.Errorf("abort fields = %+v, want block count 2, bytes 256, duration 3500", abort)
 	}
 }
@@ -378,7 +378,7 @@ func TestDispatchEventFields(t *testing.T) {
 	if e.Session != "sess-1" || e.Kind != EventDispatch {
 		t.Errorf("event = %+v, want dispatch for sess-1", e)
 	}
-	if e.BlockCount != 2 || e.Bytes != 256 || e.DurationMs != 500 {
+	if e.BlockCount != 2 || e.RestoredBytes != 256 || e.DurationMs != 500 {
 		t.Errorf("dispatch fields = %+v, want blocks 2, bytes 256, duration 500", e)
 	}
 	if e.WastedBytes != 0 || e.Misjudged || e.Reason != "" {

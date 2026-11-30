@@ -17,9 +17,22 @@ const (
 	ActionNotRetrievable = "not_retrievable"
 )
 
+// 动作来源的记录取值（D122）：正常决策记 arbiter，force_action 旁路记 bypass。
+const (
+	SourceArbiter = "arbiter"
+	SourceBypass  = "bypass"
+)
+
+// 取回结果成败的记录取值（D85）：回填时随成败字段写入，空值表示未回填。
+const (
+	FetchStatusSuccess = "success"
+	FetchStatusFailed  = "failed"
+)
+
 // Record 是决策记录的字段全集（D84）：决策时写完整一行，实际取回完成时刻、
 // TTFT 与取回产出标记三字段为空值（D93），回填后填值重写（D85、D107）。触发
-// 时点与完成时刻同取单调毫秒（R54）。
+// 时点与完成时刻同取单调毫秒（R54）。动作来源随决策写入（D122），must_fetch
+// 策略标记随决策写入（D123），取回结果成败回填时写入（D85）。
 type Record struct {
 	Session      string  `json:"session"`
 	RequestID    string  `json:"request_id"`
@@ -32,9 +45,12 @@ type Record struct {
 	TriggerMs    int64   `json:"trigger_ms"`
 	Confidence   string  `json:"confidence"`
 	TableVersion string  `json:"table_version"`
+	Source       string  `json:"source"`     // 动作来源（D122）：arbiter 或 bypass
+	MustFetch    bool    `json:"must_fetch"` // must_fetch 策略标记（D123）
 	CompletedMs  *int64  `json:"completed_ms"`
 	TTFTMs       *int64  `json:"ttft_ms"`
 	FetchOk      *bool   `json:"fetch_ok"`
+	FetchStatus  *string `json:"fetch_status"` // 取回结果成败（D85），空值未回填
 }
 
 // Option 注入 Writer 依赖。
@@ -62,10 +78,10 @@ func Open(path string, opts ...Option) (*Writer, error) {
 	return w, nil
 }
 
-// Add 在决策时追加完整一行（D93）：实际取回完成时刻、TTFT 与取回产出标记写
-// 空值，调用方传入的同类取值不落盘。
+// Add 在决策时追加完整一行（D93）：实际取回完成时刻、TTFT、取回产出标记与
+// 取回结果成败写空值，调用方传入的同类取值不落盘。
 func (w *Writer) Add(rec Record) error {
-	rec.CompletedMs, rec.TTFTMs, rec.FetchOk = nil, nil, nil
+	rec.CompletedMs, rec.TTFTMs, rec.FetchOk, rec.FetchStatus = nil, nil, nil, nil
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -81,10 +97,11 @@ func (w *Writer) Add(rec Record) error {
 	return err
 }
 
-// Update 按请求 id 定位重写该行（D85、D93）：填实际取回完成时刻、TTFT 与取回
-// 产出标记三字段（D107），其余字段保持原值，保持每请求一条（D8）。未找到请求
-// id 时打点不报错（D85、R55）。
-func (w *Writer) Update(requestID string, completedMs, ttftMs int64, fetchOk bool) error {
+// Update 按请求 id 定位重写该行（D85、D93）：填实际取回完成时刻、TTFT、取回
+// 产出标记与取回结果成败四字段（D107、D85），其余字段保持原值，保持每请求一条
+// （D8）。成败取值为空串时该字段写空值（调用方未携带按旧口径，D85）。未找到
+// 请求 id 时打点不报错（D85、R55）。
+func (w *Writer) Update(requestID string, completedMs, ttftMs int64, fetchOk bool, fetchStatus string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	data, err := os.ReadFile(w.path)
@@ -107,6 +124,9 @@ func (w *Writer) Update(requestID string, completedMs, ttftMs int64, fetchOk boo
 			continue
 		}
 		rec.CompletedMs, rec.TTFTMs, rec.FetchOk = &completedMs, &ttftMs, &fetchOk
+		if fetchStatus != "" {
+			rec.FetchStatus = &fetchStatus
+		}
 		b, err := json.Marshal(rec)
 		if err != nil {
 			return err
@@ -119,6 +139,30 @@ func (w *Writer) Update(requestID string, completedMs, ttftMs int64, fetchOk boo
 		return nil
 	}
 	return rewrite(w.path, rewritten)
+}
+
+// Lookup 按请求 id 读回记录行（D123）：承诺违约回填触发经它取该请求的会话、
+// must_fetch 标记与表版本；未找到返回 false，读失败同 false。
+func (w *Writer) Lookup(requestID string) (Record, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	data, err := os.ReadFile(w.path)
+	if err != nil {
+		return Record{}, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec Record
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec.RequestID == requestID {
+			return rec, true
+		}
+	}
+	return Record{}, false
 }
 
 func (w *Writer) miss(requestID string) {

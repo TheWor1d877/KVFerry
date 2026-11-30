@@ -18,7 +18,9 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
@@ -575,5 +577,804 @@ func TestReportGearDoesNotAdvanceFallback(t *testing.T) {
 	}
 	if m.State() != fallback.StateNormal || m.Fallbacked() {
 		t.Errorf("state = %q fallbacked = %v with recompute output, want normal (D74)", m.State(), m.Fallbacked())
+	}
+}
+// countingArbiter 记录 Decide 调用次数并输出固定动作，供旁路跳算术断言（D122）。
+type countingArbiter struct {
+	mu     sync.Mutex
+	calls  int
+	action api.DecisionAction
+}
+
+func (a *countingArbiter) Decide(_ context.Context, _ *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls++
+	return &api.DecisionQueryResponse{Action: a.action}
+}
+
+func (a *countingArbiter) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.calls
+}
+
+// unhealthyTables 是失稳表状态桩（D74）：表版本校验失败判据触发退回。
+type unhealthyTables struct{}
+
+func (unhealthyTables) Healthy() bool  { return false }
+func (unhealthyTables) Version() string { return "" }
+
+// promiseCollector 收集违约事件供断言（D123）。
+type promiseCollector struct {
+	mu   sync.Mutex
+	got  []promise.Event
+	fail bool
+}
+
+func (c *promiseCollector) Append(e promise.Event) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fail {
+		return os.ErrPermission
+	}
+	c.got = append(c.got, e)
+	return nil
+}
+
+func (c *promiseCollector) snapshot() []promise.Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]promise.Event(nil), c.got...)
+}
+
+// readRecordLines 读记录文件并解析非空行（D84、D93）。
+func readRecordLines(t *testing.T, path string) []record.Record {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read record file: %v", err)
+	}
+	var recs []record.Record
+	for _, l := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		var rec record.Record
+		if err := json.Unmarshal([]byte(l), &rec); err != nil {
+			t.Fatalf("unmarshal record: %v", err)
+		}
+		recs = append(recs, rec)
+	}
+	return recs
+}
+
+// TestForceActionBypassSkipsArbitration 覆盖旁路跳过仲裁算术的最终动作比较（D122）：
+// force 重算直接输出重算且仲裁未被调用；force 取回的块枚举走既有链路，枚举出口
+// 未提供时不制造空响应退回重算；动作来源标 bypass 写进决策记录，正常决策记录
+// 来源标 arbiter。
+func TestForceActionBypassSkipsArbitration(t *testing.T) {
+	ab := &countingArbiter{action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	client, _ := startDecision(t, WithArbiter(ab), WithRecorder(rec), WithTableStatus(okTables{}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 强制取回：枚举出口未提供，不制造空块列表响应，退回重算语义（D122）。
+	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a", "hash-b"},
+		Session:      "sess-bp",
+		RequestId:    "req-bp",
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	})
+	if err != nil {
+		t.Fatalf("bypass query: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Errorf("action = %v, want recompute without enumerator (D122)", resp.GetAction())
+	}
+	if ab.count() != 0 {
+		t.Errorf("arbiter calls = %d, want 0 under bypass", ab.count())
+	}
+	if len(resp.GetLayerBlocks()) != 0 || resp.GetReason() != "" {
+		t.Errorf("bypass response = %+v, want empty blocks and reason", resp)
+	}
+
+	// 旁路重算：直接输出重算，仲裁仍未被调用。
+	resp, err = client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		ForceAction:  api.ForceAction_FORCE_ACTION_RECOMPUTE,
+	})
+	if err != nil {
+		t.Fatalf("bypass recompute query: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Errorf("action = %v, want forced recompute", resp.GetAction())
+	}
+	if ab.count() != 0 {
+		t.Errorf("arbiter calls = %d after two bypass queries, want 0", ab.count())
+	}
+
+	// 正常决策仍走仲裁，来源标 arbiter。
+	_, err = client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}})
+	if err != nil {
+		t.Fatalf("normal query: %v", err)
+	}
+	if ab.count() != 1 {
+		t.Errorf("arbiter calls = %d after normal query, want 1", ab.count())
+	}
+	recs := readRecordLines(t, path)
+	if len(recs) != 3 {
+		t.Fatalf("record lines = %d, want 3", len(recs))
+	}
+	if recs[0].Source != record.SourceBypass || recs[0].Action != record.ActionRecompute || recs[0].RequestID != "req-bp" {
+		t.Errorf("first record = %+v, want bypass source with recompute fallback", recs[0])
+	}
+	if recs[1].Source != record.SourceBypass || recs[1].Action != record.ActionRecompute {
+		t.Errorf("second record = %+v, want bypass source with recompute", recs[1])
+	}
+	if recs[2].Source != record.SourceArbiter {
+		t.Errorf("normal record source = %q, want %q", recs[2].Source, record.SourceArbiter)
+	}
+}
+
+// TestForceActionBypassFallbackStillOverrides 覆盖旁路状态下退回语义不变（D122）：
+// 强制取回枚举出块列表后，退回窗口内仍被覆盖为重算且块列表随覆盖清空，退回
+// 状态机照常推进。
+func TestForceActionBypassFallbackStillOverrides(t *testing.T) {
+	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
+	ab.formChunked = true
+	ab.blocks = []arbitrate.HitBlock{
+		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+	}
+	m := fallback.New(fallback.Config{}, fallback.WithTables(unhealthyTables{}))
+	svc := NewDecisionService(WithArbiter(ab), WithFallback(m), WithTableStatus(unhealthyTables{}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	})
+	if err != nil {
+		t.Fatalf("bypass query under fallback: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Errorf("action = %v, want recompute override in fallback window (D122)", resp.GetAction())
+	}
+	if len(resp.GetLayerBlocks()) != 0 {
+		t.Errorf("layer_blocks = %+v, want cleared by override (D74)", resp.GetLayerBlocks())
+	}
+	if ab.decideCount() != 0 {
+		t.Errorf("arbiter Decide calls = %d, want 0 under bypass", ab.decideCount())
+	}
+	if !m.Fallbacked() {
+		t.Errorf("fallbacked = %v, want fallback window entered", m.Fallbacked())
+	}
+}
+
+// TestForceActionInvalidRejected 覆盖 force_action 未知值按 InvalidArgument 拒绝（D122）。
+func TestForceActionInvalidRejected(t *testing.T) {
+	client, _ := startDecision(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		ForceAction:  api.ForceAction(99),
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Errorf("code = %v, want InvalidArgument", status.Code(err))
+	}
+}
+
+// TestPromiseMissedOnBypassRecompute 覆盖旁路注入重算触发违约（D123）：must_fetch
+// 请求 force 重算即违约，事件字段齐全（事件类型、会话与请求 id、承诺类型、违约
+// 原因、重算代价折算、表版本与档位槽读数）；非 must_fetch 不触发。
+func TestPromiseMissedOnBypassRecompute(t *testing.T) {
+	ab := &countingArbiter{}
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	col := &promiseCollector{}
+	svc := NewDecisionService(
+		WithArbiter(ab), WithRecorder(rec), WithTableStatus(okTables{}),
+		WithPromiseEvents(col), WithTokensPerBlock(64),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 档位读数先入槽（D117），违约事件带当次档位读数。
+	if _, err := svc.ReportGear(ctx, &api.ReportGearRequest{ReplicaId: "replica-1", GearBlocks: 6, FullBlocks: 48, TsMs: 1}); err != nil {
+		t.Fatalf("report gear: %v", err)
+	}
+	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a", "hash-b"},
+		Session:      "sess-m",
+		RequestId:    "req-m",
+		ReplicaId:    "replica-1",
+		MustFetch:    true,
+		ForceAction:  api.ForceAction_FORCE_ACTION_RECOMPUTE,
+	}); err != nil {
+		t.Fatalf("bypass recompute query: %v", err)
+	}
+	evs := col.snapshot()
+	if len(evs) != 1 {
+		t.Fatalf("events = %d, want 1", len(evs))
+	}
+	e := evs[0]
+	if e.Kind != promise.KindMissed || e.Promise != promise.PromiseMustFetch {
+		t.Errorf("kind/promise = %q/%q, want %q/%q", e.Kind, e.Promise, promise.KindMissed, promise.PromiseMustFetch)
+	}
+	if e.SessionID != "sess-m" || e.RequestID != "req-m" {
+		t.Errorf("session/request = %q/%q, want sess-m/req-m", e.SessionID, e.RequestID)
+	}
+	if e.Reason != promise.ReasonBypassInject {
+		t.Errorf("reason = %q, want %q", e.Reason, promise.ReasonBypassInject)
+	}
+	if e.RecomputeTokens != 128 { // 命中段 2 块乘单块 64 token（D123 折算）
+		t.Errorf("recompute_tokens = %d, want 128", e.RecomputeTokens)
+	}
+	if e.TableVersion != "t-2026" {
+		t.Errorf("table_version = %q, want t-2026", e.TableVersion)
+	}
+	if e.GearBlocks != 6 || e.FullBlocks != 48 {
+		t.Errorf("gear = %d/%d, want 6/48", e.GearBlocks, e.FullBlocks)
+	}
+
+	// 非 must_fetch 请求旁路重算不触发违约（D123）。
+	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		ForceAction:  api.ForceAction_FORCE_ACTION_RECOMPUTE,
+	}); err != nil {
+		t.Fatalf("second bypass query: %v", err)
+	}
+	if len(col.snapshot()) != 1 {
+		t.Errorf("events = %d after non-must_fetch query, want still 1", len(col.snapshot()))
+	}
+}
+
+// TestPromiseMissedOnFormNotRetrievableAndTableMissing 覆盖形态不可取回与表缺失
+// 退回两触发（D123）：must_fetch 请求仲裁输出不可取回即违约；退回窗口覆盖成重算
+// 且表失稳即违约，表健康时退回窗口不记表缺失原因。
+func TestPromiseMissedOnFormNotRetrievableAndTableMissing(t *testing.T) {
+	stub := &actionStubArbiter{action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
+	col := &promiseCollector{}
+	svc := NewDecisionService(WithArbiter(stub), WithPromiseEvents(col), WithTableStatus(okTables{}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"}, Session: "sess-f", RequestId: "req-f", MustFetch: true,
+	}); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	evs := col.snapshot()
+	if len(evs) != 1 || evs[0].Reason != promise.ReasonFormNotRetrievable {
+		t.Fatalf("events = %+v, want one form_not_retrievable", evs)
+	}
+
+	// 仲裁改输出取回，表失稳触发退回覆盖为重算：must_fetch 违约原因记表缺失退回。
+	stub.set(api.DecisionAction_DECISION_ACTION_RETRIEVE)
+	svc2 := NewDecisionService(
+		WithArbiter(stub), WithPromiseEvents(col),
+		WithFallback(fallback.New(fallback.Config{}, fallback.WithTables(unhealthyTables{}))),
+		WithTableStatus(unhealthyTables{}),
+	)
+	if _, err := svc2.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"}, Session: "sess-t", RequestId: "req-t", MustFetch: true,
+	}); err != nil {
+		t.Fatalf("fallback query: %v", err)
+	}
+	evs = col.snapshot()
+	if len(evs) != 2 || evs[1].Reason != promise.ReasonTableMissing {
+		t.Fatalf("events = %+v, want second table_missing", evs)
+	}
+	if evs[1].SessionID != "sess-t" || evs[1].RequestID != "req-t" {
+		t.Errorf("second event = %+v, want sess-t/req-t", evs[1])
+	}
+}
+
+// TestPromiseMissedOnReportFailed 覆盖回填失败触发违约（D123）：must_fetch 请求
+// 回填成败为失败即违约，原因记存储不可达，会话与表版本从记录行取回；非 must_fetch
+// 请求不触发；清单写失败打点不回错。
+func TestPromiseMissedOnReportFailed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	if err := rec.Add(record.Record{
+		Session: "sess-r", RequestID: "req-r", MustFetch: true, TableVersion: "t-2026",
+		Action: record.ActionRetrieve, Source: record.SourceArbiter,
+	}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := rec.Add(record.Record{Session: "sess-n", RequestID: "req-n", Action: record.ActionRetrieve}); err != nil {
+		t.Fatalf("add non-must_fetch: %v", err)
+	}
+	col := &promiseCollector{}
+	client, _ := startDecision(t, WithRecorder(rec), WithPromiseEvents(col))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-r", CompletedMs: 5000, TtftMs: 300, FetchOk: false,
+		FetchStatus: api.FetchStatus_FETCH_STATUS_FAILED,
+	}); err != nil {
+		t.Fatalf("report failed: %v", err)
+	}
+	evs := col.snapshot()
+	if len(evs) != 1 {
+		t.Fatalf("events = %d, want 1", len(evs))
+	}
+	e := evs[0]
+	if e.Reason != promise.ReasonStorageUnreachable || e.SessionID != "sess-r" || e.RequestID != "req-r" {
+		t.Errorf("event = %+v, want storage_unreachable for sess-r/req-r", e)
+	}
+	if e.TableVersion != "t-2026" {
+		t.Errorf("table_version = %q, want t-2026 from record row", e.TableVersion)
+	}
+
+	// 非 must_fetch 请求回填失败不触发（D123）。
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-n", CompletedMs: 6000, FetchOk: false,
+		FetchStatus: api.FetchStatus_FETCH_STATUS_FAILED,
+	}); err != nil {
+		t.Fatalf("report failed non-must_fetch: %v", err)
+	}
+	if len(col.snapshot()) != 1 {
+		t.Errorf("events = %d after non-must_fetch report, want still 1", len(col.snapshot()))
+	}
+}
+
+// TestPromiseMissedOnReportFailureKindMapping 覆盖回填失败细分到违约原因的映射
+// （D125）：期限错过细分落期限错过，装配前置失败、worker 回执失败、其他与未携
+// 带细分按 D123 既定口径落存储不可达。
+func TestPromiseMissedOnReportFailureKindMapping(t *testing.T) {
+	cases := []struct {
+		kind api.FetchFailureKind
+		want string
+	}{
+		{api.FetchFailureKind_FETCH_FAILURE_KIND_DEADLINE_MISSED, promise.ReasonDeadlineMissed},
+		{api.FetchFailureKind_FETCH_FAILURE_KIND_BINDING_FAILED, promise.ReasonStorageUnreachable},
+		{api.FetchFailureKind_FETCH_FAILURE_KIND_WORKER_REPORT_FAILED, promise.ReasonStorageUnreachable},
+		{api.FetchFailureKind_FETCH_FAILURE_KIND_OTHER, promise.ReasonStorageUnreachable},
+		{api.FetchFailureKind_FETCH_FAILURE_KIND_UNSPECIFIED, promise.ReasonStorageUnreachable},
+	}
+	for _, tc := range cases {
+		path := filepath.Join(t.TempDir(), "decision.jsonl")
+		rec, err := record.Open(path)
+		if err != nil {
+			t.Fatalf("open recorder: %v", err)
+		}
+		if err := rec.Add(record.Record{
+			Session: "sess-k", RequestID: "req-k", MustFetch: true,
+			Action: record.ActionRetrieve, Source: record.SourceArbiter,
+		}); err != nil {
+			t.Fatalf("add: %v", err)
+		}
+		col := &promiseCollector{}
+		client, _ := startDecision(t, WithRecorder(rec), WithPromiseEvents(col))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+			RequestId: "req-k", CompletedMs: 5000, FetchOk: false,
+			FetchStatus:      api.FetchStatus_FETCH_STATUS_FAILED,
+			FetchFailureKind: tc.kind,
+		}); err != nil {
+			t.Fatalf("report kind %v: %v", tc.kind, err)
+		}
+		evs := col.snapshot()
+		if len(evs) != 1 || evs[0].Reason != tc.want {
+			t.Errorf("kind %v: events = %+v, want reason %q", tc.kind, evs, tc.want)
+		}
+		cancel()
+	}
+}
+
+// TestReportCompletionRejectsInvalidFailureKind 覆盖细分校验（D125）：未知细分
+// 值与成败非失败时携带细分按 InvalidArgument 拒绝，合法失败细分不拒绝。
+func TestReportCompletionRejectsInvalidFailureKind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	if err := rec.Add(record.Record{RequestID: "req-1", Action: record.ActionRetrieve}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	client, _ := startDecision(t, WithRecorder(rec))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 细分未知值非法拒绝（D125 校验口径与 fetch_status 一致）。
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-1", CompletedMs: 5000, FetchOk: false,
+		FetchStatus:      api.FetchStatus_FETCH_STATUS_FAILED,
+		FetchFailureKind: api.FetchFailureKind(9),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("unknown kind: code = %v, want InvalidArgument", status.Code(err))
+	}
+	// 成败非失败时携带细分非法拒绝（D125 成功路径不携带）。
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-1", CompletedMs: 5000, FetchOk: true,
+		FetchStatus:      api.FetchStatus_FETCH_STATUS_SUCCESS,
+		FetchFailureKind: api.FetchFailureKind_FETCH_FAILURE_KIND_DEADLINE_MISSED,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("kind on success: code = %v, want InvalidArgument", status.Code(err))
+	}
+	// 成败未携带时携带细分同样拒绝（旧口径报文不含细分）。
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-1", CompletedMs: 5000, FetchOk: false,
+		FetchFailureKind: api.FetchFailureKind_FETCH_FAILURE_KIND_OTHER,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("kind without status: code = %v, want InvalidArgument", status.Code(err))
+	}
+	// 失败携带合法细分照常接收（D125）。
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-1", CompletedMs: 5000, FetchOk: false,
+		FetchStatus:      api.FetchStatus_FETCH_STATUS_FAILED,
+		FetchFailureKind: api.FetchFailureKind_FETCH_FAILURE_KIND_BINDING_FAILED,
+	}); err != nil {
+		t.Errorf("valid kind on failed: %v", err)
+	}
+}
+
+// TestFetchStatusBackfillRoundTrip 覆盖成败字段回填贯通（D85）：回填失败写
+// fetch_status=failed 且 completed_ms 为终态时刻语义，回填未携带时字段保持空值。
+func TestFetchStatusBackfillRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	if err := rec.Add(record.Record{RequestID: "req-1", Action: record.ActionRetrieve}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := rec.Add(record.Record{RequestID: "req-2", Action: record.ActionRetrieve}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	client, _ := startDecision(t, WithRecorder(rec))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-1", CompletedMs: 7000, TtftMs: 0, FetchOk: false,
+		FetchStatus: api.FetchStatus_FETCH_STATUS_FAILED,
+	}); err != nil {
+		t.Fatalf("report failed: %v", err)
+	}
+	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
+		RequestId: "req-2", CompletedMs: 8000, TtftMs: 100, FetchOk: true,
+	}); err != nil {
+		t.Fatalf("report without status: %v", err)
+	}
+	recs := readRecordLines(t, path)
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want 2", len(recs))
+	}
+	if recs[0].FetchStatus == nil || *recs[0].FetchStatus != record.FetchStatusFailed {
+		t.Errorf("fetch_status = %v, want %q", recs[0].FetchStatus, record.FetchStatusFailed)
+	}
+	if recs[0].CompletedMs == nil || *recs[0].CompletedMs != 7000 {
+		t.Errorf("completed_ms = %v, want 7000 terminal time", recs[0].CompletedMs)
+	}
+	if recs[1].FetchStatus != nil {
+		t.Errorf("fetch_status = %v, want nil when not carried", recs[1].FetchStatus)
+	}
+	if recs[1].FetchOk == nil || !*recs[1].FetchOk {
+		t.Errorf("fetch_ok = %v, want true by old contract", recs[1].FetchOk)
+	}
+}
+
+// --------------------------------------------------------------- 旁路块枚举（D122）
+
+// enumTables 是旁路枚举桩用的表值（D27、D122）：只有登记在 rows 里的路径行
+// 返回带宽与固定开销，其余路径缺行，供构造候选缺行算例。
+type enumTables struct{ rows map[arbitrate.Path]bool }
+
+func (t enumTables) FetchPath(p arbitrate.Path) (float64, float64, bool) {
+	if !t.rows[p] {
+		return 0, 0, false
+	}
+	return 5e8, 2e-4, true
+}
+
+func (enumTables) ForwardDiscount(int, int) float64 { return 0.8 }
+func (enumTables) TokenTime(int64) float64          { return 2e-6 }
+func (enumTables) BackwardBoost(int, int) float64   { return 1.5 }
+func (enumTables) HysteresisBand() float64          { return 0.8 }
+
+// enumArbiter 模拟装配层的仲裁适配（D67、D122）：正常仲裁与旁路枚举共用同一
+// 块定位（locate）与同一 arbitrate.Arbiter 实例；正常路径调 arbitrate.Decide
+// 做迟滞比较，旁路路径调 arbitrate.EnumerateRetrieve 跳过比较，输出均经
+// FromArbitration 转响应。记录 Decide 调用次数供旁路跳算术断言。
+type enumArbiter struct {
+	a           *arbitrate.Arbiter
+	formChunked bool
+	blocks      []arbitrate.HitBlock
+
+	mu      sync.Mutex
+	decides int
+}
+
+func newEnumArbiter(rows ...arbitrate.Path) *enumArbiter {
+	m := map[arbitrate.Path]bool{}
+	for _, p := range rows {
+		m[p] = true
+	}
+	return &enumArbiter{a: arbitrate.New(enumTables{rows: m})}
+}
+
+func (e *enumArbiter) locate(req *api.DecisionQueryRequest) arbitrate.Input {
+	return arbitrate.Input{
+		PrefixHashes:  req.GetPrefixHashes(),
+		Blocks:        e.blocks,
+		Snapshot:      SnapshotFromRequest(req),
+		FormChunked:   e.formChunked,
+		BytesPerToken: 64,
+		ReplicaID:     req.GetReplicaId(),
+	}
+}
+
+func (e *enumArbiter) Decide(_ context.Context, req *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	e.mu.Lock()
+	e.decides++
+	e.mu.Unlock()
+	return FromArbitration(e.a.Decide(e.locate(req)))
+}
+
+func (e *enumArbiter) EnumerateRetrieve(_ context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, bool) {
+	d, ok := e.a.EnumerateRetrieve(e.locate(req))
+	if !ok {
+		return nil, false
+	}
+	return FromArbitration(d), true
+}
+
+func (e *enumArbiter) decideCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.decides
+}
+
+// groupsShape 把响应块列表压成（层位, 节点, 块哈希序）序列供形状对比（D68）：
+// 哈希序以逗号连接保序成串，保持各元素可比较。
+func groupsShape(resp *api.DecisionQueryResponse) [][3]string {
+	var shape [][3]string
+	for _, lb := range resp.GetLayerBlocks() {
+		hashes := make([]string, 0, len(lb.GetBlocks()))
+		for _, e := range lb.GetBlocks() {
+			hashes = append(hashes, e.GetBlockHash())
+		}
+		shape = append(shape, [3]string{lb.GetLayer().String(), lb.GetBlocks()[0].GetNodeId(), strings.Join(hashes, ",")})
+	}
+	return shape
+}
+
+// TestForceActionBypassRetrieveEnumeratesBlocks 覆盖旁路强制取回的块枚举（D122）：
+// 注入同一形态数据时旁路响应与正常仲裁输出的块列表形状逐组一致，块期限同请求
+// 同值；仲裁的迟滞比较未被调用；决策记录来源标 bypass、层位随块列表正常记录；
+// 枚举成功不构成违约。
+func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
+	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
+	ab.formChunked = true
+	ab.blocks = []arbitrate.HitBlock{
+		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+		{Hash: "hash-b", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-b"}}},
+	}
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	col := &promiseCollector{}
+	client, _ := startDecision(t,
+		WithArbiter(ab), WithRecorder(rec), WithPromiseEvents(col), WithTableStatus(okTables{}),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req := &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a", "hash-b"},
+		Session:      "sess-e",
+		QueueLength:  2,
+		LastAvgStepMs: 50,
+	}
+
+	// 正常仲裁先跑一次取其块列表形状作基准（算例取回账远小于重算账，输出取回）。
+	normal, err := client.QueryDecision(ctx, req)
+	if err != nil {
+		t.Fatalf("normal query: %v", err)
+	}
+	if normal.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("normal action = %v, want retrieve baseline", normal.GetAction())
+	}
+
+	// 旁路强制取回：同一形态数据下块列表形状与正常仲裁一致。
+	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a", "hash-b"},
+		Session:      "sess-e",
+		RequestId:    "req-e",
+		QueueLength:  2,
+		LastAvgStepMs: 50,
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	})
+	if err != nil {
+		t.Fatalf("bypass query: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v, want forced retrieve with blocks", resp.GetAction())
+	}
+	if got, want := groupsShape(resp), groupsShape(normal); len(got) != len(want) {
+		t.Fatalf("groups = %+v, want shape %+v", got, want)
+	} else {
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("group %d = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	}
+	// 同请求各块期限同值（D56），且为正数绝对时刻（R54）。
+	for _, lb := range resp.GetLayerBlocks() {
+		first := lb.GetBlocks()[0].GetDeadlineMs()
+		if first <= 0 {
+			t.Errorf("deadline = %d, want positive monotonic ms", first)
+		}
+		for _, e := range lb.GetBlocks() {
+			if e.GetDeadlineMs() != first || e.GetNodeId() != lb.GetBlocks()[0].GetNodeId() {
+				t.Errorf("block entry = %+v, want same deadline and node as group", e)
+			}
+		}
+	}
+	if ab.decideCount() != 1 { // 仅正常查询一次，旁路未进迟滞比较
+		t.Errorf("arbiter Decide calls = %d, want 1", ab.decideCount())
+	}
+	if len(col.snapshot()) != 0 {
+		t.Errorf("promise events = %+v, want none on successful enumeration", col.snapshot())
+	}
+
+	// 决策记录：旁路行来源标 bypass、动作取回、层位随块列表记 local（D84、D122）。
+	recs := readRecordLines(t, path)
+	if len(recs) != 2 {
+		t.Fatalf("record lines = %d, want 2", len(recs))
+	}
+	if recs[0].Source != record.SourceArbiter || recs[0].Action != record.ActionRetrieve {
+		t.Errorf("normal record = %+v, want arbiter source with retrieve", recs[0])
+	}
+	if recs[1].Source != record.SourceBypass || recs[1].Action != record.ActionRetrieve ||
+		recs[1].Layer != "local" || recs[1].RequestID != "req-e" {
+		t.Errorf("bypass record = %+v, want bypass source with retrieve and local layer", recs[1])
+	}
+}
+
+// TestForceActionBypassRetrieveMissedFallsBackRecompute 覆盖旁路枚举判不可取回
+// 的退回语义（D122、D123）：形态不支持分块取回或候选路径全部缺行时不制造空块
+// 列表响应，输出重算并按 bypass 注入记违约（优先于表缺失原因），决策记录来源
+// 标 bypass、动作记重算。
+func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
+	col := &promiseCollector{}
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	// 形态不支持分块取回（D70）：旁路枚举直接判不可取回。
+	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
+	ab.blocks = []arbitrate.HitBlock{
+		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+	}
+	svc := NewDecisionService(
+		WithArbiter(ab), WithRecorder(rec), WithPromiseEvents(col),
+		WithTokensPerBlock(64), WithTableStatus(okTables{}),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		Session:      "sess-m",
+		RequestId:    "req-m",
+		MustFetch:    true,
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	})
+	if err != nil {
+		t.Fatalf("bypass query: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE || len(resp.GetLayerBlocks()) != 0 {
+		t.Fatalf("response = %+v, want recompute without block list", resp)
+	}
+	evs := col.snapshot()
+	if len(evs) != 1 || evs[0].Reason != promise.ReasonBypassInject {
+		t.Fatalf("events = %+v, want one bypass_inject", evs)
+	}
+	if evs[0].RecomputeTokens != 64 { // 命中段 1 块乘单块 64 token（D123 折算）
+		t.Errorf("recompute_tokens = %d, want 64", evs[0].RecomputeTokens)
+	}
+
+	// 候选路径全部缺行（D92）：旁路枚举同样判不可取回并退回重算。
+	ab2 := newEnumArbiter() // 无任何路径行
+	ab2.formChunked = true
+	ab2.blocks = ab.blocks
+	svc2 := NewDecisionService(
+		WithArbiter(ab2), WithPromiseEvents(col),
+		WithFallback(fallback.New(fallback.Config{}, fallback.WithTables(unhealthyTables{}))),
+		WithTableStatus(unhealthyTables{}),
+	)
+	if _, err := svc2.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		Session:      "sess-m",
+		RequestId:    "req-m2",
+		MustFetch:    true,
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	}); err != nil {
+		t.Fatalf("bypass query missing rows: %v", err)
+	}
+	evs = col.snapshot()
+	if len(evs) != 2 || evs[1].Reason != promise.ReasonBypassInject {
+		t.Fatalf("events = %+v, want second bypass_inject ahead of table_missing", evs)
+	}
+
+	// 决策记录：旁路退回重算行来源标 bypass、动作记重算（D84、D122）。
+	recs := readRecordLines(t, path)
+	if len(recs) != 1 {
+		t.Fatalf("record lines = %d, want 1", len(recs))
+	}
+	if recs[0].Source != record.SourceBypass || recs[0].Action != record.ActionRecompute {
+		t.Errorf("bypass record = %+v, want bypass source with recompute", recs[0])
+	}
+}
+// TestForceActionBypassRetrieveCoveredByFallback 覆盖旁路枚举成功但退回窗口覆盖
+// 为重算（D122、D74）：覆盖后响应无块列表，must_fetch 违约记表缺失退回（枚举
+// 成功不构成 bypass 注入，D123 三触发口径），决策记录动作记重算、来源标 bypass。
+func TestForceActionBypassRetrieveCoveredByFallback(t *testing.T) {
+	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
+	ab.formChunked = true
+	ab.blocks = []arbitrate.HitBlock{
+		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+	}
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	col := &promiseCollector{}
+	svc := NewDecisionService(
+		WithArbiter(ab), WithRecorder(rec), WithPromiseEvents(col),
+		WithFallback(fallback.New(fallback.Config{}, fallback.WithTables(unhealthyTables{}))),
+		WithTableStatus(unhealthyTables{}),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		Session:      "sess-c",
+		RequestId:    "req-c",
+		MustFetch:    true,
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	})
+	if err != nil {
+		t.Fatalf("bypass query: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE || len(resp.GetLayerBlocks()) != 0 {
+		t.Fatalf("response = %+v, want fallback-covered recompute without blocks", resp)
+	}
+	evs := col.snapshot()
+	if len(evs) != 1 || evs[0].Reason != promise.ReasonTableMissing {
+		t.Fatalf("events = %+v, want table_missing on covered bypass retrieve", evs)
+	}
+	recs := readRecordLines(t, path)
+	if len(recs) != 1 {
+		t.Fatalf("record lines = %d, want 1", len(recs))
+	}
+	if recs[0].Source != record.SourceBypass || recs[0].Action != record.ActionRecompute {
+		t.Errorf("bypass record = %+v, want bypass source with recompute", recs[0])
 	}
 }

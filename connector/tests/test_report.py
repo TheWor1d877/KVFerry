@@ -66,6 +66,53 @@ def test_report_carries_four_fields():
     assert call.timeouts == [0.1]
 
 
+def test_report_fetch_status_defaults_unspecified():
+    """成功路径保持旧口径：成败未携带时报文为未指定（D85 旧口径只看产出标记）。"""
+    call = FakeReportCall()
+    ReportClient(call).report("r1", 1234, 56, True)
+
+    assert call.requests[0].fetch_status == decision_pb2.FETCH_STATUS_UNSPECIFIED
+
+
+def test_report_carries_fetch_status_failed():
+    """失败回填报文携带取回结果成败失败值（D85、D123）。"""
+    call = FakeReportCall()
+    ReportClient(call).report(
+        "r1", 1234, 0, False, fetch_status=decision_pb2.FETCH_STATUS_FAILED
+    )
+
+    assert call.requests[0].fetch_status == decision_pb2.FETCH_STATUS_FAILED
+
+
+def test_report_carries_fetch_failure_kind():
+    """失败回填报文携带失败原因细分（D125）。"""
+    call = FakeReportCall()
+    ReportClient(call).report(
+        "r1",
+        1234,
+        0,
+        False,
+        fetch_status=decision_pb2.FETCH_STATUS_FAILED,
+        fetch_failure_kind=decision_pb2.FETCH_FAILURE_KIND_DEADLINE_MISSED,
+    )
+
+    request = call.requests[0]
+    assert request.fetch_status == decision_pb2.FETCH_STATUS_FAILED
+    assert request.fetch_failure_kind == (
+        decision_pb2.FETCH_FAILURE_KIND_DEADLINE_MISSED
+    )
+
+
+def test_report_failure_kind_defaults_unspecified():
+    """成功路径与未细分口径不携带细分：报文细分取未指定（D125）。"""
+    call = FakeReportCall()
+    ReportClient(call).report("r1", 1234, 56, True)
+
+    assert call.requests[0].fetch_failure_kind == (
+        decision_pb2.FETCH_FAILURE_KIND_UNSPECIFIED
+    )
+
+
 def test_report_rpc_error_is_silent():
     call = FakeReportCall(error=_Unavailable())
     client = ReportClient(call)

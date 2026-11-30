@@ -597,3 +597,91 @@ func TestDecideGearChangeTakesEffectNextDecision(t *testing.T) {
 		t.Errorf("retrieve = %v, want 0.8101 by new ratio", d.RetrieveSec)
 	}
 }
+// TestEnumerateRetrieveMatchesDecideShape 覆盖旁路枚举与正常仲裁的块列表形状
+// 一致（D122）：同一形态数据下枚举输出的分组、来源节点与组内块序和正常仲裁
+// （迟滞输出取回时）逐组一致，固定决策时刻下块期限同值；枚举不进迟滞比较
+// （迟滞表无残留），档位读数不写回最近一次算账出口（D116 旁路读数由调用方
+// 按需取槽）。
+func TestEnumerateRetrieveMatchesDecideShape(t *testing.T) {
+	g := newFakeGear()
+	g.set("replica-r1", GearReading{GearBlocks: 24, FullBlocks: 48})
+	a := New(newFake(), WithGearSource(g))
+	a.nowMs = func() int64 { return 42000 } // 固定决策时刻：期限同值可精确对比（R54）
+	in := Input{
+		PrefixHashes: []string{"h1", "h2"},
+		Blocks: []HitBlock{
+			{Hash: "h1", Bytes: 1e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}},
+			{Hash: "h2", Bytes: 2e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}},
+		},
+		Snapshot:      baseSnap(),
+		FormChunked:   true,
+		BytesPerToken: 100, // 重算账 30000 × 2e-6 × 1.5 = 0.09，取回 0.0196 远小于它输出取回
+		ReplicaID:     "replica-r1",
+	}
+	enum, ok := a.EnumerateRetrieve(in)
+	if !ok || enum.Action != ActionRetrieve {
+		t.Fatalf("enum = (%+v, %v), want retrieve listed", enum, ok)
+	}
+	hysteresisEmpty(t, a) // 旁路不进迟滞比较（D122）
+	if gb, fb := a.LastGear(); gb != 0 || fb != 0 {
+		t.Errorf("last gear after enum = %d/%d, want untouched zeros", gb, fb)
+	}
+	if enum.GearBlocks != 24 || enum.FullBlocks != 48 {
+		t.Errorf("enum gear reading = %d/%d, want 24/48 used in accounting", enum.GearBlocks, enum.FullBlocks)
+	}
+
+	normal := a.Decide(in) // 同一输入正常仲裁：算例取回账远小于重算账输出取回
+	if normal.Action != ActionRetrieve {
+		t.Fatalf("normal action = %v, want retrieve baseline", normal.Action)
+	}
+	if len(enum.Layers) != len(normal.Layers) {
+		t.Fatalf("enum layers = %+v, want shape %+v", enum.Layers, normal.Layers)
+	}
+	for i, want := range normal.Layers {
+		got := enum.Layers[i]
+		if got.Layer != want.Layer || got.Node != want.Node || len(got.Hashes) != len(want.Hashes) {
+			t.Errorf("enum group %d = %+v, want %+v", i, got, want)
+			continue
+		}
+		for j, h := range want.Hashes {
+			if got.Hashes[j] != h {
+				t.Errorf("enum group %d hash %d = %s, want %s", i, j, got.Hashes[j], h)
+			}
+		}
+	}
+	if enum.DeadlineMs != normal.DeadlineMs || enum.DeadlineMs <= 0 {
+		t.Errorf("deadline = %d, normal = %d, want same positive value at fixed now", enum.DeadlineMs, normal.DeadlineMs)
+	}
+	if enum.Reason != "" {
+		t.Errorf("enum reason = %q, want empty on retrieve", enum.Reason)
+	}
+}
+
+// TestEnumerateRetrieveNotRetrievableCases 覆盖旁路枚举的不可行输出（D122、D70、
+// D92）：形态不支持分块取回直接判不可取回不查表；候选路径全部缺行判不可取回；
+// 两者都 ok=false 不产出块列表，不进迟滞表。
+func TestEnumerateRetrieveNotRetrievableCases(t *testing.T) {
+	f := newFake()
+	a := New(f)
+	in := Input{
+		PrefixHashes: []string{"h1"},
+		Blocks:       []HitBlock{{Hash: "h1", Bytes: 1e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}}},
+		Snapshot:     baseSnap(),
+		FormChunked:  false,
+	}
+	d, ok := a.EnumerateRetrieve(in)
+	if ok || d.Action != ActionNotRetrievable || d.Layers != nil {
+		t.Errorf("form not chunked = (%+v, %v), want bare not-retrievable unlisted", d, ok)
+	}
+	if f.count.Load() != 0 {
+		t.Errorf("table lookups = %d, want 0", f.count.Load())
+	}
+
+	in.FormChunked = true
+	in.Blocks = []HitBlock{{Hash: "h1", Bytes: 1e6, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}}}
+	d, ok = a.EnumerateRetrieve(in)
+	if ok || d.Action != ActionNotRetrievable || d.Layers != nil {
+		t.Errorf("all rows missing = (%+v, %v), want bare not-retrievable unlisted", d, ok)
+	}
+	hysteresisEmpty(t, a) // 不可行输出同样不进迟滞表（D122）
+}

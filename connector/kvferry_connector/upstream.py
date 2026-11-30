@@ -51,6 +51,7 @@ from .conn import StepStatsHub
 from .decision import (
     ACTION_RETRIEVE,
     DEFAULT_DECISION_RPC_TIMEOUT_MS,
+    FORCE_ACTION_UNSPECIFIED,
     DecisionClient,
     GrpcDecisionClient,
 )
@@ -62,7 +63,15 @@ from .hooks import (
     report_enabled,
 )
 from .lookup import GrpcLookupClient, LookupResult
-from .report import GrpcReportClient, ReportClient
+from .report import (
+    FETCH_FAILURE_KIND_BINDING_FAILED,
+    FETCH_FAILURE_KIND_DEADLINE_MISSED,
+    FETCH_FAILURE_KIND_OTHER,
+    FETCH_FAILURE_KIND_WORKER_REPORT_FAILED,
+    FETCH_STATUS_FAILED,
+    GrpcReportClient,
+    ReportClient,
+)
 from .scheduler import RequestDoneEvent, Scheduler
 
 logger = logging.getLogger(__name__)
@@ -71,6 +80,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_DEADLINE_MS = 5000
 # 读不到 vLLM 配置时的兜底块大小；vLLM 正常路径总会提供 cache_config.block_size。
 DEFAULT_BLOCK_SIZE = 16
+
+# 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
+# 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
+# 消费 must_fetch 承诺语义：随决策查询携带（D123），其余值与缺省按非承诺。
+POLICY_KEY = "n"
+POLICY_MUST_FETCH = "must_fetch"
 
 
 def _monotonic_ms() -> int:
@@ -611,6 +626,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         *,
         lookup: LookupProtocol | None = None,
         decision: DecisionClient | None = None,
+        force_action: int | None = None,
         report: ReportClient | None = None,
         hooks: HookAggregator | None = None,
         queue_length_provider: Callable[[], int] | None = None,
@@ -640,6 +656,18 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._hash_block_size = self._resolve_hash_block_size()
         self._num_groups = self._resolve_num_groups()
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
+        # force_action 旁路动作（D122）：强制对照组由 bench 装配层经
+        # kv_connector_extra_config 的 force_action 键下发，vLLM 加载路径与显式
+        # 参数两通道，显式参数优先；0（UNSPECIFIED）即不旁路，决策查询走真实
+        # 仲裁。非法值由决策服务拒绝（D122），本侧原样透传。
+        if force_action is None:
+            configured = extra.get("force_action")
+            force_action = (
+                int(configured)
+                if configured is not None
+                else FORCE_ACTION_UNSPECIFIED
+            )
+        self._force_action = int(force_action)
         # 配置 decision_addr 时建决策客户端；未配置保持直查存储节点的既有行为。
         self._decision = (
             decision if decision is not None else self._build_decision(extra)
@@ -782,6 +810,18 @@ class KVFerryConnector(KVConnectorBase_V1):
         return str(getattr(request, "session_id", "") or "")
 
     @staticmethod
+    def _must_fetch_of(request: Any) -> bool:
+        """must_fetch 策略解析（D123）：kv_transfer_params 的 n 键取 must_fetch。
+
+        pin 与 release 不构成承诺，键缺省与未知取值同样按非承诺处理；策略
+        三值语义不变（2 架构），connector 只把承诺标记透传给决策查询。
+        """
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, dict):
+            return False
+        return params.get(POLICY_KEY) == POLICY_MUST_FETCH
+
+    @staticmethod
     def _trace_id_of(request: Any, request_id: str) -> str:
         return str(getattr(request, "trace_id", "") or "") or request_id
 
@@ -841,11 +881,16 @@ class KVFerryConnector(KVConnectorBase_V1):
         start_block: int,
         block_size: int,
         num_computed_tokens: int,
+        *,
+        must_fetch: bool = False,
     ) -> tuple[int, tuple[int, ...], tuple[str, ...], int] | None:
         """决策查询路径：HBM 已命中前缀不进决策查询（D67），剩余前缀发查询。
 
         动作是取回时块列表给出取回块序、逐块期限与来源节点（D68、D56）；动作是
         重算或不可取回、以及超时降级时返回 None，请求走正常 prefill。
+        must_fetch 是请求策略的承诺标记（D123），随查询携带进决策记录（D84）。
+        force_action 是组级旁路动作（D122）：强制对照组随每次查询携带，决策
+        跳过仲裁直接输出指定动作并标 bypass；0 即不旁路走真实仲裁（kvferry 组）。
         """
         prefix = hashes[start_block:]
         if not prefix:
@@ -860,6 +905,8 @@ class KVFerryConnector(KVConnectorBase_V1):
             last_avg_step_ms=self._hooks.avg_step_ms(),
             last_decode_batch=self._hooks.decode_batch(),
             last_prefill_tokens=self._hooks.prefill_tokens(),
+            force_action=self._force_action,
+            must_fetch=must_fetch,
         )
         if outcome.action != ACTION_RETRIEVE:
             logger.info(
@@ -984,7 +1031,8 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         if self._decision is not None:
             # 配置 decision_addr：命中查询先调决策服务（D67），决策输出替代
-            # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。
+            # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。must_fetch
+            # 承诺标记随查询携带（D123）。
             plan = self._decision_plan(
                 request,
                 request_id,
@@ -992,6 +1040,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 start_block,
                 block_size,
                 num_computed_tokens,
+                must_fetch=self._must_fetch_of(request),
             )
         else:
             plan = self._lookup_plan(
@@ -1206,19 +1255,30 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
 
     def _report_completion(
-        self, request_id: str, completed_ms: int, *, fetch_ok: bool
+        self,
+        request_id: str,
+        completed_ms: int,
+        *,
+        fetch_ok: bool,
+        fetch_status: int | None = None,
+        fetch_failure_kind: int | None = None,
     ) -> None:
         """经 report.py 回填一次取回完成（D85），每请求一次，失败静默。
 
-        时机口径：上报点选在请求级终态落定处一次携带 D85 四字段（终态一次
+        时机口径：上报点选在请求级终态落定处一次携带 D85 字段（终态一次
         上报），依据有二——M8 计划条目「每条请求级事件对应一次回填调用」；
         D93 回填按请求 id 定位重写整行，completed_ms 与 ttft_ms 同次落盘，拆
         两次上报会把中间态 TTFT 写成占位假值。取回产出标记按 D107：完成块
         集合非空为真，装配前置失败与零产出失败为假，completed_ms 是终态
-        时刻，成败由产出标记区分。TTFT 产生晚于装配完成（首 token 在
-        prefill 之后），connector 钩子集内拿不到引擎首 token 时刻（vLLM v1
-        的 TTFT 统计不在 Request 对象上），ttft_ms 以 0 占位，待进度钩子
-        （D88，M9）接入后在此触发点补齐。
+        时刻，成败由产出标记区分。取回结果成败按 D85：终态失败（装配前置
+        失败、零产出终态失败含期限错过撤读）随报文携带失败值，违约判定据
+        此触发（D123）；产出非空的终态与成功路径保持旧口径不携带成败（D85
+        未携带按旧口径只看产出标记，D107 产出真不能记失败）。失败原因细分
+        按 D125：只在成败为失败时随报文携带，成功路径不携带，细分取值由各
+        失败路径判定。TTFT 产生晚于
+        装配完成（首 token 在 prefill 之后），connector 钩子集内拿不到引擎
+        首 token 时刻（vLLM v1 的 TTFT 统计不在 Request 对象上），ttft_ms
+        以 0 占位，待进度钩子（D88，M9）接入后在此触发点补齐。
         """
         if self._report is None or request_id in self._completion_reported:
             return
@@ -1226,7 +1286,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 时刻取单调时钟毫秒（R54）。上报失败静默（D85、R55）：ReportClient
         # 内部吞 RPC 异常，这里再兜底一层，上报旁路不影响取回链路。
         try:
-            self._report.report(request_id, completed_ms, 0, fetch_ok)
+            self._report.report(
+                request_id, completed_ms, 0, fetch_ok, fetch_status, fetch_failure_kind
+            )
         except Exception as exc:
             logger.warning(
                 "kvferry report completion request_id=%s reason=%s result=failed",
@@ -1265,11 +1327,33 @@ class KVFerryConnector(KVConnectorBase_V1):
             event.transferred_bytes,
         )
         # 请求级事件（D61）后触发回填（D85）：completed_ms 取终态落定时刻，
-        # 取回产出标记按完成块集合是否非空取值（D107）。
+        # 取回产出标记按完成块集合是否非空取值（D107）。完成集合为空且失败
+        # 集合非空是终态失败（期限错过撤读等，D85、D123），成败随报文携带
+        # 失败值；产出非空的终态与成功路径保持旧口径不携带成败（D85、D107）。
+        # 失败原因细分按 D125：零产出失败且终态时刻已过块期限即期限错过撤读
+        # （同请求各块期限同值取最早期限，D56），其余零产出失败按其他细分。
+        failure_kind = None
+        if event.failed_block_ids and not event.completed_block_ids:
+            deadline = (
+                min(binding.block_deadlines)
+                if binding.block_deadlines
+                else binding.deadline_ms
+            )
+            failure_kind = (
+                FETCH_FAILURE_KIND_DEADLINE_MISSED
+                if self._clock() >= deadline
+                else FETCH_FAILURE_KIND_OTHER
+            )
         self._report_completion(
             event.request_id,
             self._clock(),
             fetch_ok=bool(event.completed_block_ids),
+            fetch_status=(
+                FETCH_STATUS_FAILED
+                if event.failed_block_ids and not event.completed_block_ids
+                else None
+            ),
+            fetch_failure_kind=failure_kind,
         )
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
@@ -1296,14 +1380,28 @@ class KVFerryConnector(KVConnectorBase_V1):
         failed = set(connector_output.failed_recving or ())
         for request_id in recved:
             settled_failed = False
+            failure_kind = None
             with self._bindings_lock:
                 binding = self._bindings.get(request_id)
-                if binding is None or binding.phase is not BindingPhase.TRANSFERRING:
+                if binding is None:
                     continue
-                binding.phase = (
-                    BindingPhase.FAILED if request_id in failed else BindingPhase.DONE
-                )
-                settled_failed = request_id in failed
+                if binding.phase is BindingPhase.TRANSFERRING:
+                    binding.phase = (
+                        BindingPhase.FAILED if request_id in failed else BindingPhase.DONE
+                    )
+                    settled_failed = request_id in failed
+                    if settled_failed:
+                        # worker 回执失败（D61 未经本实例或 worker 装配失败）：
+                        # 细分按 worker 回执失败携带（D125）。
+                        failure_kind = FETCH_FAILURE_KIND_WORKER_REPORT_FAILED
+                elif binding.phase is BindingPhase.FAILED and request_id in failed:
+                    # 装配前置失败的终态已在登记时落定（无映射无传输），worker
+                    # 对终态计划直报失败的回流在此收口触发回填（D85、D123）；
+                    # 细分按装配前置失败携带（D125）。
+                    settled_failed = True
+                    failure_kind = FETCH_FAILURE_KIND_BINDING_FAILED
+                else:
+                    continue
             logger.info(
                 "kvferry upstream recv settled request_id=%s failed=%s result=%s",
                 request_id,
@@ -1312,9 +1410,15 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             # worker 回执终态兜底触发回填（D64→D85）：跨进程两段式回执下
             # D61 事件不经本实例时，回流落终态是唯一终态信号。产出标记按
-            # D107：worker 回执失败的请求完成块集合为空，取假值。
+            # D107：worker 回执失败的请求完成块集合为空，取假值；请求级
+            # 终态失败成败随报文携带失败值（D85、D123），细分按失败路径
+            # 携带（D125），成功路径不携带。
             self._report_completion(
-                request_id, self._clock(), fetch_ok=not settled_failed
+                request_id,
+                self._clock(),
+                fetch_ok=not settled_failed,
+                fetch_status=FETCH_STATUS_FAILED if settled_failed else None,
+                fetch_failure_kind=failure_kind,
             )
 
     def request_finished(

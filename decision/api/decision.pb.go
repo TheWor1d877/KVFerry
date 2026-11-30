@@ -75,6 +75,165 @@ func (DecisionAction) EnumDescriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{0}
 }
 
+// D122：force_action 旁路动作两值，非零即旁路，决策跳过仲裁算术直接输出指定动作。
+type ForceAction int32
+
+const (
+	ForceAction_FORCE_ACTION_UNSPECIFIED ForceAction = 0
+	ForceAction_FORCE_ACTION_RETRIEVE    ForceAction = 1 // 强制取回
+	ForceAction_FORCE_ACTION_RECOMPUTE   ForceAction = 2 // 强制重算
+)
+
+// Enum value maps for ForceAction.
+var (
+	ForceAction_name = map[int32]string{
+		0: "FORCE_ACTION_UNSPECIFIED",
+		1: "FORCE_ACTION_RETRIEVE",
+		2: "FORCE_ACTION_RECOMPUTE",
+	}
+	ForceAction_value = map[string]int32{
+		"FORCE_ACTION_UNSPECIFIED": 0,
+		"FORCE_ACTION_RETRIEVE":    1,
+		"FORCE_ACTION_RECOMPUTE":   2,
+	}
+)
+
+func (x ForceAction) Enum() *ForceAction {
+	p := new(ForceAction)
+	*p = x
+	return p
+}
+
+func (x ForceAction) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ForceAction) Descriptor() protoreflect.EnumDescriptor {
+	return file_decision_proto_enumTypes[1].Descriptor()
+}
+
+func (ForceAction) Type() protoreflect.EnumType {
+	return &file_decision_proto_enumTypes[1]
+}
+
+func (x ForceAction) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ForceAction.Descriptor instead.
+func (ForceAction) EnumDescriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{1}
+}
+
+// D85：取回结果成败三值。成功表示该请求取回终态成功；失败表示装配前置失败等
+// 终态失败，completed_ms 为终态时刻。未携带按旧口径只看取回产出标记（D107）。
+type FetchStatus int32
+
+const (
+	FetchStatus_FETCH_STATUS_UNSPECIFIED FetchStatus = 0
+	FetchStatus_FETCH_STATUS_SUCCESS     FetchStatus = 1
+	FetchStatus_FETCH_STATUS_FAILED      FetchStatus = 2
+)
+
+// Enum value maps for FetchStatus.
+var (
+	FetchStatus_name = map[int32]string{
+		0: "FETCH_STATUS_UNSPECIFIED",
+		1: "FETCH_STATUS_SUCCESS",
+		2: "FETCH_STATUS_FAILED",
+	}
+	FetchStatus_value = map[string]int32{
+		"FETCH_STATUS_UNSPECIFIED": 0,
+		"FETCH_STATUS_SUCCESS":     1,
+		"FETCH_STATUS_FAILED":      2,
+	}
+)
+
+func (x FetchStatus) Enum() *FetchStatus {
+	p := new(FetchStatus)
+	*p = x
+	return p
+}
+
+func (x FetchStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (FetchStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_decision_proto_enumTypes[2].Descriptor()
+}
+
+func (FetchStatus) Type() protoreflect.EnumType {
+	return &file_decision_proto_enumTypes[2]
+}
+
+func (x FetchStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use FetchStatus.Descriptor instead.
+func (FetchStatus) EnumDescriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{2}
+}
+
+// D125：取回失败原因细分四值加未指定，只在取回结果成败为失败（D85）时随回填
+// 报文携带，供违约事件归因（D123）；成功路径不携带，成败非失败时携带细分按
+// 非法拒绝（D125）。
+type FetchFailureKind int32
+
+const (
+	FetchFailureKind_FETCH_FAILURE_KIND_UNSPECIFIED          FetchFailureKind = 0
+	FetchFailureKind_FETCH_FAILURE_KIND_DEADLINE_MISSED      FetchFailureKind = 1 // 期限错过：期限撤读零产出终态失败
+	FetchFailureKind_FETCH_FAILURE_KIND_BINDING_FAILED       FetchFailureKind = 2 // 装配前置失败：映射校验不符或登记异常
+	FetchFailureKind_FETCH_FAILURE_KIND_WORKER_REPORT_FAILED FetchFailureKind = 3 // worker 回执失败：worker 装配或回流失败
+	FetchFailureKind_FETCH_FAILURE_KIND_OTHER                FetchFailureKind = 4 // 其他：未归类的零产出终态失败
+)
+
+// Enum value maps for FetchFailureKind.
+var (
+	FetchFailureKind_name = map[int32]string{
+		0: "FETCH_FAILURE_KIND_UNSPECIFIED",
+		1: "FETCH_FAILURE_KIND_DEADLINE_MISSED",
+		2: "FETCH_FAILURE_KIND_BINDING_FAILED",
+		3: "FETCH_FAILURE_KIND_WORKER_REPORT_FAILED",
+		4: "FETCH_FAILURE_KIND_OTHER",
+	}
+	FetchFailureKind_value = map[string]int32{
+		"FETCH_FAILURE_KIND_UNSPECIFIED":          0,
+		"FETCH_FAILURE_KIND_DEADLINE_MISSED":      1,
+		"FETCH_FAILURE_KIND_BINDING_FAILED":       2,
+		"FETCH_FAILURE_KIND_WORKER_REPORT_FAILED": 3,
+		"FETCH_FAILURE_KIND_OTHER":                4,
+	}
+)
+
+func (x FetchFailureKind) Enum() *FetchFailureKind {
+	p := new(FetchFailureKind)
+	*p = x
+	return p
+}
+
+func (x FetchFailureKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (FetchFailureKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_decision_proto_enumTypes[3].Descriptor()
+}
+
+func (FetchFailureKind) Type() protoreflect.EnumType {
+	return &file_decision_proto_enumTypes[3]
+}
+
+func (x FetchFailureKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use FetchFailureKind.Descriptor instead.
+func (FetchFailureKind) EnumDescriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{3}
+}
+
 // D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
 // 结构口径（D65），按来源节点拆条随响应携带多条（D56、D103）。
 type WarmupInstruction struct {
@@ -261,13 +420,15 @@ type DecisionQueryRequest struct {
 	TraceId           string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
 	RequestId         string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Session           string                 `protobuf:"bytes,3,opt,name=session,proto3" json:"session,omitempty"`
-	PrefixHashes      []string               `protobuf:"bytes,4,rep,name=prefix_hashes,json=prefixHashes,proto3" json:"prefix_hashes,omitempty"`                   // D67：前缀哈希链，按前缀深度顺序
-	QueueLength       int64                  `protobuf:"varint,5,opt,name=queue_length,json=queueLength,proto3" json:"queue_length,omitempty"`                     // D67：当前引擎等待队列长度
-	LastCallbackMs    int64                  `protobuf:"varint,6,opt,name=last_callback_ms,json=lastCallbackMs,proto3" json:"last_callback_ms,omitempty"`          // D67：上一次决策回调耗时，毫秒，首请求为 0
-	LastAvgStepMs     int64                  `protobuf:"varint,7,opt,name=last_avg_step_ms,json=lastAvgStepMs,proto3" json:"last_avg_step_ms,omitempty"`           // D88：近期平均 decode 步时间，毫秒，0 表示无数据
-	LastDecodeBatch   int64                  `protobuf:"varint,8,opt,name=last_decode_batch,json=lastDecodeBatch,proto3" json:"last_decode_batch,omitempty"`       // D88：最近一次上报的 decode 批，0 表示无数据
-	LastPrefillTokens int64                  `protobuf:"varint,9,opt,name=last_prefill_tokens,json=lastPrefillTokens,proto3" json:"last_prefill_tokens,omitempty"` // D88：最近一次上报的 prefill 段量，0 表示无数据
-	ReplicaId         string                 `protobuf:"bytes,10,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`                           // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
+	PrefixHashes      []string               `protobuf:"bytes,4,rep,name=prefix_hashes,json=prefixHashes,proto3" json:"prefix_hashes,omitempty"`                                     // D67：前缀哈希链，按前缀深度顺序
+	QueueLength       int64                  `protobuf:"varint,5,opt,name=queue_length,json=queueLength,proto3" json:"queue_length,omitempty"`                                       // D67：当前引擎等待队列长度
+	LastCallbackMs    int64                  `protobuf:"varint,6,opt,name=last_callback_ms,json=lastCallbackMs,proto3" json:"last_callback_ms,omitempty"`                            // D67：上一次决策回调耗时，毫秒，首请求为 0
+	LastAvgStepMs     int64                  `protobuf:"varint,7,opt,name=last_avg_step_ms,json=lastAvgStepMs,proto3" json:"last_avg_step_ms,omitempty"`                             // D88：近期平均 decode 步时间，毫秒，0 表示无数据
+	LastDecodeBatch   int64                  `protobuf:"varint,8,opt,name=last_decode_batch,json=lastDecodeBatch,proto3" json:"last_decode_batch,omitempty"`                         // D88：最近一次上报的 decode 批，0 表示无数据
+	LastPrefillTokens int64                  `protobuf:"varint,9,opt,name=last_prefill_tokens,json=lastPrefillTokens,proto3" json:"last_prefill_tokens,omitempty"`                   // D88：最近一次上报的 prefill 段量，0 表示无数据
+	ReplicaId         string                 `protobuf:"bytes,10,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`                                             // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
+	ForceAction       ForceAction            `protobuf:"varint,11,opt,name=force_action,json=forceAction,proto3,enum=kvferry.decision.v1.ForceAction" json:"force_action,omitempty"` // D122：旁路动作，非零时跳过仲裁算术直接输出指定动作（D122）
+	MustFetch         bool                   `protobuf:"varint,12,opt,name=must_fetch,json=mustFetch,proto3" json:"must_fetch,omitempty"`                                            // D123：must_fetch 策略随查询携带，承诺违约判定依据（D123）
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -372,6 +533,20 @@ func (x *DecisionQueryRequest) GetReplicaId() string {
 	return ""
 }
 
+func (x *DecisionQueryRequest) GetForceAction() ForceAction {
+	if x != nil {
+		return x.ForceAction
+	}
+	return ForceAction_FORCE_ACTION_UNSPECIFIED
+}
+
+func (x *DecisionQueryRequest) GetMustFetch() bool {
+	if x != nil {
+		return x.MustFetch
+	}
+	return false
+}
+
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
 // 每块块期限由 BlockEntry 承载（D68、R54），原因仅在重算时取块期限不足或算术判重算，
 // 取回与不可取回为空。
@@ -443,16 +618,20 @@ func (x *DecisionQueryResponse) GetWarmup() []*WarmupInstruction {
 	return nil
 }
 
-// D85、D107、R54：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回产出标记，
-// 时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。
+// D85、D107、R54、D125：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回
+// 产出标记，时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。取回
+// 结果成败随报文携带（D85），失败时 completed_ms 为终态时刻；未携带按旧口径
+// 只看产出标记（D107）。失败原因细分只在成败为失败时携带（D125）。
 type ReportCompletionRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	CompletedMs   int64                  `protobuf:"varint,2,opt,name=completed_ms,json=completedMs,proto3" json:"completed_ms,omitempty"`
-	TtftMs        int64                  `protobuf:"varint,3,opt,name=ttft_ms,json=ttftMs,proto3" json:"ttft_ms,omitempty"`
-	FetchOk       bool                   `protobuf:"varint,4,opt,name=fetch_ok,json=fetchOk,proto3" json:"fetch_ok,omitempty"` // D107：取回产出标记，装配前置失败与零产出失败取假值
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	RequestId        string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	CompletedMs      int64                  `protobuf:"varint,2,opt,name=completed_ms,json=completedMs,proto3" json:"completed_ms,omitempty"`
+	TtftMs           int64                  `protobuf:"varint,3,opt,name=ttft_ms,json=ttftMs,proto3" json:"ttft_ms,omitempty"`
+	FetchOk          bool                   `protobuf:"varint,4,opt,name=fetch_ok,json=fetchOk,proto3" json:"fetch_ok,omitempty"`                                                                        // D107：取回产出标记，装配前置失败与零产出失败取假值
+	FetchStatus      FetchStatus            `protobuf:"varint,5,opt,name=fetch_status,json=fetchStatus,proto3,enum=kvferry.decision.v1.FetchStatus" json:"fetch_status,omitempty"`                       // D85：取回结果成败，装配前置失败取失败（D85）
+	FetchFailureKind FetchFailureKind       `protobuf:"varint,6,opt,name=fetch_failure_kind,json=fetchFailureKind,proto3,enum=kvferry.decision.v1.FetchFailureKind" json:"fetch_failure_kind,omitempty"` // D125：取回失败原因细分，仅成败为失败时携带
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ReportCompletionRequest) Reset() {
@@ -511,6 +690,20 @@ func (x *ReportCompletionRequest) GetFetchOk() bool {
 		return x.FetchOk
 	}
 	return false
+}
+
+func (x *ReportCompletionRequest) GetFetchStatus() FetchStatus {
+	if x != nil {
+		return x.FetchStatus
+	}
+	return FetchStatus_FETCH_STATUS_UNSPECIFIED
+}
+
+func (x *ReportCompletionRequest) GetFetchFailureKind() FetchFailureKind {
+	if x != nil {
+		return x.FetchFailureKind
+	}
+	return FetchFailureKind_FETCH_FAILURE_KIND_UNSPECIFIED
 }
 
 // D85：回填响应，决策服务确认接收。
@@ -699,7 +892,7 @@ const file_decision_proto_rawDesc = "" +
 	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
-	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\x80\x03\n" +
+	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xe4\x03\n" +
 	"\x14DecisionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
@@ -713,18 +906,23 @@ const file_decision_proto_rawDesc = "" +
 	"\x13last_prefill_tokens\x18\t \x01(\x03R\x11lastPrefillTokens\x12\x1d\n" +
 	"\n" +
 	"replica_id\x18\n" +
-	" \x01(\tR\treplicaId\"\xf1\x01\n" +
+	" \x01(\tR\treplicaId\x12C\n" +
+	"\fforce_action\x18\v \x01(\x0e2 .kvferry.decision.v1.ForceActionR\vforceAction\x12\x1d\n" +
+	"\n" +
+	"must_fetch\x18\f \x01(\bR\tmustFetch\"\xf1\x01\n" +
 	"\x15DecisionQueryResponse\x12;\n" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12>\n" +
-	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\"\x8f\x01\n" +
+	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\"\xa9\x02\n" +
 	"\x17ReportCompletionRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +
 	"\fcompleted_ms\x18\x02 \x01(\x03R\vcompletedMs\x12\x17\n" +
 	"\attft_ms\x18\x03 \x01(\x03R\x06ttftMs\x12\x19\n" +
-	"\bfetch_ok\x18\x04 \x01(\bR\afetchOk\"6\n" +
+	"\bfetch_ok\x18\x04 \x01(\bR\afetchOk\x12C\n" +
+	"\ffetch_status\x18\x05 \x01(\x0e2 .kvferry.decision.v1.FetchStatusR\vfetchStatus\x12S\n" +
+	"\x12fetch_failure_kind\x18\x06 \x01(\x0e2%.kvferry.decision.v1.FetchFailureKindR\x10fetchFailureKind\"6\n" +
 	"\x18ReportCompletionResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\"\xa3\x01\n" +
 	"\x11ReportGearRequest\x12\x1d\n" +
@@ -742,7 +940,21 @@ const file_decision_proto_rawDesc = "" +
 	"\x1bDECISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18DECISION_ACTION_RETRIEVE\x10\x01\x12\x1d\n" +
 	"\x19DECISION_ACTION_RECOMPUTE\x10\x02\x12#\n" +
-	"\x1fDECISION_ACTION_NOT_RETRIEVABLE\x10\x032\xc7\x02\n" +
+	"\x1fDECISION_ACTION_NOT_RETRIEVABLE\x10\x03*b\n" +
+	"\vForceAction\x12\x1c\n" +
+	"\x18FORCE_ACTION_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15FORCE_ACTION_RETRIEVE\x10\x01\x12\x1a\n" +
+	"\x16FORCE_ACTION_RECOMPUTE\x10\x02*^\n" +
+	"\vFetchStatus\x12\x1c\n" +
+	"\x18FETCH_STATUS_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14FETCH_STATUS_SUCCESS\x10\x01\x12\x17\n" +
+	"\x13FETCH_STATUS_FAILED\x10\x02*\xd0\x01\n" +
+	"\x10FetchFailureKind\x12\"\n" +
+	"\x1eFETCH_FAILURE_KIND_UNSPECIFIED\x10\x00\x12&\n" +
+	"\"FETCH_FAILURE_KIND_DEADLINE_MISSED\x10\x01\x12%\n" +
+	"!FETCH_FAILURE_KIND_BINDING_FAILED\x10\x02\x12+\n" +
+	"'FETCH_FAILURE_KIND_WORKER_REPORT_FAILED\x10\x03\x12\x1c\n" +
+	"\x18FETCH_FAILURE_KIND_OTHER\x10\x042\xc7\x02\n" +
 	"\rDecisionQuery\x12f\n" +
 	"\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n" +
 	"\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n" +
@@ -761,38 +973,44 @@ func file_decision_proto_rawDescGZIP() []byte {
 	return file_decision_proto_rawDescData
 }
 
-var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
 var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_decision_proto_goTypes = []any{
 	(DecisionAction)(0),              // 0: kvferry.decision.v1.DecisionAction
-	(*WarmupInstruction)(nil),        // 1: kvferry.decision.v1.WarmupInstruction
-	(*BlockEntry)(nil),               // 2: kvferry.decision.v1.BlockEntry
-	(*LayerBlocks)(nil),              // 3: kvferry.decision.v1.LayerBlocks
-	(*DecisionQueryRequest)(nil),     // 4: kvferry.decision.v1.DecisionQueryRequest
-	(*DecisionQueryResponse)(nil),    // 5: kvferry.decision.v1.DecisionQueryResponse
-	(*ReportCompletionRequest)(nil),  // 6: kvferry.decision.v1.ReportCompletionRequest
-	(*ReportCompletionResponse)(nil), // 7: kvferry.decision.v1.ReportCompletionResponse
-	(*ReportGearRequest)(nil),        // 8: kvferry.decision.v1.ReportGearRequest
-	(*ReportGearResponse)(nil),       // 9: kvferry.decision.v1.ReportGearResponse
-	(api.BlockLayer)(0),              // 10: kvferry.storage.v1.BlockLayer
+	(ForceAction)(0),                 // 1: kvferry.decision.v1.ForceAction
+	(FetchStatus)(0),                 // 2: kvferry.decision.v1.FetchStatus
+	(FetchFailureKind)(0),            // 3: kvferry.decision.v1.FetchFailureKind
+	(*WarmupInstruction)(nil),        // 4: kvferry.decision.v1.WarmupInstruction
+	(*BlockEntry)(nil),               // 5: kvferry.decision.v1.BlockEntry
+	(*LayerBlocks)(nil),              // 6: kvferry.decision.v1.LayerBlocks
+	(*DecisionQueryRequest)(nil),     // 7: kvferry.decision.v1.DecisionQueryRequest
+	(*DecisionQueryResponse)(nil),    // 8: kvferry.decision.v1.DecisionQueryResponse
+	(*ReportCompletionRequest)(nil),  // 9: kvferry.decision.v1.ReportCompletionRequest
+	(*ReportCompletionResponse)(nil), // 10: kvferry.decision.v1.ReportCompletionResponse
+	(*ReportGearRequest)(nil),        // 11: kvferry.decision.v1.ReportGearRequest
+	(*ReportGearResponse)(nil),       // 12: kvferry.decision.v1.ReportGearResponse
+	(api.BlockLayer)(0),              // 13: kvferry.storage.v1.BlockLayer
 }
 var file_decision_proto_depIdxs = []int32{
-	10, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
-	2,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
-	0,  // 2: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
-	3,  // 3: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
-	1,  // 4: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
-	4,  // 5: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
-	6,  // 6: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
-	8,  // 7: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
-	5,  // 8: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
-	7,  // 9: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
-	9,  // 10: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
-	8,  // [8:11] is the sub-list for method output_type
-	5,  // [5:8] is the sub-list for method input_type
-	5,  // [5:5] is the sub-list for extension type_name
-	5,  // [5:5] is the sub-list for extension extendee
-	0,  // [0:5] is the sub-list for field type_name
+	13, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
+	5,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
+	1,  // 2: kvferry.decision.v1.DecisionQueryRequest.force_action:type_name -> kvferry.decision.v1.ForceAction
+	0,  // 3: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
+	6,  // 4: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
+	4,  // 5: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
+	2,  // 6: kvferry.decision.v1.ReportCompletionRequest.fetch_status:type_name -> kvferry.decision.v1.FetchStatus
+	3,  // 7: kvferry.decision.v1.ReportCompletionRequest.fetch_failure_kind:type_name -> kvferry.decision.v1.FetchFailureKind
+	7,  // 8: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
+	9,  // 9: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
+	11, // 10: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
+	8,  // 11: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
+	10, // 12: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
+	12, // 13: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
+	11, // [11:14] is the sub-list for method output_type
+	8,  // [8:11] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_decision_proto_init() }
@@ -805,7 +1023,7 @@ func file_decision_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_decision_proto_rawDesc), len(file_decision_proto_rawDesc)),
-			NumEnums:      1,
+			NumEnums:      4,
 			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,

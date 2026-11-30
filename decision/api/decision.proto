@@ -14,6 +14,32 @@ enum DecisionAction {
   DECISION_ACTION_NOT_RETRIEVABLE = 3; // 不可取回
 }
 
+// D122：force_action 旁路动作两值，非零即旁路，决策跳过仲裁算术直接输出指定动作。
+enum ForceAction {
+  FORCE_ACTION_UNSPECIFIED = 0;
+  FORCE_ACTION_RETRIEVE = 1;  // 强制取回
+  FORCE_ACTION_RECOMPUTE = 2; // 强制重算
+}
+
+// D85：取回结果成败三值。成功表示该请求取回终态成功；失败表示装配前置失败等
+// 终态失败，completed_ms 为终态时刻。未携带按旧口径只看取回产出标记（D107）。
+enum FetchStatus {
+  FETCH_STATUS_UNSPECIFIED = 0;
+  FETCH_STATUS_SUCCESS = 1;
+  FETCH_STATUS_FAILED = 2;
+}
+
+// D125：取回失败原因细分四值加未指定，只在取回结果成败为失败（D85）时随回填
+// 报文携带，供违约事件归因（D123）；成功路径不携带，成败非失败时携带细分按
+// 非法拒绝（D125）。
+enum FetchFailureKind {
+  FETCH_FAILURE_KIND_UNSPECIFIED = 0;
+  FETCH_FAILURE_KIND_DEADLINE_MISSED = 1;      // 期限错过：期限撤读零产出终态失败
+  FETCH_FAILURE_KIND_BINDING_FAILED = 2;       // 装配前置失败：映射校验不符或登记异常
+  FETCH_FAILURE_KIND_WORKER_REPORT_FAILED = 3; // worker 回执失败：worker 装配或回流失败
+  FETCH_FAILURE_KIND_OTHER = 4;                // 其他：未归类的零产出终态失败
+}
+
 // D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
 // 结构口径（D65），按来源节点拆条随响应携带多条（D56、D103）。
 message WarmupInstruction {
@@ -51,6 +77,8 @@ message DecisionQueryRequest {
   int64 last_decode_batch = 8;       // D88：最近一次上报的 decode 批，0 表示无数据
   int64 last_prefill_tokens = 9;     // D88：最近一次上报的 prefill 段量，0 表示无数据
   string replica_id = 10;            // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
+  ForceAction force_action = 11;     // D122：旁路动作，非零时跳过仲裁算术直接输出指定动作（D122）
+  bool must_fetch = 12;              // D123：must_fetch 策略随查询携带，承诺违约判定依据（D123）
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
@@ -63,13 +91,17 @@ message DecisionQueryResponse {
   repeated WarmupInstruction warmup = 4; // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
 }
 
-// D85、D107、R54：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回产出标记，
-// 时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。
+// D85、D107、R54、D125：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回
+// 产出标记，时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。取回
+// 结果成败随报文携带（D85），失败时 completed_ms 为终态时刻；未携带按旧口径
+// 只看产出标记（D107）。失败原因细分只在成败为失败时携带（D125）。
 message ReportCompletionRequest {
   string request_id = 1;
   int64 completed_ms = 2;
   int64 ttft_ms = 3;
   bool fetch_ok = 4; // D107：取回产出标记，装配前置失败与零产出失败取假值
+  FetchStatus fetch_status = 5; // D85：取回结果成败，装配前置失败取失败（D85）
+  FetchFailureKind fetch_failure_kind = 6; // D125：取回失败原因细分，仅成败为失败时携带
 }
 
 // D85：回填响应，决策服务确认接收。

@@ -38,14 +38,14 @@ const (
 // Event 是升温事件（D86）：搬回字节、耗时、浪费字节与误判标记随会话与落空原因
 // 落升温事件表，写入方经 Sink 注入，未注入时只打日志不外发。
 type Event struct {
-	Session     string
-	Kind        EventKind
-	BlockCount  int64
-	Bytes       int64  // 搬回字节（D86），下发时记计划字节；bench 侧 warmup.jsonl 行字段 restored_bytes 与本字段语义同源（D86 同一口径，两侧定名各自沿用）
-	DurationMs  int64  // 耗时（D86），下发时记搬运估计耗时，中止时记下发到中止的时长
-	WastedBytes int64  // 浪费字节（D86），中止时记计划字节
-	Misjudged   bool   // 误判标记（D86），落空中止置 true
-	Reason      string // 落空判据取值（D83），非中止事件为空
+	Session       string
+	Kind          EventKind
+	BlockCount    int64
+	RestoredBytes int64  // 搬回字节（D86、D124），下发时记计划字节；与 bench 侧 warmup.jsonl 行字段 restored_bytes 定名统一（D124，D86 同一口径）
+	DurationMs    int64  // 耗时（D86），下发时记搬运估计耗时，中止时记下发到中止的时长
+	WastedBytes   int64  // 浪费字节（D86），中止时记计划字节
+	Misjudged     bool   // 误判标记（D86），落空中止置 true
+	Reason        string // 落空判据取值（D83），非中止事件为空
 }
 
 // Instruction 是升温指令（D103、D65）：按来源节点拆条（D56），限速值随指令携带（D66）。
@@ -246,11 +246,11 @@ func (d *Decider) Judge(in Input) []Instruction {
 		p50:    stats.P50,
 	})
 	d.emit(Event{
-		Session:    in.Session,
-		Kind:       EventDispatch,
-		BlockCount: int64(issued),
-		Bytes:      issuedBytes,
-		DurationMs: moveMs,
+		Session:       in.Session,
+		Kind:          EventDispatch,
+		BlockCount:    int64(issued),
+		RestoredBytes: issuedBytes,
+		DurationMs:    moveMs,
 	})
 	d.log.Info("warmup dispatch", telemetry.Fields{
 		Session:    in.Session,
@@ -284,14 +284,14 @@ func (d *Decider) settle(session string, hitDepth int64, now time.Time) {
 		return
 	}
 	d.emit(Event{
-		Session:     session,
-		Kind:        EventAbort,
-		BlockCount:  p.blocks,
-		Bytes:       p.bytes,
-		DurationMs:  now.Sub(p.at).Milliseconds(),
-		WastedBytes: p.bytes,
-		Misjudged:   true,
-		Reason:      reason,
+		Session:       session,
+		Kind:          EventAbort,
+		BlockCount:    p.blocks,
+		RestoredBytes: p.bytes,
+		DurationMs:    now.Sub(p.at).Milliseconds(),
+		WastedBytes:   p.bytes,
+		Misjudged:     true,
+		Reason:        reason,
 	})
 	d.log.Warn("warmup abort", telemetry.Fields{
 		Session:     session,

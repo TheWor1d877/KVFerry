@@ -24,6 +24,8 @@ from kvferry_connector.decision import (
     ACTION_RECOMPUTE,
     ACTION_RETRIEVE,
     DEFAULT_DECISION_RPC_TIMEOUT_MS,
+    FORCE_ACTION_RECOMPUTE,
+    FORCE_ACTION_RETRIEVE,
     DecisionClient,
     DecisionWarmup,
     GrpcDecisionClient,
@@ -194,11 +196,16 @@ def _make_connector(
     registrar=lambda binding: None,
     clock=None,
     block_size: int = BLOCK_SIZE,
+    extra_config: dict | None = None,
+    force_action=None,
 ) -> KVFerryConnector:
+    extra = {"block_size": block_size}
+    if extra_config:
+        extra.update(extra_config)
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
-        kv_connector_extra_config={"block_size": block_size},
+        kv_connector_extra_config=extra,
     )
     vllm_config = SimpleNamespace(
         kv_transfer_config=cfg, cache_config=SimpleNamespace(block_size=block_size)
@@ -214,6 +221,7 @@ def _make_connector(
         registrar=registrar,
         clock=clock,
         block_size=block_size,
+        force_action=force_action,
     )
 
 
@@ -620,6 +628,154 @@ def test_upstream_decision_carries_per_block_nodes(hub):
     assert binding.block_nodes == ("node-a", "node-a", "node-b")
 
 
+def test_upstream_decision_carries_must_fetch_policy(hub):
+    """n=must_fetch 的请求策略随决策查询携带承诺标记（D123、D84）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    call = FakeDecisionCall(
+        _response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    request = _real_request("r1", hashes)
+    request.kv_transfer_params = {"n": "must_fetch"}
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    assert call.requests[0].must_fetch is True
+
+
+def test_upstream_decision_must_fetch_defaults_false(hub):
+    """pin 与 release 不构成承诺，键缺省同样不携带（D123、2 架构三值语义不变）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    call = FakeDecisionCall(
+        _response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+
+    for index, policy in enumerate(("pin", "release", None)):
+        request = _real_request(f"r-{index}", hashes)
+        if policy is not None:
+            request.kv_transfer_params = {"n": policy}
+        assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    assert [req.must_fetch for req in call.requests] == [False, False, False]
+
+
+def test_upstream_decision_carries_force_action_from_extra_config(hub):
+    """kv_connector_extra_config 注入的强制取回旁路动作随决策查询携带（D122）。
+
+    bench 强制对照组（fetch-all）经装配层 extra_config 下发，决策侧跳过仲裁
+    直接输出动作并标 bypass。
+    """
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    call = FakeDecisionCall(
+        _response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector = _make_connector(
+        decision=DecisionClient(call),
+        lookup=FakeLookup(set()),
+        extra_config={"force_action": decision_pb2.FORCE_ACTION_RETRIEVE},
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RETRIEVE
+
+
+def test_upstream_decision_carries_force_action_recompute_param(hub):
+    """构造参数注入的强制重算旁路动作随决策查询携带（D122）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    call = FakeDecisionCall(
+        _response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector = _make_connector(
+        decision=DecisionClient(call),
+        lookup=FakeLookup(set()),
+        force_action=decision_pb2.FORCE_ACTION_RECOMPUTE,
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RECOMPUTE
+
+
+def test_upstream_decision_force_action_defaults_unspecified(hub):
+    """未注入 force_action 时查询不带旁路动作（kvferry 组走真实仲裁，D122）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    call = FakeDecisionCall(
+        _response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_UNSPECIFIED
+
+
+def test_upstream_force_action_retrieve_walks_recompute_on_fallback(hub):
+    """强制取回但决策侧枚举不可行退回重算：响应为重算无块列表，连接器走重算不取回（D122）。
+
+    decision 侧旁路枚举判不可取回时退回重算语义直接输出重算，不制造空块列表
+    响应；connector 按重算动作走引擎原生路径，空块列表 decision_zero 放弃取回
+    分支不再被旁路场景触发。
+    """
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    connector = _make_connector(
+        decision=DecisionClient(call),
+        lookup=FakeLookup(set()),
+        extra_config={"force_action": decision_pb2.FORCE_ACTION_RETRIEVE},
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RETRIEVE
+
+
+def test_upstream_force_action_recompute_walks_recompute(hub):
+    """强制重算旁路：决策输出重算无块列表，连接器照常走重算（D122 recompute 旁路无需块列表）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    connector = _make_connector(
+        decision=DecisionClient(call),
+        lookup=FakeLookup(set()),
+        extra_config={"force_action": decision_pb2.FORCE_ACTION_RECOMPUTE},
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RECOMPUTE
+
+
 def test_upstream_without_decision_addr_keeps_storage_lookup(hub):
     _arm_hub(hub)
     hashes = _hashes(2)
@@ -917,6 +1073,37 @@ def test_query_request_carries_replica_id():
     )
 
     assert call.requests[0].replica_id == "replica-0"
+
+
+def test_query_request_carries_must_fetch_and_force_action():
+    """must_fetch 与 force_action 随查询携带（D123、D122）：缺省不构成承诺不旁路。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    client = DecisionClient(call)
+
+    client.query(prefix_hashes=["h1"], queue_length=1)
+    request = call.requests[0]
+    assert request.must_fetch is False
+    assert request.force_action == decision_pb2.FORCE_ACTION_UNSPECIFIED
+
+    client.query(
+        prefix_hashes=["h1"],
+        queue_length=1,
+        must_fetch=True,
+        force_action=FORCE_ACTION_RECOMPUTE,
+    )
+    request = call.requests[1]
+    assert request.must_fetch is True
+    assert request.force_action == decision_pb2.FORCE_ACTION_RECOMPUTE
+
+
+def test_query_request_carries_force_action_retrieve():
+    """强制取回旁路动作随查询携带（D122），旁路响应只带动作（R80）。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RETRIEVE))
+    DecisionClient(call).query(
+        prefix_hashes=["h1"], queue_length=1, force_action=FORCE_ACTION_RETRIEVE
+    )
+
+    assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RETRIEVE
 
 
 def test_query_request_replica_id_defaults_empty():

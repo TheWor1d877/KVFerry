@@ -1,4 +1,4 @@
-"""决策查询客户端（M7，D67/D68/D69/R58）。
+"""决策查询客户端（M7，D67/D68/D69/R58/D122/D123）。
 
 无状态客户端：迟滞表、退回窗口与决策记录都在决策服务进程内，本模块只做请求
 组装、响应解析与超时降级。上一次回调耗时留在实例内随下一请求携带（D67、D75），
@@ -35,6 +35,13 @@ _ACTIONS = {
     decision_pb2.DECISION_ACTION_RECOMPUTE: ACTION_RECOMPUTE,
     decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE: ACTION_NOT_RETRIEVABLE,
 }
+
+# force_action 旁路动作（D122）：非零即旁路，决策跳过仲裁算术直接输出指定
+# 动作，非法值由决策服务拒绝（D122），客户端原样透传；零值即不旁路，上游
+# 查询链缺省携带它走真实仲裁。
+FORCE_ACTION_UNSPECIFIED = decision_pb2.FORCE_ACTION_UNSPECIFIED
+FORCE_ACTION_RETRIEVE = decision_pb2.FORCE_ACTION_RETRIEVE
+FORCE_ACTION_RECOMPUTE = decision_pb2.FORCE_ACTION_RECOMPUTE
 
 _LAYERS = {
     storage_pb2.BLOCK_LAYER_LOCAL: "local",
@@ -142,12 +149,16 @@ class DecisionClient:
         last_avg_step_ms: int = 0,
         last_decode_batch: int = 0,
         last_prefill_tokens: int = 0,
+        force_action: int = decision_pb2.FORCE_ACTION_UNSPECIFIED,
+        must_fetch: bool = False,
     ) -> DecisionOutcome:
         """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。
 
         last_avg_step_ms、last_decode_batch 与 last_prefill_tokens 是钩子
         聚合三项，随请求携带（D88），零值表示无数据，期限估计退回等待队列
-        长度口径（D88）。
+        长度口径（D88）。force_action 是旁路动作（D122），非零即旁路，服务
+        侧对非法值拒绝（D122）；must_fetch 是承诺标记（D123），随查询携带
+        进决策记录（D84），取回失败退回重算时按它判违约（D123）。
         """
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
@@ -160,6 +171,8 @@ class DecisionClient:
             last_decode_batch=max(0, int(last_decode_batch)),
             last_prefill_tokens=max(0, int(last_prefill_tokens)),
             replica_id=self._replica_id,
+            force_action=int(force_action),
+            must_fetch=bool(must_fetch),
         )
         started = self._clock()
         try:

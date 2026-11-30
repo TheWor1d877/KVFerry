@@ -142,7 +142,7 @@ func TestUpdateRewritesSingleLineInPlace(t *testing.T) {
 	if err := w.Add(sampleRecord("req-2")); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if err := w.Update("req-2", 1234, 87, true); err != nil {
+	if err := w.Update("req-2", 1234, 87, true, ""); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	lines := readLines(t, path)
@@ -181,13 +181,13 @@ func TestUpdateMissingRequestIDLogsNotErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if err := w.Update("req-x", 1, 1, false); err != nil {
+	if err := w.Update("req-x", 1, 1, false, ""); err != nil {
 		t.Fatalf("update on missing file should not error: %v", err)
 	}
 	if err := w.Add(sampleRecord("req-1")); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if err := w.Update("req-x", 1, 1, false); err != nil {
+	if err := w.Update("req-x", 1, 1, false, ""); err != nil {
 		t.Fatalf("update on missing id should not error: %v", err)
 	}
 	levels, fields := logs.snapshot()
@@ -239,7 +239,7 @@ func TestConcurrentAddAndUpdate(t *testing.T) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			if err := w.Update(id, 500, 20, true); err != nil {
+			if err := w.Update(id, 500, 20, true, ""); err != nil {
 				t.Errorf("update %s: %v", id, err)
 			}
 		}(id)
@@ -269,5 +269,82 @@ func TestConcurrentAddAndUpdate(t *testing.T) {
 		if !seen[id] {
 			t.Errorf("missing record for %s", id)
 		}
+	}
+}
+// TestFetchStatusRoundTrip 覆盖取回结果成败字段贯通（D85）：决策时写空值，
+// 回填带成败时填值重写，回填未携带（空串）时保持空值按旧口径。
+func TestFetchStatusRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	w, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := w.Add(sampleRecord("req-1")); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	lines := readLines(t, path)
+	var before Record
+	if err := json.Unmarshal([]byte(lines[0]), &before); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if before.FetchStatus != nil {
+		t.Errorf("fetch_status = %v before backfill, want nil", before.FetchStatus)
+	}
+	if err := w.Update("req-1", 2000, 90, false, FetchStatusFailed); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	lines = readLines(t, path)
+	var after Record
+	if err := json.Unmarshal([]byte(lines[0]), &after); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if after.FetchStatus == nil || *after.FetchStatus != FetchStatusFailed {
+		t.Errorf("fetch_status = %v, want %q", after.FetchStatus, FetchStatusFailed)
+	}
+	if after.CompletedMs == nil || *after.CompletedMs != 2000 || after.FetchOk == nil || *after.FetchOk {
+		t.Errorf("backfill fields = %v/%v, want 2000/false", after.CompletedMs, after.FetchOk)
+	}
+	// 未携带成败（空串）时字段写空值（D85 旧口径）。
+	if err := w.Add(sampleRecord("req-2")); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := w.Update("req-2", 3000, 80, true, ""); err != nil {
+		t.Fatalf("update without status: %v", err)
+	}
+	lines = readLines(t, path)
+	var second Record
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if second.FetchStatus != nil {
+		t.Errorf("fetch_status = %v, want nil when status not carried", second.FetchStatus)
+	}
+}
+
+// TestLookupReturnsRecordRow 覆盖按请求 id 读回记录行（D123）：命中返回整行，
+// 未命中返回 false。
+func TestLookupReturnsRecordRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	w, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, ok := w.Lookup("req-1"); ok {
+		t.Error("lookup on empty file reported found")
+	}
+	rec := sampleRecord("req-1")
+	rec.MustFetch = true
+	if err := w.Add(rec); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	got, ok := w.Lookup("req-1")
+	if !ok {
+		t.Fatal("lookup missed existing record")
+	}
+	if got.Session != "sess-1" || got.TableVersion != "t-v3" || !got.MustFetch {
+		t.Errorf("lookup = %+v, want session, table version and must_fetch carried", got)
+	}
+	if _, ok := w.Lookup("req-x"); ok {
+		t.Error("lookup on missing id reported found")
 	}
 }
