@@ -5,7 +5,6 @@
 
 (thewor1d877)： [C] 反向干扰子表补 prefill 段量维度，传输拖慢 prefill 的量级要实测后才知道要不要加格
 
-(thewor1d877)： [C] 探针与被动统计的越阈信号接入决策侧热切换与退回重算，联动属决策服务实现
 
 (thewor1d877)： [C] 被动统计的长尾长度档样本积累慢，采样阈值与聚合窗口按真实流量调整
 
@@ -19,7 +18,6 @@
 
 (kvferry-agent)： [C] 同一请求内边搬边算的块级流水深做：重叠执行当前只做整请求级，块级流水要动调度器块级状态与输入构造，量级与收益实测后再立项
 
-(kvferry-agent)： [C] 决策服务生产装配接线：main.go 仲裁仍是占位实现，WithGearSource 读数源装配随仲裁接线一并落地（9.1 装配节，单测已覆盖）
 
 (kvferry-agent)： [C] upstream 装配传副本标识：_build_decision 构造 GrpcDecisionClient 未传 replica_id，生产链路查询恒走满额缺省，装配处从配置取本副本标识传入（与 gear_reporter 的 replica_id 同源），待与 99.x 并行线对齐 upstream 归属后动
 

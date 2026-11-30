@@ -57,3 +57,25 @@ func (q *Querier) Hit(hash string, spec Spec) (Record, bool) {
 	}
 	return Record{}, false
 }
+
+// Hits 按块哈希返回全部登记（D89）：同块跨节点多份登记逐份返回，全部收进仲裁
+// 输入作来源层选路候选；窗口、跨口径与失联节点判定与 Hit 一致，窗口内返回空。
+// 逐块调用不打点，一次决策查询的耗时与结果由查询服务的决策日志承载。
+func (q *Querier) Hits(hash string, spec Spec) []Record {
+	if q.window != nil && q.window() {
+		return nil
+	}
+	if !q.form.SameSpec(spec) {
+		return nil
+	}
+	var out []Record
+	for _, node := range q.ix.Nodes() {
+		if q.state != nil && q.state.Skip(node) {
+			continue
+		}
+		if r, ok := q.ix.Lookup(node, hash); ok {
+			out = append(out, r)
+		}
+	}
+	return out
+}

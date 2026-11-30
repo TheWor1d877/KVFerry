@@ -13,9 +13,12 @@ import (
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
+	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
+	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
@@ -24,12 +27,22 @@ import (
 )
 
 // 升温组配置与判定口径键（D80、D82、D104）：键值经环境变量注入，与决策记录
-// 写入路径键 KVFERRY_DECISION_RECORD_PATH（D93）同风格。
+// 写入路径键 KVFERRY_DECISION_RECORD_PATH（D93）同风格。形态配置键（D122）
+// 供决策侧形态索引在启动时重建，块字节与每 token 字节数必填。
 const (
 	envWarmupEnabled       = "KVFERRY_DECISION_WARMUP_ENABLED"        // warmup_enabled（D80），false 关闭，缺省 true
 	envWarmupBandwidthMbps = "KVFERRY_DECISION_WARMUP_BANDWIDTH_MBPS" // warmup_bandwidth_mbps（D82），未设置按路径上限 10%
 	envWarmupPathLimitMbps = "KVFERRY_DECISION_PATH_LIMIT_MBPS"       // 当前路径上限 Mbps（D82 折算基准），不可得时不升温（D104）
 	envWarmupBlockBytes    = "KVFERRY_DECISION_WARMUP_BLOCK_BYTES"    // 单块字节（D44 装置口径），非正时整批字节为零
+
+	envDecisionRecordPath = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
+	envFormKVShape        = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
+	envFormBlockBytes     = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
+	envFormBytesPerToken  = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
+	envFormChunked        = "KVFERRY_DECISION_FORM_CHUNKED"              // 能否分块取回（D122），1 或 true 为支持
+	envFormKVPrecision    = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
+	envFormMigrationUnit  = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
+	envFormAlignmentPad   = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
 )
 
 func main() {
@@ -65,9 +78,37 @@ func run(args []string) int {
 	tracker := health.NewTracker(30*time.Second, 30*time.Second, log)
 
 	// costtable 装载（D30、D36）：表库根与声明版本经 KVFERRY_COST_TABLE_* 注入。
-	// 装载失败打点不退出：动作裁决还是占位（D70），查表未接线；缺表时升温收益
-	// 查询两路缺行不升温（D92），仲裁装配接线后再收紧为必填。
+	// 仲裁接线后装载为必填（D123）：装载失败报错退出，缺表无账可算。
 	tables := loadTables(log)
+	if tables == nil {
+		fmt.Fprintln(os.Stderr, "cost table load failed, decision cannot arbitrate without tables")
+		return 1
+	}
+
+	// 形态索引装配（D53、D122）：经 KVFERRY_DECISION_FORM_* 环境变量在启动时
+	// 重建，块字节与每 token 字节数必填，缺项或非法报错退出（D122）。
+	formCfg, err := loadForm(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	form := index.BuildForm(formCfg)
+
+	// 决策记录写入器（D93）：落盘路径必填，缺失报错退出；记录与三张事件表分开
+	// 写入（D86）。
+	recPath := os.Getenv(envDecisionRecordPath)
+	if recPath == "" {
+		fmt.Fprintln(os.Stderr, "KVFERRY_DECISION_RECORD_PATH is required")
+		return 1
+	}
+	rec, err := record.Open(recPath, record.WithLog(log))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, fmt.Errorf("open decision record: %w", err))
+		return 1
+	}
+
+	// 命中查询（D53、R32）：重建窗口开着一律未命中，失联四态节点跳过（D51）。
+	querier := index.NewQuerier(ix, form, rb.Open, tracker, log)
 
 	// 升温判定装配（R59、D104）：间隔统计经 retention Tracker 注入（D77、D78），
 	// 取回耗时查询经 WarmupCosts 适配代价表远端与本机路径行（D81、D89、D92）。
@@ -92,6 +133,20 @@ func run(args []string) int {
 		Log:           log,
 	})
 
+	// 档位读数槽组（D117）：装配持有槽组，ReportGear 写入与仲裁读取共用同一组
+	// 槽，槽组作为读数源注入仲裁（D116）。
+	gears := server.NewGearSlots()
+
+	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，档位读数源注入后按
+	// 请求副本标识取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位
+	// 映射由 ArbiterService 承载（D67、D89、D91）。
+	arb := arbitrate.New(tables, arbitrate.WithGearSource(gears))
+	arbSvc := server.NewArbiterService(querier, formCfg, arb)
+
+	// 退回状态机装配（D74、D123）：表可用性判据经 TableStatusOf 注入；探针偏差
+	// 与开销判据的信号源未装配，两项触发判据按注入口径跳过。
+	fb := fallback.New(fallback.Config{}, fallback.WithTables(server.TableStatusOf(tables)), fallback.WithLog(log))
+
 	rep := server.NewReporter(rb,
 		server.WithIndex(ix),
 		server.WithApplier(applier),
@@ -104,9 +159,17 @@ func run(args []string) int {
 
 	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。升温判定经
 	// WithWarmup 注入（R59）：动作是取回时判升温，指令随决策响应下发（D68、D103）。
+	// 档位读数槽组经 WithGearSlots 注入（D117），决策记录经 WithRecorder 注入
+	// （D84、D93），退回状态机经 WithFallback 注入（D74）。
 	svc := server.NewDecisionService(
-		server.WithTimeout(time.Duration(*queryTimeout) * time.Millisecond),
+		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
+		server.WithGearSlots(gears),
+		server.WithArbiter(arbSvc),
+		server.WithFallback(fb),
+		server.WithRecorder(rec),
+		server.WithTableStatus(server.TableStatusOf(tables)),
 		server.WithWarmup(decider),
+		server.WithDecisionLog(log),
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
 
@@ -146,8 +209,9 @@ func parseNodes(s string) []string {
 	}
 	return out
 }
+
 // loadTables 装载代价表（D30、D36）：表库定位与 D32 九键经环境变量读入，装载
-// 失败打点返回 nil，调用方按缺表继续（D92 缺行不升温）。
+// 失败打点返回 nil，调用方按必填口径报错退出（D123）。
 func loadTables(log *telemetry.Logger) *costtable.Tables {
 	cfg, err := costtable.LoadConfig(os.Getenv)
 	if err != nil {
@@ -175,4 +239,39 @@ func getenvInt64(v string) int64 {
 		return 0
 	}
 	return n
+}
+
+// loadForm 从环境变量重建形态配置（D53、D122）：块字节与每 token 字节数为正数
+// 必填，缺项或取值非法返回错误由启动方报错退出；能否分块取回取 1 或 true 为
+// 支持，其余项缺省取空串或零值。
+func loadForm(getenv func(string) string) (index.FormConfig, error) {
+	blockBytes := getenvInt64(getenv(envFormBlockBytes))
+	if blockBytes <= 0 {
+		return index.FormConfig{}, fmt.Errorf("%s must be a positive integer", envFormBlockBytes)
+	}
+	bytesPerToken := getenvInt64(getenv(envFormBytesPerToken))
+	if bytesPerToken <= 0 {
+		return index.FormConfig{}, fmt.Errorf("%s must be a positive integer", envFormBytesPerToken)
+	}
+	chunked := false
+	switch strings.ToLower(strings.TrimSpace(getenv(envFormChunked))) {
+	case "1", "true":
+		chunked = true
+	case "", "0", "false":
+		chunked = false
+	default:
+		return index.FormConfig{}, fmt.Errorf("%s must be 1 or true", envFormChunked)
+	}
+	return index.FormConfig{
+		KVShape:          getenv(envFormKVShape),
+		BytesPerToken:    bytesPerToken,
+		ChunkedRetrieval: chunked,
+		MigrationUnit:    getenvInt64(getenv(envFormMigrationUnit)),
+		Spec: index.Spec{
+			BlockBytes:    blockBytes,
+			KVPrecision:   getenv(envFormKVPrecision),
+			BytesPerToken: bytesPerToken,
+			AlignmentPad:  getenvInt64(getenv(envFormAlignmentPad)),
+		},
+	}, nil
 }
