@@ -66,3 +66,58 @@ func TestCrossSpecMiss(t *testing.T) {
 		t.Error("hit with different spec, want miss")
 	}
 }
+
+// TestHitsCollectsAllReplicas 覆盖同块跨节点多份登记全部返回（D89）。
+func TestHitsCollectsAllReplicas(t *testing.T) {
+	ix := New()
+	ix.Insert("node-1", "hash-a", Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64})
+	ix.Insert("node-2", "hash-a", Record{Layer: api.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 88, Length: 64})
+	q := NewQuerier(ix, BuildForm(baseFormConfig()), func() bool { return false }, nil)
+	records := q.Hits("hash-a", baseSpec())
+	if len(records) != 2 {
+		t.Fatalf("hits = %d, want 2", len(records))
+	}
+	nodes := map[string]Record{records[0].Node: records[0], records[1].Node: records[1]}
+	if len(nodes) != 2 {
+		t.Fatalf("duplicate nodes in hits: %+v", records)
+	}
+	if nodes["node-1"].Layer != api.BlockLayer_BLOCK_LAYER_LOCAL || nodes["node-2"].Layer != api.BlockLayer_BLOCK_LAYER_REMOTE {
+		t.Errorf("layers = %+v, want node-1 local and node-2 remote", records)
+	}
+}
+
+// TestHitsRespectsWindowAndSpec 覆盖重建窗口内与跨口径查询返回空（D53、R32）。
+func TestHitsRespectsWindowAndSpec(t *testing.T) {
+	ix := New()
+	ix.Insert("node-1", "hash-a", Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64})
+	windowOpen := false
+	q := NewQuerier(ix, BuildForm(baseFormConfig()), func() bool { return windowOpen }, nil)
+	if records := q.Hits("hash-a", baseSpec()); len(records) != 1 {
+		t.Fatalf("hits outside window = %d, want 1", len(records))
+	}
+	windowOpen = true
+	if records := q.Hits("hash-a", baseSpec()); len(records) != 0 {
+		t.Fatalf("hits inside rebuild window = %d, want 0", len(records))
+	}
+	windowOpen = false
+	other := baseSpec()
+	other.KVPrecision = "bf16"
+	if records := q.Hits("hash-a", other); len(records) != 0 {
+		t.Fatalf("hits with different spec = %d, want 0", len(records))
+	}
+}
+
+// TestHitsSkipsUnreachableNode 覆盖失联节点登记在批量查询中同样跳过（D51）。
+func TestHitsSkipsUnreachableNode(t *testing.T) {
+	ix := New()
+	ix.Insert("node-1", "hash-a", Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64})
+	state := &skipState{skipped: map[string]bool{"node-1": true}}
+	q := NewQuerier(ix, BuildForm(baseFormConfig()), func() bool { return false }, state)
+	if records := q.Hits("hash-a", baseSpec()); len(records) != 0 {
+		t.Fatalf("hits on skipped node = %d, want 0", len(records))
+	}
+	state.skipped["node-1"] = false
+	if records := q.Hits("hash-a", baseSpec()); len(records) != 1 {
+		t.Fatalf("hits after node recovered = %d, want 1", len(records))
+	}
+}

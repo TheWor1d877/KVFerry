@@ -104,6 +104,22 @@ func WithTokensPerBlock(n int64) QueryOption {
 	return func(s *DecisionService) { s.tokensPerBlock = n }
 }
 
+// WithGearSlots 注入档位读数槽组（D117）：装配持有槽组并把它作为读数源注入仲裁
+// （D116），未注入时服务自建空槽组，档位读数仍经 ReportGear 写入。
+func WithGearSlots(g *GearSlots) QueryOption {
+	return func(s *DecisionService) { s.gears = g }
+}
+
+// GearSource 返回档位读数槽组（D117）：装配把本值作为读数源注入仲裁（D116），
+// ReportGear 写入与仲裁读取共用同一组槽。
+func (s *DecisionService) GearSource() arbitrate.GearSource { return s.gears }
+
+// WithStepTimeCache 注入步时间缓存（D88）：决策查询处理把请求携带的钩子聚合
+// 步时间写入缓存，开销判据经装配读出（D75、D90）。
+func WithStepTimeCache(c *StepTimeCache) QueryOption {
+	return func(s *DecisionService) { s.steps = c }
+}
+
 // WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：远层按远端
 // 路径行、近层按本机 NVMe 直读路径行（D89 本机口径、R57），整批字节按线性加固定
 // 开销计秒；缺行返回 false（D92）。tables 为 nil 时两路查询都缺行。
@@ -146,20 +162,22 @@ type GearCostSource interface {
 	LastGear() (gearBlocks, fullBlocks int64)
 }
 
-// gearSlots 是档位读数按副本标识分槽（D117）：每副本一槽存最新读数，后到的
+// GearSlots 是档位读数按副本标识分槽（D117）：每副本一槽存最新读数，后到的
 // 消息覆盖同槽旧值；槽在服务重启后随进程内存归零，对应副本首条消息到达前无槽，
 // 读数按满额缺省（D116）。零值安全：读数为空映射返回零值，由消费侧折算满额。
-type gearSlots struct {
+type GearSlots struct {
 	mu    sync.Mutex
 	slots map[string]arbitrate.GearReading
 }
 
-func newGearSlots() *gearSlots {
-	return &gearSlots{slots: make(map[string]arbitrate.GearReading)}
+// NewGearSlots 建立空档位读数槽组（D117）：装配持有槽组，写入经决策查询服务的
+// ReportGear，读取经读数源注入仲裁（D116）。
+func NewGearSlots() *GearSlots {
+	return &GearSlots{slots: make(map[string]arbitrate.GearReading)}
 }
 
 // store 把读数更新到副本对应槽，最新值生效（D117）。
-func (g *gearSlots) store(replicaID string, r arbitrate.GearReading) {
+func (g *GearSlots) store(replicaID string, r arbitrate.GearReading) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.slots[replicaID] = r
@@ -167,10 +185,16 @@ func (g *gearSlots) store(replicaID string, r arbitrate.GearReading) {
 
 // GearOf 取副本对应槽最新读数（D117）：实现 arbitrate.GearSource，装配把本值
 // 注入仲裁按请求副本标识取槽（D116）；无槽副本返回零值读数按满额缺省（D116）。
-func (g *gearSlots) GearOf(replicaID string) arbitrate.GearReading {
+func (g *GearSlots) GearOf(replicaID string) arbitrate.GearReading {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.slots[replicaID]
+}
+
+// TableStatusOf 把代价表装载结果适配成退回判据与记录行的表版本来源（D74、D84）：
+// 生产装配由 main 把本值装配进退回状态机与决策查询服务（D123）。
+func TableStatusOf(t *costtable.Tables) fallback.TableStatusSource {
+	return tableStatus{t}
 }
 
 // tableStatus 把 costtable 装载结果适配成退回判据与记录行的表版本来源（D74、
@@ -199,9 +223,10 @@ type DecisionService struct {
 	fb             *fallback.Machine
 	tbl            fallback.TableStatusSource
 	warm           WarmupDecider
+	gears          *GearSlots     // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
+	steps          *StepTimeCache // 钩子聚合步时间缓存（D88），开销判据分母来源（D75）
 	promise        promise.Writer // 违约事件清单写入器（D126），未注入时事件只打点不落盘
 	tokensPerBlock int64          // 单块 token 数（D126），违约事件重算代价折算用
-	gears          *gearSlots     // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
@@ -211,7 +236,7 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 		timeout: DefaultTimeoutMs * time.Millisecond,
 		arbiter: placeholderArbiter{},
 		log:     telemetry.New(),
-		gears:   newGearSlots(),
+		gears:   NewGearSlots(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -246,6 +271,11 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	case api.ForceAction_FORCE_ACTION_UNSPECIFIED, api.ForceAction_FORCE_ACTION_RETRIEVE, api.ForceAction_FORCE_ACTION_RECOMPUTE:
 	default:
 		return nil, status.Error(codes.InvalidArgument, "force_action is not a valid value")
+	}
+	// 步时间缓存（D88）：请求携带的近期平均 decode 步时间写入缓存，供开销判据
+	// 装配读取（D75、D90）。
+	if s.steps != nil {
+		s.steps.Observe(req.GetLastAvgStepMs())
 	}
 	tctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
