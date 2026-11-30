@@ -381,3 +381,54 @@ def test_stage_root_env_default(recheck, monkeypatch, tmp_path):
     assert recheck.config.stage_root() == tmp_path / "prod"
     monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
     assert recheck.config.stage_root() == tmp_path / "smoke"
+
+# ---- 守恒缺口：run_meta 失败分类进产物视图与断言明细 ----
+
+
+def test_collect_failed_causes_and_conservation_detail(recheck, tmp_path):
+    run_dir = tmp_path / "hot-1"
+    recheck.record.init_round_tables(run_dir)
+    recheck.record.write_run_meta(
+        run_dir,
+        {
+            "metrics": {
+                "n_planned": 30,
+                "n_completed": 15,
+                "n_failed": 15,
+                "n_failed_by_cause": {"gateway_no_healthy_upstream": 15},
+            },
+            "trace_sha256": "sha-y",
+        },
+    )
+    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1)
+    assert art.failed_by_cause == {"gateway_no_healthy_upstream": 15}
+    with pytest.raises(recheck.HardAssertionError) as excinfo:
+        recheck.assert_conservation(
+            art.n_planned,
+            art.n_completed,
+            group="kvferry",
+            rep=1,
+            failed_by_cause=art.failed_by_cause,
+        )
+    assert excinfo.value.code == recheck.ASSERT_CONSERVATION
+    assert "gateway_no_healthy_upstream" in str(excinfo.value)
+
+
+def test_run_recheck_conservation_detail_carries_cause(recheck, tmp_path):
+    script = _happy_script(recheck)
+    script[("kvferry", 1)] = replace(
+        script[("kvferry", 1)],
+        n_completed=4,
+        failed_by_cause={"gateway_no_healthy_upstream": 2},
+    )
+    hook_calls = []
+
+    def hook(group, rep):
+        hook_calls.append((group, rep))
+
+    with pytest.raises(recheck.HardAssertionError) as excinfo:
+        recheck.run_recheck(
+            _plan(recheck), engine_hook=hook, round_runner=_ScriptedRunner(script), root=tmp_path
+        )
+    assert "gateway_no_healthy_upstream" in str(excinfo.value)
+    assert hook_calls == [("kvferry", 1)]

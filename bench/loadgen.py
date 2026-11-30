@@ -34,6 +34,7 @@ WAITING_METRIC = "vllm:num_requests_waiting"
 ENGINE_LOG_PREFIX = "engine-"
 WARMUP_LOG_NAME = "warmup.log"
 ROUND_LOG_NAME = "loadgen.log"
+GATEWAY_READY_PATH = "/v1/models"
 
 
 class GatewayError(RuntimeError):
@@ -109,6 +110,39 @@ def check_gateway(endpoint: str | None) -> str:
             f"网关端点健康检查失败: {base}/health 返回 HTTP {response.status_code}"
         )
     return base
+
+
+def wait_gateway_ready(
+    gateway: str,
+    *,
+    timeout_s: float | None = None,
+    interval_s: float = 0.5,
+) -> None:
+    """端到端就绪门禁：网关到副本的通路可用后才允许开跑。
+
+    网关 /health 只表示进程存活（D23）。副本重启期网关探针会把节点摘除，
+    恢复要求连续 probe.threshold 次成功，这段窗口内 /v1/* 一律返回 503
+    no healthy upstream。引擎 /health 已 200 时该窗口通常还没走完，此时开跑
+    会让最早一批请求全部失败。GET /v1/models 经代理转发到副本，不触发
+    connector 与决策，用来确认端到端通路。
+    """
+    import httpx
+
+    base = gateway.rstrip("/")
+    url = f"{base}{GATEWAY_READY_PATH}"
+    limit = config.DEFAULT_HEALTH_TIMEOUT_S if timeout_s is None else timeout_s
+    deadline = time.monotonic() + limit
+    last = "尚无响应"
+    while time.monotonic() < deadline:
+        try:
+            response = httpx.get(url, timeout=5.0)
+            if response.status_code < 400:
+                return
+            last = f"HTTP {response.status_code}"
+        except Exception as exc:
+            last = f"{type(exc).__name__}: {exc}"
+        time.sleep(interval_s)
+    raise GatewayError(f"网关端到端就绪检查未通过: {url}（{last}）")
 
 
 def load_trace(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -629,6 +663,8 @@ async def _send_one(
         session=request["session"],
         finished_at=_iso(),
         ttft_ms=result["ttft_ms"],
+        completed=result["completed"],
+        error=result["error"],
     )
     return result
 
@@ -786,6 +822,23 @@ def _percentile(values: list[float], percent: float) -> float | None:
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
+def _failure_cause(item: dict[str, Any]) -> str:
+    """失败请求按错误文本归类，供守恒断言直接给出失败来源。"""
+    error = item.get("error")
+    if not error:
+        return "unknown"
+    text = str(error)
+    if "no healthy upstream" in text or "HTTP 503" in text:
+        return "gateway_no_healthy_upstream"
+    if "HTTP " in text:
+        return "http_error"
+    if "ConnectError" in text or "ConnectTimeout" in text:
+        return "connect_error"
+    if "Timeout" in text or "ReadTimeout" in text:
+        return "timeout"
+    return "other"
+
+
 def _summarize(
     meta: dict[str, Any],
     requests: list[dict[str, Any]],
@@ -794,6 +847,10 @@ def _summarize(
 ) -> dict[str, Any]:
     completed = [item for item in results if item.get("completed")]
     failed = [item for item in results if not item.get("completed")]
+    failed_by_cause: dict[str, int] = {}
+    for item in failed:
+        cause = _failure_cause(item)
+        failed_by_cause[cause] = failed_by_cause.get(cause, 0) + 1
     ttft = [item["ttft_ms"] for item in completed if item.get("ttft_ms") is not None]
     input_tokens = sum(int(item["n_input"]) for item in completed)
     output_tokens = sum(
@@ -821,6 +878,7 @@ def _summarize(
         "n_planned": len(requests),
         "n_completed": len(completed),
         "n_failed": len(failed),
+        "n_failed_by_cause": failed_by_cause,
         "planned_input_tokens": sum(int(item["n_input"]) for item in requests),
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
@@ -997,6 +1055,7 @@ def judge_reconciliation(
 
 def run_round(spec: RoundSpec) -> dict[str, Any]:
     gateway = check_gateway(spec.gateway)
+    wait_gateway_ready(spec.gateway)
     _probe_component_endpoints(spec.group)
     trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
@@ -1118,6 +1177,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
 
 def warmup_round(spec: RoundSpec) -> int:
     check_gateway(spec.gateway)
+    wait_gateway_ready(spec.gateway)
     _probe_component_endpoints(spec.group)
     trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)

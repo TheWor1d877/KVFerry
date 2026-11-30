@@ -32,7 +32,7 @@ import statistics
 import sys
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -100,6 +100,7 @@ class RepArtifacts:
     ttft_ms: dict[str, float]
     decisions: dict[str, dict[str, Any]]
     trace_sha256: str
+    failed_by_cause: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -139,12 +140,23 @@ def _percentile(values: list[float], percent: float) -> float | None:
 # -------------------------------------------------------------- 硬断言清单
 
 
-def assert_conservation(n_sent: int, n_completed: int, *, group: str, rep: int) -> None:
-    """硬断言 5：完成数等于发送数（总量守恒）。"""
+def assert_conservation(
+    n_sent: int,
+    n_completed: int,
+    *,
+    group: str,
+    rep: int,
+    failed_by_cause: dict[str, int] | None = None,
+) -> None:
+    """硬断言 5：完成数等于发送数（总量守恒）。失败时带上轮内失败请求
+    的归类计数，直接指向失败来源（网关无健康副本、连接错误、超时等）。"""
     if n_completed != n_sent:
+        detail = f"发送 {n_sent} 完成数 {n_completed}"
+        if failed_by_cause:
+            detail += f"，失败分类 {failed_by_cause}"
         raise HardAssertionError(
             ASSERT_CONSERVATION,
-            f"总量守恒不成立: 组 {group} rep {rep} 发送 {n_sent} 完成数 {n_completed}",
+            f"总量守恒不成立: 组 {group} rep {rep} {detail}",
         )
 
 
@@ -434,7 +446,13 @@ def run_recheck(
                 raise RuntimeError(
                     f"轮产物标识不符: 请求 {group}-{rep}，返回 {art.group}-{art.rep}"
                 )
-            assert_conservation(art.n_planned, art.n_completed, group=group, rep=rep)
+            assert_conservation(
+                art.n_planned,
+                art.n_completed,
+                group=group,
+                rep=rep,
+                failed_by_cause=art.failed_by_cause,
+            )
             if baseline_sha is None:
                 baseline_sha = art.trace_sha256
             else:
@@ -505,6 +523,12 @@ def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
                 request_id = str(row.get("request_id") or "")
                 if request_id:
                     decisions[request_id] = row
+    causes = metrics.get("n_failed_by_cause")
+    failed_by_cause = (
+        {str(key): int(value) for key, value in causes.items()}
+        if isinstance(causes, dict)
+        else {}
+    )
     return RepArtifacts(
         group=group,
         rep=rep,
@@ -513,6 +537,7 @@ def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
         ttft_ms=ttft_ms,
         decisions=decisions,
         trace_sha256=str(meta.get("trace_sha256") or ""),
+        failed_by_cause=failed_by_cause,
     )
 
 
