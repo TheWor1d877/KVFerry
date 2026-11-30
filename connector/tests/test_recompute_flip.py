@@ -60,16 +60,17 @@ def _make(
     return sched, table, buffer, sent, aborts, dones, now
 
 
-def _flip_setup():
+def _flip_setup(cfg=None, rate_window_ms=2000):
     """改判标准场景：r0 攒出速率 0.128 B/ms，r1 两块期限 2400，t=1500 改判 b1。
 
     时间线：t=1000 r1 估算完成时刻 2000 未超期限不改判，b0 出队后在飞；t=1500
     剩余字节 128（在飞 b0 + 未发起 b1），估算 2500 > 2400，改判先于期限发生。
     窗口给 2000ms：时间线跨 1500ms，默认 1000ms 窗口会把首样本裁出窗导致速率
-    未知，改判不触发。
+    未知，改判不触发。窗口来源可经 cfg（契约键）或 rate_window_ms（构造注入）
+    传入，用于验证配置优先于注入（D100 契约键）。
     """
     sched, table, buffer, sent, aborts, dones, clock = _make(
-        cap=1, slots=4, rate_window_ms=2000
+        cap=1, slots=4, cfg=cfg, rate_window_ms=rate_window_ms
     )
     sched.enqueue("r0", [("c0", 0, 100000), ("c1", 1, 100000)], "nodeA")
     sched.tick()
@@ -135,6 +136,43 @@ def test_estimate_finish_ms_formula():
     assert estimate_finish_ms(1000, 0, 0.064) == 1000
     # 速率非正无法推进，估算必晚于任何有限期限。
     assert estimate_finish_ms(1000, 128, 0.0) == math.inf
+
+
+# ------------------------------------------------------ 窗口契约键（D100）
+
+
+def test_rate_window_cfg_overrides_injection():
+    cfg = TransferConfig(rate_window_ms=2000)
+    sched, table, buffer, sent, aborts, dones, clock = _flip_setup(
+        cfg=cfg, rate_window_ms=1000
+    )
+    # 配置显式给了 rate_window_ms 时以配置为准（D100 契约键）：注入的 1000ms
+    # 窗口会把首样本裁出窗导致速率未知、改判不触发，改判触发证明生效窗口是
+    # 配置的 2000ms 而非注入值。
+    assert clock.now == 1500 < 2400
+    assert table.get("r1", "b1").state is BlockState.FAILED
+    assert table.get("r1", "b0").state is BlockState.INFLIGHT
+
+
+def test_rate_window_falls_back_to_module_default():
+    sched, table, buffer, sent, aborts, dones, clock = _make(cap=1, slots=4)
+    # _flip_setup 同款时间线：cfg 未显式给键且构造未注入时生效窗口是模块常量
+    # 1000ms，首样本在 t=1500 已出窗，速率未知改判不触发，期限撤读兜底。
+    sched.enqueue("r0", [("c0", 0, 100000), ("c1", 1, 100000)], "nodeA")
+    sched.tick()
+    sched.on_block_done("c0", 64)
+    clock.advance(1000)
+    sched.tick()
+    sched.on_block_done("c1", 64)
+    sched.enqueue("r1", [("b0", 0, 2400), ("b1", 1, 2400)], "nodeA")
+    sched.tick()
+    clock.advance(500)
+    sched.tick()
+    assert table.get("r1", "b1").state is not BlockState.FAILED
+    clock.advance(2400 - clock.now)
+    sched.tick()
+    assert len(aborts) == 1
+    assert aborts[0].request_id == "r1"
 
 
 # ------------------------------------------------- 未发起块改判与不再入队

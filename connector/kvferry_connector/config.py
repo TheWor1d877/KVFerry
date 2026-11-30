@@ -23,7 +23,9 @@ class TransferConfig:
     是增幅回落升档阈值；control_window_steps 是观测窗口步数；
     control_debounce_windows 是连续越阈窗口数；concurrency_step_frac 是升降档
     步进占满额比例；concurrency_min_frac 是最低档占满额比例；
-    gear_report_heartbeat_ms 是档位心跳间隔（D97）。
+    gear_report_heartbeat_ms 是档位心跳间隔（D97）。rate_window_ms 是搬运速率
+    滑动窗口时长（D100），None 表示尚未标定，生效值回落构造注入，取整数时
+    表示显式指定窗口时长。
     """
 
     transfer_path: str = "tcp"
@@ -40,6 +42,9 @@ class TransferConfig:
     concurrency_step_frac: float = 0.25
     concurrency_min_frac: float = 0.125
     gear_report_heartbeat_ms: int = 1000
+    # 搬运速率滑动窗口时长（D100）：None 表示尚未标定，生效值回落构造注入，
+    # 注入缺省为 scheduler 模块常量；取整数时表示显式指定窗口时长。
+    rate_window_ms: int | None = None
 
 
 def validate_config(cfg: TransferConfig) -> None:
@@ -94,4 +99,8 @@ def validate_config(cfg: TransferConfig) -> None:
         raise ConfigError(
             f"gear_report_heartbeat_ms must be positive, "
             f"got {cfg.gear_report_heartbeat_ms}"
+        )
+    if cfg.rate_window_ms is not None and cfg.rate_window_ms <= 0:
+        raise ConfigError(
+            f"rate_window_ms must be positive or None, got {cfg.rate_window_ms}"
         )

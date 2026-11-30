@@ -38,3 +38,17 @@ def test_pinned_fallback_default_true():
 def test_pinned_fallback_must_be_bool():
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(pinned_fallback="yes"))  # type: ignore[arg-type]
+
+def test_rate_window_ms_default_none():
+    cfg = TransferConfig()
+    # None 表示标定产出前不设窗口值，生效值回落构造注入（D100 契约键）。
+    assert cfg.rate_window_ms is None
+    validate_config(cfg)
+
+
+def test_rate_window_ms_validation():
+    validate_config(TransferConfig(rate_window_ms=2000))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rate_window_ms=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rate_window_ms=-1))

@@ -80,8 +80,9 @@ class _RequestTrack:
 # 期限队列入队项：(绝对期限, 块序, 请求 id, 块 id)。块序作同请求内的次序键。
 _HeapEntry = tuple[float, int, str, str]
 
-# 搬运速率滑动窗口缺省时长（D100）：窗口口径未定契约不进配置键（M4 无新键），
-# 构造参数可覆盖；速率乘窗口时间跨度即窗口实测完成字节，供对账。
+# 搬运速率滑动窗口缺省时长（D100）：配置键 rate_window_ms 未显式指定时，
+# 生效值回落构造注入，注入缺省取本常量；速率乘窗口时间跨度即窗口实测完成
+# 字节，供对账。
 _RATE_WINDOW_MS = 1000
 
 
@@ -92,7 +93,8 @@ class Scheduler:
     时以配置为准。该值即满额（D96）：构造后档位为满额，运行期经 set_gear_frac
     按满额比例调整，只约束后续出队。tick 非阻塞：额度或空闲槽不足时直接返回，
     由调用方再次驱动。tick 先做提前改判判定再做到期撤读，改判先于撤读发生
-    （D100）；rate_window_ms 是搬运速率滑动窗口时长（D100）。
+    （D100）；rate_window_ms 是搬运速率滑动窗口时长（D100），配置里显式给了
+    rate_window_ms 时以配置为准，与 inflight_blocks_cap 同为配置优先于注入。
     """
 
     def __init__(
@@ -138,8 +140,11 @@ class Scheduler:
         # 完成与失败回调只带块 id，用它反查所属请求再访问块表。
         self._block_request: dict[str, str] = {}
         # 搬运速率滑动窗口（D100）：每完成一个块计入完成时刻与字节，提前
-        # 改判判定按窗口速率估算剩余块完成时刻。
-        self._rate = RateWindow(rate_window_ms)
+        # 改判判定按窗口速率估算剩余块完成时刻。配置显式给了 rate_window_ms
+        # 时以配置为准，否则用构造注入值，注入缺省落模块常量。
+        self._rate = RateWindow(
+            cfg.rate_window_ms if cfg.rate_window_ms is not None else rate_window_ms
+        )
 
     # ------------------------------------------------------------------ 入队
 
