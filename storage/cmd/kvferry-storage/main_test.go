@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +14,8 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
+	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
+	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
 
@@ -191,6 +196,7 @@ func TestPinChangeAppliesPinOnly(t *testing.T) {
 		t.Fatalf("sink calls = %d, want 1 for decision-specified sink", rem.calls())
 	}
 }
+
 // TestRunFailsFastOnRDMAPath 覆盖 rdma 空实现装配期失败（D60）：transfer_path
 // 配 rdma 时 run 在启动早期（段区恢复与服务状态之前）退出，返回 1。
 func TestRunFailsFastOnRDMAPath(t *testing.T) {
@@ -209,5 +215,95 @@ func TestRunFailsFastOnRDMAPath(t *testing.T) {
 	// 路径装配先于 spec 读取，spec 文件不存在不影响本用例。
 	if code := run([]string{"--config", cfgPath, "--spec-file", filepath.Join(dir, "spec.json")}); code != 1 {
 		t.Fatalf("run with transfer_path=rdma exit = %d, want 1", code)
+	}
+}
+
+func adminTestSpec() spec.KVCacheSpec {
+	return spec.KVCacheSpec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
+}
+
+func openAdminStore(t *testing.T) *segment.Store {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := segment.Open(filepath.Join(dir, "data"), "node-1", adminTestSpec(), 256*4, segment.Options{
+		Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func adminQuietLogger() *telemetry.Logger {
+	return telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})
+}
+
+// TestAdminResetClearsStore 覆盖复位管理端点：POST /admin/reset 把已写段清回
+// 空态，Lookup 全 miss、占用段数归零，响应携带 ok 载荷。
+func TestAdminResetClearsStore(t *testing.T) {
+	s := openAdminStore(t)
+	data := make([]byte, 64)
+	for _, h := range []string{"hash-a", "hash-b"} {
+		if _, _, err := s.Put(h, data); err != nil {
+			t.Fatalf("put %s: %v", h, err)
+		}
+	}
+	handler := adminResetHandler(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/reset", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reset status = %d, want 200", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "\"reset\":\"ok\"") {
+		t.Errorf("reset body = %q, want ok payload", body)
+	}
+	for _, h := range []string{"hash-a", "hash-b"} {
+		if _, _, _, ok := s.Lookup(h); ok {
+			t.Errorf("lookup %s after reset = hit, want miss", h)
+		}
+	}
+	if got := s.UsedSegments(); got != 0 {
+		t.Errorf("used after reset = %d, want 0", got)
+	}
+}
+
+// TestAdminResetRejectsMethodAndPath 覆盖端点路由约束：非 POST 方法按 405 并带
+// Allow 头，其余路径按 404 拒绝。
+func TestAdminResetRejectsMethodAndPath(t *testing.T) {
+	s := openAdminStore(t)
+	handler := adminResetHandler(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/reset", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET status = %d, want 405", rec.Code)
+	}
+	if allow := rec.Header().Get("Allow"); allow != http.MethodPost {
+		t.Errorf("Allow header = %q, want POST", allow)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/other", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("other path status = %d, want 404", rec.Code)
+	}
+}
+
+// TestAdminResetFailureReturns500 覆盖复位失败路径：段头写盘失败按 500 返回，
+// 不把部分复位伪装成成功。
+func TestAdminResetFailureReturns500(t *testing.T) {
+	s := openAdminStore(t)
+	// 关闭数据文件后段头写入失败，复位按 500 返回。
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	handler := adminResetHandler(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/reset", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("reset after close status = %d, want 500", rec.Code)
 	}
 }
