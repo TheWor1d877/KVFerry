@@ -1,4 +1,4 @@
-"""重叠与串行两组配置与报告测试（M5，D101、D102）。
+"""重叠与串行两组配置与报告测试（D101、D102）。
 
 模块加载沿 test_bench_config/test_bench_record 的按路径模式：bench 目录无
 __init__.py，config 以 bench_config 名按路径加载，运行期临时覆盖
@@ -97,7 +97,7 @@ def test_overlap_switch_in_group_config(bench):
 
 
 def test_switch_passed_via_launch_params_not_connector_keys(bench):
-    # 开关经组启动参数传引擎副本（D102），且不进 connector 配置键（M5 无新键）。
+    # 开关经组启动参数传引擎副本（D102），且不进 connector 配置键（无新键）。
     connector_dir = str(_ROOT / "connector")
     if connector_dir not in sys.path:
         sys.path.insert(0, connector_dir)

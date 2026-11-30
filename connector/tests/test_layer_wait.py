@@ -160,7 +160,7 @@ def test_unknown_layer_name_does_not_wait_or_record():
     connector = _worker_connector(aggregator, hooks, clock=clock)
     _register_layers(connector)
     _arm_meta(connector, _plan(deadlines=(900, 900)))
-    # M2 口径维持（D111）：层名不在注册期层名表内不等待、不记读数，层期限
+    # 口径维持（D111）：层名不在注册期层名表内不等待、不记读数，层期限
     # 已过也不等待。
     connector.wait_for_layer_load("layer9")
     assert hooks.last_layer_no() == 0

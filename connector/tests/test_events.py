@@ -1,7 +1,7 @@
-"""D61 请求级事件到上游的映射测试（M7）。
+"""D61 请求级事件到上游的映射测试。
 
-走完整链路：connector 命中登记与映射经 SchedulerRegistrar 登记 M6 调度器，
-M6 产出块完成/失败/撤读事件，D61 回调落成 scheduler 侧终态，build_connector_meta
+走完整链路：connector 命中登记与映射经 SchedulerRegistrar 登记调度器，
+调度器产出块完成/失败/撤读事件，D61 回调落成 scheduler 侧终态，build_connector_meta
 下发装配计划，worker 侧消费后经 get_transfer_results 与
 get_block_ids_with_load_errors 上报。验证全完成、部分失败、已撤读、重复事件
 去重与超期块失败集合；失败集合与 scheduler 的 D61 事件逐条对账。
@@ -119,10 +119,10 @@ def _worker_connector() -> KVFerryConnector:
 
 
 class Harness:
-    """connector、M6 调度器与同一批块哈希的完整链路。
+    """connector、调度器与同一批块哈希的完整链路。
 
     登记传输由 connector.update_state_after_alloc 经 SchedulerRegistrar 驱动，
-    deadline 与 M6 共用同一 FakeClock（R41 同一单调时钟口径）。
+    deadline 与调度器共用同一 FakeClock（R41 同一单调时钟口径）。
     """
 
     def __init__(self, hub: AssemblyHub, deadline_ms: int = 10000) -> None:
@@ -193,7 +193,7 @@ class Harness:
 
         tokens, is_async = self.connector.get_num_new_matched_tokens(self.request, 0)
         assert is_async is False  # D112 层间流水同步放行口径
-        # 确认块槽位后 connector 经 registrar 登记 M6 并启动传输。
+        # 确认块槽位后 connector 经 registrar 登记调度器并启动传输。
         self.connector.update_state_after_alloc(
             self.request, _real_blocks([10, 11]), tokens
         )

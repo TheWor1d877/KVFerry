@@ -6,8 +6,8 @@ KVFerryConnector，验证四件事：
 
 - 逐层等待生效：命中请求的等待回调真实阻塞，每层等待记录含请求 id、层
   序号、等待时长毫秒与出口类型（D114），出口为装配齐（D112）；
-- 每层等待分布落盘：等待读数按层序号逐条成记录，多层数条可聚合（M4
-  bench 侧消费）；
+- 每层等待分布落盘：等待读数按层序号逐条成记录，多层数条可聚合（读数
+  供 bench 侧消费）；
 - 层号上报到指令基线闭环：worker 读数经 get_kv_connector_stats 回流调度
   进程（D122），回流后指令基线取更新后的读数（D108）；
 - pinned 退化下层间交付照常：共享中转区注册失败退 pageable（D60、R52）
@@ -51,7 +51,7 @@ def _cuda_ready() -> bool:
 
 
 class DemoEngine:
-    """传输引擎副本：M6 调度器 + 哈希寻址数据面，带层号与撤读转发。
+    """传输引擎副本：调度器 + 哈希寻址数据面，带层号与撤读转发。
 
     与 test_hit_path_local 的差异：enqueue 按命中块层号下发（D108），调度
     器构造注入装配中心的层事件聚合器（D109 同实例贯通），撤读事件转发给
@@ -161,7 +161,7 @@ class DemoEngine:
 
 
 class DemoRegistrar:
-    """命中登记回调：块字节数就绪后惰性建立 M6 调度器再登记，逐块层号
+    """命中登记回调：块字节数就绪后惰性建立调度器再登记，逐块层号
     随指令下发（D108），binding 记录供基线闭环断言。"""
 
     def __init__(self, engine: DemoEngine, source_node: str = "nodeA") -> None:

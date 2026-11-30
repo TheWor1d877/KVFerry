@@ -1,4 +1,4 @@
-"""决策客户端测试（M7，D67/D68/D69/D70/R58/D56）。
+"""决策客户端测试（D67/D68/D69/D70/R58/D56）。
 
 call 与 clock 注入，gRPC 与时钟不真连；upstream 接线用假 lookup 与真
 DecisionClient（call 注入假响应），覆盖三动作路径、超时降级与未配置降级。
@@ -1013,7 +1013,7 @@ def test_scheduler_registrar_blocks_match_scheduled_block_shape():
     assert [s.block_seq for s in specs] == [1, 2]
     assert [s.deadline_ms for s in specs] == [5000, 5100]
 
-# ------------------------------------------------------- 升温指令解析（D103、9.3 缺口 M11）
+# ------------------------------------------------------- 升温指令解析（D103、9.3 缺口）
 
 
 def test_warmup_instruction_parsed():

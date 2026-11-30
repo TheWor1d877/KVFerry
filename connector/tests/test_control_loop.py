@@ -1,8 +1,8 @@
-"""干扰回路控制律测试（M2，D97、D98、R67）。
+"""干扰回路控制律测试（D97、D98、R67）。
 
 可控步时间源按用例给值（10.3 注入装置口径）：步时间经 record_step 逐窗
 喂入，档位桩装置沿用 test_gear.py 的构造方式；基线自估与冻结、测量异常
-退静态值场景由 test_gear.py 覆盖（M1），本文件不重复。
+退静态值场景由 test_gear.py 覆盖，本文件不重复。
 """
 
 import pytest
@@ -137,11 +137,11 @@ def test_hysteresis_resets_streak(caplog):
     assert sched.gear() == (8, 1.0)
 
 
-# ------------------------------------------------- M2 验收：降半与恢复
+# ------------------------------------------------- 验收：降半与恢复
 
 
 def test_injection_to_half_then_recovers_full(caplog):
-    """注入增幅档位降到满额一半后恢复满额，事件条数对得上（10.4 M2）。"""
+    """注入增幅档位降到满额一半后恢复满额，事件条数对得上（10.4）。"""
     changes: list[tuple[str, int, int, float]] = []
     sched, loop = _make_loop(on_gear_change=lambda *args: changes.append(args))
     with caplog.at_level("INFO"):

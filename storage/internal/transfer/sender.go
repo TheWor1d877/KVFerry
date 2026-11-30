@@ -34,7 +34,7 @@ var (
 // 否则对端不读时连接会永久占住 goroutine。
 const sendWaitTimeout = 60 * time.Second
 
-// SegmentSource 是发送端从段层需要的只读能力（M3 最小接口）。
+// SegmentSource 是发送端从段层需要的只读能力（最小接口）。
 // Store 实现 File、Lookup、SegmentDataCRC 与 SegmentBlockHash，本包不依赖段内部布局。
 type SegmentSource interface {
 	// File 返回段数据文件句柄，只读使用，调用方不得关闭。
@@ -71,7 +71,7 @@ func discardZeroCopy(zc zeroCopySession) {
 	zc.Close()
 }
 
-// Sender 实现 M2 的 Handler，处理数据通道上的请求帧、数据帧与确认帧。
+// Sender 实现数据通道的 Handler，处理数据通道上的请求帧、数据帧与确认帧。
 // 一条连接一个读循环，同一连接上的发送串行；跨连接共享 DRAM LRU 与段文件。
 type Sender struct {
 	segments      SegmentSource

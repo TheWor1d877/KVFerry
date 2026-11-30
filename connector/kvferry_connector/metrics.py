@@ -10,7 +10,7 @@
 来，按每请求窗口切分求和（10.1 度量与 bench 对照节）；占比逐请求落盘，轮级
 按窗口时长加权聚合成轮值进 bench 报告（D101）。
 
-接线经既有事件接口，本模块不改 scheduler.py 与 upstream.py（M4 与并行线
+接线经既有事件接口，本模块不改 scheduler.py 与 upstream.py（与并行线
 占用）：请求到达挂引擎请求入口（upstream 的请求首次命中查询），取回发起挂
 调度出队 send_request 回调（首批块出队即首发块），装配完成放行挂请求级终态
 事件 RequestDoneEvent（D61）。三取点都经本模块记录器落点。

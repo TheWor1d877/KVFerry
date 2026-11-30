@@ -251,7 +251,7 @@ func run(args []string) int {
 
 	lru := cache.New(cfg.ReadCacheBytes)
 
-	// 数据通道发送端装配（M3/M5 最小接线）：与 gRPC 服务同进程（R36），段文件
+	// 数据通道发送端装配（最小接线）：与 gRPC 服务同进程（R36），段文件
 	// 句柄与 DRAM LRU 都在本进程内。限速按 rate_limit_mbps 注入，0 关闭（D60）；
 	// 路径选择在启动早期完成，rdma 已被拒退出，本装配只服务 tcp 通道。
 	transferMaxBytes := uint32(nodeSpec.BlockBytes)

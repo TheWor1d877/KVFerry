@@ -1,8 +1,8 @@
-"""时间戳与占比测试（M5，D101、D102、R71）。
+"""时间戳与占比测试（D101、D102、R71）。
 
 时钟注入、步时间序列按用例给值（10.3 注入装置口径），覆盖三时刻取点、
 窗口与占比计算、轮级窗口时长加权聚合与串行占比为零（D101、D102），
-另验重叠执行开关不进 connector 配置键（D102、M5 无新键）。
+另验重叠执行开关不进 connector 配置键（D102）。
 """
 
 import dataclasses
@@ -231,6 +231,6 @@ def test_serial_round_aggregates_to_zero():
 
 
 def test_connector_config_has_no_overlap_switch():
-    # 开关承载在 bench 组配置（D102），connector 传输配置无重叠键（M5 无新键）。
+    # 开关承载在 bench 组配置（D102），connector 传输配置无重叠键（无新键）。
     names = {field.name for field in dataclasses.fields(TransferConfig)}
     assert not any("overlap" in name for name in names)

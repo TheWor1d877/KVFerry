@@ -1,4 +1,4 @@
-"""档位上报客户端：变化即报与心跳（M3，D99、R70）。
+"""档位上报客户端：变化即报与心跳（D99、R70）。
 
 上报调用方在取回组件调度进程侧（10.1 档位上报通道节）：ControlLoop 调档后
 经 on_gear_change 回调触发变化即报，心跳按 gear_report_heartbeat_ms（D97）
@@ -203,12 +203,12 @@ class GearReporter:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
-    # -------------------------------------------------- M2 接线：变化即报
+    # -------------------------------------------------- 接线：变化即报
 
     def on_gear_change(
         self, action: str, gear_blocks: int, full_blocks: int, frac: float
     ) -> None:
-        """ControlLoop.on_gear_change 回调适配（M2 组装点，D96）：变化即报。
+        """ControlLoop.on_gear_change 回调适配（组装点，D96）：变化即报。
 
         按回调签名（变化方向、档位块数、满额块数、生效比例）组装 changed
         取真值的消息（D99）入队即返回；action 与 frac 是调档方向与生效比例

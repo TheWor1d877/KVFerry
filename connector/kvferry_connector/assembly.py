@@ -103,7 +103,7 @@ class Assembly:
         slot = self._pool.acquire()
         if slot is None:
             # 池满时数据帧已完整到达，读掉数据区丢弃，回 failed 后连接仍可继续；
-            # 背压与等待由 M6 的调度层负责。
+            # 背压与等待由调度层负责。
             if length:
                 _recv_exact(sock, length)
             self._send_ack(sock, block_id, RESULT_FAILED)

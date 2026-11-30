@@ -1,7 +1,7 @@
-"""上游适配与命中装配（M7/M8，D56/D59/D61/D85/R41/R42/R37）。
+"""上游适配与命中装配（D56/D59/D61/D85/R41/R42/R37）。
 
 scheduler 侧（SCHEDULER 角色）做四件事：查询外部命中并登记候选、确认块槽位
-映射后把传输登记进 M6 调度器、把装配计划经 build_connector_meta 下发给
+映射后把传输登记进调度器、把装配计划经 build_connector_meta 下发给
 worker、把 D61 请求级事件翻译成上游的完成与失败集合。
 
 worker 侧（WORKER 角色）做三件事：register_kv_caches 把 vLLM 的 KV 张量绑定
@@ -80,10 +80,11 @@ from .report import (
 )
 from .scheduler import AbortEvent, RequestDoneEvent, Scheduler
 from .state import BlockState
+from .transfer import TransferEngine
 
 logger = logging.getLogger(__name__)
 
-# 默认期限是占位值，真实值由决策层随指令下发（D56）。M7 只做联通，不改上游。
+# 默认期限是占位值，真实值由决策层随指令下发（D56）。适配器只做联通，不改上游。
 DEFAULT_DEADLINE_MS = 5000
 # 读不到 vLLM 配置时的兜底块大小；vLLM 正常路径总会提供 cache_config.block_size。
 DEFAULT_BLOCK_SIZE = 16
@@ -110,6 +111,18 @@ _CONTROL_CFG_KEYS: dict[str, type] = {
     "concurrency_step_frac": float,
     "concurrency_min_frac": float,
     "gear_report_heartbeat_ms": int,
+}
+
+# 运输引擎配置键（D60）：与回路口径七键分开解析，生产装配失败不牵连 stats
+# 旁路；非法值在装配期报错，由装配方按依赖未就绪拒绝命中。
+_TRANSFER_CFG_KEYS: dict[str, type] = {
+    "transfer_path": str,
+    "inflight_blocks_cap": int,
+    "rate_limit_mbps": int,
+    "lookup_timeout_ms": int,
+    "recv_buffer_mib": int,
+    "pinned_fallback": bool,
+    "rate_window_ms": int,
 }
 
 
@@ -149,6 +162,82 @@ def _build_control_config(extra: dict[str, Any]) -> TransferConfig:
     return cfg
 
 
+def _build_transfer_config(extra: dict[str, Any]) -> TransferConfig:
+    """从 extra_config 解析运输引擎六键与回路口径七键（D60、D97）。
+
+    运输引擎与回路口径共用 TransferConfig，但解析分开：运输键非法只让运输
+    装配失败，不影响 stats 旁路的既有装配口径。
+    """
+    values: dict[str, Any] = {
+        key: convert(extra[key])
+        for key, convert in _CONTROL_CFG_KEYS.items()
+        if key in extra
+    }
+    for key, convert in _TRANSFER_CFG_KEYS.items():
+        if key not in extra:
+            continue
+        raw = extra[key]
+        if convert is bool:
+            if not isinstance(raw, bool):
+                raise ConfigError(f"{key} must be a bool, got {raw!r}")
+            values[key] = raw
+        else:
+            values[key] = convert(raw)
+    cfg = TransferConfig(**values)
+    validate_config(cfg)
+    return cfg
+
+
+def _cache_block_bytes(kv_cache_config: Any) -> int:
+    """从 vLLM 缓存布局读一个完整块的字节数。
+
+    口径与 AssemblyHub._resolve_regions 一致：层主导布局每条记录按层数累加
+    block_stride，打包布局一条记录就是整块；多条记录按序累加。
+    """
+    tensors = getattr(kv_cache_config, "kv_cache_tensors", None)
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    if not tensors or num_blocks <= 0:
+        return 0
+    total = 0
+    for record in tensors:
+        block_stride = int(record.block_stride)
+        blocks_span = num_blocks * block_stride
+        num_layers = len(record.layers)
+        if int(record.layer_stride) >= blocks_span:
+            total += num_layers * block_stride
+        else:
+            total += block_stride
+    return total
+
+
+def _transfer_block_bytes(extra: dict[str, Any], kv_cache_config: Any) -> int:
+    configured = extra.get("block_bytes")
+    if configured is not None:
+        return int(configured)
+    return _cache_block_bytes(kv_cache_config)
+
+
+def _transfer_addr(extra: dict[str, Any], storage_addr: str) -> str | None:
+    """数据面地址：显式 transfer_addr 优先，否则取存储 gRPC 端口的下一个端口。
+
+    存储节点默认 gRPC 监听 :9100、数据通道监听 :9101（D60），生产部署保持相邻
+    端口；换端口时由 extra_config 显式给 transfer_addr。
+    """
+    configured = extra.get("transfer_addr")
+    if configured:
+        return str(configured)
+    host, sep, port = storage_addr.rpartition(":")
+    if not sep or not port:
+        return None
+    try:
+        value = int(port)
+    except ValueError:
+        return None
+    if not 0 < value < 65535:
+        return None
+    return f"{host}:{value + 1}"
+
+
 class LookupProtocol(Protocol):
     """批量查询的最小接口，便于测试注入，不绑定 gRPC 实现。"""
 
@@ -183,7 +272,7 @@ class BindingPhase(StrEnum):
     """一次命中登记的生命周期。
 
     PENDING：已返回命中数，等 update_state_after_alloc 确认块槽位；
-    TRANSFERRING：映射已建立、传输已登记进 M6 调度器；
+    TRANSFERRING：映射已建立、传输已登记进调度器；
     DONE：请求级终态（全完成或撤读），含 D61 事件或 worker 回流结论；
     FAILED：装配前置失败（映射校验不符或登记异常），无传输或传输未发起。
     """
@@ -545,9 +634,9 @@ class AssemblyHub:
             self._shared_region_name = name
 
     def note_transfer_scheduler(self, scheduler: Scheduler) -> None:
-        """登记 M6 传输调度器实例，档位回路延迟解析用（生产装配接线点）。
+        """登记传输调度器实例，档位回路延迟解析用（生产装配接线点）。
 
-        M6 调度器由传输装配方在命中登记时惰性创建，scheduler 角色构造期
+        调度器由传输装配方在命中登记时惰性创建，scheduler 角色构造期
         通常不存在：stats 装配先建回路，档位判定经 _DeferredGearScheduler
         在调度器登记后再解析真实实例。
         """
@@ -747,10 +836,10 @@ def reset_assembly_hub() -> None:
 
 
 class _DeferredGearScheduler:
-    """档位回路对 M6 调度器的延迟解析套件（生产装配降级口径）。
+    """档位回路对调度器的延迟解析套件（生产装配降级口径）。
 
     ControlLoop 判定窗口均值时经 gear/set_gear_frac/full_cap 调整并发档位，
-    而 M6 调度器由传输装配方在命中登记时惰性创建，scheduler 角色构造期通常
+    而 调度器由传输装配方在命中登记时惰性创建，scheduler 角色构造期通常
     不存在。本类实现回路的最小调度器接口：经装配中心的登记点解析真实调度器，
     解析不到时按档位不变降级——窗口判定照常推进（threshold 日志与连击计数
     不缺），只不实际调档，stats 旁路绝不抛异常影响引擎调度循环。
@@ -779,7 +868,7 @@ class _DeferredGearScheduler:
 
 
 class SchedulerRegistrar:
-    """把外部命中块登记进 M6 调度器，作为 connector 的登记回调。
+    """把外部命中块登记进调度器，作为 connector 的登记回调。
 
     只登记命中块：未命中块不发起传输，由 vLLM 按 external_tokens 之后重算。
     块序沿用完整请求的块序，保证 D61 的前缀深度与上游截断点同一口径。
@@ -841,7 +930,7 @@ class SchedulerRegistrar:
 
 
 class KVFerryConnector(KVConnectorBase_V1):
-    """KVFerry 的 vLLM v1 适配器（M7：meta 通道 + 命中装配）。
+    """KVFerry 的 vLLM v1 适配器（meta 通道 + 命中装配）。
 
     构造签名必须接受 kv_cache_config 并传给 super().__init__，这是外部模块
     connector 的加载要求（factory.py 的 supports_kw 检查）。额外依赖全部以
@@ -873,6 +962,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         decide: Callable[[Any, int], int] | None = None,
         deadline_provider: Callable[[int], int] | None = None,
         registrar: Callable[[Binding], None] | None = None,
+        fetch: FetchView | None = None,
         clock: Callable[[], int] | None = None,
         block_size: int | None = None,
         hash_to_id: Callable[[object], str] | None = None,
@@ -936,7 +1026,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._decision = (
             decision if decision is not None else self._build_decision(extra)
         )
-        # 完成上报客户端（M8，D85）：与决策查询同地址同监听（D73）。
+        # 完成上报客户端（D85）：与决策查询同地址同监听（D73）。
         self._report = report if report is not None else self._build_report(extra)
         # 钩子聚合与打点（D88）：聚合随查询携带，聚合器作为打点器的 sink，
         # 开关按 extra_config 的 hook_report_enabled 解析（缺省 true）。
@@ -982,11 +1072,16 @@ class KVFerryConnector(KVConnectorBase_V1):
             lambda now_ms: now_ms + self._deadline_ms
         )
         self._registrar = registrar
+        self._fetch = fetch
+        # 生产装载路径（vLLM 只传三个位置参数）在调度角色构造期装配运输引擎：
+        # 构造参数显式注入与装配中心既有接线优先，缺存储地址或装配失败时保持
+        # 未装配，由命中守卫按原语义拒绝（依赖未就绪拒绝拉起口径）。
+        self._transfer_engine = self._assemble_transfer(extra, role, registrar, fetch)
 
         # scheduler 侧状态：一次命中登记的生命周期，全部留在本实例内。
         self._bindings: dict[str, Binding] = {}
         self._bindings_lock = threading.Lock()
-        # 已回填的请求 id：每请求一次回填调用（M8 计划条目，D85）。
+        # 已回填的请求 id：每请求一次回填调用（计划条目，D85）。
         self._completion_reported: set[str] = set()
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
@@ -1164,7 +1259,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         构造期建基线、档位回路与引擎步时间读数三件套，经 get_kv_connector_stats
         每步转发。静态基线经表库读取，表库根未设置或表不可用时退纯自估模式
         （D92、R68），可观测旁路不挡引擎加载；回路口径七键按 extra_config
-        解析（D97）；档位回路对 M6 调度器的依赖经装配中心延迟解析
+        解析（D97）；档位回路对调度器的依赖经装配中心延迟解析
         （_DeferredGearScheduler），调度器登记前窗口判定按档位不动降级。
         在飞块数读数装配方暂缺，按无负载窗口口径（0）处理，与 10.3 注入
         装置一致。
@@ -1221,8 +1316,88 @@ class KVFerryConnector(KVConnectorBase_V1):
         return interval_s if interval_s > 0 else None
 
     def set_registrar(self, registrar: Callable[[Binding], None] | None) -> None:
-        """构造后接入 M6 调度器，避免 connector 与 scheduler 的构造顺序成环。"""
+        """构造后接入调度器，避免 connector 与 scheduler 的构造顺序成环。"""
         self._registrar = registrar
+
+    def _assemble_transfer(
+        self,
+        extra: dict[str, Any],
+        role: KVConnectorRole,
+        registrar: Callable[[Binding], None] | None,
+        fetch: FetchView | None,
+    ) -> TransferEngine | None:
+        """调度角色构造期装配运输引擎（registrar + fetch 视图）。
+
+        只在两个要素都未显式注入、装配中心也未被外部接线占用时装配，显式注入
+        优先于生产装配。缺存储地址或装配失败时保持未装配并留日志；不在 worker
+        角色装配调度侧对象（多进程引擎下调度进程的装配只在调度侧成立）。
+        """
+        if role != KVConnectorRole.SCHEDULER:
+            return None
+        if registrar is not None or fetch is not None:
+            logger.info(
+                "kvferry transfer assembly skipped reason=explicit_injection "
+                "result=unassembled"
+            )
+            return None
+        if self._hub.registrar is not None or self._hub.fetch is not None:
+            logger.info(
+                "kvferry transfer assembly skipped reason=hub_present "
+                "result=unassembled"
+            )
+            return None
+        storage_addr = extra.get("storage_addr")
+        if not storage_addr:
+            logger.warning(
+                "kvferry transfer assembly skipped reason=storage_addr_missing "
+                "result=unassembled"
+            )
+            return None
+        transfer_addr = _transfer_addr(extra, str(storage_addr))
+        if not transfer_addr:
+            logger.warning(
+                "kvferry transfer assembly skipped reason=transfer_addr_invalid "
+                "storage_addr=%s result=unassembled",
+                storage_addr,
+            )
+            return None
+        try:
+            cfg = _build_transfer_config(extra)
+            block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
+            engine = TransferEngine(
+                storage_addr=str(storage_addr),
+                transfer_addr=transfer_addr,
+                lookup=self._lookup,
+                cfg=cfg,
+                block_bytes=block_bytes,
+                clock=self._clock,
+                on_abort=self.on_request_abort,
+                on_request_done=self.on_request_done,
+            )
+        except Exception as exc:
+            logger.warning(
+                "kvferry transfer assembly failed storage_addr=%s reason=%s "
+                "result=unassembled",
+                storage_addr,
+                type(exc).__name__,
+            )
+            return None
+        if not engine.ready:
+            # 块字节不可就绪或中转池构造失败时构造器不抛错，但引擎没有调度器
+            # 与登记入口：此时不能接线，否则守卫只看非空会放行命中，登记期才
+            # 抛未初始化错。保持装配中心未接线，守卫按原语义拒绝。
+            logger.warning(
+                "kvferry transfer assembly skipped reason=engine_not_ready "
+                "storage_addr=%s result=unassembled",
+                storage_addr,
+            )
+            engine.close()
+            return None
+        self._hub.bind_transfer(registrar=engine.register, fetch=engine)
+        if engine.scheduler is not None:
+            # 档位回路延迟解析经装配中心读取真实调度器（D96/D97）。
+            self._hub.note_transfer_scheduler(engine.scheduler)
+        return engine
 
     # ---------------------------------------------------------- scheduler 侧
 
@@ -1392,11 +1567,15 @@ class KVFerryConnector(KVConnectorBase_V1):
             return "multi_group"
         if self._registrar is None and self._hub.registrar is None:
             return "registrar"
-        if self._hub.fetch is None:
+        if self._fetch is None and self._hub.fetch is None:
             return "fetch"
         if not (self._hub.worker_ready or self._hub.shared_ready):
             return "assembly"
         return None
+
+    def _fetch_view(self) -> FetchView | None:
+        """接收侧视图读数：显式注入优先，其次装配中心接线（D111 同口径）。"""
+        return self._fetch if self._fetch is not None else self._hub.fetch
 
     def get_num_new_matched_tokens(
         self, request: Any, num_computed_tokens: int
@@ -1750,7 +1929,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         """经 report.py 回填一次取回完成（D85），每请求一次，失败静默。
 
         时机口径：上报点选在请求级终态落定处一次携带 D85 字段（终态一次
-        上报），依据有二——M8 计划条目「每条请求级事件对应一次回填调用」；
+        上报），依据有二——计划条目「每条请求级事件对应一次回填调用」；
         D93 回填按请求 id 定位重写整行，completed_ms 与 ttft_ms 同次落盘，拆
         两次上报会把中间态 TTFT 写成占位假值。取回产出标记按 D107：完成块
         集合非空为真，装配前置失败与零产出失败为假，completed_ms 是终态
@@ -1762,7 +1941,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         失败路径判定。TTFT 产生晚于
         装配完成（首 token 在 prefill 之后），connector 钩子集内拿不到引擎
         首 token 时刻（vLLM v1 的 TTFT 统计不在 Request 对象上），ttft_ms
-        以 0 占位，待进度钩子（D88，M9）接入后在此触发点补齐。
+        以 0 占位，待进度钩子（D88）接入后在此触发点补齐。
         """
         if self._report is None or request_id in self._completion_reported:
             return
@@ -1781,7 +1960,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
 
     def on_request_done(self, event: RequestDoneEvent) -> None:
-        """接收 M6 的 D61 请求级事件（传输线程回调），登记请求级终态。
+        """接收调度器的 D61 请求级事件（传输线程回调），登记请求级终态。
 
         失败请求同样登记；重复事件直接丢弃（幂等），不重复计入失败块。
         """
@@ -1984,7 +2163,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         每 step 轮询：请求级快照未终态时本 step 不上报，等下一 step（R41）。
         """
-        fetch = self._hub.fetch
+        fetch = self._fetch_view()
         if fetch is not None:
             tick = getattr(fetch, "tick", None)
             if callable(tick):
@@ -2014,7 +2193,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             # scheduler 侧已知的请求级终态（D61 或装配前置失败），直接上报。
             self._finalize(plan, plan.failed_hashes)
             return
-        fetch = self._hub.fetch
+        fetch = self._fetch_view()
         if fetch is None:
             # 装配层未就绪：本 step 不上报，等下一 step 轮询。
             return
@@ -2042,7 +2221,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             self._async.pop(request_id, None)
             self._finalize(plan, plan.failed_hashes)
             return
-        fetch = self._hub.fetch
+        fetch = self._fetch_view()
         if fetch is None:
             return
         record = self._async.get(request_id)
@@ -2157,7 +2336,7 @@ class KVFerryConnector(KVConnectorBase_V1):
     def wait_for_layer_load(self, layer_name: str) -> None:
         """引擎逐层等待回调（D111）：引擎在该层 attention 算子执行前调用。
 
-        layer_name 经注册期层名表换算层号，未知层名不等待、不记读数（M2
+        layer_name 经注册期层名表换算层号，未知层名不等待、不记读数（当前
         口径维持）。prefill 每层推进时在回调处记层号读数（D110），随后进
         层等待出口（D112）：层内全部块装配齐时返回；等待集合内块进改判或
         失败态、层期限到期时提前返回；回调先判请求状态，请求已撤读（终态
@@ -2254,7 +2433,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         当前同步写。写失败（长度不符或数据面异常）返回 False 按失败出口
         返回，请求级收尾由后续 step 的既有装配路径兜底（同块再次写块失败
         进 invalid_block_ids 重算通道）。"""
-        fetch = self._hub.fetch
+        fetch = self._fetch_view()
         if fetch is None:
             return True
         for plan in waits:
@@ -2279,7 +2458,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         written: set[tuple[str, str]],
     ) -> bool:
         """该层块写块确认判定（D64）：接收侧视图未接线时退层事件口径。"""
-        fetch = self._hub.fetch
+        fetch = self._fetch_view()
         if fetch is None:
             return True
         return all(
@@ -2467,4 +2646,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     def shutdown(self) -> None:
         self._async.clear()
+        engine = getattr(self, "_transfer_engine", None)
+        if engine is not None:
+            engine.close()
         self._hub.unbind_worker()

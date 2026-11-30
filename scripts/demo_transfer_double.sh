@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M8 双实例演示装置：一条命令完成编译 storage、起两个实例（不同 node_id、数据
+# 双实例演示装置：一条命令完成编译 storage、起两个实例（不同 node_id、数据
 # 目录、gRPC 与数据通道端口）、pytest 驱动回环取回/期限压测/迟到演练/限速演练、
 # 收集记录并清理。记录写 $KVFERRY_DEMO_DIR（缺省 /tmp/kvferry_demo）下的
 # records.json，不进仓库。

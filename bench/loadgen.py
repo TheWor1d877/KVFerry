@@ -1027,7 +1027,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     finished_at = time.time()
 
     metrics = _summarize(meta, requests, results, spec.group)
-    # 重叠执行度量（M5，D101/D102）：三时刻落盘表有行时逐请求标注占比并出
+    # 重叠执行度量（D101/D102）：三时刻落盘表有行时逐请求标注占比并出
     # 轮级聚合与 pinned/pageable 分报；无行时字段不进 metrics（未采集）。
     ttft_by_request = {
         str(item["request_id"]): item.get("ttft_ms") for item in results

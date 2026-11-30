@@ -93,7 +93,7 @@ RECHECK_STAGE_PROD = "prod"
 DEFAULT_RECHECK_STAGE = RECHECK_STAGE_PROD
 DEFAULT_RECHECK_REPS = 3
 
-# 重叠执行两表（M5，D101/D102）：overlap.jsonl 是每请求三时刻与占比的逐请求
+# 重叠执行两表（D101/D102）：overlap.jsonl 是每请求三时刻与占比的逐请求
 # 表，steps.jsonl 是引擎逐步落盘的步时间表（占比分子来源，与钩子 step 上报
 # 同构）；既有组两表保持空表。
 TABLES = (
@@ -230,7 +230,7 @@ SUMMARY_COLUMNS = (
     "prompt_tokens",
     "cached_tokens",
     "fetch_bytes",
-    # 重叠执行列（M5，D101/D102）：占比为各轮轮值（窗口时长加权）的均值，
+    # 重叠执行列（D101/D102）：占比为各轮轮值（窗口时长加权）的均值，
     # pinned 主口径与 pageable 降级口径分列，首 token 时间同口径分列。
     "overlap_ratio",
     "overlap_ratio_pageable",

@@ -496,7 +496,7 @@ func TestOverrideResponseFeedsRecordAdd(t *testing.T) {
 		RequestID:    "req-1",
 		Action:       action,
 		Reason:       overridden.GetReason(),
-		Confidence:   "", // 置信档当前无来源，空值（D78、D84；接线归 M11/M10）
+		Confidence:   "", // 置信档当前无来源，空值（D78、D84）
 		TableVersion: tables.Version(),
 	}); err != nil {
 		t.Fatalf("add: %v", err)

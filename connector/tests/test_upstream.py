@@ -1,4 +1,4 @@
-"""上游适配器测试（M7）。
+"""上游适配器测试。
 
 request 与 blocks 用真实 vLLM 结构（v1.request.Request、KVCacheBlocks、
 KVCacheBlock），验证命中守卫、幂等登记、块槽位映射、meta 装配计划下发、
@@ -660,7 +660,7 @@ def test_done_plan_reports_without_fetch(hub):
 
 
 def test_scheduler_registrar_uses_full_block_seq(hub):
-    """登记回调把命中块交给 M6，块序沿用完整请求的块序。"""
+    """登记回调把命中块交给调度器，块序沿用完整请求的块序。"""
     enqueued = []
 
     class FakeScheduler:
@@ -721,7 +721,7 @@ def test_miss_lookup_records_calls():
     assert lookup.lookup(["aa"]) == [LookupResult(block_hash="aa", found=False)]
     assert lookup.calls == [["aa"]]
 
-# --------------------------------------------------------------- 完成上报（M8，D85）
+# --------------------------------------------------------------- 完成上报（D85）
 
 
 class FakeReport:
@@ -1155,7 +1155,7 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
 def test_deadline_expiry_retract_flows_to_recompute(hub):
     """期限错过撤读改重算端到端（connector 侧可测部分，D71、D59、D61、R41）。
 
-    真 M6 调度器接登记回调：命中登记进期限队列，时钟越过期限后 tick 撤读
+    真调度器接登记回调：命中登记进期限队列，时钟越过期限后 tick 撤读
     （R41），D61 失败集合落 binding 终态并触发回填（D85），meta 下发 done
     计划（失败哈希即截断点），worker 对 done 计划直报失败进 failed_recving
     与 invalid_block_ids，kv_load_failure_policy=recompute 由引擎从截断点

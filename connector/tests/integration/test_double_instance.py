@@ -1,4 +1,4 @@
-"""双实例全链路集成测试（M8，D56/D57/D58/D59/D61）。
+"""双实例全链路集成测试（D56/D57/D58/D59/D61）。
 
 两个 storage 实例取不同 node_id、数据目录与端口（gRPC 与数据通道各一个），
 实例 B 当远端块服务：Python gRPC 客户端 PutBlock 预置块后，经 LookupBlocks

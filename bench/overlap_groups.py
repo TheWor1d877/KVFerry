@@ -199,7 +199,7 @@ def summarize_round(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
 def collect_round_metrics(
     run_dir: Path, ttft_by_request: dict[str, float | None] | None = None
 ) -> dict[str, Any]:
-    """轮结束后装配重叠度量进报告（M5：三时刻落盘 → 占比 → 轮级聚合）。
+    """轮结束后装配重叠度量进报告（三时刻落盘、占比、轮级聚合）。
 
     三时刻表无行（既有六组或引擎侧接线未启用）返回空 dict，报告字段维持
     未采集；有行时按 request_id 关联负载台 TTFT，逐请求标注占比并回写

@@ -1,4 +1,4 @@
-"""本机 vLLM 联调（M7，可选）。
+"""本机 vLLM 联调（可选）。
 
 默认跳过。设 KVFERRY_RUN_E2E=1 且本机有足够显存时，起真实 vLLM 引擎并挂
 KVFerryConnector，验证三件事：connector 能被 kv_connector_module_path 加载

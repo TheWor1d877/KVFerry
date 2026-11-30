@@ -1,7 +1,7 @@
 """数据通道连接，与 Go 侧 storage/internal/transfer/conn.go 对应（D58）。
 
-只做连接建立、整帧收发与错误分类，不做业务逻辑；块状态、期限与撤读在 M4
-起接入。decode 步时间的 stats 聚合点（StepStatsHub）也在本模块：vllm 侧
+只做连接建立、整帧收发与错误分类，不做业务逻辑；块状态、期限与撤读由调度层
+负责。decode 步时间的 stats 聚合点（StepStatsHub）也在本模块：vllm 侧
 get_kv_connector_stats 的接线转发经此进回路窗口，回路口径见 control.py。
 """
 

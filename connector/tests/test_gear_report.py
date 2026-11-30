@@ -1,10 +1,10 @@
-"""档位上报测试（M3，D99、R70）。
+"""档位上报测试（D99、R70）。
 
 注入装置按 10.3：档位上报的 rpc 用进程内桩替换网络（InProcessGearSink），
 时钟注入手动推进，不 sleep、不连网络；上报线程独立用例用真实线程与阻塞桩，
-等待全部有界。决策侧接收落记录（10.4 M3 第 2 条）归 decision 并行线，本
+等待全部有界。决策侧接收落记录（10.4 第 2 条）归 decision 并行线，本
 文件只验 connector 侧上报端；桩收到的变化即报条数与档位变化条数一致是
-10.4 M3 验收判据的桩版。
+10.4 验收判据的桩版。
 """
 
 import threading
@@ -63,7 +63,7 @@ def _make_reporter(
 def _make_loop_with_reporter(
     sink: InProcessGearSink, clock: FakeClock
 ) -> tuple[Scheduler, ControlLoop, GearReporter, list[tuple]]:
-    """ControlLoop 与 GearReporter 按 M2/M3 组装点接线（on_gear_change 注册）。"""
+    """ControlLoop 与 GearReporter 按组装点接线（on_gear_change 注册）。"""
     cap = 8
     buffer = PinnedPool(cap * 64, 64)
     table = BlockTable()
@@ -162,7 +162,7 @@ def test_change_report_enqueued_without_network_wait():
 
 
 def test_stub_changed_count_matches_gear_changes():
-    """桩收到的变化即报条数与 ControlLoop 调档条数一致（10.4 M3 桩版）。"""
+    """桩收到的变化即报条数与 ControlLoop 调档条数一致（10.4 桩版）。"""
     sink = InProcessGearSink()
     clock = FakeClock(1000)
     sched, loop, reporter, changes = _make_loop_with_reporter(sink, clock)

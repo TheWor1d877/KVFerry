@@ -1,6 +1,6 @@
-"""M7 上游联调脚本：起本机 vLLM，挂 KVFerryConnector 跑三条路径。
+"""上游联调脚本：起本机 vLLM，挂 KVFerryConnector 跑三条路径。
 
-单进程引擎内装配传输引擎副本（M6 调度器 + 哈希寻址数据面），三种场景：
+单进程引擎内装配传输引擎副本（调度器 + 哈希寻址数据面），三种场景：
 
 - miss      未配置命中源，验证 connector 在真实引擎中加载且不阻塞请求；
 - hit       预置块后跑命中请求，验证 meta 装配计划把接收缓冲数据写进
@@ -11,9 +11,9 @@
 
 用法：
     source .venv/bin/activate
-    python scripts/demo_m7_upstream.py --scenario miss
-    python scripts/demo_m7_upstream.py --scenario hit
-    python scripts/demo_m7_upstream.py --scenario retract
+    python scripts/demo_upstream_local.py --scenario miss
+    python scripts/demo_upstream_local.py --scenario hit
+    python scripts/demo_upstream_local.py --scenario retract
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from kvferry_connector.scheduler import RequestDoneEvent  # noqa: E402
 
 
 class DemoEngine:
-    """传输引擎副本：M6 调度器 + 哈希寻址数据面。
+    """传输引擎副本：调度器 + 哈希寻址数据面。
 
     send_request 后按延迟把块置完成（真实时间线程），期限到期由 tick 撤读；
     state/data 查 BlockTable 与预置数据。块字节数在引擎构造后从装配中心读。
@@ -124,7 +124,7 @@ class DemoEngine:
 
 
 class DemoRegistrar:
-    """命中登记回调：块字节数就绪后惰性建立 M6 调度器再登记。"""
+    """命中登记回调：块字节数就绪后惰性建立调度器再登记。"""
 
     def __init__(self, engine: DemoEngine, source_node: str = "nodeA") -> None:
         self.engine = engine

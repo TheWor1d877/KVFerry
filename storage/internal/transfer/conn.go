@@ -22,7 +22,7 @@ const (
 	defaultKeepAlivePeriod = 30 * time.Second
 )
 
-// Handler 处理一条已解码的帧。M3 在实现里接发送逻辑；返回非 nil 表示该连接
+// Handler 处理一条已解码的帧。发送端在实现里接发送逻辑；返回非 nil 表示该连接
 // 无法继续，Server 关闭连接并记日志。
 type Handler interface {
 	HandleFrame(connID string, f Frame) error
@@ -42,7 +42,7 @@ type ConnRegistry interface {
 }
 
 // Server 是发送端的数据通道监听。每条连接一个 goroutine 跑读循环，解码后的帧
-// 交给 Handler；Server 不做业务应答，数据帧回发送属于 M3。
+// 交给 Handler；Server 不做业务应答，数据帧回发送属于发送端。
 type Server struct {
 	maxBlockBytes uint32
 	handler       Handler
@@ -186,7 +186,7 @@ func (s *Server) readLoop(c net.Conn) {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(defaultKeepAlivePeriod)
 	}
-	// 需要写回数据帧的 Handler 通过这个可选接口拿连接；未实现时与 M2 行为一致。
+	// 需要写回数据帧的 Handler 通过这个可选接口拿连接；未实现时与既有行为一致。
 	if reg, ok := s.handler.(ConnRegistry); ok {
 		reg.RegisterConn(connID, c)
 		defer reg.UnregisterConn(connID)

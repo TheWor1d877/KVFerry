@@ -399,7 +399,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			Action:       recordAction(resp.GetAction()),
 			Reason:       resp.GetReason(),
 			TriggerMs:    trigger,
-			Confidence:   "", // 置信档当前无来源，传空值；升温与保留侧的置信档接线归 M11/M10 已有产物（D78、D84）
+			Confidence:   "", // 置信档当前无来源，传空值；升温与保留侧的置信档复用已有产物（D78、D84）
 			TableVersion: s.tableVersion(),
 			Source:       record.SourceArbiter,
 			MustFetch:    req.GetMustFetch(),

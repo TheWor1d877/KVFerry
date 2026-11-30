@@ -13,7 +13,7 @@ type Path string
 const (
 	// PathTCP 走既有 TCP 数据通道，行为不随路径开关改变。
 	PathTCP Path = "tcp"
-	// PathRDMA 预留给后续章节的 RDMA 通道，M9 只落空实现。
+	// PathRDMA 预留给后续章节的 RDMA 通道，当前只落空实现。
 	PathRDMA Path = "rdma"
 )
 
@@ -36,8 +36,8 @@ func ParsePath(s string) (Path, error) {
 	}
 }
 
-// Channel 是路径无关的数据通道最小契约。M9 只需要路径标识与关闭；收发方法由
-// 各路径自己的实现提供，具体接线在 M3 与 M4 完成。
+// Channel 是路径无关的数据通道最小契约。当前只需要路径标识与关闭；收发方法由
+// 各路径自己的实现提供，具体接线在发送端与接收端完成。
 type Channel interface {
 	Path() Path
 	Close() error

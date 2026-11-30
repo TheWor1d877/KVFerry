@@ -1,7 +1,7 @@
-"""端到端干扰回路集成测试（M2/M3/M4/M5 串联，D96~D101）。
+"""端到端干扰回路集成测试（控制律、上报、改判、度量串联，D96~D101）。
 
-取回组件真实组装（10.3 注入装置口径）：M1 基线、M2 控制律与 stats 聚合点、
-M4 提前改判（tick 出队阶段内置）、M5 三时刻度量、M3 档位上报（进程内桩
+取回组件真实组装（10.3 注入装置口径）：基线、控制律与 stats 聚合点、
+提前改判（tick 出队阶段内置）、三时刻度量、档位上报（进程内桩
 替换网络）共用一套注入装置——可控步时间源（步时间序列按用例给值）、注入
 时钟（手动推进）、桩 rpc（InProcessGearSink）。只桩网络与步时间源，其余
 走真实组件，完整跑一轮从注入增幅到撤除恢复。
@@ -12,7 +12,7 @@ M4 提前改判（tick 出队阶段内置）、M5 三时刻度量、M3 档位上
 （D100、R69）；三时刻与重叠占比按 D101 落行。
 
 口径备注：变化即报与心跳的满额块数读数沿用 ControlLoop 回调与
-round(gear/frac) 换算（M2 定稿口径），档位块数经 scheduler.set_gear_frac
+round(gear/frac) 换算（定稿口径），档位块数经 scheduler.set_gear_frac
 收口（D96、R67）；基线自估的在飞读数按 0 注入（10.3 装置口径：主链路
 断言依赖的是冻结与增幅判定，不依赖自估融合细节）。
 """
@@ -73,7 +73,7 @@ def _assemble(
     sent、aborts、dones、steps、values、drive。steps 记录逐步
     (时刻毫秒, 步长毫秒) 供 D101 占比对账；values 是可控步时间源（秒），
     drive 按步数取值喂窗口并推进时钟。档位上报经 ControlLoop 的
-    on_gear_change 参数注册进 reporter（M2/M3 接线点，回调注册不改判定）。
+    on_gear_change 参数注册进 reporter（接线点，回调注册不改判定）。
     """
     clock = FakeClock(1000)
     cfg = TransferConfig()
@@ -222,7 +222,7 @@ def test_full_loop_injection_downshift_report_recovery():
         (8, 8),
     ]
 
-    # r0 收尾：done 事件齐、撤读零触发；上报条数总账（10.4 M3 桩版）：
+    # r0 收尾：done 事件齐、撤读零触发；上报条数总账（10.4 桩版）：
     # 变化即报 4 条 + 心跳 1 条。
     for i in (6, 7):
         h.clock.advance(50)

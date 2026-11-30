@@ -1,4 +1,4 @@
-"""pinned 接收池的槽数与迁移测试（M4，8.1 数据帧与缓冲）。"""
+"""pinned 接收池的槽数与迁移测试（8.1 数据帧与缓冲）。"""
 
 import gc
 import socket

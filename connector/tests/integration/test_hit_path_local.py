@@ -1,6 +1,6 @@
-"""命中路径与撤读路径联调（M7，可选）。
+"""命中路径与撤读路径联调（可选）。
 
-默认跳过。设 KVFERRY_RUN_E2E=1 时，在单进程引擎内装配传输引擎副本（M6
+默认跳过。设 KVFERRY_RUN_E2E=1 时，在单进程引擎内装配传输引擎副本（传输
 调度器 + 哈希寻址数据面），验证两条路径：
 
 - 命中路径：预置块数据后，命中请求经 meta 装配计划把接收缓冲数据写进
@@ -46,7 +46,7 @@ def _cuda_ready() -> bool:
 
 
 class DemoEngine:
-    """传输引擎副本：M6 调度器 + 哈希寻址数据面。
+    """传输引擎副本：调度器 + 哈希寻址数据面。
 
     send_request 后按延迟把块置完成（真实时间线程），期限到期由 tick 撤读；
     state/data 查 BlockTable 与预置数据。块字节数在引擎构造后从装配中心读，
@@ -138,7 +138,7 @@ class DemoEngine:
 
 
 class DemoRegistrar:
-    """命中登记回调：块字节数就绪后惰性建立 M6 调度器再登记。"""
+    """命中登记回调：块字节数就绪后惰性建立调度器再登记。"""
 
     def __init__(self, engine: DemoEngine, source_node: str = "nodeA") -> None:
         self.engine = engine
@@ -252,7 +252,7 @@ def test_hit_request_assembles_external_blocks(monkeypatch):
 
     # 命中确实发生：arm 后查询返回的连续命中块数大于 0。
     assert lookup.hit_prefixes and max(lookup.hit_prefixes) > 0
-    # 命中块真的走了传输：M6 登记并全部完成。
+    # 命中块真的走了传输：调度器登记并全部完成。
     assert engine.sent, "命中块未登记传输"
     assert engine.dones, "D61 事件未产出"
     # 失败集合为空，请求完成（generate 返回即代表请求收尾）。
