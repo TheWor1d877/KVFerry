@@ -579,7 +579,7 @@ func TestReportGearDoesNotAdvanceFallback(t *testing.T) {
 		t.Errorf("state = %q fallbacked = %v with recompute output, want normal (D74)", m.State(), m.Fallbacked())
 	}
 }
-// countingArbiter 记录 Decide 调用次数并输出固定动作，供旁路跳算术断言（D122）。
+// countingArbiter 记录 Decide 调用次数并输出固定动作，供旁路跳算术断言（D125）。
 type countingArbiter struct {
 	mu     sync.Mutex
 	calls  int
@@ -605,7 +605,7 @@ type unhealthyTables struct{}
 func (unhealthyTables) Healthy() bool  { return false }
 func (unhealthyTables) Version() string { return "" }
 
-// promiseCollector 收集违约事件供断言（D123）。
+// promiseCollector 收集违约事件供断言（D126）。
 type promiseCollector struct {
 	mu   sync.Mutex
 	got  []promise.Event
@@ -649,7 +649,7 @@ func readRecordLines(t *testing.T, path string) []record.Record {
 	return recs
 }
 
-// TestForceActionBypassSkipsArbitration 覆盖旁路跳过仲裁算术的最终动作比较（D122）：
+// TestForceActionBypassSkipsArbitration 覆盖旁路跳过仲裁算术的最终动作比较（D125）：
 // force 重算直接输出重算且仲裁未被调用；force 取回的块枚举走既有链路，枚举出口
 // 未提供时不制造空响应退回重算；动作来源标 bypass 写进决策记录，正常决策记录
 // 来源标 arbiter。
@@ -664,7 +664,7 @@ func TestForceActionBypassSkipsArbitration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 强制取回：枚举出口未提供，不制造空块列表响应，退回重算语义（D122）。
+	// 强制取回：枚举出口未提供，不制造空块列表响应，退回重算语义（D125）。
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
 		PrefixHashes: []string{"hash-a", "hash-b"},
 		Session:      "sess-bp",
@@ -675,7 +675,7 @@ func TestForceActionBypassSkipsArbitration(t *testing.T) {
 		t.Fatalf("bypass query: %v", err)
 	}
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
-		t.Errorf("action = %v, want recompute without enumerator (D122)", resp.GetAction())
+		t.Errorf("action = %v, want recompute without enumerator (D125)", resp.GetAction())
 	}
 	if ab.count() != 0 {
 		t.Errorf("arbiter calls = %d, want 0 under bypass", ab.count())
@@ -722,7 +722,7 @@ func TestForceActionBypassSkipsArbitration(t *testing.T) {
 	}
 }
 
-// TestForceActionBypassFallbackStillOverrides 覆盖旁路状态下退回语义不变（D122）：
+// TestForceActionBypassFallbackStillOverrides 覆盖旁路状态下退回语义不变（D125）：
 // 强制取回枚举出块列表后，退回窗口内仍被覆盖为重算且块列表随覆盖清空，退回
 // 状态机照常推进。
 func TestForceActionBypassFallbackStillOverrides(t *testing.T) {
@@ -744,7 +744,7 @@ func TestForceActionBypassFallbackStillOverrides(t *testing.T) {
 		t.Fatalf("bypass query under fallback: %v", err)
 	}
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
-		t.Errorf("action = %v, want recompute override in fallback window (D122)", resp.GetAction())
+		t.Errorf("action = %v, want recompute override in fallback window (D125)", resp.GetAction())
 	}
 	if len(resp.GetLayerBlocks()) != 0 {
 		t.Errorf("layer_blocks = %+v, want cleared by override (D74)", resp.GetLayerBlocks())
@@ -757,7 +757,7 @@ func TestForceActionBypassFallbackStillOverrides(t *testing.T) {
 	}
 }
 
-// TestForceActionInvalidRejected 覆盖 force_action 未知值按 InvalidArgument 拒绝（D122）。
+// TestForceActionInvalidRejected 覆盖 force_action 未知值按 InvalidArgument 拒绝（D125）。
 func TestForceActionInvalidRejected(t *testing.T) {
 	client, _ := startDecision(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -772,7 +772,7 @@ func TestForceActionInvalidRejected(t *testing.T) {
 	}
 }
 
-// TestPromiseMissedOnBypassRecompute 覆盖旁路注入重算触发违约（D123）：must_fetch
+// TestPromiseMissedOnBypassRecompute 覆盖旁路注入重算触发违约（D126）：must_fetch
 // 请求 force 重算即违约，事件字段齐全（事件类型、会话与请求 id、承诺类型、违约
 // 原因、重算代价折算、表版本与档位槽读数）；非 must_fetch 不触发。
 func TestPromiseMissedOnBypassRecompute(t *testing.T) {
@@ -818,7 +818,7 @@ func TestPromiseMissedOnBypassRecompute(t *testing.T) {
 	if e.Reason != promise.ReasonBypassInject {
 		t.Errorf("reason = %q, want %q", e.Reason, promise.ReasonBypassInject)
 	}
-	if e.RecomputeTokens != 128 { // 命中段 2 块乘单块 64 token（D123 折算）
+	if e.RecomputeTokens != 128 { // 命中段 2 块乘单块 64 token（D126 折算）
 		t.Errorf("recompute_tokens = %d, want 128", e.RecomputeTokens)
 	}
 	if e.TableVersion != "t-2026" {
@@ -828,7 +828,7 @@ func TestPromiseMissedOnBypassRecompute(t *testing.T) {
 		t.Errorf("gear = %d/%d, want 6/48", e.GearBlocks, e.FullBlocks)
 	}
 
-	// 非 must_fetch 请求旁路重算不触发违约（D123）。
+	// 非 must_fetch 请求旁路重算不触发违约（D126）。
 	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
 		PrefixHashes: []string{"hash-a"},
 		ForceAction:  api.ForceAction_FORCE_ACTION_RECOMPUTE,
@@ -841,7 +841,7 @@ func TestPromiseMissedOnBypassRecompute(t *testing.T) {
 }
 
 // TestPromiseMissedOnFormNotRetrievableAndTableMissing 覆盖形态不可取回与表缺失
-// 退回两触发（D123）：must_fetch 请求仲裁输出不可取回即违约；退回窗口覆盖成重算
+// 退回两触发（D126）：must_fetch 请求仲裁输出不可取回即违约；退回窗口覆盖成重算
 // 且表失稳即违约，表健康时退回窗口不记表缺失原因。
 func TestPromiseMissedOnFormNotRetrievableAndTableMissing(t *testing.T) {
 	stub := &actionStubArbiter{action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
@@ -881,7 +881,7 @@ func TestPromiseMissedOnFormNotRetrievableAndTableMissing(t *testing.T) {
 	}
 }
 
-// TestPromiseMissedOnReportFailed 覆盖回填失败触发违约（D123）：must_fetch 请求
+// TestPromiseMissedOnReportFailed 覆盖回填失败触发违约（D126）：must_fetch 请求
 // 回填成败为失败即违约，原因记存储不可达，会话与表版本从记录行取回；非 must_fetch
 // 请求不触发；清单写失败打点不回错。
 func TestPromiseMissedOnReportFailed(t *testing.T) {
@@ -922,7 +922,7 @@ func TestPromiseMissedOnReportFailed(t *testing.T) {
 		t.Errorf("table_version = %q, want t-2026 from record row", e.TableVersion)
 	}
 
-	// 非 must_fetch 请求回填失败不触发（D123）。
+	// 非 must_fetch 请求回填失败不触发（D126）。
 	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
 		RequestId: "req-n", CompletedMs: 6000, FetchOk: false,
 		FetchStatus: api.FetchStatus_FETCH_STATUS_FAILED,
@@ -935,8 +935,8 @@ func TestPromiseMissedOnReportFailed(t *testing.T) {
 }
 
 // TestPromiseMissedOnReportFailureKindMapping 覆盖回填失败细分到违约原因的映射
-// （D125）：期限错过细分落期限错过，装配前置失败、worker 回执失败、其他与未携
-// 带细分按 D123 既定口径落存储不可达。
+// （D128）：期限错过细分落期限错过，装配前置失败、worker 回执失败、其他与未携
+// 带细分按 D126 既定口径落存储不可达。
 func TestPromiseMissedOnReportFailureKindMapping(t *testing.T) {
 	cases := []struct {
 		kind api.FetchFailureKind
@@ -978,7 +978,7 @@ func TestPromiseMissedOnReportFailureKindMapping(t *testing.T) {
 	}
 }
 
-// TestReportCompletionRejectsInvalidFailureKind 覆盖细分校验（D125）：未知细分
+// TestReportCompletionRejectsInvalidFailureKind 覆盖细分校验（D128）：未知细分
 // 值与成败非失败时携带细分按 InvalidArgument 拒绝，合法失败细分不拒绝。
 func TestReportCompletionRejectsInvalidFailureKind(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "decision.jsonl")
@@ -993,7 +993,7 @@ func TestReportCompletionRejectsInvalidFailureKind(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 细分未知值非法拒绝（D125 校验口径与 fetch_status 一致）。
+	// 细分未知值非法拒绝（D128 校验口径与 fetch_status 一致）。
 	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
 		RequestId: "req-1", CompletedMs: 5000, FetchOk: false,
 		FetchStatus:      api.FetchStatus_FETCH_STATUS_FAILED,
@@ -1001,7 +1001,7 @@ func TestReportCompletionRejectsInvalidFailureKind(t *testing.T) {
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("unknown kind: code = %v, want InvalidArgument", status.Code(err))
 	}
-	// 成败非失败时携带细分非法拒绝（D125 成功路径不携带）。
+	// 成败非失败时携带细分非法拒绝（D128 成功路径不携带）。
 	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
 		RequestId: "req-1", CompletedMs: 5000, FetchOk: true,
 		FetchStatus:      api.FetchStatus_FETCH_STATUS_SUCCESS,
@@ -1016,7 +1016,7 @@ func TestReportCompletionRejectsInvalidFailureKind(t *testing.T) {
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("kind without status: code = %v, want InvalidArgument", status.Code(err))
 	}
-	// 失败携带合法细分照常接收（D125）。
+	// 失败携带合法细分照常接收（D128）。
 	if _, err := client.ReportCompletion(ctx, &api.ReportCompletionRequest{
 		RequestId: "req-1", CompletedMs: 5000, FetchOk: false,
 		FetchStatus:      api.FetchStatus_FETCH_STATUS_FAILED,
@@ -1073,9 +1073,9 @@ func TestFetchStatusBackfillRoundTrip(t *testing.T) {
 	}
 }
 
-// --------------------------------------------------------------- 旁路块枚举（D122）
+// --------------------------------------------------------------- 旁路块枚举（D125）
 
-// enumTables 是旁路枚举桩用的表值（D27、D122）：只有登记在 rows 里的路径行
+// enumTables 是旁路枚举桩用的表值（D27、D125）：只有登记在 rows 里的路径行
 // 返回带宽与固定开销，其余路径缺行，供构造候选缺行算例。
 type enumTables struct{ rows map[arbitrate.Path]bool }
 
@@ -1091,7 +1091,7 @@ func (enumTables) TokenTime(int64) float64          { return 2e-6 }
 func (enumTables) BackwardBoost(int, int) float64   { return 1.5 }
 func (enumTables) HysteresisBand() float64          { return 0.8 }
 
-// enumArbiter 模拟装配层的仲裁适配（D67、D122）：正常仲裁与旁路枚举共用同一
+// enumArbiter 模拟装配层的仲裁适配（D67、D125）：正常仲裁与旁路枚举共用同一
 // 块定位（locate）与同一 arbitrate.Arbiter 实例；正常路径调 arbitrate.Decide
 // 做迟滞比较，旁路路径调 arbitrate.EnumerateRetrieve 跳过比较，输出均经
 // FromArbitration 转响应。记录 Decide 调用次数供旁路跳算术断言。
@@ -1158,7 +1158,7 @@ func groupsShape(resp *api.DecisionQueryResponse) [][3]string {
 	return shape
 }
 
-// TestForceActionBypassRetrieveEnumeratesBlocks 覆盖旁路强制取回的块枚举（D122）：
+// TestForceActionBypassRetrieveEnumeratesBlocks 覆盖旁路强制取回的块枚举（D125）：
 // 注入同一形态数据时旁路响应与正常仲裁输出的块列表形状逐组一致，块期限同请求
 // 同值；仲裁的迟滞比较未被调用；决策记录来源标 bypass、层位随块列表正常记录；
 // 枚举成功不构成违约。
@@ -1240,7 +1240,7 @@ func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
 		t.Errorf("promise events = %+v, want none on successful enumeration", col.snapshot())
 	}
 
-	// 决策记录：旁路行来源标 bypass、动作取回、层位随块列表记 local（D84、D122）。
+	// 决策记录：旁路行来源标 bypass、动作取回、层位随块列表记 local（D84、D125）。
 	recs := readRecordLines(t, path)
 	if len(recs) != 2 {
 		t.Fatalf("record lines = %d, want 2", len(recs))
@@ -1255,7 +1255,7 @@ func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
 }
 
 // TestForceActionBypassRetrieveMissedFallsBackRecompute 覆盖旁路枚举判不可取回
-// 的退回语义（D122、D123）：形态不支持分块取回或候选路径全部缺行时不制造空块
+// 的退回语义（D125、D126）：形态不支持分块取回或候选路径全部缺行时不制造空块
 // 列表响应，输出重算并按 bypass 注入记违约（优先于表缺失原因），决策记录来源
 // 标 bypass、动作记重算。
 func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
@@ -1294,7 +1294,7 @@ func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
 	if len(evs) != 1 || evs[0].Reason != promise.ReasonBypassInject {
 		t.Fatalf("events = %+v, want one bypass_inject", evs)
 	}
-	if evs[0].RecomputeTokens != 64 { // 命中段 1 块乘单块 64 token（D123 折算）
+	if evs[0].RecomputeTokens != 64 { // 命中段 1 块乘单块 64 token（D126 折算）
 		t.Errorf("recompute_tokens = %d, want 64", evs[0].RecomputeTokens)
 	}
 
@@ -1321,7 +1321,7 @@ func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
 		t.Fatalf("events = %+v, want second bypass_inject ahead of table_missing", evs)
 	}
 
-	// 决策记录：旁路退回重算行来源标 bypass、动作记重算（D84、D122）。
+	// 决策记录：旁路退回重算行来源标 bypass、动作记重算（D84、D125）。
 	recs := readRecordLines(t, path)
 	if len(recs) != 1 {
 		t.Fatalf("record lines = %d, want 1", len(recs))
@@ -1331,8 +1331,8 @@ func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
 	}
 }
 // TestForceActionBypassRetrieveCoveredByFallback 覆盖旁路枚举成功但退回窗口覆盖
-// 为重算（D122、D74）：覆盖后响应无块列表，must_fetch 违约记表缺失退回（枚举
-// 成功不构成 bypass 注入，D123 三触发口径），决策记录动作记重算、来源标 bypass。
+// 为重算（D125、D74）：覆盖后响应无块列表，must_fetch 违约记表缺失退回（枚举
+// 成功不构成 bypass 注入，D126 三触发口径），决策记录动作记重算、来源标 bypass。
 func TestForceActionBypassRetrieveCoveredByFallback(t *testing.T) {
 	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
 	ab.formChunked = true

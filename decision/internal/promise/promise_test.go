@@ -11,7 +11,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 )
 
-// readEvents 读清单文件并解析非空行（D123）。
+// readEvents 读清单文件并解析非空行（D126）。
 func readEvents(t *testing.T, path string) []Event {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -32,7 +32,7 @@ func readEvents(t *testing.T, path string) []Event {
 	return evs
 }
 
-// TestFileWriterAppendsFullFields 覆盖违约事件清单行字段齐全（D123）：事件类型
+// TestFileWriterAppendsFullFields 覆盖违约事件清单行字段齐全（D126）：事件类型
 // promise_missed、session_id 与 request_id、承诺类型、违约原因、重算代价、表版本
 // 与档位逐字段落盘，多行追加每事件一条。
 func TestFileWriterAppendsFullFields(t *testing.T) {
@@ -87,7 +87,7 @@ func TestFileWriterAppendsFullFields(t *testing.T) {
 	}
 }
 
-// TestAppendConcurrentSafe 覆盖并发追加（D123）：多请求并发违约落清单不丢行、
+// TestAppendConcurrentSafe 覆盖并发追加（D126）：多请求并发违约落清单不丢行、
 // 不交叉损坏。
 func TestAppendConcurrentSafe(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "promise.jsonl")
@@ -120,7 +120,7 @@ func TestAppendConcurrentSafe(t *testing.T) {
 	}
 }
 
-// TestLogCoversMissingWriterAndWriteFailure 覆盖打点兜底（D123）：写入器未注入
+// TestLogCoversMissingWriterAndWriteFailure 覆盖打点兜底（D126）：写入器未注入
 // 与写失败都打 warn，不打 error，路径不回错。
 func TestLogCoversMissingWriterAndWriteFailure(t *testing.T) {
 	logs := &logCapture{}

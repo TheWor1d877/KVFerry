@@ -17,7 +17,7 @@ const (
 	ActionNotRetrievable = "not_retrievable"
 )
 
-// 动作来源的记录取值（D122）：正常决策记 arbiter，force_action 旁路记 bypass。
+// 动作来源的记录取值（D125）：正常决策记 arbiter，force_action 旁路记 bypass。
 const (
 	SourceArbiter = "arbiter"
 	SourceBypass  = "bypass"
@@ -31,8 +31,8 @@ const (
 
 // Record 是决策记录的字段全集（D84）：决策时写完整一行，实际取回完成时刻、
 // TTFT 与取回产出标记三字段为空值（D93），回填后填值重写（D85、D107）。触发
-// 时点与完成时刻同取单调毫秒（R54）。动作来源随决策写入（D122），must_fetch
-// 策略标记随决策写入（D123），取回结果成败回填时写入（D85）。
+// 时点与完成时刻同取单调毫秒（R54）。动作来源随决策写入（D125），must_fetch
+// 策略标记随决策写入（D126），取回结果成败回填时写入（D85）。
 type Record struct {
 	Session      string  `json:"session"`
 	RequestID    string  `json:"request_id"`
@@ -45,8 +45,8 @@ type Record struct {
 	TriggerMs    int64   `json:"trigger_ms"`
 	Confidence   string  `json:"confidence"`
 	TableVersion string  `json:"table_version"`
-	Source       string  `json:"source"`     // 动作来源（D122）：arbiter 或 bypass
-	MustFetch    bool    `json:"must_fetch"` // must_fetch 策略标记（D123）
+	Source       string  `json:"source"`     // 动作来源（D125）：arbiter 或 bypass
+	MustFetch    bool    `json:"must_fetch"` // must_fetch 策略标记（D126）
 	CompletedMs  *int64  `json:"completed_ms"`
 	TTFTMs       *int64  `json:"ttft_ms"`
 	FetchOk      *bool   `json:"fetch_ok"`
@@ -141,7 +141,7 @@ func (w *Writer) Update(requestID string, completedMs, ttftMs int64, fetchOk boo
 	return rewrite(w.path, rewritten)
 }
 
-// Lookup 按请求 id 读回记录行（D123）：承诺违约回填触发经它取该请求的会话、
+// Lookup 按请求 id 读回记录行（D126）：承诺违约回填触发经它取该请求的会话、
 // must_fetch 标记与表版本；未找到返回 false，读失败同 false。
 func (w *Writer) Lookup(requestID string) (Record, bool) {
 	w.mu.Lock()

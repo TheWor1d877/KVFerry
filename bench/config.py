@@ -180,7 +180,7 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
     },
 }
 
-# force_action 旁路动作枚举值（D122）：与 decision/api/decision.proto 的
+# force_action 旁路动作枚举值（D125）：与 decision/api/decision.proto 的
 # ForceAction 枚举对齐（RETRIEVE=1、RECOMPUTE=2），0 即不旁路。bench 不依赖
 # connector 侧 proto 生成物，数值以这里为基准，connector 原样透传。
 FORCE_ACTION_RETRIEVE = 1
@@ -513,7 +513,7 @@ def _latest_table_version(root_text: str) -> str:
 
 
 def group_force_action(group: str) -> int | None:
-    """强制对照组的决策旁路动作（D122）：fetch-all 强制取回、recompute-all
+    """强制对照组的决策旁路动作（D125）：fetch-all 强制取回、recompute-all
     强制重算，经引擎装配的 kv_connector_extra_config 注入 connector 构造，随
     决策查询携带，决策侧跳过仲裁直接输出指定动作（决策记录标 bypass）。其余组
     返回 None 不带旁路动作，kvferry 组决策走真实仲裁。

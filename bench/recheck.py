@@ -1,6 +1,6 @@
 """决策误差复核对照驱动（步骤 7）：三遍组编排、逐请求对齐与硬断言。
 
-三遍组（D122）：正常组（kvferry，决策走真实仲裁）与强制对照组（fetch-all
+三遍组（D125）：正常组（kvferry，决策走真实仲裁）与强制对照组（fetch-all
 强制取回、recompute-all 强制重算，决策经 force_action 旁路）在同一固定种子
 轨迹上各跑 reps 轮，每轮前经编排钩子重启引擎清 KV 池；逐请求按 request id
 对齐 TTFT，每请求取 reps 轮中位数，强制取回与强制重算的中位数较小者为该
@@ -234,7 +234,7 @@ def assert_alignment_complete(
 def _decision_edge(action: str) -> str:
     """决策动作到对照边的映射：retrieve 按取回边，其余动作（含 not_retrievable）
     按重算边——connector 对非取回动作返回 None 走引擎原生 prefill，即重算语义
-    （与 D122 旁路不可取回输出重算同口径）。"""
+    （与 D125 旁路不可取回输出重算同口径）。"""
     return "retrieve" if action == ACTION_RETRIEVE else "recompute"
 
 

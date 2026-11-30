@@ -629,7 +629,7 @@ def test_upstream_decision_carries_per_block_nodes(hub):
 
 
 def test_upstream_decision_carries_must_fetch_policy(hub):
-    """n=must_fetch 的请求策略随决策查询携带承诺标记（D123、D84）。"""
+    """n=must_fetch 的请求策略随决策查询携带承诺标记（D126、D84）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
     keys = [h.hex() for h in hashes]
@@ -649,7 +649,7 @@ def test_upstream_decision_carries_must_fetch_policy(hub):
 
 
 def test_upstream_decision_must_fetch_defaults_false(hub):
-    """pin 与 release 不构成承诺，键缺省同样不携带（D123、2 架构三值语义不变）。"""
+    """pin 与 release 不构成承诺，键缺省同样不携带（D126、2 架构三值语义不变）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
     keys = [h.hex() for h in hashes]
@@ -671,7 +671,7 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
 
 
 def test_upstream_decision_carries_force_action_from_extra_config(hub):
-    """kv_connector_extra_config 注入的强制取回旁路动作随决策查询携带（D122）。
+    """kv_connector_extra_config 注入的强制取回旁路动作随决策查询携带（D125）。
 
     bench 强制对照组（fetch-all）经装配层 extra_config 下发，决策侧跳过仲裁
     直接输出动作并标 bypass。
@@ -698,7 +698,7 @@ def test_upstream_decision_carries_force_action_from_extra_config(hub):
 
 
 def test_upstream_decision_carries_force_action_recompute_param(hub):
-    """构造参数注入的强制重算旁路动作随决策查询携带（D122）。"""
+    """构造参数注入的强制重算旁路动作随决策查询携带（D125）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
     keys = [h.hex() for h in hashes]
@@ -721,7 +721,7 @@ def test_upstream_decision_carries_force_action_recompute_param(hub):
 
 
 def test_upstream_decision_force_action_defaults_unspecified(hub):
-    """未注入 force_action 时查询不带旁路动作（kvferry 组走真实仲裁，D122）。"""
+    """未注入 force_action 时查询不带旁路动作（kvferry 组走真实仲裁，D125）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
     keys = [h.hex() for h in hashes]
@@ -740,7 +740,7 @@ def test_upstream_decision_force_action_defaults_unspecified(hub):
 
 
 def test_upstream_force_action_retrieve_walks_recompute_on_fallback(hub):
-    """强制取回但决策侧枚举不可行退回重算：响应为重算无块列表，连接器走重算不取回（D122）。
+    """强制取回但决策侧枚举不可行退回重算：响应为重算无块列表，连接器走重算不取回（D125）。
 
     decision 侧旁路枚举判不可取回时退回重算语义直接输出重算，不制造空块列表
     响应；connector 按重算动作走引擎原生路径，空块列表 decision_zero 放弃取回
@@ -761,7 +761,7 @@ def test_upstream_force_action_retrieve_walks_recompute_on_fallback(hub):
 
 
 def test_upstream_force_action_recompute_walks_recompute(hub):
-    """强制重算旁路：决策输出重算无块列表，连接器照常走重算（D122 recompute 旁路无需块列表）。"""
+    """强制重算旁路：决策输出重算无块列表，连接器照常走重算（D125 recompute 旁路无需块列表）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
@@ -1076,7 +1076,7 @@ def test_query_request_carries_replica_id():
 
 
 def test_query_request_carries_must_fetch_and_force_action():
-    """must_fetch 与 force_action 随查询携带（D123、D122）：缺省不构成承诺不旁路。"""
+    """must_fetch 与 force_action 随查询携带（D126、D125）：缺省不构成承诺不旁路。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
     client = DecisionClient(call)
 
@@ -1097,7 +1097,7 @@ def test_query_request_carries_must_fetch_and_force_action():
 
 
 def test_query_request_carries_force_action_retrieve():
-    """强制取回旁路动作随查询携带（D122），旁路响应只带动作（R80）。"""
+    """强制取回旁路动作随查询携带（D125），旁路响应只带动作（R80）。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RETRIEVE))
     DecisionClient(call).query(
         prefix_hashes=["h1"], queue_length=1, force_action=FORCE_ACTION_RETRIEVE

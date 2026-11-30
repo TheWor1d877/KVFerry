@@ -206,7 +206,7 @@ func (a *Arbiter) Decide(in Input) Decision {
 	return d
 }
 
-// EnumerateRetrieve 按既有选路与期限算式枚举取回块列表（D122）：供 force_action
+// EnumerateRetrieve 按既有选路与期限算式枚举取回块列表（D125）：供 force_action
 // 旁路强制取回调用，只旁路最终动作选择这一步比较，块枚举、来源节点与逐块期限
 // 计算仍走决策服务既有链路——候选选路与层汇总复用 retrieveCost，期限复用
 // computeDeadlineMs，与正常仲裁路径（Decide）共用同一算式，不另立算式。

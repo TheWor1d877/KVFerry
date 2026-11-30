@@ -598,7 +598,7 @@ func TestDecideGearChangeTakesEffectNextDecision(t *testing.T) {
 	}
 }
 // TestEnumerateRetrieveMatchesDecideShape 覆盖旁路枚举与正常仲裁的块列表形状
-// 一致（D122）：同一形态数据下枚举输出的分组、来源节点与组内块序和正常仲裁
+// 一致（D125）：同一形态数据下枚举输出的分组、来源节点与组内块序和正常仲裁
 // （迟滞输出取回时）逐组一致，固定决策时刻下块期限同值；枚举不进迟滞比较
 // （迟滞表无残留），档位读数不写回最近一次算账出口（D116 旁路读数由调用方
 // 按需取槽）。
@@ -622,7 +622,7 @@ func TestEnumerateRetrieveMatchesDecideShape(t *testing.T) {
 	if !ok || enum.Action != ActionRetrieve {
 		t.Fatalf("enum = (%+v, %v), want retrieve listed", enum, ok)
 	}
-	hysteresisEmpty(t, a) // 旁路不进迟滞比较（D122）
+	hysteresisEmpty(t, a) // 旁路不进迟滞比较（D125）
 	if gb, fb := a.LastGear(); gb != 0 || fb != 0 {
 		t.Errorf("last gear after enum = %d/%d, want untouched zeros", gb, fb)
 	}
@@ -657,7 +657,7 @@ func TestEnumerateRetrieveMatchesDecideShape(t *testing.T) {
 	}
 }
 
-// TestEnumerateRetrieveNotRetrievableCases 覆盖旁路枚举的不可行输出（D122、D70、
+// TestEnumerateRetrieveNotRetrievableCases 覆盖旁路枚举的不可行输出（D125、D70、
 // D92）：形态不支持分块取回直接判不可取回不查表；候选路径全部缺行判不可取回；
 // 两者都 ok=false 不产出块列表，不进迟滞表。
 func TestEnumerateRetrieveNotRetrievableCases(t *testing.T) {
@@ -683,5 +683,5 @@ func TestEnumerateRetrieveNotRetrievableCases(t *testing.T) {
 	if ok || d.Action != ActionNotRetrievable || d.Layers != nil {
 		t.Errorf("all rows missing = (%+v, %v), want bare not-retrievable unlisted", d, ok)
 	}
-	hysteresisEmpty(t, a) // 不可行输出同样不进迟滞表（D122）
+	hysteresisEmpty(t, a) // 不可行输出同样不进迟滞表（D125）
 }

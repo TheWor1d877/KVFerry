@@ -716,7 +716,7 @@ def test_miss_lookup_records_calls():
 class FakeReport:
     """注入的完成上报桩：记录 (request_id, completed_ms, ttft_ms, fetch_ok,
     fetch_status, fetch_failure_kind)，fetch_status 与 fetch_failure_kind 为
-    None 表示成败与细分未携带（D85 旧口径、D125 成功路径不携带）。"""
+    None 表示成败与细分未携带（D85 旧口径、D128 成功路径不携带）。"""
 
     def __init__(self, error=None) -> None:
         self.calls: list[tuple[str, int, int, bool, int | None, int | None]] = []
@@ -773,7 +773,7 @@ def test_d61_event_triggers_completion_report(hub):
 
     # 终态一次上报（D85、D93、D107）：字段一次携带，部分完成产出标记为真，
     # 成败保持旧口径不携带（D85 未携带按旧口径只看产出标记），细分不携带
-    # （D125 成功路径），ttft_ms 占位待进度钩子（D88）。
+    # （D128 成功路径），ttft_ms 占位待进度钩子（D88）。
     assert report.calls == [("r1", 7000, 0, True, None, None)]
 
 
@@ -814,14 +814,14 @@ def test_worker_settle_triggers_completion_report(hub):
     connector.update_connector_output(output)
 
     assert connector._bindings["r1"].phase is BindingPhase.DONE
-    # worker 回执成功：产出真，成败保持旧口径不携带（D85、D107），细分不携带（D125）。
+    # worker 回执成功：产出真，成败保持旧口径不携带（D85、D107），细分不携带（D128）。
     assert report.calls == [("r1", 9000, 0, True, None, None)]
 
 
 def test_zero_output_failure_reports_fetch_ok_false(hub):
-    """零产出终态失败回填报产出标记假值与成败失败值（D107、D85、D123）。
+    """零产出终态失败回填报产出标记假值与成败失败值（D107、D85、D126）。
 
-    终态时刻未过块期限的零产出失败非期限撤读，细分按其他携带（D125）。"""
+    终态时刻未过块期限的零产出失败非期限撤读，细分按其他携带（D128）。"""
     _arm_hub(hub, registrar=lambda binding: None)
     hashes = _hashes(1)
     keys = [h.hex() for h in hashes]
@@ -833,7 +833,7 @@ def test_zero_output_failure_reports_fetch_ok_false(hub):
 
     connector.on_request_done(_d61("r1", keys, failed=(keys[0],)))
 
-    # 期限为命中时刻 7000 加缺省 1000：终态时刻 7000 未过期限，细分记其他（D125）。
+    # 期限为命中时刻 7000 加缺省 1000：终态时刻 7000 未过期限，细分记其他（D128）。
     assert report.calls == [
         ("r1", 7000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_OTHER)
     ]
@@ -874,7 +874,7 @@ def test_report_skipped_without_decision_addr(hub):
 
 
 def test_assembly_prereq_failure_reports_fetch_status_failed(hub):
-    """装配前置失败（BindingPhase.FAILED）经 worker 回执兜底回填失败值（D85、D123）。"""
+    """装配前置失败（BindingPhase.FAILED）经 worker 回执兜底回填失败值（D85、D126）。"""
     _arm_hub(hub, registrar=lambda binding: None)
     hashes = _hashes(4)
     keys = [h.hex() for h in hashes]
@@ -892,7 +892,7 @@ def test_assembly_prereq_failure_reports_fetch_status_failed(hub):
     output = SimpleNamespace(finished_recving={"r1"}, failed_recving={"r1"})
     connector.update_connector_output(output)
 
-    # 装配前置失败回流细分按装配前置失败携带（D125）。
+    # 装配前置失败回流细分按装配前置失败携带（D128）。
     assert report.calls == [
         ("r1", 4000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_BINDING_FAILED)
     ]
@@ -913,7 +913,7 @@ def test_worker_failed_settle_reports_fetch_status_failed(hub):
     connector.update_connector_output(output)
 
     assert connector._bindings["r1"].phase is BindingPhase.FAILED
-    # TRANSFERRING 回流失败细分按 worker 回执失败携带（D125）。
+    # TRANSFERRING 回流失败细分按 worker 回执失败携带（D128）。
     assert report.calls == [
         ("r1", 6000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_WORKER_REPORT_FAILED)
     ]
@@ -1092,8 +1092,8 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
     sched.tick()
 
     # 期限错过撤读（D71、D59）：失败集合非空、前缀深度 0，零产出终态失败
-    # 成败随回填报文携带失败值（D85、D123），终态时刻已过块期限细分记期限
-    # 错过（D125），promise_missed 的 deadline_missed 原因由此真实触发（D123）。
+    # 成败随回填报文携带失败值（D85、D126），终态时刻已过块期限细分记期限
+    # 错过（D128），promise_missed 的 deadline_missed 原因由此真实触发（D126）。
     binding = connector._bindings["r1"]
     assert binding.phase is BindingPhase.DONE
     assert binding.done_event.failed_block_ids == frozenset(keys)

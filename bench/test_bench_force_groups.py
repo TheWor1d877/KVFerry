@@ -1,4 +1,4 @@
-"""强制对照组 force_action 接线的 bench 侧单测（D122）。
+"""强制对照组 force_action 接线的 bench 侧单测（D125）。
 
 覆盖两件事：config.group_force_action 的组→旁路动作映射（fetch-all→1、
 recompute-all→2、其余组含 kvferry 返回 None）；loadgen.build_vllm_command
@@ -58,12 +58,12 @@ def loadgen():
                 sys.modules[name] = module
 
 
-# ---- 组→旁路动作映射（D122）：强制两组接线，kvferry 组不带旁路 ----
+# ---- 组→旁路动作映射（D125）：强制两组接线，kvferry 组不带旁路 ----
 
 
 def test_group_force_action_maps_force_groups(loadgen):
     # 枚举值与 decision/api/decision.proto 的 ForceAction 对齐：RETRIEVE=1、
-    # RECOMPUTE=2（D122）。
+    # RECOMPUTE=2（D125）。
     assert loadgen.config.group_force_action("fetch-all") == 1
     assert loadgen.config.group_force_action("recompute-all") == 2
 
@@ -117,7 +117,7 @@ def test_build_vllm_command_recompute_all_carries_force_recompute(loadgen, monke
 
 
 def test_build_vllm_command_kvferry_has_no_force_transfer(loadgen):
-    # kvferry 组在线仲裁：不带 kv-transfer-config，决策查询无旁路动作（D122 对照力）。
+    # kvferry 组在线仲裁：不带 kv-transfer-config，决策查询无旁路动作（D125 对照力）。
     command = loadgen.build_vllm_command(
         "M", Path("/models/qwen3-4b"), 8001, 4, "kvferry"
     )

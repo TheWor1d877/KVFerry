@@ -75,7 +75,7 @@ def test_report_fetch_status_defaults_unspecified():
 
 
 def test_report_carries_fetch_status_failed():
-    """失败回填报文携带取回结果成败失败值（D85、D123）。"""
+    """失败回填报文携带取回结果成败失败值（D85、D126）。"""
     call = FakeReportCall()
     ReportClient(call).report(
         "r1", 1234, 0, False, fetch_status=decision_pb2.FETCH_STATUS_FAILED
@@ -85,7 +85,7 @@ def test_report_carries_fetch_status_failed():
 
 
 def test_report_carries_fetch_failure_kind():
-    """失败回填报文携带失败原因细分（D125）。"""
+    """失败回填报文携带失败原因细分（D128）。"""
     call = FakeReportCall()
     ReportClient(call).report(
         "r1",
@@ -104,7 +104,7 @@ def test_report_carries_fetch_failure_kind():
 
 
 def test_report_failure_kind_defaults_unspecified():
-    """成功路径与未细分口径不携带细分：报文细分取未指定（D125）。"""
+    """成功路径与未细分口径不携带细分：报文细分取未指定（D128）。"""
     call = FakeReportCall()
     ReportClient(call).report("r1", 1234, 56, True)
 

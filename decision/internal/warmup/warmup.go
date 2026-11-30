@@ -41,7 +41,7 @@ type Event struct {
 	Session       string
 	Kind          EventKind
 	BlockCount    int64
-	RestoredBytes int64  // 搬回字节（D86、D124），下发时记计划字节；与 bench 侧 warmup.jsonl 行字段 restored_bytes 定名统一（D124，D86 同一口径）
+	RestoredBytes int64  // 搬回字节（D86、D127），下发时记计划字节；与 bench 侧 warmup.jsonl 行字段 restored_bytes 定名统一（D127，D86 同一口径）
 	DurationMs    int64  // 耗时（D86），下发时记搬运估计耗时，中止时记下发到中止的时长
 	WastedBytes   int64  // 浪费字节（D86），中止时记计划字节
 	Misjudged     bool   // 误判标记（D86），落空中止置 true

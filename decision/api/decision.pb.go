@@ -75,7 +75,7 @@ func (DecisionAction) EnumDescriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{0}
 }
 
-// D122：force_action 旁路动作两值，非零即旁路，决策跳过仲裁算术直接输出指定动作。
+// D125：force_action 旁路动作两值，非零即旁路，决策跳过仲裁算术直接输出指定动作。
 type ForceAction int32
 
 const (
@@ -176,9 +176,9 @@ func (FetchStatus) EnumDescriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{2}
 }
 
-// D125：取回失败原因细分四值加未指定，只在取回结果成败为失败（D85）时随回填
-// 报文携带，供违约事件归因（D123）；成功路径不携带，成败非失败时携带细分按
-// 非法拒绝（D125）。
+// D128：取回失败原因细分四值加未指定，只在取回结果成败为失败（D85）时随回填
+// 报文携带，供违约事件归因（D126）；成功路径不携带，成败非失败时携带细分按
+// 非法拒绝（D128）。
 type FetchFailureKind int32
 
 const (
@@ -427,8 +427,8 @@ type DecisionQueryRequest struct {
 	LastDecodeBatch   int64                  `protobuf:"varint,8,opt,name=last_decode_batch,json=lastDecodeBatch,proto3" json:"last_decode_batch,omitempty"`                         // D88：最近一次上报的 decode 批，0 表示无数据
 	LastPrefillTokens int64                  `protobuf:"varint,9,opt,name=last_prefill_tokens,json=lastPrefillTokens,proto3" json:"last_prefill_tokens,omitempty"`                   // D88：最近一次上报的 prefill 段量，0 表示无数据
 	ReplicaId         string                 `protobuf:"bytes,10,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`                                             // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
-	ForceAction       ForceAction            `protobuf:"varint,11,opt,name=force_action,json=forceAction,proto3,enum=kvferry.decision.v1.ForceAction" json:"force_action,omitempty"` // D122：旁路动作，非零时跳过仲裁算术直接输出指定动作（D122）
-	MustFetch         bool                   `protobuf:"varint,12,opt,name=must_fetch,json=mustFetch,proto3" json:"must_fetch,omitempty"`                                            // D123：must_fetch 策略随查询携带，承诺违约判定依据（D123）
+	ForceAction       ForceAction            `protobuf:"varint,11,opt,name=force_action,json=forceAction,proto3,enum=kvferry.decision.v1.ForceAction" json:"force_action,omitempty"` // D125：旁路动作，非零时跳过仲裁算术直接输出指定动作（D125）
+	MustFetch         bool                   `protobuf:"varint,12,opt,name=must_fetch,json=mustFetch,proto3" json:"must_fetch,omitempty"`                                            // D126：must_fetch 策略随查询携带，承诺违约判定依据（D126）
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -618,10 +618,10 @@ func (x *DecisionQueryResponse) GetWarmup() []*WarmupInstruction {
 	return nil
 }
 
-// D85、D107、R54、D125：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回
+// D85、D107、R54、D128：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回
 // 产出标记，时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。取回
 // 结果成败随报文携带（D85），失败时 completed_ms 为终态时刻；未携带按旧口径
-// 只看产出标记（D107）。失败原因细分只在成败为失败时携带（D125）。
+// 只看产出标记（D107）。失败原因细分只在成败为失败时携带（D128）。
 type ReportCompletionRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	RequestId        string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -629,7 +629,7 @@ type ReportCompletionRequest struct {
 	TtftMs           int64                  `protobuf:"varint,3,opt,name=ttft_ms,json=ttftMs,proto3" json:"ttft_ms,omitempty"`
 	FetchOk          bool                   `protobuf:"varint,4,opt,name=fetch_ok,json=fetchOk,proto3" json:"fetch_ok,omitempty"`                                                                        // D107：取回产出标记，装配前置失败与零产出失败取假值
 	FetchStatus      FetchStatus            `protobuf:"varint,5,opt,name=fetch_status,json=fetchStatus,proto3,enum=kvferry.decision.v1.FetchStatus" json:"fetch_status,omitempty"`                       // D85：取回结果成败，装配前置失败取失败（D85）
-	FetchFailureKind FetchFailureKind       `protobuf:"varint,6,opt,name=fetch_failure_kind,json=fetchFailureKind,proto3,enum=kvferry.decision.v1.FetchFailureKind" json:"fetch_failure_kind,omitempty"` // D125：取回失败原因细分，仅成败为失败时携带
+	FetchFailureKind FetchFailureKind       `protobuf:"varint,6,opt,name=fetch_failure_kind,json=fetchFailureKind,proto3,enum=kvferry.decision.v1.FetchFailureKind" json:"fetch_failure_kind,omitempty"` // D128：取回失败原因细分，仅成败为失败时携带
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }

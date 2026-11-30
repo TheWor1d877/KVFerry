@@ -190,7 +190,7 @@ def build_vllm_command(
             json.dumps(transfer, ensure_ascii=False, separators=(",", ":")),
         ]
     if group in ("fetch-all", "recompute-all"):
-        # 强制对照组引擎装配（D122）：KVFerryConnector 的决策查询带 force_action
+        # 强制对照组引擎装配（D125）：KVFerryConnector 的决策查询带 force_action
         # 旁路动作，decision 侧跳过仲裁直接输出指定动作（决策记录标 bypass）。
         # 决策与存储端点缺失按依赖未就绪报错，不降级为无旁路轮次（与端点探活
         # 不降级口径一致）；对照组是决策旁路对照，没有决策服务便失去对照意义。

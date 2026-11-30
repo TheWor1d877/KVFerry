@@ -39,7 +39,7 @@ func (placeholderArbiter) Decide(_ context.Context, _ *api.DecisionQueryRequest)
 	return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
 }
 
-// RetrieveEnumerator 是仲裁实现可选提供的旁路块枚举出口（D122）：与正常仲裁
+// RetrieveEnumerator 是仲裁实现可选提供的旁路块枚举出口（D125）：与正常仲裁
 // 共用同一块定位、形态判定、来源节点选路与逐块期限算式，force_action 强制取回
 // 时按它产出真实块列表；形态或索引判不可取回时返回 false，旁路不制造空响应，
 // 由调用方退回重算语义。占位裁决未提供本出口。
@@ -93,12 +93,12 @@ func WithWarmup(w WarmupDecider) QueryOption {
 	return func(s *DecisionService) { s.warm = w }
 }
 
-// WithPromiseEvents 注入违约事件清单写入器（D123），未注入时事件只打点不落盘。
+// WithPromiseEvents 注入违约事件清单写入器（D126），未注入时事件只打点不落盘。
 func WithPromiseEvents(w promise.Writer) QueryOption {
 	return func(s *DecisionService) { s.promise = w }
 }
 
-// WithTokensPerBlock 注入单块 token 数（D123）：违约事件的重算代价按命中段块数
+// WithTokensPerBlock 注入单块 token 数（D126）：违约事件的重算代价按命中段块数
 // 乘它折算，未注入或非正值时重算代价记零。
 func WithTokensPerBlock(n int64) QueryOption {
 	return func(s *DecisionService) { s.tokensPerBlock = n }
@@ -199,8 +199,8 @@ type DecisionService struct {
 	fb             *fallback.Machine
 	tbl            fallback.TableStatusSource
 	warm           WarmupDecider
-	promise        promise.Writer // 违约事件清单写入器（D123），未注入时事件只打点不落盘
-	tokensPerBlock int64          // 单块 token 数（D123），违约事件重算代价折算用
+	promise        promise.Writer // 违约事件清单写入器（D126），未注入时事件只打点不落盘
+	tokensPerBlock int64          // 单块 token 数（D126），违约事件重算代价折算用
 	gears          *gearSlots     // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
 }
 
@@ -223,10 +223,10 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 // 查询日志；超时按重算处理（D69、R58），响应原因留空（D68 的原因两值不含超时），触发
 // 原因记超时日志。参数非法按 InvalidArgument 拒绝；副本标识空值是缺省满额口径（D116、
 // D117），不作非法拒绝，仲裁按它取槽无读数时按满额缺省。force_action 非零时旁路：
-// 跳过仲裁算术的最终动作比较直接输出指定动作（D122）；强制取回的块枚举、来源节点
+// 跳过仲裁算术的最终动作比较直接输出指定动作（D125）；强制取回的块枚举、来源节点
 // 与逐块期限仍走决策服务既有链路，经仲裁实现的枚举出口产出真实块列表，形态或索引
-// 判不可取回时退回重算并记 bypass 注入违约（D123）；退回状态机照常推进与覆盖（D122），
-// 动作来源标 bypass 写进决策记录（D122）；must_fetch 请求的承诺违约按 D123 判定落清单。
+// 判不可取回时退回重算并记 bypass 注入违约（D126）；退回状态机照常推进与覆盖（D125），
+// 动作来源标 bypass 写进决策记录（D125）；must_fetch 请求的承诺违约按 D126 判定落清单。
 func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, error) {
 	if len(req.GetPrefixHashes()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "prefix_hashes is required")
@@ -241,7 +241,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if req.GetLastAvgStepMs() < 0 || req.GetLastDecodeBatch() < 0 || req.GetLastPrefillTokens() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "hook aggregates must not be negative")
 	}
-	// force_action 枚举值校验（D122）：只接受未指定与旁路两值，未知值非法拒绝。
+	// force_action 枚举值校验（D125）：只接受未指定与旁路两值，未知值非法拒绝。
 	switch req.GetForceAction() {
 	case api.ForceAction_FORCE_ACTION_UNSPECIFIED, api.ForceAction_FORCE_ACTION_RETRIEVE, api.ForceAction_FORCE_ACTION_RECOMPUTE:
 	default:
@@ -256,10 +256,10 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	var resp *api.DecisionQueryResponse
 	if bypass {
 		if req.GetForceAction() == api.ForceAction_FORCE_ACTION_RETRIEVE {
-			// 强制取回（D122）：旁路只跳过最终动作选择这一步比较，块枚举、来源
+			// 强制取回（D125）：旁路只跳过最终动作选择这一步比较，块枚举、来源
 			// 节点与逐块期限仍走既有链路，经仲裁实现的枚举出口产出真实块列表；
 			// 出口未提供或形态、索引判不可取回时不制造空响应，退回重算语义并记
-			// bypass 注入违约（D123、D74）。枚举限时同决策处理时限（D69）。
+			// bypass 注入违约（D126、D74）。枚举限时同决策处理时限（D69）。
 			done := make(chan *api.DecisionQueryResponse, 1)
 			go func() { done <- bypassRetrieve(s.arbiter, tctx, req) }()
 			select {
@@ -273,7 +273,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			case <-tctx.Done():
 			}
 		} else {
-			// 强制重算（D122）：动作即重算，无需块列表，维持直接输出。
+			// 强制重算（D125）：动作即重算，无需块列表，维持直接输出。
 			resp = &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}
 		}
 	} else {
@@ -300,13 +300,13 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	}
 	// 仲裁结果先经退回状态机仲裁（D74）：三类触发判据随本次决策推进一次，退回
 	// 窗口内覆盖为重算再返回；开销判据以本次裁决自测耗时（D75 自测口径）与请求
-	// 上报的上一次回调耗时（D67）为实测输入。旁路状态下退回语义不变（D122）。
+	// 上报的上一次回调耗时（D67）为实测输入。旁路状态下退回语义不变（D125）。
 	if s.fb != nil {
 		s.fb.Evaluate(elapsedMs, float64(req.GetLastCallbackMs()))
 		resp = s.fb.Override(resp)
 	}
 	// 决策记录行（D84、D93）：仲裁后写完整一行，实际取回完成时刻与 TTFT 留空等
-	// 回填（D85）；动作来源随决策写入（D122），must_fetch 标记随决策写入（D123）；
+	// 回填（D85）；动作来源随决策写入（D125），must_fetch 标记随决策写入（D126）；
 	// 旁路不做仲裁比较，估计耗时保持零值，强制取回枚举路径的块列表相关字段
 	// （层位）随响应正常记录；写失败打点不回错（R55）。
 	if s.rec != nil {
@@ -324,7 +324,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			MustFetch:    req.GetMustFetch(),
 		}
 		if bypass {
-			rec.Source = record.SourceBypass // 旁路动作来源标 bypass（D122）
+			rec.Source = record.SourceBypass // 旁路动作来源标 bypass（D125）
 		} else if cs, ok := s.arbiter.(CostSource); ok {
 			rec.RetrieveSec, rec.RecomputeSec = cs.LastCosts() // 估计耗时从仲裁结果取（D84）
 		}
@@ -359,7 +359,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			})
 		}
 	}
-	// 承诺违约判定（D123）：must_fetch 请求最终输出重算或不可取回即违约，本次
+	// 承诺违约判定（D126）：must_fetch 请求最终输出重算或不可取回即违约，本次
 	// 决策可判定的三原因落违约事件清单。
 	if req.GetMustFetch() {
 		s.missOnQuery(req, resp, bypass, bypassMissed, trigger)
@@ -383,10 +383,10 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 }
 
 // ReportCompletion 接收取回完成回填（D85）：报文携带请求 id、实际取回完成时刻、
-// TTFT、取回产出标记（D107）、取回结果成败（D85）与失败原因细分（D125），经记
+// TTFT、取回产出标记（D107）、取回结果成败（D85）与失败原因细分（D128），经记
 // 录写入器按请求 id 定位重写对应行（D84、D93、R55），仍回确认；写回失败打点不
-// 回错。成败为失败且该请求带 must_fetch 时触发承诺违约事件（D123），原因按失败
-// 细分映射（D125）：期限错过细分落期限错过，其余细分落存储不可达。
+// 回错。成败为失败且该请求带 must_fetch 时触发承诺违约事件（D126），原因按失败
+// 细分映射（D128）：期限错过细分落期限错过，其余细分落存储不可达。
 func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportCompletionRequest) (*api.ReportCompletionResponse, error) {
 	start := time.Now()
 	if req.GetRequestId() == "" {
@@ -401,7 +401,7 @@ func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportC
 	default:
 		return nil, status.Error(codes.InvalidArgument, "fetch_status is not a valid value")
 	}
-	// fetch_failure_kind 枚举值校验（D125）：只接受未携带与四细分值，未知值非法拒绝。
+	// fetch_failure_kind 枚举值校验（D128）：只接受未携带与四细分值，未知值非法拒绝。
 	switch req.GetFetchFailureKind() {
 	case api.FetchFailureKind_FETCH_FAILURE_KIND_UNSPECIFIED,
 		api.FetchFailureKind_FETCH_FAILURE_KIND_DEADLINE_MISSED,
@@ -411,7 +411,7 @@ func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportC
 	default:
 		return nil, status.Error(codes.InvalidArgument, "fetch_failure_kind is not a valid value")
 	}
-	// 失败原因细分只随失败携带（D125）：成败非失败时携带细分按非法拒绝。
+	// 失败原因细分只随失败携带（D128）：成败非失败时携带细分按非法拒绝。
 	if req.GetFetchStatus() != api.FetchStatus_FETCH_STATUS_FAILED &&
 		req.GetFetchFailureKind() != api.FetchFailureKind_FETCH_FAILURE_KIND_UNSPECIFIED {
 		return nil, status.Error(codes.InvalidArgument, "fetch_failure_kind requires fetch_status failed")
@@ -422,7 +422,7 @@ func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportC
 			result = "error"
 		}
 		if req.GetFetchStatus() == api.FetchStatus_FETCH_STATUS_FAILED {
-			s.missOnReport(req) // 取回失败退回重算构成承诺违约（D123）
+			s.missOnReport(req) // 取回失败退回重算构成承诺违约（D126）
 		}
 	}
 	s.log.Info("completion report", telemetry.Fields{
@@ -490,7 +490,7 @@ func recordAction(a api.DecisionAction) string {
 	}
 }
 
-// bypassRetrieve 旁路强制取回的块枚举（D122）：仲裁实现提供枚举出口时按既有
+// bypassRetrieve 旁路强制取回的块枚举（D125）：仲裁实现提供枚举出口时按既有
 // 链路产出真实块列表；出口未提供或形态、索引判不可取回时返回 nil，由调用方
 // 退回重算语义，不制造空块列表响应。
 func bypassRetrieve(a Arbiter, ctx context.Context, req *api.DecisionQueryRequest) *api.DecisionQueryResponse {
@@ -518,7 +518,7 @@ func fetchStatusLabel(v api.FetchStatus) string {
 	}
 }
 
-// missOnQuery 判 must_fetch 请求本次决策的承诺违约并落违约事件清单（D123）：
+// missOnQuery 判 must_fetch 请求本次决策的承诺违约并落违约事件清单（D126）：
 // 旁路注入重算与旁路取回枚举不可行退回重算同记 bypass 注入，表缺失退回覆盖
 // 次之，形态不可取回第三；重算代价按命中段块数乘单块 token 数折算，档位记
 // 当次决策档位读数。
@@ -554,9 +554,9 @@ func (s *DecisionService) missOnQuery(req *api.DecisionQueryRequest, resp *api.D
 	})
 }
 
-// missOnReport 判回填侧的承诺违约（D123）：取回结果成败为失败且决策记录行带
-// must_fetch 即取回失败退回重算构成违约，原因按失败原因细分映射（D125）。会话
-// 与表版本经记录行取回（D123），回填报文不携带副本标识，档位记零。
+// missOnReport 判回填侧的承诺违约（D126）：取回结果成败为失败且决策记录行带
+// must_fetch 即取回失败退回重算构成违约，原因按失败原因细分映射（D128）。会话
+// 与表版本经记录行取回（D126），回填报文不携带副本标识，档位记零。
 func (s *DecisionService) missOnReport(req *api.ReportCompletionRequest) {
 	rec, ok := s.rec.Lookup(req.GetRequestId())
 	if !ok || !rec.MustFetch {
@@ -573,8 +573,8 @@ func (s *DecisionService) missOnReport(req *api.ReportCompletionRequest) {
 	})
 }
 
-// reportFailureReason 把回填报文的失败原因细分转成违约原因（D125）：期限错过
-// 细分落期限错过；装配前置失败按 D123 既定口径归存储不可达（装配前置失败即取
+// reportFailureReason 把回填报文的失败原因细分转成违约原因（D128）：期限错过
+// 细分落期限错过；装配前置失败按 D126 既定口径归存储不可达（装配前置失败即取
 // 回通路未建立、数据不可达），worker 回执失败的失败块来自传输链路取不到数据，
 // 同归存储不可达；其他与未携带细分维持旧口径落存储不可达。
 func reportFailureReason(k api.FetchFailureKind) string {
@@ -584,7 +584,7 @@ func reportFailureReason(k api.FetchFailureKind) string {
 	return promise.ReasonStorageUnreachable
 }
 
-// lastGearReading 取违约事件的档位读数（D123）：正常路径取仲裁当次算账读数
+// lastGearReading 取违约事件的档位读数（D126）：正常路径取仲裁当次算账读数
 // （D116），旁路无算术取请求副本标识对应槽的最新读数（D117），占位裁决未提供
 // 读数出口时取槽，无槽副本按零值（D116 满额缺省由消费侧折算）。
 func (s *DecisionService) lastGearReading(req *api.DecisionQueryRequest, bypass bool) (gearBlocks, fullBlocks int64) {
@@ -597,7 +597,7 @@ func (s *DecisionService) lastGearReading(req *api.DecisionQueryRequest, bypass 
 	return r.GearBlocks, r.FullBlocks
 }
 
-// emitPromiseMissed 把违约事件写入违约事件清单（D123）：写入器未注入时打点不
+// emitPromiseMissed 把违约事件写入违约事件清单（D126）：写入器未注入时打点不
 // 落盘；写失败打点不回错，决策与回填路径不受落盘结果影响。
 func (s *DecisionService) emitPromiseMissed(e promise.Event) {
 	var err error

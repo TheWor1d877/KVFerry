@@ -321,7 +321,7 @@ func TestFetchStatusRoundTrip(t *testing.T) {
 	}
 }
 
-// TestLookupReturnsRecordRow 覆盖按请求 id 读回记录行（D123）：命中返回整行，
+// TestLookupReturnsRecordRow 覆盖按请求 id 读回记录行（D126）：命中返回整行，
 // 未命中返回 false。
 func TestLookupReturnsRecordRow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "decision.jsonl")

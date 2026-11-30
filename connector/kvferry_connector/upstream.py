@@ -83,7 +83,7 @@ DEFAULT_BLOCK_SIZE = 16
 
 # 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
-# 消费 must_fetch 承诺语义：随决策查询携带（D123），其余值与缺省按非承诺。
+# 消费 must_fetch 承诺语义：随决策查询携带（D126），其余值与缺省按非承诺。
 POLICY_KEY = "n"
 POLICY_MUST_FETCH = "must_fetch"
 
@@ -656,10 +656,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._hash_block_size = self._resolve_hash_block_size()
         self._num_groups = self._resolve_num_groups()
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
-        # force_action 旁路动作（D122）：强制对照组由 bench 装配层经
+        # force_action 旁路动作（D125）：强制对照组由 bench 装配层经
         # kv_connector_extra_config 的 force_action 键下发，vLLM 加载路径与显式
         # 参数两通道，显式参数优先；0（UNSPECIFIED）即不旁路，决策查询走真实
-        # 仲裁。非法值由决策服务拒绝（D122），本侧原样透传。
+        # 仲裁。非法值由决策服务拒绝（D125），本侧原样透传。
         if force_action is None:
             configured = extra.get("force_action")
             force_action = (
@@ -811,7 +811,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _must_fetch_of(request: Any) -> bool:
-        """must_fetch 策略解析（D123）：kv_transfer_params 的 n 键取 must_fetch。
+        """must_fetch 策略解析（D126）：kv_transfer_params 的 n 键取 must_fetch。
 
         pin 与 release 不构成承诺，键缺省与未知取值同样按非承诺处理；策略
         三值语义不变（2 架构），connector 只把承诺标记透传给决策查询。
@@ -888,8 +888,8 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         动作是取回时块列表给出取回块序、逐块期限与来源节点（D68、D56）；动作是
         重算或不可取回、以及超时降级时返回 None，请求走正常 prefill。
-        must_fetch 是请求策略的承诺标记（D123），随查询携带进决策记录（D84）。
-        force_action 是组级旁路动作（D122）：强制对照组随每次查询携带，决策
+        must_fetch 是请求策略的承诺标记（D126），随查询携带进决策记录（D84）。
+        force_action 是组级旁路动作（D125）：强制对照组随每次查询携带，决策
         跳过仲裁直接输出指定动作并标 bypass；0 即不旁路走真实仲裁（kvferry 组）。
         """
         prefix = hashes[start_block:]
@@ -1032,7 +1032,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         if self._decision is not None:
             # 配置 decision_addr：命中查询先调决策服务（D67），决策输出替代
             # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。must_fetch
-            # 承诺标记随查询携带（D123）。
+            # 承诺标记随查询携带（D126）。
             plan = self._decision_plan(
                 request,
                 request_id,
@@ -1272,9 +1272,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         集合非空为真，装配前置失败与零产出失败为假，completed_ms 是终态
         时刻，成败由产出标记区分。取回结果成败按 D85：终态失败（装配前置
         失败、零产出终态失败含期限错过撤读）随报文携带失败值，违约判定据
-        此触发（D123）；产出非空的终态与成功路径保持旧口径不携带成败（D85
+        此触发（D126）；产出非空的终态与成功路径保持旧口径不携带成败（D85
         未携带按旧口径只看产出标记，D107 产出真不能记失败）。失败原因细分
-        按 D125：只在成败为失败时随报文携带，成功路径不携带，细分取值由各
+        按 D128：只在成败为失败时随报文携带，成功路径不携带，细分取值由各
         失败路径判定。TTFT 产生晚于
         装配完成（首 token 在 prefill 之后），connector 钩子集内拿不到引擎
         首 token 时刻（vLLM v1 的 TTFT 统计不在 Request 对象上），ttft_ms
@@ -1328,9 +1328,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
         # 请求级事件（D61）后触发回填（D85）：completed_ms 取终态落定时刻，
         # 取回产出标记按完成块集合是否非空取值（D107）。完成集合为空且失败
-        # 集合非空是终态失败（期限错过撤读等，D85、D123），成败随报文携带
+        # 集合非空是终态失败（期限错过撤读等，D85、D126），成败随报文携带
         # 失败值；产出非空的终态与成功路径保持旧口径不携带成败（D85、D107）。
-        # 失败原因细分按 D125：零产出失败且终态时刻已过块期限即期限错过撤读
+        # 失败原因细分按 D128：零产出失败且终态时刻已过块期限即期限错过撤读
         # （同请求各块期限同值取最早期限，D56），其余零产出失败按其他细分。
         failure_kind = None
         if event.failed_block_ids and not event.completed_block_ids:
@@ -1392,12 +1392,12 @@ class KVFerryConnector(KVConnectorBase_V1):
                     settled_failed = request_id in failed
                     if settled_failed:
                         # worker 回执失败（D61 未经本实例或 worker 装配失败）：
-                        # 细分按 worker 回执失败携带（D125）。
+                        # 细分按 worker 回执失败携带（D128）。
                         failure_kind = FETCH_FAILURE_KIND_WORKER_REPORT_FAILED
                 elif binding.phase is BindingPhase.FAILED and request_id in failed:
                     # 装配前置失败的终态已在登记时落定（无映射无传输），worker
-                    # 对终态计划直报失败的回流在此收口触发回填（D85、D123）；
-                    # 细分按装配前置失败携带（D125）。
+                    # 对终态计划直报失败的回流在此收口触发回填（D85、D126）；
+                    # 细分按装配前置失败携带（D128）。
                     settled_failed = True
                     failure_kind = FETCH_FAILURE_KIND_BINDING_FAILED
                 else:
@@ -1411,8 +1411,8 @@ class KVFerryConnector(KVConnectorBase_V1):
             # worker 回执终态兜底触发回填（D64→D85）：跨进程两段式回执下
             # D61 事件不经本实例时，回流落终态是唯一终态信号。产出标记按
             # D107：worker 回执失败的请求完成块集合为空，取假值；请求级
-            # 终态失败成败随报文携带失败值（D85、D123），细分按失败路径
-            # 携带（D125），成功路径不携带。
+            # 终态失败成败随报文携带失败值（D85、D126），细分按失败路径
+            # 携带（D128），成功路径不携带。
             self._report_completion(
                 request_id,
                 self._clock(),
