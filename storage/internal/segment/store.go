@@ -729,6 +729,56 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 	return seq, true
 }
 
+// Reset 清空段存储回到空态（运维复位）：全部映射摘键、等在途读归零、
+// 已占用段头清零并 fsync、位图释放回空、高水位回落。供基准装置每轮清态
+// 编排调用，保证重复轮次从同一起点跑。复位期间的新写入不受影响——其段号
+// 在摘键后才分配，不在复位集合内，写入照常成功。复位不发事件：逐块 evict
+// 会把清态编排伪装成容量驱逐（D47 五类事件不设复位类），清单与事件侧由
+// 心跳按段头扫描口径自然收敛到空盘。
+func (s *Store) Reset() error {
+	s.mu.Lock()
+	occupied := s.bm.Occupied()
+	cnts := make([]*atomic.Int32, 0, len(occupied))
+	for _, seq := range occupied {
+		if cnt := s.inflight[seq]; cnt != nil {
+			cnts = append(cnts, cnt)
+		}
+		// 摘键窗口拒绝对账采纳，与驱逐摘键同口径（D54）。
+		s.evicting[seq] = true
+	}
+	s.index = make(map[string]int64)
+	s.access = make(map[string]int64)
+	s.mu.Unlock()
+
+	for _, cnt := range cnts {
+		s.waitInflight(cnt)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	zero := make([]byte, HeaderSize)
+	for _, seq := range occupied {
+		if _, err := s.f.WriteAt(zero, s.offset(seq)); err != nil {
+			return fmt.Errorf("reset segment %d: %w", seq, err)
+		}
+	}
+	if err := s.f.Sync(); err != nil {
+		return fmt.Errorf("reset sync: %w", err)
+	}
+	for _, seq := range occupied {
+		s.bm.Release(seq)
+		delete(s.inflight, seq)
+		delete(s.evicting, seq)
+	}
+	s.bm.RecomputeHighWater()
+	s.log.Info("storage reset", telemetry.Fields{
+		NodeID:  s.nodeID,
+		Result:  "reset",
+		Entries: int64(len(occupied)),
+	})
+	return nil
+}
+
 // waitInflight 在锁外等在途读计数归零，避免与读方互相持锁死锁（D43）。
 func (s *Store) waitInflight(cnt *atomic.Int32) {
 	for cnt != nil && cnt.Load() > 0 {

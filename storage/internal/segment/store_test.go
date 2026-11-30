@@ -650,3 +650,175 @@ func TestSegmentBlockHash(t *testing.T) {
 		t.Fatalf("SegmentBlockHash after drop = %q, %v, want hash-a, true", h, ok)
 	}
 }
+// TestResetClearsIndexBitmapAndDisk 校验复位语义：Lookup 全 miss、容量回初始、
+// 高水位归零；复位后写入从最低段号重新分配。
+func TestResetClearsIndexBitmapAndDisk(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir, 256*4, nil)
+	data := make([]byte, 64)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	for _, h := range []string{"hash-a", "hash-b", "hash-c"} {
+		if _, _, err := s.Put(h, data); err != nil {
+			t.Fatalf("put %s: %v", h, err)
+		}
+	}
+	if got := s.UsedSegments(); got != 3 {
+		t.Fatalf("used before reset = %d, want 3", got)
+	}
+
+	if err := s.Reset(); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	for _, h := range []string{"hash-a", "hash-b", "hash-c"} {
+		if _, _, _, ok := s.Lookup(h); ok {
+			t.Errorf("lookup %s after reset = hit, want miss", h)
+		}
+	}
+	if got := s.UsedSegments(); got != 0 {
+		t.Errorf("used after reset = %d, want 0", got)
+	}
+	if got := s.HighWater(); got != 0 {
+		t.Errorf("high water after reset = %d, want 0", got)
+	}
+
+	// 复位后可重新写入，段号从最低空闲位重新分配。
+	seq, isNew, err := s.Put("hash-d", data)
+	if err != nil || seq != 0 || !isNew {
+		t.Errorf("put after reset = seq %d isNew %v err %v, want 0 true nil", seq, isNew, err)
+	}
+	got, _, err := s.Get("hash-d")
+	if err != nil || !bytes.Equal(got, data) {
+		t.Errorf("get after reset = %v, %v, want intact data", got, err)
+	}
+}
+
+// TestResetPersistsAcrossReopen 校验复位落盘：段头清零后重启对账不再补登，
+// 映射与位图都从空态重建；复位后新写入的块照常跨重启恢复。
+func TestResetPersistsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir, 256*4, nil)
+	data := make([]byte, 64)
+	if _, _, err := s.Put("hash-a", data); err != nil {
+		t.Fatalf("put a: %v", err)
+	}
+	if err := s.Reset(); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if _, _, err := s.Put("hash-b", data); err != nil {
+		t.Fatalf("put b after reset: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	s2, err := Open(dir, "node-1", testSpec(), 256*4, Options{})
+	if err != nil {
+		t.Fatalf("reopen after reset: %v", err)
+	}
+	defer s2.Close()
+	if _, _, _, ok := s2.Lookup("hash-a"); ok {
+		t.Error("cleared block must not be re-registered after reopen")
+	}
+	if got := s2.UsedSegments(); got != 1 {
+		t.Errorf("used after reopen = %d, want 1 (reset-then-put block only)", got)
+	}
+	if _, _, _, ok := s2.Lookup("hash-b"); !ok {
+		t.Error("block written after reset must survive reopen")
+	}
+}
+
+// TestResetDuringConcurrentGet 校验复位与并发读的安全：读方要么拿到完整
+// 数据要么按错误返回（良性竞态窗口与驱逐路径一致），不返回错数据、不
+// panic；复位返回后全部 miss。
+func TestResetDuringConcurrentGet(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir, 256*4, nil)
+	want := make([]byte, 64)
+	for i := range want {
+		want[i] = byte(i)
+	}
+	if _, _, err := s.Put("hash-a", want); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			got, _, err := s.Get("hash-a")
+			if err == nil && !bytes.Equal(got, want) {
+				t.Errorf("concurrent get returned corrupted data")
+				return
+			}
+		}
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	if err := s.Reset(); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+
+	if _, _, _, ok := s.Lookup("hash-a"); ok {
+		t.Error("lookup after reset = hit, want miss")
+	}
+}
+
+// TestResetDuringConcurrentPut 校验复位与并发写的安全：复位只清复位时刻
+// 已登记的块，摘键后的新写入分配未释放段照常成功，复位返回后完成的写入
+// 可查可读。
+func TestResetDuringConcurrentPut(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir, 256*4, nil)
+	data := make([]byte, 64)
+	if _, _, err := s.Put("hash-live", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, _, err := s.Put("hash-live", data); err != nil {
+				t.Errorf("concurrent put: %v", err)
+				return
+			}
+		}
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	if err := s.Reset(); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+
+	// 复位返回后的写入必须可查可读（CRC 一致）。
+	if _, _, _, ok := s.Lookup("hash-live"); !ok {
+		t.Fatal("put completed after reset must be registered")
+	}
+	got, _, err := s.Get("hash-live")
+	if err != nil || !bytes.Equal(got, data) {
+		t.Errorf("get after reset = %v, %v, want intact data", got, err)
+	}
+	if got := s.UsedSegments(); got != 1 {
+		t.Errorf("used after reset = %d, want 1", got)
+	}
+}

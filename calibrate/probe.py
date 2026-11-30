@@ -57,7 +57,7 @@ class ProbeLoop:
             self._recalibrate(path)
             return
         drifted = self.probe_once(path, self._tables)
-        # D129：窗口越阈状态经通道上报，决策侧按路径分槽取最新读数（D130）
+        # D130：窗口越阈状态经通道上报，决策侧按路径分槽取最新读数（D131）
         self._report(path, drifted)
         if drifted:
             self._consecutive[path] = self._consecutive.get(path, 0) + 1
@@ -72,8 +72,8 @@ class ProbeLoop:
             self._recalibrate(path)
 
     def _report(self, path: str, drifted: bool) -> None:
-        # D129：每轮窗口比对后把越阈状态上报决策服务，偏差读数取最近观测的
-        # 绝对值；通道未装配时跳过（判据侧按无偏差处理，D130），上报失败由
+        # D130：每轮窗口比对后把越阈状态上报决策服务，偏差读数取最近观测的
+        # 绝对值；通道未装配时跳过（判据侧按无偏差处理，D131），上报失败由
         # reporter 兜底记 warning 丢弃，不重试不阻塞循环（10.1 失败口径）。
         if self._drift_reporter is None:
             return

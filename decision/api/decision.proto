@@ -123,24 +123,67 @@ message ReportGearResponse {
   bool accepted = 1;
 }
 
-// D129：探针偏差上报请求，四字段按 D129，上报时刻取探针进程单调时钟毫秒。
+// D130：探针偏差上报请求，四字段按 D130，上报时刻取探针进程单调时钟毫秒。
 message ReportProbeDriftRequest {
-  string probe_path = 1;    // D129：传输路径标识，探针按路径比对（D33 路径口径）
-  bool drifted = 2;         // D129：当前窗口读数对表基准的偏差是否越阈（D32、D74）
-  double deviation_pct = 3; // D129：偏差读数绝对值百分比，供打点对账
-  int64 ts_ms = 4;          // D129：上报时刻，探针进程单调时钟毫秒
+  string probe_path = 1;    // D130：传输路径标识，探针按路径比对（D33 路径口径）
+  bool drifted = 2;         // D130：当前窗口读数对表基准的偏差是否越阈（D32、D74）
+  double deviation_pct = 3; // D130：偏差读数绝对值百分比，供打点对账
+  int64 ts_ms = 4;          // D130：上报时刻，探针进程单调时钟毫秒
 }
 
-// D129：探针偏差上报响应，决策服务确认接收。
+// D130：探针偏差上报响应，决策服务确认接收。
 message ReportProbeDriftResponse {
   bool accepted = 1;
 }
 
-// D73：决策查询、取回完成回填、档位上报与探针偏差上报，与存储节点上报同进程
-// 同监听并存的服务方法。
+// D129：保留动作三值（D76）：留近层跳过驱逐、沉远层触发下沉、丢弃放行驱逐。
+enum RetentionAction {
+  RETENTION_ACTION_UNSPECIFIED = 0;
+  RETENTION_ACTION_KEEP_LOCAL = 1;   // 留近层
+  RETENTION_ACTION_SINK_REMOTE = 2;  // 沉远层
+  RETENTION_ACTION_DROP = 3;         // 丢弃
+}
+
+// D129：保留决策置信档三值（D78）：低档走保守动作块沉远层且不升温，高档限
+// 升温执行，中档走正常保留输出且不升温。
+enum RetentionConfidence {
+  RETENTION_CONFIDENCE_UNSPECIFIED = 0;
+  RETENTION_CONFIDENCE_LOW = 1;
+  RETENTION_CONFIDENCE_MID = 2;
+  RETENTION_CONFIDENCE_HIGH = 3;
+}
+
+// D129：保留查询请求，save 回调侧在 KV 从 HBM 逐出时发起（D76）。携带会话
+// 编号、本次逐出的块哈希清单与近层当前占用比例；近层占用是引擎侧状态，决策
+// 服务无法自知，随请求携带，缺省 0 表示无占用。
+message RetentionQueryRequest {
+  string trace_id = 1;              // 请求级日志关联
+  string session = 2;               // D76：会话编号
+  repeated string block_hashes = 3; // D76：本次逐出的块哈希清单，按前缀深度顺序
+  double near_usage = 4;            // D76：近层当前占用比例 0 到 1，缺省 0
+}
+
+// D129：单块保留处置指令（D76）：动作、置信档与层位；层位沿 D47 口径，留近层
+// 记 local，沉远层记 remote，丢弃输出不落层级记 unspecified。
+message RetentionDirective {
+  string block_hash = 1;
+  RetentionAction action = 2;
+  RetentionConfidence confidence = 3;
+  kvferry.storage.v1.BlockLayer layer = 4;
+}
+
+// D129：保留查询响应，逐块条目与请求块序一致；保留决策调用失败或超时逐块
+// 沉远层（D79）。
+message RetentionQueryResponse {
+  repeated RetentionDirective directives = 1;
+}
+
+// D73、D129、D130：决策查询、取回完成回填、档位上报、保留查询与探针偏差上报，
+// 与存储节点上报同进程同监听并存的服务方法。
 service DecisionQuery {
   rpc QueryDecision(DecisionQueryRequest) returns (DecisionQueryResponse);
   rpc ReportCompletion(ReportCompletionRequest) returns (ReportCompletionResponse);
   rpc ReportGear(ReportGearRequest) returns (ReportGearResponse);
   rpc ReportProbeDrift(ReportProbeDriftRequest) returns (ReportProbeDriftResponse);
+  rpc QueryRetention(RetentionQueryRequest) returns (RetentionQueryResponse);
 }

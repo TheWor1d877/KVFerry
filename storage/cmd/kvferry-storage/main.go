@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"sync/atomic"
 	"time"
@@ -39,9 +40,10 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("kvferry-storage", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var configPath, specPath string
+	var configPath, specPath, adminListen string
 	fs.StringVar(&configPath, "config", "", "YAML 配置文件路径")
 	fs.StringVar(&specPath, "spec-file", "", "引擎 KVCacheSpec JSON 文件路径")
+	fs.StringVar(&adminListen, "admin-listen", "", "管理端点监听地址（空 = 不启用；bench 装置的存储层复位经此端点）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -281,6 +283,28 @@ func run(args []string) int {
 		Path:   string(channel.Path()),
 	})
 
+	// 管理端点装配（bench 装置清态编排）：-admin-listen 非空时起 HTTP 服务，
+	// POST /admin/reset 把段存储清回空态；缺省不启用，不改变既有部署面。
+	if adminListen != "" {
+		adminLis, err := net.Listen("tcp", adminListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("listen admin %s: %w", adminListen, err))
+			return 1
+		}
+		go func() {
+			if err := http.Serve(adminLis, adminResetHandler(store, cfg.NodeID, log)); err != nil {
+				log.Warn("admin serve stopped", telemetry.Fields{
+					Result: "failed",
+					Reason: err.Error(),
+				})
+			}
+		}()
+		log.Info("admin endpoint serving", telemetry.Fields{
+			NodeID: cfg.NodeID,
+			Result: adminListen,
+		})
+	}
+
 	var ready atomic.Bool
 	ready.Store(true)
 
@@ -316,6 +340,35 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// adminResetHandler 是存储复位管理端点（bench 装置每轮清态编排用）：POST
+// /admin/reset 把段存储清回空态（段头清零、索引与位图回初始），其余路径与
+// 方法按 404/405 拒绝。复位要求无在飞写——调用方（bench 编排）在引擎重启
+// 后、下一轮请求前调用；存储层内部对在途读等归零（segment.Reset）。
+func adminResetHandler(store *segment.Store, nodeID string, log *telemetry.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/admin/reset" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := store.Reset(); err != nil {
+			log.Warn("storage reset failed", telemetry.Fields{
+				NodeID: nodeID,
+				Result: "failed",
+				Reason: err.Error(),
+			})
+			http.Error(w, "storage reset failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{\"reset\":\"ok\"}\n"))
+	})
 }
 
 // sinkRunner 是下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。读本机块

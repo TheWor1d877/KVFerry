@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
+	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
@@ -394,6 +396,7 @@ func TestReportGearRoundTrip(t *testing.T) {
 		t.Errorf("gear report log with five D106 fields not found, got %+v", fields)
 	}
 }
+
 // TestReportGearPerReplicaSlots 覆盖档位读数按副本分槽（D117）：两副本各槽互不
 // 串扰，同副本后到消息覆盖旧值，最新值生效。
 func TestReportGearPerReplicaSlots(t *testing.T) {
@@ -509,7 +512,7 @@ func TestQueryDecisionGearBlocksLogged(t *testing.T) {
 // okTables 是健康表状态桩（D74）：表已装载且版本校验通过，代价表判据不触发。
 type okTables struct{}
 
-func (okTables) Healthy() bool  { return true }
+func (okTables) Healthy() bool   { return true }
 func (okTables) Version() string { return "t-2026" }
 
 // actionStubArbiter 输出可切换的固定动作，模拟档位折扣把取回账压向重算的输出面
@@ -579,6 +582,7 @@ func TestReportGearDoesNotAdvanceFallback(t *testing.T) {
 		t.Errorf("state = %q fallbacked = %v with recompute output, want normal (D74)", m.State(), m.Fallbacked())
 	}
 }
+
 // countingArbiter 记录 Decide 调用次数并输出固定动作，供旁路跳算术断言（D125）。
 type countingArbiter struct {
 	mu     sync.Mutex
@@ -602,7 +606,7 @@ func (a *countingArbiter) count() int {
 // unhealthyTables 是失稳表状态桩（D74）：表版本校验失败判据触发退回。
 type unhealthyTables struct{}
 
-func (unhealthyTables) Healthy() bool  { return false }
+func (unhealthyTables) Healthy() bool   { return false }
 func (unhealthyTables) Version() string { return "" }
 
 // promiseCollector 收集违约事件供断言（D126）。
@@ -1182,9 +1186,9 @@ func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
 	defer cancel()
 
 	req := &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a", "hash-b"},
-		Session:      "sess-e",
-		QueueLength:  2,
+		PrefixHashes:  []string{"hash-a", "hash-b"},
+		Session:       "sess-e",
+		QueueLength:   2,
 		LastAvgStepMs: 50,
 	}
 
@@ -1199,12 +1203,12 @@ func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
 
 	// 旁路强制取回：同一形态数据下块列表形状与正常仲裁一致。
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a", "hash-b"},
-		Session:      "sess-e",
-		RequestId:    "req-e",
-		QueueLength:  2,
+		PrefixHashes:  []string{"hash-a", "hash-b"},
+		Session:       "sess-e",
+		RequestId:     "req-e",
+		QueueLength:   2,
 		LastAvgStepMs: 50,
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		ForceAction:   api.ForceAction_FORCE_ACTION_RETRIEVE,
 	})
 	if err != nil {
 		t.Fatalf("bypass query: %v", err)
@@ -1330,6 +1334,7 @@ func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
 		t.Errorf("bypass record = %+v, want bypass source with recompute", recs[0])
 	}
 }
+
 // TestForceActionBypassRetrieveCoveredByFallback 覆盖旁路枚举成功但退回窗口覆盖
 // 为重算（D125、D74）：覆盖后响应无块列表，must_fetch 违约记表缺失退回（枚举
 // 成功不构成 bypass 注入，D126 三触发口径），决策记录动作记重算、来源标 bypass。
@@ -1376,5 +1381,202 @@ func TestForceActionBypassRetrieveCoveredByFallback(t *testing.T) {
 	}
 	if recs[0].Source != record.SourceBypass || recs[0].Action != record.ActionRecompute {
 		t.Errorf("bypass record = %+v, want bypass source with recompute", recs[0])
+	}
+}
+
+// ---- 保留查询（D129、D76） ----
+
+// TestQueryRetentionRejectsInvalidRequest 覆盖保留查询请求校验（D129）：会话
+// 缺失、块清单为空与近层占用越界按 InvalidArgument 拒绝。
+func TestQueryRetentionRejectsInvalidRequest(t *testing.T) {
+	client, _ := startDecision(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, tc := range []struct {
+		name string
+		req  *api.RetentionQueryRequest
+	}{
+		{"no session", &api.RetentionQueryRequest{BlockHashes: []string{"hash-a"}}},
+		{"no blocks", &api.RetentionQueryRequest{Session: "sess-r"}},
+		{"negative usage", &api.RetentionQueryRequest{Session: "sess-r", BlockHashes: []string{"hash-a"}, NearUsage: -0.1}},
+		{"usage above one", &api.RetentionQueryRequest{Session: "sess-r", BlockHashes: []string{"hash-a"}, NearUsage: 1.1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.QueryRetention(ctx, tc.req)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("err = %v, want InvalidArgument", err)
+			}
+		})
+	}
+}
+
+// TestQueryRetentionDecidesPerBlock 覆盖保留查询逐块判据贯通（D129、D76）：
+// 逐块条目与请求块序一致，块哈希与会话透传判据输入，请求携带的近层占用进
+// 判据（D76），动作、置信档与层位按决策输出映射。
+func TestQueryRetentionDecidesPerBlock(t *testing.T) {
+	var gotUsage float64
+	decide := func(_ context.Context, req retention.Request, _ retention.IntervalStats, usage float64) (retention.Decision, error) {
+		gotUsage = usage
+		return retention.Decision{
+			Session:    req.Session,
+			BlockHash:  req.BlockHash,
+			Action:     retention.ActionDrop,
+			Confidence: retention.ConfidenceHigh,
+		}, nil
+	}
+	tracker := retention.NewTracker(nil)
+	svc := NewDecisionService(WithRetention(retention.NewDecider(retention.Options{
+		Tracker: tracker,
+		Decide:  decide,
+	})))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
+		Session:     "sess-r",
+		BlockHashes: []string{"hash-a", "hash-b"},
+		NearUsage:   0.75,
+	})
+	if err != nil {
+		t.Fatalf("retention query: %v", err)
+	}
+	if gotUsage != 0.75 {
+		t.Errorf("usage passed to decider = %v, want 0.75", gotUsage)
+	}
+	if len(resp.GetDirectives()) != 2 {
+		t.Fatalf("directives = %d, want 2", len(resp.GetDirectives()))
+	}
+	for i, want := range []string{"hash-a", "hash-b"} {
+		d := resp.GetDirectives()[i]
+		if d.GetBlockHash() != want {
+			t.Errorf("directive[%d] hash = %s, want %s", i, d.GetBlockHash(), want)
+		}
+		if d.GetAction() != api.RetentionAction_RETENTION_ACTION_DROP {
+			t.Errorf("directive[%d] action = %v, want drop", i, d.GetAction())
+		}
+		if d.GetConfidence() != api.RetentionConfidence_RETENTION_CONFIDENCE_HIGH {
+			t.Errorf("directive[%d] confidence = %v, want high", i, d.GetConfidence())
+		}
+		if d.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_UNSPECIFIED {
+			t.Errorf("directive[%d] layer = %v, want unspecified for drop", i, d.GetLayer())
+		}
+	}
+}
+
+// TestQueryRetentionSinkOnFailure 覆盖保留决策调用失败逐块沉远层（D129、D79）：
+// 决策函数返回错误时全部条目输出沉远层、低档与远层位。
+func TestQueryRetentionSinkOnFailure(t *testing.T) {
+	decide := func(_ context.Context, req retention.Request, _ retention.IntervalStats, _ float64) (retention.Decision, error) {
+		return retention.Decision{}, errors.New("decide boom")
+	}
+	svc := NewDecisionService(WithRetention(retention.NewDecider(retention.Options{Decide: decide})))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
+		Session:     "sess-r",
+		BlockHashes: []string{"hash-a"},
+	})
+	if err != nil {
+		t.Fatalf("retention query: %v", err)
+	}
+	if len(resp.GetDirectives()) != 1 {
+		t.Fatalf("directives = %d, want 1", len(resp.GetDirectives()))
+	}
+	d := resp.GetDirectives()[0]
+	if d.GetAction() != api.RetentionAction_RETENTION_ACTION_SINK_REMOTE {
+		t.Errorf("action = %v, want sink_remote", d.GetAction())
+	}
+	if d.GetConfidence() != api.RetentionConfidence_RETENTION_CONFIDENCE_LOW {
+		t.Errorf("confidence = %v, want low", d.GetConfidence())
+	}
+	if d.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_REMOTE {
+		t.Errorf("layer = %v, want remote", d.GetLayer())
+	}
+}
+
+// TestQueryRetentionWritesEvictEvents 覆盖驱逐事件表记账（D129、D86）：逐出的
+// 保留动作、层级与置信档连同会话与块哈希落 evict 行。
+func TestQueryRetentionWritesEvictEvents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "evict.jsonl")
+	svc := NewDecisionService(WithRetentionEvents(retention.NewFileWriter(path)))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
+		Session:     "sess-r",
+		BlockHashes: []string{"hash-a"},
+	}); err != nil {
+		t.Fatalf("retention query: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read evict table: %v", err)
+	}
+	var e retention.Event
+	if err := json.Unmarshal(raw, &e); err != nil {
+		t.Fatalf("unmarshal evict row: %v", err)
+	}
+	if e.Kind != retention.KindRetention || e.SessionID != "sess-r" || e.BlockHash != "hash-a" {
+		t.Errorf("event = %+v, want retention row for sess-r/hash-a", e)
+	}
+	if e.Action != retention.ActionSink.String() || e.Layer != retention.LayerRemote || e.Confidence != retention.ConfidenceLow.String() {
+		t.Errorf("event = %+v, want sink/remote/low defaults", e)
+	}
+	if e.TimestampMs <= 0 {
+		t.Errorf("timestamp_ms = %d, want positive", e.TimestampMs)
+	}
+}
+
+// TestQueryDecisionAccumulatesRetentionSamples 覆盖决策查询处理的间隔样本累计
+// （D129、D77）：请求到达即再活跃信号（D76），样本不足低档沉远层，样本足且
+// 分布窄高档留近层，两侧共用同一组样本。
+func TestQueryDecisionAccumulatesRetentionSamples(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tick := 0
+	tracker := retention.NewTracker(func() time.Time {
+		tick++
+		return base.Add(time.Duration(tick) * 10 * time.Millisecond)
+	})
+	svc := NewDecisionService(WithRetentionTracker(tracker), WithArbiter(placeholderArbiter{}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i := 0; i < 3; i++ {
+		if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+			PrefixHashes: []string{"hash-a"},
+			Session:      "sess-s",
+		}); err != nil {
+			t.Fatalf("decision query %d: %v", i, err)
+		}
+	}
+	// 三次到达只有两个间隔样本，分布不足判低档，块沉远层（D77、D78）。
+	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
+		Session:     "sess-s",
+		BlockHashes: []string{"hash-a"},
+		NearUsage:   0.5,
+	})
+	if err != nil {
+		t.Fatalf("retention query: %v", err)
+	}
+	if resp.GetDirectives()[0].GetConfidence() != api.RetentionConfidence_RETENTION_CONFIDENCE_LOW {
+		t.Fatalf("confidence = %v, want low with insufficient samples", resp.GetDirectives()[0].GetConfidence())
+	}
+	// 第四次到达补足第三个样本，间隔恒定分布窄，高档留近层（D77、D78）。
+	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"},
+		Session:      "sess-s",
+	}); err != nil {
+		t.Fatalf("decision query 4: %v", err)
+	}
+	resp, err = svc.QueryRetention(ctx, &api.RetentionQueryRequest{
+		Session:     "sess-s",
+		BlockHashes: []string{"hash-a"},
+		NearUsage:   0.5,
+	})
+	if err != nil {
+		t.Fatalf("retention query 2: %v", err)
+	}
+	d := resp.GetDirectives()[0]
+	if d.GetConfidence() != api.RetentionConfidence_RETENTION_CONFIDENCE_HIGH ||
+		d.GetAction() != api.RetentionAction_RETENTION_ACTION_KEEP_LOCAL ||
+		d.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
+		t.Errorf("directive = %v, want high confidence keep local", d)
 	}
 }

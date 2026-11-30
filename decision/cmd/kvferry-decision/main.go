@@ -35,15 +35,16 @@ const (
 	envWarmupPathLimitMbps = "KVFERRY_DECISION_PATH_LIMIT_MBPS"       // 当前路径上限 Mbps（D82 折算基准），不可得时不升温（D104）
 	envWarmupBlockBytes    = "KVFERRY_DECISION_WARMUP_BLOCK_BYTES"    // 单块字节（D44 装置口径），非正时整批字节为零
 
-	envDecisionRecordPath        = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
-	envDecisionFallbackEventPath = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"       // 退回事件表落盘路径（D124），可选
-	envFormKVShape               = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
-	envFormBlockBytes            = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
-	envFormBytesPerToken         = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
-	envFormChunked               = "KVFERRY_DECISION_FORM_CHUNKED"              // 能否分块取回（D122），1 或 true 为支持
-	envFormKVPrecision           = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
-	envFormMigrationUnit         = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
-	envFormAlignmentPad          = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
+	envDecisionRecordPath         = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
+	envDecisionFallbackEventPath  = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"       // 退回事件表落盘路径（D124），可选
+	envDecisionRetentionEventPath = "KVFERRY_DECISION_RETENTION_EVENT_PATH"      // 驱逐事件表落盘路径（D129、D86），可选
+	envFormKVShape                = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
+	envFormBlockBytes             = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
+	envFormBytesPerToken          = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
+	envFormChunked                = "KVFERRY_DECISION_FORM_CHUNKED"              // 能否分块取回（D122），1 或 true 为支持
+	envFormKVPrecision            = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
+	envFormMigrationUnit          = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
+	envFormAlignmentPad           = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
 )
 
 func main() {
@@ -136,7 +137,7 @@ func run(args []string) int {
 
 	// 档位读数槽组（D117）：装配持有槽组，ReportGear 写入与仲裁读取共用同一组
 	// 槽，槽组作为读数源注入仲裁（D116）。步时间缓存（D88）由装配持有，决策
-	// 查询处理写入，开销判据读出（D75、D90）。探针偏差读数槽组（D130）由装配
+	// 查询处理写入，开销判据读出（D75、D90）。探针偏差读数槽组（D131）由装配
 	// 持有，ReportProbeDrift 写入与退回判据读取共用同一组槽。
 	gears := server.NewGearSlots()
 	steps := server.NewStepTimeCache()
@@ -150,7 +151,7 @@ func run(args []string) int {
 
 	// 退回状态机装配（D74、D123）：表可用性判据经 TableStatusOf 注入；开销判据
 	// 经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存（D88）注入；探针偏差
-	// 判据的信号源经探针偏差读数槽组注入（D129、D130），未收到路径上报时聚合按
+	// 判据的信号源经探针偏差读数槽组注入（D130、D131），未收到路径上报时聚合按
 	// 无偏差处理，判据自然跳过。事件表路径可选注入（D124），未设置时事件只打点
 	// 不落盘。
 	fbOpts := []fallback.Option{
@@ -163,6 +164,16 @@ func run(args []string) int {
 		fbOpts = append(fbOpts, fallback.WithEvents(fallback.NewFileWriter(eventPath)))
 	}
 	fb := fallback.New(fallback.Config{}, fbOpts...)
+
+	// 保留决策装配（D129、D76）：间隔统计复用升温侧同一 Tracker（D77），决策
+	// 查询处理对请求会话累计样本（D76 请求到达即再活跃信号），保留查询按同一组
+	// 样本取分布读数；近层占用由保留查询请求携带（D129）。驱逐事件表路径可选
+	// 注入（D86、D13 当轮 evict.jsonl），未设置时事件只打点不落盘。
+	retDecider := retention.NewDecider(retention.Options{Tracker: intervals})
+	var retEvents retention.Writer
+	if eventPath := os.Getenv(envDecisionRetentionEventPath); eventPath != "" {
+		retEvents = retention.NewFileWriter(eventPath)
+	}
 
 	rep := server.NewReporter(rb,
 		server.WithIndex(ix),
@@ -177,8 +188,11 @@ func run(args []string) int {
 	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。升温判定经
 	// WithWarmup 注入（R59）：动作是取回时判升温，指令随决策响应下发（D68、D103）。
 	// 档位读数槽组经 WithGearSlots 注入（D117），探针偏差读数槽组经 WithProbeSlots
-	// 注入（D130），决策记录经 WithRecorder 注入（D84、D93），退回状态机经
-	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。
+	// 注入（D131），决策记录经 WithRecorder 注入（D84、D93），退回状态机经
+	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。保留
+	// 决策入口经 WithRetention 注入、间隔统计经 WithRetentionTracker 注入供决策
+	// 查询处理累计样本（D129、D77），驱逐事件表写入器经 WithRetentionEvents 注入
+	// （D86）。
 	svc := server.NewDecisionService(
 		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
 		server.WithGearSlots(gears),
@@ -189,6 +203,9 @@ func run(args []string) int {
 		server.WithTableStatus(server.TableStatusOf(tables)),
 		server.WithStepTimeCache(steps),
 		server.WithWarmup(decider),
+		server.WithRetention(retDecider),
+		server.WithRetentionTracker(intervals),
+		server.WithRetentionEvents(retEvents),
 		server.WithDecisionLog(log),
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)

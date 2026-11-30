@@ -281,7 +281,7 @@ def test_run_ticks_each_path_per_interval(tmp_path, monkeypatch):
     assert len(ticks) == len(fetchbench.PATH_BLOCK_LADDERS) * 2
 
 class _RecordingReporter:
-    """记录上报序列的桩，替换网络通道验证上报内容（D129）。"""
+    """记录上报序列的桩，替换网络通道验证上报内容（D130）。"""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, bool, float]] = []
@@ -291,7 +291,7 @@ class _RecordingReporter:
 
 
 def test_probe_reports_drift_status_after_each_window(tmp_path, monkeypatch):
-    # D129：每轮窗口比对后把越阈状态经通道上报，字段为路径、越阈布尔与偏差
+    # D130：每轮窗口比对后把越阈状态经通道上报，字段为路径、越阈布尔与偏差
     # 读数绝对值；越阈真值随窗口走，连续计数与过期判定不受上报影响（D33）
     reporter = _RecordingReporter()
     measure_calls: list[str] = []
@@ -326,7 +326,7 @@ def test_probe_reports_drift_status_after_each_window(tmp_path, monkeypatch):
 
 
 def test_probe_report_failure_does_not_block_loop(tmp_path, monkeypatch, caplog):
-    # D129、10.1 失败口径：通道 send 抛错由 ProbeDriftReporter 兜底记 warning
+    # D130、10.1 失败口径：通道 send 抛错由 ProbeDriftReporter 兜底记 warning
     # 丢弃，探针循环不被网络抖动阻塞，越阈计数与过期判定照常（D33）
     class _FailingTransport:
         def send(self, **kwargs):
@@ -356,7 +356,7 @@ def test_probe_report_failure_does_not_block_loop(tmp_path, monkeypatch, caplog)
 
 
 def test_probe_without_reporter_skips_report(tmp_path, monkeypatch):
-    # D130：通道未装配时探针照常运行，判据侧按无偏差处理
+    # D131：通道未装配时探针照常运行，判据侧按无偏差处理
     measure_calls: list[str] = []
     recalib_calls: list[tuple] = []
     loop, _, _ = _make_loop(tmp_path, monkeypatch, _OK_S, measure_calls, [], recalib_calls)

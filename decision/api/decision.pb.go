@@ -234,6 +234,113 @@ func (FetchFailureKind) EnumDescriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{3}
 }
 
+// D129：保留动作三值（D76）：留近层跳过驱逐、沉远层触发下沉、丢弃放行驱逐。
+type RetentionAction int32
+
+const (
+	RetentionAction_RETENTION_ACTION_UNSPECIFIED RetentionAction = 0
+	RetentionAction_RETENTION_ACTION_KEEP_LOCAL  RetentionAction = 1 // 留近层
+	RetentionAction_RETENTION_ACTION_SINK_REMOTE RetentionAction = 2 // 沉远层
+	RetentionAction_RETENTION_ACTION_DROP        RetentionAction = 3 // 丢弃
+)
+
+// Enum value maps for RetentionAction.
+var (
+	RetentionAction_name = map[int32]string{
+		0: "RETENTION_ACTION_UNSPECIFIED",
+		1: "RETENTION_ACTION_KEEP_LOCAL",
+		2: "RETENTION_ACTION_SINK_REMOTE",
+		3: "RETENTION_ACTION_DROP",
+	}
+	RetentionAction_value = map[string]int32{
+		"RETENTION_ACTION_UNSPECIFIED": 0,
+		"RETENTION_ACTION_KEEP_LOCAL":  1,
+		"RETENTION_ACTION_SINK_REMOTE": 2,
+		"RETENTION_ACTION_DROP":        3,
+	}
+)
+
+func (x RetentionAction) Enum() *RetentionAction {
+	p := new(RetentionAction)
+	*p = x
+	return p
+}
+
+func (x RetentionAction) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RetentionAction) Descriptor() protoreflect.EnumDescriptor {
+	return file_decision_proto_enumTypes[4].Descriptor()
+}
+
+func (RetentionAction) Type() protoreflect.EnumType {
+	return &file_decision_proto_enumTypes[4]
+}
+
+func (x RetentionAction) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RetentionAction.Descriptor instead.
+func (RetentionAction) EnumDescriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{4}
+}
+
+// D129：保留决策置信档三值（D78）：低档走保守动作块沉远层且不升温，高档限
+// 升温执行，中档走正常保留输出且不升温。
+type RetentionConfidence int32
+
+const (
+	RetentionConfidence_RETENTION_CONFIDENCE_UNSPECIFIED RetentionConfidence = 0
+	RetentionConfidence_RETENTION_CONFIDENCE_LOW         RetentionConfidence = 1
+	RetentionConfidence_RETENTION_CONFIDENCE_MID         RetentionConfidence = 2
+	RetentionConfidence_RETENTION_CONFIDENCE_HIGH        RetentionConfidence = 3
+)
+
+// Enum value maps for RetentionConfidence.
+var (
+	RetentionConfidence_name = map[int32]string{
+		0: "RETENTION_CONFIDENCE_UNSPECIFIED",
+		1: "RETENTION_CONFIDENCE_LOW",
+		2: "RETENTION_CONFIDENCE_MID",
+		3: "RETENTION_CONFIDENCE_HIGH",
+	}
+	RetentionConfidence_value = map[string]int32{
+		"RETENTION_CONFIDENCE_UNSPECIFIED": 0,
+		"RETENTION_CONFIDENCE_LOW":         1,
+		"RETENTION_CONFIDENCE_MID":         2,
+		"RETENTION_CONFIDENCE_HIGH":        3,
+	}
+)
+
+func (x RetentionConfidence) Enum() *RetentionConfidence {
+	p := new(RetentionConfidence)
+	*p = x
+	return p
+}
+
+func (x RetentionConfidence) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RetentionConfidence) Descriptor() protoreflect.EnumDescriptor {
+	return file_decision_proto_enumTypes[5].Descriptor()
+}
+
+func (RetentionConfidence) Type() protoreflect.EnumType {
+	return &file_decision_proto_enumTypes[5]
+}
+
+func (x RetentionConfidence) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RetentionConfidence.Descriptor instead.
+func (RetentionConfidence) EnumDescriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{5}
+}
+
 // D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
 // 结构口径（D65），按来源节点拆条随响应携带多条（D56、D103）。
 type WarmupInstruction struct {
@@ -873,13 +980,13 @@ func (x *ReportGearResponse) GetAccepted() bool {
 	return false
 }
 
-// D129：探针偏差上报请求，四字段按 D129，上报时刻取探针进程单调时钟毫秒。
+// D130：探针偏差上报请求，四字段按 D130，上报时刻取探针进程单调时钟毫秒。
 type ReportProbeDriftRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	ProbePath     string                 `protobuf:"bytes,1,opt,name=probe_path,json=probePath,proto3" json:"probe_path,omitempty"`            // D129：传输路径标识，探针按路径比对（D33 路径口径）
-	Drifted       bool                   `protobuf:"varint,2,opt,name=drifted,proto3" json:"drifted,omitempty"`                                // D129：当前窗口读数对表基准的偏差是否越阈（D32、D74）
-	DeviationPct  float64                `protobuf:"fixed64,3,opt,name=deviation_pct,json=deviationPct,proto3" json:"deviation_pct,omitempty"` // D129：偏差读数绝对值百分比，供打点对账
-	TsMs          int64                  `protobuf:"varint,4,opt,name=ts_ms,json=tsMs,proto3" json:"ts_ms,omitempty"`                          // D129：上报时刻，探针进程单调时钟毫秒
+	ProbePath     string                 `protobuf:"bytes,1,opt,name=probe_path,json=probePath,proto3" json:"probe_path,omitempty"`            // D130：传输路径标识，探针按路径比对（D33 路径口径）
+	Drifted       bool                   `protobuf:"varint,2,opt,name=drifted,proto3" json:"drifted,omitempty"`                                // D130：当前窗口读数对表基准的偏差是否越阈（D32、D74）
+	DeviationPct  float64                `protobuf:"fixed64,3,opt,name=deviation_pct,json=deviationPct,proto3" json:"deviation_pct,omitempty"` // D130：偏差读数绝对值百分比，供打点对账
+	TsMs          int64                  `protobuf:"varint,4,opt,name=ts_ms,json=tsMs,proto3" json:"ts_ms,omitempty"`                          // D130：上报时刻，探针进程单调时钟毫秒
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -942,7 +1049,7 @@ func (x *ReportProbeDriftRequest) GetTsMs() int64 {
 	return 0
 }
 
-// D129：探针偏差上报响应，决策服务确认接收。
+// D130：探针偏差上报响应，决策服务确认接收。
 type ReportProbeDriftResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
@@ -985,6 +1092,193 @@ func (x *ReportProbeDriftResponse) GetAccepted() bool {
 		return x.Accepted
 	}
 	return false
+}
+
+// D129：保留查询请求，save 回调侧在 KV 从 HBM 逐出时发起（D76）。携带会话
+// 编号、本次逐出的块哈希清单与近层当前占用比例；近层占用是引擎侧状态，决策
+// 服务无法自知，随请求携带，缺省 0 表示无占用。
+type RetentionQueryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TraceId       string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`             // 请求级日志关联
+	Session       string                 `protobuf:"bytes,2,opt,name=session,proto3" json:"session,omitempty"`                            // D76：会话编号
+	BlockHashes   []string               `protobuf:"bytes,3,rep,name=block_hashes,json=blockHashes,proto3" json:"block_hashes,omitempty"` // D76：本次逐出的块哈希清单，按前缀深度顺序
+	NearUsage     float64                `protobuf:"fixed64,4,opt,name=near_usage,json=nearUsage,proto3" json:"near_usage,omitempty"`     // D76：近层当前占用比例 0 到 1，缺省 0
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetentionQueryRequest) Reset() {
+	*x = RetentionQueryRequest{}
+	mi := &file_decision_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetentionQueryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetentionQueryRequest) ProtoMessage() {}
+
+func (x *RetentionQueryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetentionQueryRequest.ProtoReflect.Descriptor instead.
+func (*RetentionQueryRequest) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *RetentionQueryRequest) GetTraceId() string {
+	if x != nil {
+		return x.TraceId
+	}
+	return ""
+}
+
+func (x *RetentionQueryRequest) GetSession() string {
+	if x != nil {
+		return x.Session
+	}
+	return ""
+}
+
+func (x *RetentionQueryRequest) GetBlockHashes() []string {
+	if x != nil {
+		return x.BlockHashes
+	}
+	return nil
+}
+
+func (x *RetentionQueryRequest) GetNearUsage() float64 {
+	if x != nil {
+		return x.NearUsage
+	}
+	return 0
+}
+
+// D129：单块保留处置指令（D76）：动作、置信档与层位；层位沿 D47 口径，留近层
+// 记 local，沉远层记 remote，丢弃输出不落层级记 unspecified。
+type RetentionDirective struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
+	Action        RetentionAction        `protobuf:"varint,2,opt,name=action,proto3,enum=kvferry.decision.v1.RetentionAction" json:"action,omitempty"`
+	Confidence    RetentionConfidence    `protobuf:"varint,3,opt,name=confidence,proto3,enum=kvferry.decision.v1.RetentionConfidence" json:"confidence,omitempty"`
+	Layer         api.BlockLayer         `protobuf:"varint,4,opt,name=layer,proto3,enum=kvferry.storage.v1.BlockLayer" json:"layer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetentionDirective) Reset() {
+	*x = RetentionDirective{}
+	mi := &file_decision_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetentionDirective) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetentionDirective) ProtoMessage() {}
+
+func (x *RetentionDirective) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetentionDirective.ProtoReflect.Descriptor instead.
+func (*RetentionDirective) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *RetentionDirective) GetBlockHash() string {
+	if x != nil {
+		return x.BlockHash
+	}
+	return ""
+}
+
+func (x *RetentionDirective) GetAction() RetentionAction {
+	if x != nil {
+		return x.Action
+	}
+	return RetentionAction_RETENTION_ACTION_UNSPECIFIED
+}
+
+func (x *RetentionDirective) GetConfidence() RetentionConfidence {
+	if x != nil {
+		return x.Confidence
+	}
+	return RetentionConfidence_RETENTION_CONFIDENCE_UNSPECIFIED
+}
+
+func (x *RetentionDirective) GetLayer() api.BlockLayer {
+	if x != nil {
+		return x.Layer
+	}
+	return api.BlockLayer(0)
+}
+
+// D129：保留查询响应，逐块条目与请求块序一致；保留决策调用失败或超时逐块
+// 沉远层（D79）。
+type RetentionQueryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Directives    []*RetentionDirective  `protobuf:"bytes,1,rep,name=directives,proto3" json:"directives,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetentionQueryResponse) Reset() {
+	*x = RetentionQueryResponse{}
+	mi := &file_decision_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetentionQueryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetentionQueryResponse) ProtoMessage() {}
+
+func (x *RetentionQueryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetentionQueryResponse.ProtoReflect.Descriptor instead.
+func (*RetentionQueryResponse) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *RetentionQueryResponse) GetDirectives() []*RetentionDirective {
+	if x != nil {
+		return x.Directives
+	}
+	return nil
 }
 
 var File_decision_proto protoreflect.FileDescriptor
@@ -1057,7 +1351,25 @@ const file_decision_proto_rawDesc = "" +
 	"\rdeviation_pct\x18\x03 \x01(\x01R\fdeviationPct\x12\x13\n" +
 	"\x05ts_ms\x18\x04 \x01(\x03R\x04tsMs\"6\n" +
 	"\x18ReportProbeDriftResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted*\x93\x01\n" +
+	"\baccepted\x18\x01 \x01(\bR\baccepted\"\x8e\x01\n" +
+	"\x15RetentionQueryRequest\x12\x19\n" +
+	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x18\n" +
+	"\asession\x18\x02 \x01(\tR\asession\x12!\n" +
+	"\fblock_hashes\x18\x03 \x03(\tR\vblockHashes\x12\x1d\n" +
+	"\n" +
+	"near_usage\x18\x04 \x01(\x01R\tnearUsage\"\xf1\x01\n" +
+	"\x12RetentionDirective\x12\x1d\n" +
+	"\n" +
+	"block_hash\x18\x01 \x01(\tR\tblockHash\x12<\n" +
+	"\x06action\x18\x02 \x01(\x0e2$.kvferry.decision.v1.RetentionActionR\x06action\x12H\n" +
+	"\n" +
+	"confidence\x18\x03 \x01(\x0e2(.kvferry.decision.v1.RetentionConfidenceR\n" +
+	"confidence\x124\n" +
+	"\x05layer\x18\x04 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\"a\n" +
+	"\x16RetentionQueryResponse\x12G\n" +
+	"\n" +
+	"directives\x18\x01 \x03(\v2'.kvferry.decision.v1.RetentionDirectiveR\n" +
+	"directives*\x93\x01\n" +
 	"\x0eDecisionAction\x12\x1f\n" +
 	"\x1bDECISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18DECISION_ACTION_RETRIEVE\x10\x01\x12\x1d\n" +
@@ -1076,13 +1388,24 @@ const file_decision_proto_rawDesc = "" +
 	"\"FETCH_FAILURE_KIND_DEADLINE_MISSED\x10\x01\x12%\n" +
 	"!FETCH_FAILURE_KIND_BINDING_FAILED\x10\x02\x12+\n" +
 	"'FETCH_FAILURE_KIND_WORKER_REPORT_FAILED\x10\x03\x12\x1c\n" +
-	"\x18FETCH_FAILURE_KIND_OTHER\x10\x042\xb8\x03\n" +
+	"\x18FETCH_FAILURE_KIND_OTHER\x10\x04*\x91\x01\n" +
+	"\x0fRetentionAction\x12 \n" +
+	"\x1cRETENTION_ACTION_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bRETENTION_ACTION_KEEP_LOCAL\x10\x01\x12 \n" +
+	"\x1cRETENTION_ACTION_SINK_REMOTE\x10\x02\x12\x19\n" +
+	"\x15RETENTION_ACTION_DROP\x10\x03*\x96\x01\n" +
+	"\x13RetentionConfidence\x12$\n" +
+	" RETENTION_CONFIDENCE_UNSPECIFIED\x10\x00\x12\x1c\n" +
+	"\x18RETENTION_CONFIDENCE_LOW\x10\x01\x12\x1c\n" +
+	"\x18RETENTION_CONFIDENCE_MID\x10\x02\x12\x1d\n" +
+	"\x19RETENTION_CONFIDENCE_HIGH\x10\x032\xa3\x04\n" +
 	"\rDecisionQuery\x12f\n" +
 	"\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n" +
 	"\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n" +
 	"\n" +
 	"ReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a'.kvferry.decision.v1.ReportGearResponse\x12o\n" +
-	"\x10ReportProbeDrift\x12,.kvferry.decision.v1.ReportProbeDriftRequest\x1a-.kvferry.decision.v1.ReportProbeDriftResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3"
+	"\x10ReportProbeDrift\x12,.kvferry.decision.v1.ReportProbeDriftRequest\x1a-.kvferry.decision.v1.ReportProbeDriftResponse\x12i\n" +
+	"\x0eQueryRetention\x12*.kvferry.decision.v1.RetentionQueryRequest\x1a+.kvferry.decision.v1.RetentionQueryResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3"
 
 var (
 	file_decision_proto_rawDescOnce sync.Once
@@ -1096,48 +1419,59 @@ func file_decision_proto_rawDescGZIP() []byte {
 	return file_decision_proto_rawDescData
 }
 
-var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_decision_proto_goTypes = []any{
 	(DecisionAction)(0),              // 0: kvferry.decision.v1.DecisionAction
 	(ForceAction)(0),                 // 1: kvferry.decision.v1.ForceAction
 	(FetchStatus)(0),                 // 2: kvferry.decision.v1.FetchStatus
 	(FetchFailureKind)(0),            // 3: kvferry.decision.v1.FetchFailureKind
-	(*WarmupInstruction)(nil),        // 4: kvferry.decision.v1.WarmupInstruction
-	(*BlockEntry)(nil),               // 5: kvferry.decision.v1.BlockEntry
-	(*LayerBlocks)(nil),              // 6: kvferry.decision.v1.LayerBlocks
-	(*DecisionQueryRequest)(nil),     // 7: kvferry.decision.v1.DecisionQueryRequest
-	(*DecisionQueryResponse)(nil),    // 8: kvferry.decision.v1.DecisionQueryResponse
-	(*ReportCompletionRequest)(nil),  // 9: kvferry.decision.v1.ReportCompletionRequest
-	(*ReportCompletionResponse)(nil), // 10: kvferry.decision.v1.ReportCompletionResponse
-	(*ReportGearRequest)(nil),        // 11: kvferry.decision.v1.ReportGearRequest
-	(*ReportGearResponse)(nil),       // 12: kvferry.decision.v1.ReportGearResponse
-	(*ReportProbeDriftRequest)(nil),  // 13: kvferry.decision.v1.ReportProbeDriftRequest
-	(*ReportProbeDriftResponse)(nil), // 14: kvferry.decision.v1.ReportProbeDriftResponse
-	(api.BlockLayer)(0),              // 15: kvferry.storage.v1.BlockLayer
+	(RetentionAction)(0),             // 4: kvferry.decision.v1.RetentionAction
+	(RetentionConfidence)(0),         // 5: kvferry.decision.v1.RetentionConfidence
+	(*WarmupInstruction)(nil),        // 6: kvferry.decision.v1.WarmupInstruction
+	(*BlockEntry)(nil),               // 7: kvferry.decision.v1.BlockEntry
+	(*LayerBlocks)(nil),              // 8: kvferry.decision.v1.LayerBlocks
+	(*DecisionQueryRequest)(nil),     // 9: kvferry.decision.v1.DecisionQueryRequest
+	(*DecisionQueryResponse)(nil),    // 10: kvferry.decision.v1.DecisionQueryResponse
+	(*ReportCompletionRequest)(nil),  // 11: kvferry.decision.v1.ReportCompletionRequest
+	(*ReportCompletionResponse)(nil), // 12: kvferry.decision.v1.ReportCompletionResponse
+	(*ReportGearRequest)(nil),        // 13: kvferry.decision.v1.ReportGearRequest
+	(*ReportGearResponse)(nil),       // 14: kvferry.decision.v1.ReportGearResponse
+	(*ReportProbeDriftRequest)(nil),  // 15: kvferry.decision.v1.ReportProbeDriftRequest
+	(*ReportProbeDriftResponse)(nil), // 16: kvferry.decision.v1.ReportProbeDriftResponse
+	(*RetentionQueryRequest)(nil),    // 17: kvferry.decision.v1.RetentionQueryRequest
+	(*RetentionDirective)(nil),       // 18: kvferry.decision.v1.RetentionDirective
+	(*RetentionQueryResponse)(nil),   // 19: kvferry.decision.v1.RetentionQueryResponse
+	(api.BlockLayer)(0),              // 20: kvferry.storage.v1.BlockLayer
 }
 var file_decision_proto_depIdxs = []int32{
-	15, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
-	5,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
+	20, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
+	7,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
 	1,  // 2: kvferry.decision.v1.DecisionQueryRequest.force_action:type_name -> kvferry.decision.v1.ForceAction
 	0,  // 3: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
-	6,  // 4: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
-	4,  // 5: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
+	8,  // 4: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
+	6,  // 5: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
 	2,  // 6: kvferry.decision.v1.ReportCompletionRequest.fetch_status:type_name -> kvferry.decision.v1.FetchStatus
 	3,  // 7: kvferry.decision.v1.ReportCompletionRequest.fetch_failure_kind:type_name -> kvferry.decision.v1.FetchFailureKind
-	7,  // 8: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
-	9,  // 9: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
-	11, // 10: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
-	13, // 11: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:input_type -> kvferry.decision.v1.ReportProbeDriftRequest
-	8,  // 12: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
-	10, // 13: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
-	12, // 14: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
-	14, // 15: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:output_type -> kvferry.decision.v1.ReportProbeDriftResponse
-	12, // [12:16] is the sub-list for method output_type
-	8,  // [8:12] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	4,  // 8: kvferry.decision.v1.RetentionDirective.action:type_name -> kvferry.decision.v1.RetentionAction
+	5,  // 9: kvferry.decision.v1.RetentionDirective.confidence:type_name -> kvferry.decision.v1.RetentionConfidence
+	20, // 10: kvferry.decision.v1.RetentionDirective.layer:type_name -> kvferry.storage.v1.BlockLayer
+	18, // 11: kvferry.decision.v1.RetentionQueryResponse.directives:type_name -> kvferry.decision.v1.RetentionDirective
+	9,  // 12: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
+	11, // 13: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
+	13, // 14: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
+	15, // 15: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:input_type -> kvferry.decision.v1.ReportProbeDriftRequest
+	17, // 16: kvferry.decision.v1.DecisionQuery.QueryRetention:input_type -> kvferry.decision.v1.RetentionQueryRequest
+	10, // 17: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
+	12, // 18: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
+	14, // 19: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
+	16, // 20: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:output_type -> kvferry.decision.v1.ReportProbeDriftResponse
+	19, // 21: kvferry.decision.v1.DecisionQuery.QueryRetention:output_type -> kvferry.decision.v1.RetentionQueryResponse
+	17, // [17:22] is the sub-list for method output_type
+	12, // [12:17] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_decision_proto_init() }
@@ -1150,8 +1484,8 @@ func file_decision_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_decision_proto_rawDesc), len(file_decision_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   11,
+			NumEnums:      6,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

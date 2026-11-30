@@ -36,6 +36,30 @@ _ACTIONS = {
     decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE: ACTION_NOT_RETRIEVABLE,
 }
 
+# 保留决策三态输出与处置指令对应动作（D129、D76）：留近层跳过驱逐、沉远层
+# 触发下沉、丢弃放行驱逐。
+RETENTION_KEEP_LOCAL = "keep_local"
+RETENTION_SINK_REMOTE = "sink_remote"
+RETENTION_DROP = "drop"
+
+_RETENTION_ACTIONS = {
+    decision_pb2.RETENTION_ACTION_KEEP_LOCAL: RETENTION_KEEP_LOCAL,
+    decision_pb2.RETENTION_ACTION_SINK_REMOTE: RETENTION_SINK_REMOTE,
+    decision_pb2.RETENTION_ACTION_DROP: RETENTION_DROP,
+}
+
+_RETENTION_CONFIDENCE = {
+    decision_pb2.RETENTION_CONFIDENCE_LOW: "low",
+    decision_pb2.RETENTION_CONFIDENCE_MID: "mid",
+    decision_pb2.RETENTION_CONFIDENCE_HIGH: "high",
+}
+
+_RETENTION_LAYERS = {
+    storage_pb2.BLOCK_LAYER_LOCAL: "local",
+    storage_pb2.BLOCK_LAYER_REMOTE: "remote",
+    storage_pb2.BLOCK_LAYER_UNSPECIFIED: "",  # 丢弃输出不落层级（D76）
+}
+
 # force_action 旁路动作（D125）：非零即旁路，决策跳过仲裁算术直接输出指定
 # 动作，非法值由决策服务拒绝（D125），客户端原样透传；零值即不旁路，上游
 # 查询链缺省携带它走真实仲裁。
@@ -70,6 +94,27 @@ class DecisionWarmup:
     source_node: str
     block_hashes: tuple[str, ...] = ()
     rate_limit_mbps: int = 0
+
+
+@dataclass(frozen=True)
+class RetentionDirective:
+    """保留响应的单块处置指令（D129、D76）：动作、置信档与层位。
+
+    action 取 keep_local、sink_remote、drop 三值，对应跳过驱逐、触发下沉、
+    放行驱逐；layer 是 D47 层位口径，丢弃输出不落层级（D76）。
+    """
+
+    block_hash: str
+    action: str
+    confidence: str = ""
+    layer: str = ""
+
+
+@dataclass(frozen=True)
+class RetentionOutcome:
+    """保留查询的调用方视图（D129）：逐块条目与请求块序一致。"""
+
+    directives: tuple[RetentionDirective, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,8 +171,14 @@ class DecisionClient:
         timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
         clock: Callable[[], int] | None = None,
         replica_id: str = "",
+        retention_call: Callable[
+            [decision_pb2.RetentionQueryRequest, float],
+            decision_pb2.RetentionQueryResponse,
+        ]
+        | None = None,
     ) -> None:
         self._call = call
+        self._retention_call = retention_call
         self._timeout = timeout_ms / 1000.0
         self._clock = clock or _monotonic_ms
         self._last_callback_ms = 0
@@ -224,6 +275,77 @@ class DecisionClient:
         )
         return DecisionOutcome(ACTION_RECOMPUTE, reason=reason)
 
+    def query_retention(
+        self,
+        *,
+        session: str,
+        block_hashes: Sequence[str],
+        near_usage: float = 0.0,
+        trace_id: str = "",
+    ) -> RetentionOutcome:
+        """发起一次保留查询（D129、D76）；超时与不可达按 D79 逐块沉远层返回。
+
+        save 回调侧在 KV 从 HBM 逐出时携带会话编号、逐出块哈希清单与近层当前
+        占用比例（0 到 1，缺省 0）发起，逐块条目与请求块序一致。保留决策调用
+        失败或超时块沉远层（D79），置信档取低档保守动作（D78）；保留查询通道
+        未配置同样按 D79 沉远层，不重试不阻塞驱逐路径。
+        """
+        if not block_hashes:
+            return RetentionOutcome()
+        if self._retention_call is None:
+            logger.warning(
+                "kvferry retention unavailable trace_id=%s session=%s result=no_channel",
+                trace_id,
+                session,
+            )
+            return self._retention_sink(session, block_hashes)
+        request = decision_pb2.RetentionQueryRequest(
+            trace_id=trace_id,
+            session=session,
+            block_hashes=list(block_hashes),
+            near_usage=float(near_usage),
+        )
+        try:
+            response = self._retention_call(request, self._timeout)
+        except TimeoutError:
+            return self._retention_sink(session, block_hashes)
+        except grpc.RpcError as exc:
+            code = exc.code() if hasattr(exc, "code") else None
+            logger.warning(
+                "kvferry retention rpc error trace_id=%s session=%s code=%s result=failed",
+                trace_id,
+                session,
+                code,
+            )
+            return self._retention_sink(session, block_hashes)
+        directives = tuple(
+            RetentionDirective(
+                d.block_hash,
+                _RETENTION_ACTIONS.get(d.action, RETENTION_SINK_REMOTE),
+                _RETENTION_CONFIDENCE.get(d.confidence, "low"),
+                _RETENTION_LAYERS.get(d.layer, "remote"),
+            )
+            for d in response.directives
+        )
+        logger.info(
+            "kvferry retention query trace_id=%s session=%s blocks=%d result=ok",
+            trace_id,
+            session,
+            len(directives),
+        )
+        return RetentionOutcome(directives)
+
+    def _retention_sink(
+        self, session: str, block_hashes: Sequence[str]
+    ) -> RetentionOutcome:
+        # 保留决策调用失败或超时块沉远层（D79）：低档保守动作，不丢弃（D78）。
+        return RetentionOutcome(
+            tuple(
+                RetentionDirective(h, RETENTION_SINK_REMOTE, "low", "remote")
+                for h in block_hashes
+            )
+        )
+
 
 class GrpcDecisionClient(DecisionClient):
     """基于 gRPC channel 的决策查询客户端，与存储节点上报同进程同监听（D73）。
@@ -243,9 +365,25 @@ class GrpcDecisionClient(DecisionClient):
             request_serializer=decision_pb2.DecisionQueryRequest.SerializeToString,
             response_deserializer=decision_pb2.DecisionQueryResponse.FromString,
         )
-        super().__init__(self._grpc_call, timeout_ms, replica_id=replica_id)
+        # 保留查询与决策查询同服务同监听（D73、D129），路径各一。
+        self._retention_stub = channel.unary_unary(
+            "/kvferry.decision.v1.DecisionQuery/QueryRetention",
+            request_serializer=decision_pb2.RetentionQueryRequest.SerializeToString,
+            response_deserializer=decision_pb2.RetentionQueryResponse.FromString,
+        )
+        super().__init__(
+            self._grpc_call,
+            timeout_ms,
+            replica_id=replica_id,
+            retention_call=self._grpc_retention_call,
+        )
 
     def _grpc_call(
         self, request: decision_pb2.DecisionQueryRequest, timeout: float
     ) -> decision_pb2.DecisionQueryResponse:
         return self._stub(request, timeout=timeout)
+
+    def _grpc_retention_call(
+        self, request: decision_pb2.RetentionQueryRequest, timeout: float
+    ) -> decision_pb2.RetentionQueryResponse:
+        return self._retention_stub(request, timeout=timeout)

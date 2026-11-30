@@ -12,8 +12,8 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 )
 
-// TestReportProbeDriftFeedsFallbackTrigger 覆盖第二判据经真实通道触发（D129、
-// D130、D74）：探针经 ReportProbeDrift 上报越阈，退回状态机经槽组信号源连续三
+// TestReportProbeDriftFeedsFallbackTrigger 覆盖第二判据经真实通道触发（D130、
+// D131、D74）：探针经 ReportProbeDrift 上报越阈，退回状态机经槽组信号源连续三
 // 窗口读真进退回，窗口内决策覆盖重算；上报不越阈后偏差回落恢复，窗口外透传。
 func TestReportProbeDriftFeedsFallbackTrigger(t *testing.T) {
 	probes := NewProbeSlots()
@@ -75,7 +75,7 @@ func TestReportProbeDriftFeedsFallbackTrigger(t *testing.T) {
 	}
 }
 
-// TestNoProbeReportSkipsDriftTrigger 覆盖无上报判据跳过（D130）：未收到路径上报
+// TestNoProbeReportSkipsDriftTrigger 覆盖无上报判据跳过（D131）：未收到路径上报
 // 时槽组聚合按无偏差处理，连续决策推进不进退回。
 func TestNoProbeReportSkipsDriftTrigger(t *testing.T) {
 	probes := NewProbeSlots()
@@ -96,7 +96,7 @@ func TestNoProbeReportSkipsDriftTrigger(t *testing.T) {
 	}
 }
 
-// TestProbeSlotsAggregateAnyPathDrifted 覆盖聚合口径（D130、R86）：任一路径最新
+// TestProbeSlotsAggregateAnyPathDrifted 覆盖聚合口径（D131、R87）：任一路径最新
 // 读数越阈即报偏差，后到消息覆盖同槽旧值。
 func TestProbeSlotsAggregateAnyPathDrifted(t *testing.T) {
 	p := NewProbeSlots()
@@ -115,7 +115,7 @@ func TestProbeSlotsAggregateAnyPathDrifted(t *testing.T) {
 	}
 }
 
-// TestReportProbeDriftValidation 覆盖上报校验口径（D129）：路径标识缺失或偏差
+// TestReportProbeDriftValidation 覆盖上报校验口径（D130）：路径标识缺失或偏差
 // 读数、上报时刻为负按 InvalidArgument 拒绝，槽组不落值。
 func TestReportProbeDriftValidation(t *testing.T) {
 	probes := NewProbeSlots()

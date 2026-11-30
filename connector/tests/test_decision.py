@@ -452,7 +452,10 @@ def test_grpc_decision_client_targets_query_method():
     client = GrpcDecisionClient(channel, timeout_ms=250)
     outcome = client.query(prefix_hashes=["h1"], queue_length=2)
 
-    assert channel.methods == ["/kvferry.decision.v1.DecisionQuery/QueryDecision"]
+    assert channel.methods == [
+        "/kvferry.decision.v1.DecisionQuery/QueryDecision",
+        "/kvferry.decision.v1.DecisionQuery/QueryRetention",
+    ]
     request, timeout = channel.calls[0]
     assert request.prefix_hashes == ["h1"] and request.queue_length == 2
     assert timeout == 0.25
@@ -1173,3 +1176,179 @@ def test_grpc_decision_client_carries_replica_id():
 
     request, _ = channel.calls[0]
     assert request.replica_id == "replica-1"
+
+# --------------------------------------------------------------- 保留查询（D129、D76）
+
+
+def _retention_response(rows) -> decision_pb2.RetentionQueryResponse:
+    resp = decision_pb2.RetentionQueryResponse()
+    for block_hash, action, confidence, layer in rows:
+        d = resp.directives.add()
+        d.block_hash = block_hash
+        d.action = action
+        d.confidence = confidence
+        d.layer = layer
+    return resp
+
+
+def test_retention_query_request_carries_fields():
+    call = FakeDecisionCall(
+        _retention_response(
+            [
+                (
+                    "h1",
+                    decision_pb2.RETENTION_ACTION_KEEP_LOCAL,
+                    decision_pb2.RETENTION_CONFIDENCE_HIGH,
+                    storage_pb2.BLOCK_LAYER_LOCAL,
+                ),
+                (
+                    "h2",
+                    decision_pb2.RETENTION_ACTION_SINK_REMOTE,
+                    decision_pb2.RETENTION_CONFIDENCE_LOW,
+                    storage_pb2.BLOCK_LAYER_REMOTE,
+                ),
+                (
+                    "h3",
+                    decision_pb2.RETENTION_ACTION_DROP,
+                    decision_pb2.RETENTION_CONFIDENCE_MID,
+                    storage_pb2.BLOCK_LAYER_UNSPECIFIED,
+                ),
+            ]
+        )
+    )
+    client = DecisionClient(call, retention_call=call)
+    outcome = client.query_retention(
+        session="s1", block_hashes=["h1", "h2", "h3"], near_usage=0.6, trace_id="t1"
+    )
+
+    request = call.requests[0]
+    assert request.session == "s1"
+    assert list(request.block_hashes) == ["h1", "h2", "h3"]
+    assert request.near_usage == pytest.approx(0.6)
+    assert request.trace_id == "t1"
+    assert [d.action for d in outcome.directives] == [
+        "keep_local",
+        "sink_remote",
+        "drop",
+    ]
+    assert [d.confidence for d in outcome.directives] == ["high", "low", "mid"]
+    assert [d.layer for d in outcome.directives] == ["local", "remote", ""]
+
+
+def test_retention_query_timeout_sinks_all_blocks():
+    """保留决策调用超时逐块沉远层（D79）：低档保守动作不丢弃。"""
+    call = FakeDecisionCall(error=TimeoutError())
+    client = DecisionClient(call, retention_call=call)
+    outcome = client.query_retention(session="s1", block_hashes=["h1", "h2"])
+
+    assert [d.action for d in outcome.directives] == ["sink_remote", "sink_remote"]
+    assert all(d.confidence == "low" and d.layer == "remote" for d in outcome.directives)
+
+
+def test_retention_query_unavailable_sinks_all_blocks():
+    """保留决策调用不可达逐块沉远层（D79、R58）：不重试不阻塞。"""
+    call = FakeDecisionCall(error=_Unavailable())
+    client = DecisionClient(call, retention_call=call)
+    outcome = client.query_retention(session="s1", block_hashes=["h1"])
+
+    assert [d.action for d in outcome.directives] == ["sink_remote"]
+    assert outcome.directives[0].confidence == "low"
+
+
+def test_retention_query_unknown_action_sinks_block():
+    """未知动作值按保守口径落沉远层（D79），不让异常响应阻塞驱逐路径。"""
+    call = FakeDecisionCall(
+        _retention_response(
+            [("h1", 99, decision_pb2.RETENTION_CONFIDENCE_MID, storage_pb2.BLOCK_LAYER_REMOTE)]
+        )
+    )
+    client = DecisionClient(call, retention_call=call)
+    outcome = client.query_retention(session="s1", block_hashes=["h1"])
+
+    assert outcome.directives[0].action == "sink_remote"
+
+
+def test_retention_query_without_channel_sinks_all_blocks():
+    """保留查询通道未配置按 D79 沉远层，决策查询通道不被误用。"""
+    call = FakeDecisionCall(None)
+    client = DecisionClient(call)
+    outcome = client.query_retention(session="s1", block_hashes=["h1"])
+
+    assert call.requests == []
+    assert [d.action for d in outcome.directives] == ["sink_remote"]
+
+
+def test_retention_query_empty_blocks_skips_call():
+    call = FakeDecisionCall(None)
+    client = DecisionClient(call, retention_call=call)
+    outcome = client.query_retention(session="s1", block_hashes=[])
+
+    assert outcome.directives == ()
+    assert call.requests == []
+
+
+def test_grpc_decision_client_targets_retention_method():
+    """保留查询与决策查询同服务同监听（D73、D129），方法路径各一。"""
+    channel = _RecordingChannel()
+    channel.response = _retention_response(
+        [
+            (
+                "h1",
+                decision_pb2.RETENTION_ACTION_SINK_REMOTE,
+                decision_pb2.RETENTION_CONFIDENCE_LOW,
+                storage_pb2.BLOCK_LAYER_REMOTE,
+            )
+        ]
+    )
+    client = GrpcDecisionClient(channel, timeout_ms=250)
+    outcome = client.query_retention(session="s1", block_hashes=["h1"])
+
+    assert channel.methods == [
+        "/kvferry.decision.v1.DecisionQuery/QueryDecision",
+        "/kvferry.decision.v1.DecisionQuery/QueryRetention",
+    ]
+    request, timeout = channel.calls[0]
+    assert request.session == "s1" and list(request.block_hashes) == ["h1"]
+    assert timeout == 0.25
+    assert outcome.directives[0].action == "sink_remote"
+
+
+# ------------------------------------------------------- save 回调侧接线（D129、D76）
+
+
+def test_upstream_on_blocks_evicted_sends_retention_query():
+    call = FakeDecisionCall(
+        _retention_response(
+            [
+                (
+                    "h1",
+                    decision_pb2.RETENTION_ACTION_KEEP_LOCAL,
+                    decision_pb2.RETENTION_CONFIDENCE_HIGH,
+                    storage_pb2.BLOCK_LAYER_LOCAL,
+                )
+            ]
+        )
+    )
+    connector = _make_connector(decision=DecisionClient(call, retention_call=call))
+    connector.on_blocks_evicted("s1", ["h1"], near_usage=0.4)
+
+    request = call.requests[0]
+    assert request.session == "s1"
+    assert list(request.block_hashes) == ["h1"]
+    assert request.near_usage == pytest.approx(0.4)
+
+
+def test_upstream_on_blocks_evicted_without_decision_is_silent():
+    """未配置决策地址时没有决策服务也就没有保留决策（D76），静默返回不抛。"""
+    connector = _make_connector(decision=None)
+
+    connector.on_blocks_evicted("s1", ["h1"])
+
+
+def test_upstream_on_blocks_evicted_empty_hashes_skips_query():
+    call = FakeDecisionCall(None)
+    connector = _make_connector(decision=DecisionClient(call, retention_call=call))
+
+    connector.on_blocks_evicted("s1", [])
+
+    assert call.requests == []

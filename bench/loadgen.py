@@ -376,16 +376,47 @@ def start_engine(
         except FileNotFoundError:
             pass
         raise
+    _clear_storage(group)
     return registry
 
 
-def _clear_storage(group: str) -> None:
-    if group == "connector":
-        return
-    if group in config.STORAGE_GROUPS:
-        raise DependencyError(
-            f"依赖组件未就绪：组 {group} 需要存储层复位接口（装置阶段未实现）"
+def reset_storage(endpoint: str) -> None:
+    """存储层复位客户端：POST {endpoint}/admin/reset 把段存储清回空态（段头
+    清零、索引与位图回初始）。不可达或非 2xx 按 DependencyError 报错，不降级
+    为带着残留块跑轮次。"""
+    import httpx
+
+    try:
+        response = httpx.post(
+            f"{endpoint.rstrip('/')}/admin/reset", timeout=30.0
         )
+    except Exception as exc:
+        raise DependencyError(
+            f"存储层复位失败: {endpoint}（{type(exc).__name__}: {exc}）"
+        ) from exc
+    if response.status_code >= 400:
+        raise DependencyError(
+            f"存储层复位失败: {endpoint} 返回 HTTP {response.status_code}"
+        )
+
+
+def _clear_storage(group: str) -> None:
+    """存储层复位（步骤 7 对照前置的装置接线）：依赖 KVFerry 存储的组在引擎
+    清态后把存储层清回空态，保证每组每 rep 从同一起点跑。判定用依赖表口径
+    （group_needs_kvferry_storage）：kvferry、fetch-all、recompute-all、
+    overlap、serial 复位；sticky-static 挂分层存储、connector 挂 offload，
+    不经 KVFerry 存储便无残留可清。复位经存储管理端点
+    （KVFERRY_STORAGE_ADMIN_ENDPOINT，kvferry-storage -admin-listen 开启），
+    未配置按依赖未就绪报错。"""
+    if not config.group_needs_kvferry_storage(group):
+        return
+    endpoint = config.storage_admin_endpoint()
+    if not endpoint:
+        raise DependencyError(
+            f"依赖组件未就绪：组 {group} 需要 {config.ENV_STORAGE_ADMIN_ENDPOINT}"
+            "（存储层复位管理端点）"
+        )
+    reset_storage(endpoint)
 
 
 def reset_engine(tier: str, group: str) -> dict[str, Any]:

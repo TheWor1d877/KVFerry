@@ -2,7 +2,8 @@
 
 三遍组（D125）：正常组（kvferry，决策走真实仲裁）与强制对照组（fetch-all
 强制取回、recompute-all 强制重算，决策经 force_action 旁路）在同一固定种子
-轨迹上各跑 reps 轮，每轮前经编排钩子重启引擎清 KV 池；逐请求按 request id
+轨迹上各跑 reps 轮，每轮前经编排钩子重启引擎清 KV 池，并把存储层经管理端点
+复位回空态（三组同起点，对照成立前置）；逐请求按 request id
 对齐 TTFT，每请求取 reps 轮中位数，强制取回与强制重算的中位数较小者为该
 请求的实测最优边，对照正常组决策结果统计选错边占比与损失分布。
 
@@ -520,7 +521,9 @@ def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
 def make_engine_hook(plan: RecheckPlan) -> EngineHook:
     """真实重启清态钩子：组首 rep 经 start_engine 按组装配拉起（强制对照组与
     正常组的引擎命令不同，组切换即换装配），同组后续 rep 经 reset_engine 重启
-    副本清 KV 池。引擎命令构造复用 loadgen.build_vllm_command。"""
+    副本清 KV 池。存储层复位接在引擎清态之后（start_engine 与 reset_engine
+    内部均经 loadgen._clear_storage 调存储管理端点，此时无在飞写，无在飞请求）。
+    引擎命令构造复用 loadgen.build_vllm_command。"""
     import loadgen
 
     def hook(group: str, rep: int) -> None:

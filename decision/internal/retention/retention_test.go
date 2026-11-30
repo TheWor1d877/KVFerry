@@ -316,3 +316,31 @@ func TestDecideThreeActionsAndSinkTrigger(t *testing.T) {
 		t.Fatalf("drop must not trigger sink, trigger = %+v", sunk)
 	}
 }
+
+// TestDecideWithCarriesUsage 覆盖显式近层占用的保留决策入口（D129、D76）：保留
+// 查询的近层占用由调用方随请求携带，DecideWith 按携带值执行判据，语义与 Decide
+// 一致（D76、D79）；Decide 不携带显式占用，仍按 Options.NearUsage 读数。
+func TestDecideWithCarriesUsage(t *testing.T) {
+	var got float64
+	decide := func(_ context.Context, _ Request, _ IntervalStats, usage float64) (Decision, error) {
+		got = usage
+		return Decision{Action: ActionKeep, Layer: LayerLocal}, nil
+	}
+	d := NewDecider(Options{Decide: decide})
+
+	res := d.DecideWith(Request{Session: "s", BlockHash: "b"}, 0.7)
+	if got != 0.7 {
+		t.Fatalf("usage = %v, want 0.7", got)
+	}
+	if res.Action != ActionKeep || res.Layer != LayerLocal {
+		t.Fatalf("decision = %+v, want keep local", res)
+	}
+
+	res = d.Decide(Request{Session: "s", BlockHash: "b"})
+	if got != 0 {
+		t.Fatalf("decide usage = %v, want 0 without explicit usage", got)
+	}
+	if res.Action != ActionKeep {
+		t.Fatalf("decide decision = %+v, want keep local", res)
+	}
+}

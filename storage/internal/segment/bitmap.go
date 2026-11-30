@@ -85,3 +85,26 @@ func (b *Bitmap) UsedCount() int {
 	}
 	return n
 }
+// Occupied 返回占用段号升序列表，运维复位与诊断共用。
+func (b *Bitmap) Occupied() []int64 {
+	out := make([]int64, 0, b.UsedCount())
+	for seq := int64(0); seq < b.total; seq++ {
+		if b.IsOccupied(seq) {
+			out = append(out, seq)
+		}
+	}
+	return out
+}
+
+// RecomputeHighWater 按当前占用重算高水位：运维复位释放段后调用，高水位
+// 回落到剩余占用的上界，无占用归零（D49 的历史最值随清态复位一并回落）。
+func (b *Bitmap) RecomputeHighWater() {
+	b.highWater = 0
+	for i := len(b.words) - 1; i >= 0; i-- {
+		if b.words[i] == 0 {
+			continue
+		}
+		b.highWater = int64(i)*64 + int64(63-bits.LeadingZeros64(b.words[i])) + 1
+		return
+	}
+}

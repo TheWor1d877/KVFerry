@@ -1,11 +1,11 @@
-"""探针偏差上报通道：窗口越阈状态经决策服务独立一元方法上报（D129、D130）。
+"""探针偏差上报通道：窗口越阈状态经决策服务独立一元方法上报（D130、D131）。
 
 主动探针每轮窗口比对后把传输路径的越阈状态经 ReportProbeDrift 下发，决策侧
-按路径分槽保存最新读数、聚合任一路径越阈为探针偏差信号（D130），退回判据经
+按路径分槽保存最新读数、聚合任一路径越阈为探针偏差信号（D131），退回判据经
 信号源读取（D74）。通道风格对齐档位上报的 GrpcGearReportTransport（D106 先例）：
 独立一元方法、request_serializer 组装报文、超时沿用 decision_rpc_timeout_ms
 缺省值（D69）。上报失败记 warning 丢弃不重试，探针循环不被网络抖动阻塞
-（10.1 失败不重试口径）；通道未装配时探针照常运行，判据侧按无偏差跳过（D130）。
+（10.1 失败不重试口径）；通道未装配时探针照常运行，判据侧按无偏差跳过（D131）。
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ _DECISION_RPC_TIMEOUT_S = 0.1  # decision_rpc_timeout_ms 缺省 100 毫秒（D69
 
 
 def _monotonic_ms() -> int:
-    """探针进程单调时钟毫秒（D129 上报时刻口径）。"""
+    """探针进程单调时钟毫秒（D130 上报时刻口径）。"""
     return time.monotonic_ns() // 1_000_000
 
 
@@ -36,12 +36,12 @@ def _decision_pb2():
 
 
 def serialize_report(request) -> bytes:
-    """按 D129 四字段序列化上报请求（真实通道专用，GrpcGearReportTransport 同风格）。"""
+    """按 D130 四字段序列化上报请求（真实通道专用，GrpcGearReportTransport 同风格）。"""
     return request.SerializeToString()
 
 
 class GrpcProbeDriftTransport:
-    """真实 gRPC 通道（D129）：探针偏差经决策服务独立一元方法 ReportProbeDrift 下发。
+    """真实 gRPC 通道（D130）：探针偏差经决策服务独立一元方法 ReportProbeDrift 下发。
 
     先例是档位上报 GrpcGearReportTransport（D106）：与决策查询方法并存于同一
     server，不搭 expire 事件捎带车——探针窗口按 probe_interval_s 推进，与标定
@@ -69,7 +69,7 @@ class GrpcProbeDriftTransport:
         deviation_pct: float,
         ts_ms: int,
     ) -> None:
-        """经独立一元方法下发（D129 四字段）。"""
+        """经独立一元方法下发（D130 四字段）。"""
         self._stub(
             self._request_cls(
                 probe_path=probe_path,
@@ -82,7 +82,7 @@ class GrpcProbeDriftTransport:
 
 
 class ProbeDriftReporter:
-    """上报装配（D129）：持通道，把窗口越阈状态组装下发。
+    """上报装配（D130）：持通道，把窗口越阈状态组装下发。
 
     report 在每轮窗口比对后调用：偏差读数取绝对值（D35 口径）随消息携带，
     上报时刻取注入时钟（测试手动推进，缺省真实单调时钟）。失败记 warning

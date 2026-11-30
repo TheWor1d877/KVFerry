@@ -21,7 +21,7 @@ import (
 // ReplicaID、GearBlocks、FullBlocks、GearChanged、GearTsMs 是档位记录五字段（D106），
 // 档位上报打点全字段设置；决策查询返回打点按当次算账读数设置 GearBlocks 与
 // FullBlocks（D116），GearChanged 与 GearTsMs 取零值。档位块数大于零时随行输出。
-// ProbePath、Drifted、DeviationPct、ProbeTsMs 是探针偏差记录四字段（D129），
+// ProbePath、Drifted、DeviationPct、ProbeTsMs 是探针偏差记录四字段（D130），
 // 探针偏差上报打点全字段设置；路径标识非空即探针偏差上报打点，四字段随行输出。
 type Fields struct {
 	TraceID      string
@@ -122,7 +122,7 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 		attrs = append(attrs, slog.Int64("gear_ts_ms", f.GearTsMs))
 	}
 	if f.ProbePath != "" {
-		// 探针偏差记录四字段随路径标识一起输出（D129）：probe_path 非空即探针
+		// 探针偏差记录四字段随路径标识一起输出（D130）：probe_path 非空即探针
 		// 偏差上报打点，drifted 与 probe_ts_ms 是布尔与上报时刻的合法值域，
 		// deviation_pct 取绝对值百分比（D35 口径）。
 		attrs = append(attrs, slog.String("probe_path", f.ProbePath))

@@ -14,6 +14,7 @@ from typing import Any
 ENV_DATA_ROOT = "KVFERRY_BENCH_DATA_ROOT"
 ENV_GATEWAY_ENDPOINT = "KVFERRY_GATEWAY_ENDPOINT"
 ENV_STORAGE_ENDPOINT = "KVFERRY_STORAGE_ENDPOINT"
+ENV_STORAGE_ADMIN_ENDPOINT = "KVFERRY_STORAGE_ADMIN_ENDPOINT"
 ENV_DECISION_ENDPOINT = "KVFERRY_DECISION_ENDPOINT"
 ENV_FETCH_BUDGET = "KVFERRY_FETCH_BUDGET_BYTES"
 ENV_CONNECTOR_BUDGET = "KVFERRY_CONNECTOR_BUDGET_BYTES"
@@ -398,6 +399,13 @@ def gateway_endpoint() -> str | None:
 
 def storage_endpoint() -> str | None:
     value = os.environ.get(ENV_STORAGE_ENDPOINT, "").strip()
+    return value or None
+
+
+def storage_admin_endpoint() -> str | None:
+    # 存储层复位管理端点（HTTP，kvferry-storage -admin-listen 开启），与业务
+    # gRPC 端点分开；bench 依赖 kvferry 存储的组每 rep 清态经此端点复位。
+    value = os.environ.get(ENV_STORAGE_ADMIN_ENDPOINT, "").strip()
     return value or None
 
 
