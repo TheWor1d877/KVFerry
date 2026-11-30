@@ -79,6 +79,20 @@ func (t *Tables) HysteresisBand() float64 {
 	return t.tuned[tunedHysteresis]
 }
 
+// OverheadLookupSec 返回 T4 lookup_s 的决策自测开销基准秒值（D28、D90）：
+// 键缺失返回 false。
+func (t *Tables) OverheadLookupSec() (float64, bool) {
+	v, ok := t.t4[t4LookupS]
+	return v, ok
+}
+
+// OverheadRPCSec 返回 T4 rpc_s 的决策 rpc 开销基准秒值（D28、D90）：键缺失
+// 返回 false。
+func (t *Tables) OverheadRPCSec() (float64, bool) {
+	v, ok := t.t4[t4RPCS]
+	return v, ok
+}
+
 // gridValue 查二维格值（D28）：坐标越界时钳到边界档，落格间时按 R17 取整到
 // 格点取值——先按下界行作基准取整列，再按取整后的列取整行；lower 为 true 时
 // 取两邻格较低值一侧（正向折扣），否则取较高值一侧（反向增幅）。

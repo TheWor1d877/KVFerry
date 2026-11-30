@@ -474,3 +474,21 @@ func TestLoadConfigRootRequired(t *testing.T) {
 		t.Fatalf("期望 D36 报错，实得: %v", err)
 	}
 }
+
+// TestOverheadBaselineQueries 覆盖 T4 两键基准查询（D28、D90）：装载后按键取
+// 桩值 lookup_s=1e-5 与 rpc_s=2e-4。
+func TestOverheadBaselineQueries(t *testing.T) {
+	root, version := writeFixture(t, nil, nil)
+	tb, err := Load(root, version)
+	if err != nil {
+		t.Fatalf("装载失败: %v", err)
+	}
+	lookup, ok := tb.OverheadLookupSec()
+	if !ok || !almostEq(lookup, 1e-5) {
+		t.Errorf("lookup_s = (%v, %v), want (1e-05, true)", lookup, ok)
+	}
+	rpc, ok := tb.OverheadRPCSec()
+	if !ok || !almostEq(rpc, 2e-4) {
+		t.Errorf("rpc_s = (%v, %v), want (2e-04, true)", rpc, ok)
+	}
+}

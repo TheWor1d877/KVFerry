@@ -94,6 +94,12 @@ func WithGearSlots(g *GearSlots) QueryOption {
 // ReportGear 写入与仲裁读取共用同一组槽。
 func (s *DecisionService) GearSource() arbitrate.GearSource { return s.gears }
 
+// WithStepTimeCache 注入步时间缓存（D88）：决策查询处理把请求携带的钩子聚合
+// 步时间写入缓存，开销判据经装配读出（D75、D90）。
+func WithStepTimeCache(c *StepTimeCache) QueryOption {
+	return func(s *DecisionService) { s.steps = c }
+}
+
 // WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：远层按远端
 // 路径行、近层按本机 NVMe 直读路径行（D89 本机口径、R57），整批字节按线性加固定
 // 开销计秒；缺行返回 false（D92）。tables 为 nil 时两路查询都缺行。
@@ -197,7 +203,8 @@ type DecisionService struct {
 	fb      *fallback.Machine
 	tbl     fallback.TableStatusSource
 	warm    WarmupDecider
-	gears   *GearSlots // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
+	gears   *GearSlots    // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
+	steps   *StepTimeCache // 钩子聚合步时间缓存（D88），开销判据分母来源（D75）
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
@@ -232,6 +239,11 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	// 钩子聚合三项随请求携带（D88）：零值表示无数据，负值非法拒绝（D67 校验口径）。
 	if req.GetLastAvgStepMs() < 0 || req.GetLastDecodeBatch() < 0 || req.GetLastPrefillTokens() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "hook aggregates must not be negative")
+	}
+	// 步时间缓存（D88）：请求携带的近期平均 decode 步时间写入缓存，供开销判据
+	// 装配读取（D75、D90）。
+	if s.steps != nil {
+		s.steps.Observe(req.GetLastAvgStepMs())
 	}
 	tctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
