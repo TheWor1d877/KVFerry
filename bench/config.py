@@ -82,6 +82,15 @@ DEFAULT_CELL = "all"
 DEFAULT_MODE = "all"
 DEFAULT_GROUP = "native"
 
+# 决策误差复核对照驱动（步骤 7）：产物根冒烟与正式分离，正式根即 data_root()
+# 配置本身，冒烟根取同级 smoke-data/ 目录，两根独立目录树不共用不覆盖。
+ENV_RECHECK_STAGE = "KVFERRY_BENCH_RECHECK_STAGE"
+RECHECK_STAGE_SMOKE = "smoke"
+RECHECK_STAGE_PROD = "prod"
+RECHECK_SMOKE_DIR_NAME = "smoke-data"
+DEFAULT_RECHECK_STAGE = RECHECK_STAGE_PROD
+DEFAULT_RECHECK_REPS = 3
+
 # 重叠执行两表（M5，D101/D102）：overlap.jsonl 是每请求三时刻与占比的逐请求
 # 表，steps.jsonl 是引擎逐步落盘的步时间表（占比分子来源，与钩子 step 上报
 # 同构）；既有组两表保持空表。
@@ -170,6 +179,12 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "overlap_mode": "off",
     },
 }
+
+# force_action 旁路动作枚举值（D122）：与 decision/api/decision.proto 的
+# ForceAction 枚举对齐（RETRIEVE=1、RECOMPUTE=2），0 即不旁路。bench 不依赖
+# connector 侧 proto 生成物，数值以这里为基准，connector 原样透传。
+FORCE_ACTION_RETRIEVE = 1
+FORCE_ACTION_RECOMPUTE = 2
 
 COMPONENT_LABELS = {
     "kvferry-storage": "KVFerry 存储",
@@ -313,6 +328,27 @@ def ensure_data_root() -> Path:
     root = data_root()
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def recheck_root(stage: str | None = None) -> Path:
+    """对照驱动产物根（步骤 7）：正式根即 data_root() 配置本身，冒烟根把
+    data_root 的末段目录名替换为 smoke-data，两根独立目录树不共用不覆盖。
+    stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE，未声明按正式根（正式实验是
+    装置服务对象，冒烟走显式声明隔离）。
+    """
+    resolved = (
+        stage
+        if stage is not None
+        else os.environ.get(ENV_RECHECK_STAGE, DEFAULT_RECHECK_STAGE)
+    )
+    resolved = resolved.strip().lower()
+    if resolved == RECHECK_STAGE_PROD:
+        return data_root()
+    if resolved == RECHECK_STAGE_SMOKE:
+        return data_root().with_name(RECHECK_SMOKE_DIR_NAME)
+    raise ValueError(
+        f"未知对照阶段: {resolved!r}（取值 {RECHECK_STAGE_SMOKE}/{RECHECK_STAGE_PROD}）"
+    )
 
 
 def traces_dir(tier: str) -> Path:
@@ -474,6 +510,19 @@ def _latest_table_version(root_text: str) -> str:
         return "unknown"
     return candidates[-1] if candidates else "unknown"
 
+
+
+def group_force_action(group: str) -> int | None:
+    """强制对照组的决策旁路动作（D122）：fetch-all 强制取回、recompute-all
+    强制重算，经引擎装配的 kv_connector_extra_config 注入 connector 构造，随
+    决策查询携带，决策侧跳过仲裁直接输出指定动作（决策记录标 bypass）。其余组
+    返回 None 不带旁路动作，kvferry 组决策走真实仲裁。
+    """
+    if group == "fetch-all":
+        return FORCE_ACTION_RETRIEVE
+    if group == "recompute-all":
+        return FORCE_ACTION_RECOMPUTE
+    return None
 
 
 def group_launch_params(group: str) -> dict[str, Any]:

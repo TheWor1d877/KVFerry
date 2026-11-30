@@ -189,6 +189,36 @@ def build_vllm_command(
             "--kv-transfer-config",
             json.dumps(transfer, ensure_ascii=False, separators=(",", ":")),
         ]
+    if group in ("fetch-all", "recompute-all"):
+        # 强制对照组引擎装配（D122）：KVFerryConnector 的决策查询带 force_action
+        # 旁路动作，decision 侧跳过仲裁直接输出指定动作（决策记录标 bypass）。
+        # 决策与存储端点缺失按依赖未就绪报错，不降级为无旁路轮次（与端点探活
+        # 不降级口径一致）；对照组是决策旁路对照，没有决策服务便失去对照意义。
+        decision_addr = config.decision_endpoint()
+        if not decision_addr:
+            raise DependencyError(
+                f"依赖组件未就绪：组 {group} 需要 {config.ENV_DECISION_ENDPOINT}"
+            )
+        storage_addr = config.storage_endpoint()
+        if not storage_addr:
+            raise DependencyError(
+                f"依赖组件未就绪：组 {group} 需要 {config.ENV_STORAGE_ENDPOINT}"
+            )
+        transfer = {
+            "kv_connector": "KVFerryConnector",
+            "kv_connector_module_path": "kvferry_connector.upstream",
+            "kv_role": "kv_consumer",
+            "kv_load_failure_policy": "recompute",
+            "kv_connector_extra_config": {
+                "storage_addr": storage_addr,
+                "decision_addr": decision_addr,
+                "force_action": config.group_force_action(group),
+            },
+        }
+        command += [
+            "--kv-transfer-config",
+            json.dumps(transfer, ensure_ascii=False, separators=(",", ":")),
+        ]
     return command
 
 

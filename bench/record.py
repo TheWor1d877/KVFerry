@@ -50,8 +50,8 @@ def append_evict(run_dir: Path, record: dict[str, Any]) -> None:
 def append_warmup(run_dir: Path, record: dict[str, Any]) -> None:
     # 升温事件每块一条（D8），行字段为 session、block_hash、restored_bytes（搬回
     # 字节）、duration_ms（耗时）、wasted_bytes（浪费字节）、misjudged（误判标记，
-    # D86）。restored_bytes 与 Go 侧升温事件 Event.Bytes 语义同源（D86 同一口径，
-    # 两侧定名各自沿用）。
+    # D86）。restored_bytes 与 Go 侧升温事件 Event.RestoredBytes 同名同语义（D86
+    # 同一口径，D124 两侧定名统一）。
     append_jsonl(run_dir / "warmup.jsonl", record)
 
 
