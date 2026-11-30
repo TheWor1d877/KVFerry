@@ -91,11 +91,13 @@ def recv_frame(sock: socket.socket, max_block_bytes: int) -> Frame:
 class StepStatsHub:
     """get_kv_connector_stats 的 connector 侧聚合点（99.0 stats 接线项）。
 
-    vllm 适配器（upstream.py，并行线进行中，本线不改动）实现
-    get_kv_connector_stats 时经本聚合点转发：每步读一次注入的步时间测量
-    喂进回路窗口，读数透传返回调用方。测量接口可注入：生产接线接引擎
-    decode 计时（与 request decode time 同口径，10.1 decode 步时间挂点），
-    测试桩注入可控序列（10.3 注入装置）；单位秒，与基线表值同口径（D94）。
+    vllm 适配器（upstream.py）实现 get_kv_connector_stats 时经本聚合点
+    转发：每步读一次注入的步时间测量喂进回路窗口，读数包装进
+    KVFerryConnectorStats 透传返回调用方。装配在适配器构造期注入本
+    聚合点，worker 角色实例不装配，get_kv_connector_stats 返回 None。
+    测量接口可注入：生产接线接引擎 decode 计时（与 request decode
+    time 同口径，10.1 decode 步时间挂点），测试桩注入可控序列
+    （10.3 注入装置）；单位秒，与基线表值同口径（D94）。
     """
 
     def __init__(
