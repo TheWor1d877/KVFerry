@@ -739,6 +739,56 @@ def test_upstream_decision_force_action_defaults_unspecified(hub):
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_UNSPECIFIED
 
 
+def test_upstream_decision_assembly_carries_replica_id_from_extra_config(hub, monkeypatch):
+    """kv_connector_extra_config 的 replica_id 随装配后的决策查询携带（D67、D117）。
+
+    装配处与 gear_reporter 的 replica_id 同源取键（D99），档位读数按副本标识
+    取槽（D116）；决策客户端经 _build_decision 从 extra_config 取值传入。
+    """
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    channel = _RecordingChannel()
+    channel.response = _response(
+        decision_pb2.DECISION_ACTION_RETRIEVE,
+        groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+    )
+    monkeypatch.setattr(upstream.grpc, "insecure_channel", lambda address: channel)
+    connector = _make_connector(
+        lookup=FakeLookup(set()),
+        extra_config={"decision_addr": "127.0.0.1:1", "replica_id": "replica-1"},
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    request_pb, _ = channel.calls[0]
+    assert request_pb.replica_id == "replica-1"
+
+
+def test_upstream_decision_assembly_replica_id_defaults_empty(hub, monkeypatch):
+    """未配置 replica_id 键时决策查询副本标识为空（D116：空标识按满额缺省口径）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    channel = _RecordingChannel()
+    channel.response = _response(
+        decision_pb2.DECISION_ACTION_RETRIEVE,
+        groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+    )
+    monkeypatch.setattr(upstream.grpc, "insecure_channel", lambda address: channel)
+    connector = _make_connector(
+        lookup=FakeLookup(set()),
+        extra_config={"decision_addr": "127.0.0.1:1"},
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, True)
+
+    request_pb, _ = channel.calls[0]
+    assert request_pb.replica_id == ""
+
+
 def test_upstream_force_action_retrieve_walks_recompute_on_fallback(hub):
     """强制取回但决策侧枚举不可行退回重算：响应为重算无块列表，连接器走重算不取回（D125）。
 

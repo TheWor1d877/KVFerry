@@ -766,6 +766,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         """配置 decision_addr 时建决策客户端；未配置返回 None。
 
         decision_rpc_timeout_ms 缺省 100（D69），键与地址同在 extra_config。
+        replica_id 是本副本标识（D67、D117），键与 gear_reporter 的装配处同源
+        （D99），档位读数按它取槽（D116）；未配置传空串按满额缺省口径，不
+        新造缺省值。
         """
         address = extra.get("decision_addr")
         if not address:
@@ -773,8 +776,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         timeout_ms = int(
             extra.get("decision_rpc_timeout_ms", DEFAULT_DECISION_RPC_TIMEOUT_MS)
         )
+        replica_id = str(extra.get("replica_id", ""))
         return GrpcDecisionClient(
-            grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
+            grpc.insecure_channel(str(address)),
+            timeout_ms=timeout_ms,
+            replica_id=replica_id,
         )
 
     @staticmethod
