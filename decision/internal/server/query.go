@@ -203,7 +203,7 @@ type DecisionService struct {
 	fb      *fallback.Machine
 	tbl     fallback.TableStatusSource
 	warm    WarmupDecider
-	gears   *GearSlots    // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
+	gears   *GearSlots     // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
 	steps   *StepTimeCache // 钩子聚合步时间缓存（D88），开销判据分母来源（D75）
 }
 
