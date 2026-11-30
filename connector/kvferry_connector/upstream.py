@@ -47,7 +47,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.v1.outputs import KVConnectorOutput
 
+from .baseline import StepTimeBaseline, load_static_baseline
+from .config import TransferConfig, validate_config
 from .conn import StepStatsHub
+from .control import ControlLoop
 from .decision import (
     ACTION_RETRIEVE,
     DEFAULT_DECISION_RPC_TIMEOUT_MS,
@@ -87,6 +90,24 @@ DEFAULT_BLOCK_SIZE = 16
 POLICY_KEY = "n"
 POLICY_MUST_FETCH = "must_fetch"
 
+# stats 装配开关键（99.0 stats 接线）：布尔，缺省 true，与 hook_report_enabled
+# 同模式（D88）。关闭时调度进程侧不装配 StepStatsHub，get_kv_connector_stats
+# 返回 None，引擎按空 stats 跳过聚合。
+STEP_STATS_ENABLED_KEY = "step_stats_enabled"
+DEFAULT_STEP_STATS_ENABLED = True
+
+# 回路口径七键（D97、10.2）：kv_connector_extra_config 解析，值类型按表转换，
+# 缺省按 TransferConfig 默认值；非法组合由 validate_config 在装配期报错。
+_CONTROL_CFG_KEYS: dict[str, type] = {
+    "decode_gate_pct": float,
+    "decode_recover_pct": float,
+    "control_window_steps": int,
+    "control_debounce_windows": int,
+    "concurrency_step_frac": float,
+    "concurrency_min_frac": float,
+    "gear_report_heartbeat_ms": int,
+}
+
 
 def _monotonic_ms() -> int:
     """传输引擎与决策记录共用同一台机器的单调时钟毫秒，避免墙钟跳变。"""
@@ -101,6 +122,27 @@ def _hash_to_text(block_hash: object) -> str:
     if isinstance(block_hash, (bytes, bytearray, memoryview)):
         return bytes(block_hash).hex()
     return str(block_hash)
+
+
+def _step_stats_enabled(extra: dict[str, Any]) -> bool:
+    """从 connector extra_config 解析 stats 装配开关（99.0）：缺省 true。"""
+    return bool(extra.get(STEP_STATS_ENABLED_KEY, DEFAULT_STEP_STATS_ENABLED))
+
+
+def _build_control_config(extra: dict[str, Any]) -> TransferConfig:
+    """从 extra_config 解析回路口径七键（D97），缺省按 TransferConfig 默认值。
+
+    配置非法在装配期报错（配置错误早失败）：引擎加载期即暴露写错的口径键，
+    不留到运行期窗口判定才失败。
+    """
+    values = {
+        key: convert(extra[key])
+        for key, convert in _CONTROL_CFG_KEYS.items()
+        if key in extra
+    }
+    cfg = TransferConfig(**values)
+    validate_config(cfg)
+    return cfg
 
 
 class LookupProtocol(Protocol):
@@ -305,6 +347,7 @@ class AssemblyHub:
         self._worker_connector: weakref.ref | None = None
         self._copy_executor: Callable[..., Any] | None = None
         self._shared_region_name: str | None = None
+        self._transfer_scheduler: Scheduler | None = None
 
     # ------------------------------------------------------------- 绑定
 
@@ -357,6 +400,7 @@ class AssemblyHub:
             self._worker_connector = None
             self._copy_executor = None
             self._shared_region_name = None
+            self._transfer_scheduler = None
 
     def note_scheduler_connector(self, connector: KVFerryConnector) -> None:
         with self._lock:
@@ -393,6 +437,21 @@ class AssemblyHub:
         """登记共享 pinned 中转区名，供命中守卫判定装配前置就绪。"""
         with self._lock:
             self._shared_region_name = name
+
+    def note_transfer_scheduler(self, scheduler: Scheduler) -> None:
+        """登记 M6 传输调度器实例，档位回路延迟解析用（生产装配接线点）。
+
+        M6 调度器由传输装配方在命中登记时惰性创建，scheduler 角色构造期
+        通常不存在：stats 装配先建回路，档位判定经 _DeferredGearScheduler
+        在调度器登记后再解析真实实例。
+        """
+        with self._lock:
+            self._transfer_scheduler = scheduler
+
+    @property
+    def transfer_scheduler(self) -> Scheduler | None:
+        with self._lock:
+            return self._transfer_scheduler
 
     def set_copy_executor(self, executor: Callable[..., Any] | None) -> None:
         """注入 worker 侧异步拷贝执行器（签名见 write_block_async）。
@@ -556,6 +615,38 @@ def reset_assembly_hub() -> None:
     _ASSEMBLY_HUB.reset()
 
 
+class _DeferredGearScheduler:
+    """档位回路对 M6 调度器的延迟解析套件（生产装配降级口径）。
+
+    ControlLoop 判定窗口均值时经 gear/set_gear_frac/full_cap 调整并发档位，
+    而 M6 调度器由传输装配方在命中登记时惰性创建，scheduler 角色构造期通常
+    不存在。本类实现回路的最小调度器接口：经装配中心的登记点解析真实调度器，
+    解析不到时按档位不变降级——窗口判定照常推进（threshold 日志与连击计数
+    不缺），只不实际调档，stats 旁路绝不抛异常影响引擎调度循环。
+    """
+
+    def __init__(self, hub: AssemblyHub) -> None:
+        self._hub = hub
+
+    def gear(self) -> tuple[int, float]:
+        scheduler = self._hub.transfer_scheduler
+        if scheduler is None:
+            return 0, 1.0
+        return scheduler.gear()
+
+    def set_gear_frac(self, target_frac: float) -> tuple[int, float]:
+        scheduler = self._hub.transfer_scheduler
+        if scheduler is None:
+            # 档位不变口径：返回值与 gear() 同值，回路判定 frac_after 等于
+            # frac_before，不打 change 日志也不触发档位上报回调。
+            return 0, 1.0
+        return scheduler.set_gear_frac(target_frac)
+
+    def full_cap(self) -> int:
+        scheduler = self._hub.transfer_scheduler
+        return scheduler.full_cap() if scheduler is not None else 0
+
+
 class SchedulerRegistrar:
     """把外部命中块登记进 M6 调度器，作为 connector 的登记回调。
 
@@ -641,14 +732,21 @@ class KVFerryConnector(KVConnectorBase_V1):
         super().__init__(vllm_config, role, kv_cache_config)
 
         self._hub = _ASSEMBLY_HUB
-        # stats 聚合点（99.0 stats 接线、10.1 decode 步时间挂点）：调度进程侧
-        # 装配时注入 StepStatsHub，worker 角色实例不装配，get_kv_connector_stats
-        # 返回 None。
-        self._stats = stats
         extra: dict[str, Any] = dict(
             getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
         )
         self._clock = clock or _monotonic_ms
+        # stats 聚合点（99.0 stats 接线、10.1 decode 步时间挂点）：显式注入
+        # 优先（联调装置口径）；未注入时调度进程侧按 extra_config 开关
+        # （step_stats_enabled，缺省启用）在构造期生产装配，worker 角色实例
+        # 不装配，get_kv_connector_stats 返回 None。
+        self._stats_call_ms: int | None = None
+        if stats is not None:
+            self._stats = stats
+        elif role == KVConnectorRole.SCHEDULER and _step_stats_enabled(extra):
+            self._stats = self._build_step_stats_hub(extra)
+        else:
+            self._stats = None
         self._hash_to_id = hash_to_id or _hash_to_text
         self._deadline_ms = int(extra.get("deadline_ms", DEFAULT_DEADLINE_MS))
         self._source_node = str(extra.get("source_node", ""))
@@ -793,6 +891,69 @@ class KVFerryConnector(KVConnectorBase_V1):
         return GrpcReportClient(
             grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
         )
+
+    def _build_step_stats_hub(self, extra: dict[str, Any]) -> StepStatsHub:
+        """生产装配 StepStatsHub（99.0 stats 接线、10.3 缺口表 stats 挂点）。
+
+        vLLM 加载路径只传三个位置参数，stats 显式参数为 None：调度进程侧在
+        构造期建基线、档位回路与引擎步时间读数三件套，经 get_kv_connector_stats
+        每步转发。静态基线经表库读取，表库根未设置或表不可用时退纯自估模式
+        （D92、R68），可观测旁路不挡引擎加载；回路口径七键按 extra_config
+        解析（D97）；档位回路对 M6 调度器的依赖经装配中心延迟解析
+        （_DeferredGearScheduler），调度器登记前窗口判定按档位不动降级。
+        在飞块数读数装配方暂缺，按无负载窗口口径（0）处理，与 10.3 注入
+        装置一致。
+        """
+        cfg = _build_control_config(extra)
+        static_s = self._load_baseline_static_s()
+        loop = ControlLoop(
+            _DeferredGearScheduler(self._hub),
+            StepTimeBaseline(static_s, cfg.decode_recover_pct),
+            cfg,
+            inflight_provider=lambda: 0,
+        )
+        logger.info(
+            "kvferry stats hub assembled window_steps=%d debounce=%d baseline=%s "
+            "result=ready",
+            cfg.control_window_steps,
+            cfg.control_debounce_windows,
+            "static" if static_s is not None else "self_estimate",
+        )
+        return StepStatsHub(loop, self._step_interval_s)
+
+    @staticmethod
+    def _load_baseline_static_s() -> float | None:
+        """读表库反向子表 0 行静态基线（D94）；表库根未配置退纯自估（D92）。
+
+        KVFERRY_COST_TABLE_ROOT 未设置时 load_static_baseline 按表库必填报错
+        （D36）：stats 聚合点是可观测旁路，按纯自估模式继续（R68），不挡
+        引擎加载；表库根已设置但表不可用时 load_static_baseline 内部已退
+        None 并记缺行日志。
+        """
+        try:
+            return load_static_baseline()
+        except RuntimeError:
+            logger.warning(
+                "kvferry stats hub baseline root_unconfigured "
+                "result=self_estimate_only"
+            )
+            return None
+
+    def _step_interval_s(self) -> float | None:
+        """引擎 decode 计时的 connector 侧读数：相邻两次 stats 钩子的时钟差。
+
+        vLLM 调度循环每步恰好调用一次 get_kv_connector_stats（stats 汇总点，
+        在 connector 状态更新之后），步间隔与引擎 step 推进同频同相；首步无
+        前值返回 None，时钟未推进的非正间隔同样返回 None——0 不是实测读数，
+        本步不喂窗不上报，引擎按空 stats 跳过聚合。
+        """
+        now = self._clock()
+        last = self._stats_call_ms
+        self._stats_call_ms = now
+        if last is None:
+            return None
+        interval_s = (now - last) / 1000.0
+        return interval_s if interval_s > 0 else None
 
     def set_registrar(self, registrar: Callable[[Binding], None] | None) -> None:
         """构造后接入 M6 调度器，避免 connector 与 scheduler 的构造顺序成环。"""
@@ -1361,11 +1522,16 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         经 StepStatsHub.collect() 读一次步时间测量并喂进回路窗口（D97），
         读数包装进 KVFerryConnectorStats 返回；hub 未装配或本步无读数返回
-        None，引擎侧按空 stats 跳过聚合。
+        None，引擎侧按空 stats 跳过聚合。stats 是可观测旁路：聚合链路异常
+        静默降级返回 None（R55 上报旁路同口径），不影响取回与调度主链路。
         """
         if self._stats is None:
             return None
-        step_s = self._stats.collect()
+        try:
+            step_s = self._stats.collect()
+        except Exception as exc:
+            logger.warning("kvferry stats collect result=failed error=%s", exc)
+            return None
         if step_s is None:
             return None
         return KVFerryConnectorStats(step_s)
@@ -1630,6 +1796,42 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     def wait_for_save(self) -> None:
         return
+
+    def on_blocks_evicted(
+        self,
+        session: str,
+        block_hashes: Sequence[str],
+        near_usage: float = 0.0,
+    ) -> None:
+        """save 回调侧的保留决策触发点（D129、D76）：KV 从 HBM 逐出时发保留查询。
+
+        vLLM v1 的块驱逐发生在引擎 KVCacheManager 内部，KVConnectorBase_V1 没有
+        驱逐前拦截钩子，save_kv_layer 与 wait_for_save 是保存方向的钩子而非驱逐
+        通知，本连接器的这两个钩子一直是空实现；驱逐点由装置或后续 vLLM 驱逐
+        钩子接线后调用本方法。查询携带会话编号、逐出块哈希清单与近层当前占用
+        比例（D129），逐块处置指令的对应动作是留近层跳过驱逐、沉远层触发下沉、
+        丢弃放行驱逐（D129）；下沉流程（D76）在存储节点侧执行，连接器没有 HBM
+        块写远层的通道，跳过驱逐也没有驱逐拦截点，动作逐块打点记录，真实执行
+        留接线（R86）。查询失败或超时客户端按 D79 逐块沉远层返回，不阻塞驱逐
+        路径。未配置决策地址时没有决策服务也就没有保留决策（D76），直接返回。
+        """
+        if self._decision is None or not session or not block_hashes:
+            return
+        outcome = self._decision.query_retention(
+            session=session,
+            block_hashes=block_hashes,
+            near_usage=near_usage,
+        )
+        for d in outcome.directives:
+            logger.info(
+                "kvferry retention directive session=%s block_hash=%s action=%s "
+                "confidence=%s layer=%s result=dispatched",
+                session,
+                d.block_hash,
+                d.action,
+                d.confidence,
+                d.layer,
+            )
 
     def get_finished(
         self, finished_req_ids: set[str]

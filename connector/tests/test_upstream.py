@@ -155,14 +155,15 @@ def _make_connector(
     decision=None,
     report=None,
     stats=None,
+    extra: dict | None = None,
 ) -> tuple[KVFerryConnector, FakeLookup | None]:
+    extra_cfg = {"deadline_ms": deadline_ms, "block_size": block_size}
+    if extra:
+        extra_cfg.update(extra)
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
-        kv_connector_extra_config={
-            "deadline_ms": deadline_ms,
-            "block_size": block_size,
-        },
+        kv_connector_extra_config=extra_cfg,
     )
     vllm_config = SimpleNamespace(
         kv_transfer_config=cfg,
@@ -956,9 +957,94 @@ def test_get_kv_connector_stats_forwards_step_stats(hub):
 
 
 def test_get_kv_connector_stats_without_hub_returns_none(hub):
-    """hub 未装配（worker 角色或未注入）时返回 None，引擎按空 stats 跳过聚合。"""
+    """hub 未装配时返回 None，引擎按空 stats 跳过聚合。
+
+    生产装配（99.0 stats 接线）后调度进程侧缺省自动接线，未装配只剩两个
+    口径：worker 角色实例不装配；extra_config 开关显式关闭。
+    """
     _arm_hub(hub)
-    connector, _ = _make_connector(set())
+    worker = _worker_connector(hub)
+
+    assert worker.get_kv_connector_stats() is None
+
+
+def test_production_assembly_wires_step_stats_hub(hub):
+    """生产装配（99.0 stats 接线、10.3 缺口表 stats 挂点）。
+
+    vLLM 加载路径只传 vllm_config/role/kv_cache_config 三个位置参数：调度
+    进程侧构造期按缺省开关注册 StepStatsHub，stats 参数保持 None；引擎每步
+    调钩子，首步无前值返回 None，之后每步返回相邻调用的时钟差（秒口径）。
+    """
+    _arm_hub(hub)
+    clock = FakeClock()
+    connector, _ = _make_connector(set(), clock=clock)
+
+    assert connector._stats is not None
+    assert connector.get_kv_connector_stats() is None
+    clock.advance(20)
+    st = connector.get_kv_connector_stats()
+    assert st.data == {"decode_step_time_seconds_sum": 0.02, "decode_step_count": 1}
+
+
+def test_production_stats_hub_disabled_by_extra_switch(hub):
+    """step_stats_enabled=False 时不装配（开关键缺省启用，D88 同模式）。"""
+    _arm_hub(hub)
+    connector, _ = _make_connector(
+        set(), extra={"step_stats_enabled": False}
+    )
+
+    assert connector._stats is None
+    assert connector.get_kv_connector_stats() is None
+
+
+def test_production_stats_hub_invalid_control_config_raises(hub):
+    """回路口径键非法在装配期报错（配置错误早失败）。"""
+    _arm_hub(hub)
+
+    with pytest.raises(ValueError):
+        _make_connector(set(), extra={"control_window_steps": 0})
+
+
+def test_production_stats_window_matches_stats_call_frequency(hub):
+    """引擎侧计时对账（单测级，10.3 缺口表）：窗口喂入与钩子调用频率一致。
+
+    调度器每步恰好调用一次 get_kv_connector_stats，生产读数取相邻两次调用
+    的时钟差；window_steps=3 时第 3 次调用凑满一窗判定一次（窗口均值融进
+    基线自估），判定后窗口清空，第 4 次调用落在新窗第 1 步——喂窗次数与
+    调用次数一一对应，读数单位秒。
+    """
+    _arm_hub(hub)
+    clock = FakeClock()
+    connector, _ = _make_connector(
+        set(), clock=clock, extra={"control_window_steps": 3}
+    )
+    loop = connector._stats._loop
+
+    assert connector.get_kv_connector_stats() is None  # 首步无前值不喂窗
+    clock.advance(20)
+    connector.get_kv_connector_stats()  # 窗第 1 步
+    clock.advance(20)
+    connector.get_kv_connector_stats()  # 窗第 2 步
+    clock.advance(20)
+    connector.get_kv_connector_stats()  # 窗第 3 步：凑满判定一次
+    assert loop._baseline.estimate_s == pytest.approx(0.02)
+    clock.advance(20)
+    connector.get_kv_connector_stats()  # 新窗第 1 步
+    assert loop._steps == [0.02]
+
+
+class _BoomLoop:
+    """record_step 必抛的回路替身：stats 聚合链路异常不应影响引擎调度。"""
+
+    def record_step(self, step_time_s: float) -> None:
+        raise RuntimeError("boom")
+
+
+def test_get_kv_connector_stats_collect_error_returns_none(hub):
+    """stats 是可观测旁路（R55 上报旁路同口径）：聚合异常静默降级返回 None。"""
+    _arm_hub(hub)
+    stats = StepStatsHub(_BoomLoop(), lambda: 0.5)
+    connector, _ = _make_connector(set(), stats=stats)
 
     assert connector.get_kv_connector_stats() is None
 
