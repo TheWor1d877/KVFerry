@@ -759,7 +759,11 @@ def test_upstream_decision_assembly_carries_replica_id_from_extra_config(hub, mo
     monkeypatch.setattr(upstream.grpc, "insecure_channel", lambda address: channel)
     connector = _make_connector(
         lookup=FakeLookup(set()),
-        extra_config={"decision_addr": "127.0.0.1:1", "replica_id": "replica-1"},
+        extra_config={
+            "decision_addr": "127.0.0.1:1",
+            "replica_id": "replica-1",
+            "layered_prefill_enabled": False,
+        },
     )
     request = _real_request("r1", hashes)
 
@@ -782,7 +786,7 @@ def test_upstream_decision_assembly_replica_id_defaults_empty(hub, monkeypatch):
     monkeypatch.setattr(upstream.grpc, "insecure_channel", lambda address: channel)
     connector = _make_connector(
         lookup=FakeLookup(set()),
-        extra_config={"decision_addr": "127.0.0.1:1"},
+        extra_config={"decision_addr": "127.0.0.1:1", "layered_prefill_enabled": False},
     )
     request = _real_request("r1", hashes)
 

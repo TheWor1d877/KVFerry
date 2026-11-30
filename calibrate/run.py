@@ -45,7 +45,11 @@ _PRECISION_ELEMENT_BYTES = {
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="run.py", description="代价表标定命令（D31）")
-    parser.add_argument("--out", required=True, help="表库根目录（D31）")
+    parser.add_argument(
+        "--out",
+        default=str(Path.home() / "kvferry-bench" / "data" / "tables"),
+        help="表库根目录（D31），缺省 ~/kvferry-bench/data/tables",
+    )
     parser.add_argument("--engine", default=None, help="引擎端点")
     parser.add_argument(
         "--fetch-endpoint",

@@ -358,20 +358,26 @@ def test_report_dir_rejects_existing(recheck, tmp_path):
         recheck.report_dir(tmp_path, plan)
 
 
-# ---- config.recheck_root：冒烟根与正式根分离 ----
+# ---- config.stage_root：冒烟根与正式根按 bench 根分树 ----
 
 
-def test_recheck_root_stage_split(recheck, monkeypatch, tmp_path):
+def test_stage_root_stage_split(recheck, monkeypatch, tmp_path):
     monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
-    assert recheck.config.recheck_root(recheck.config.RECHECK_STAGE_PROD) == tmp_path / "data"
-    assert recheck.config.recheck_root(recheck.config.RECHECK_STAGE_SMOKE) == tmp_path / "smoke-data"
+    assert (
+        recheck.config.stage_root(recheck.config.RECHECK_STAGE_PROD)
+        == tmp_path / "prod"
+    )
+    assert (
+        recheck.config.stage_root(recheck.config.RECHECK_STAGE_SMOKE)
+        == tmp_path / "smoke"
+    )
     with pytest.raises(ValueError, match="未知对照阶段"):
-        recheck.config.recheck_root("bad")
+        recheck.config.stage_root("bad")
 
 
-def test_recheck_root_env_default(recheck, monkeypatch, tmp_path):
+def test_stage_root_env_default(recheck, monkeypatch, tmp_path):
     monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
     monkeypatch.delenv(recheck.config.ENV_RECHECK_STAGE, raising=False)
-    assert recheck.config.recheck_root() == tmp_path / "data"
+    assert recheck.config.stage_root() == tmp_path / "prod"
     monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
-    assert recheck.config.recheck_root() == tmp_path / "smoke-data"
+    assert recheck.config.stage_root() == tmp_path / "smoke"

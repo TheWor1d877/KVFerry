@@ -19,7 +19,7 @@
 逐请求 TTFT 与决策记录从每轮既有产物读取（run_meta.json 的聚合口径、
 loadgen.log 的 request_done 事件、决策服务写入的 decision.jsonl），驱动不改
 既有组运行语义；引擎命令构造复用 loadgen.build_vllm_command。产物根经
-config.recheck_root 分冒烟与正式两根。
+config.stage_root 分冒烟与正式两根（prod 与 smoke 目录树同构，互不共用）。
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
 import sys
 from collections import Counter
@@ -612,6 +613,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.model_path
         else Path(registry["model_path"])
     )
+    # --stage 显式声明时写回环境变量：轮产物目录（config.round_dir）、引擎与
+    # 预热日志目录（config.logs_dir）的 stage 均读该变量，写回后与报告根
+    # （stage_root）同根，对照组轮产物与报告不跨 stage。缺省（未声明）保持
+    # 环境变量现状，与逐轮产物、日志走同一缺省链。
+    report_root = config.stage_root(args.stage)
+    if args.stage is not None:
+        os.environ[config.ENV_RECHECK_STAGE] = args.stage.strip().lower()
     plan = RecheckPlan(
         tier=tier,
         cell=cell,
@@ -628,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
         plan,
         engine_hook=make_engine_hook(plan),
         round_runner=make_round_runner(plan),
-        root=config.recheck_root(args.stage),
+        root=report_root,
         explicit_report_dir=(
             Path(args.report_dir).expanduser() if args.report_dir else None
         ),

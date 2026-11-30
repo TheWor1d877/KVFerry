@@ -967,15 +967,18 @@ def test_get_kv_connector_stats_forwards_step_stats(hub):
 
 
 def test_get_kv_connector_stats_without_hub_returns_none(hub):
-    """hub 未装配时返回 None，引擎按空 stats 跳过聚合。
+    """调度器角色 hub 未装配时返回 None，引擎按空 stats 跳过聚合。
 
-    生产装配（99.0 stats 接线）后调度进程侧缺省自动接线，未装配只剩两个
-    口径：worker 角色实例不装配；extra_config 开关显式关闭。
+    worker 角色按 D122 每步回层号读数（零值同样回流），不复用 None 口径。
     """
     _arm_hub(hub)
-    worker = _worker_connector(hub)
+    scheduler, _ = _make_connector(set())
+    assert scheduler.get_kv_connector_stats() is None
 
-    assert worker.get_kv_connector_stats() is None
+    from kvferry_connector.upstream import KVFerryConnectorStats
+
+    worker = _worker_connector(hub)
+    assert worker.get_kv_connector_stats() == KVFerryConnectorStats(layer_no=0)
 
 
 def test_production_assembly_wires_step_stats_hub(hub):

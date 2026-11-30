@@ -1,9 +1,10 @@
-"""强制对照组 force_action 接线的 bench 侧单测（D125）。
+"""强制对照组与 kvferry 组的 connector 装配单测（D125）。
 
-覆盖两件事：config.group_force_action 的组→旁路动作映射（fetch-all→1、
+覆盖三件事：config.group_force_action 的组→旁路动作映射（fetch-all→1、
 recompute-all→2、其余组含 kvferry 返回 None）；loadgen.build_vllm_command
-在装配层把旁路动作经 kv_connector_extra_config 下发给 connector 构造，kvferry
-组不带 kv-transfer-config，决策查询走真实仲裁。模块加载与 fixture 口径同
+按组装配 kv-transfer-config——强制两组经 kv_connector_extra_config 下发旁路
+动作，kvferry 组装同一 KVFerryConnector 但不带 force_action 键，决策查询走
+真实仲裁；connector 组仍用 OffloadingConnector。模块加载与 fixture 口径同
 test_bench_record.py：bench/config.py 以 "bench_force_config" 名进 sys.modules，
 运行阶段临时覆盖 "config"，fixture 退出即还原。
 """
@@ -116,12 +117,53 @@ def test_build_vllm_command_recompute_all_carries_force_recompute(loadgen, monke
     assert transfer["kv_connector_extra_config"]["force_action"] == 2
 
 
-def test_build_vllm_command_kvferry_has_no_force_transfer(loadgen):
-    # kvferry 组在线仲裁：不带 kv-transfer-config，决策查询无旁路动作（D125 对照力）。
+def test_build_vllm_command_kvferry_assembles_connector_without_force_action(
+    loadgen, monkeypatch
+):
+    # kvferry 组在线仲裁：与强制组同一 KVFerryConnector，但 extra_config 不带
+    # force_action 键，决策查询走真实仲裁（D125 对照力）。
+    _endpoints_env(loadgen, monkeypatch)
     command = loadgen.build_vllm_command(
         "M", Path("/models/qwen3-4b"), 8001, 4, "kvferry"
     )
-    assert "--kv-transfer-config" not in command
+    transfer = _transfer_of(loadgen, command)
+    assert transfer["kv_connector"] == "KVFerryConnector"
+    assert transfer["kv_connector_module_path"] == "kvferry_connector.upstream"
+    assert transfer["kv_role"] == "kv_consumer"
+    assert transfer["kv_load_failure_policy"] == "recompute"
+    extra = transfer["kv_connector_extra_config"]
+    assert "force_action" not in extra
+    assert extra["decision_addr"] == "127.0.0.1:9200"
+    assert extra["storage_addr"] == "127.0.0.1:9100"
+
+
+def test_build_vllm_command_connector_still_uses_offloading(loadgen, monkeypatch):
+    monkeypatch.setenv(loadgen.config.ENV_CONNECTOR_BUDGET, "1048576")
+    command = loadgen.build_vllm_command(
+        "M", Path("/models/qwen3-4b"), 8001, 4, "connector"
+    )
+    transfer = _transfer_of(loadgen, command)
+    assert transfer["kv_connector"] == "OffloadingConnector"
+    assert transfer["kv_role"] == "kv_both"
+    assert transfer["kv_connector_extra_config"] == {"cpu_bytes_to_use": 1048576}
+
+
+def test_build_vllm_command_kvferry_requires_decision_endpoint(loadgen, monkeypatch):
+    monkeypatch.delenv(loadgen.config.ENV_DECISION_ENDPOINT, raising=False)
+    monkeypatch.setenv(loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
+    with pytest.raises(loadgen.DependencyError, match="依赖组件未就绪.*DECISION_ENDPOINT"):
+        loadgen.build_vllm_command(
+            "M", Path("/models/qwen3-4b"), 8001, 4, "kvferry"
+        )
+
+
+def test_build_vllm_command_kvferry_requires_storage_endpoint(loadgen, monkeypatch):
+    monkeypatch.setenv(loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    monkeypatch.delenv(loadgen.config.ENV_STORAGE_ENDPOINT, raising=False)
+    with pytest.raises(loadgen.DependencyError, match="依赖组件未就绪.*STORAGE_ENDPOINT"):
+        loadgen.build_vllm_command(
+            "M", Path("/models/qwen3-4b"), 8001, 4, "kvferry"
+        )
 
 
 def test_build_vllm_command_force_group_requires_decision_endpoint(loadgen, monkeypatch):

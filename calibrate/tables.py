@@ -261,6 +261,21 @@ def verify_dir(version_dir: Path, declared_version: str) -> None:
             raise RuntimeError(f"{name} SHA-256 与 manifest 记录不一致（D29）")
 
 
+def rewrite_manifest(version_dir: Path) -> dict[str, dict[str, str]]:
+    # 对既有版本目录逐表重算 SHA-256 并重写 manifest.json（D133）；表读取、
+    # 哈希与落盘沿用 write_version 同一组函数，两处不另立算法（R89）
+    manifest_files: dict[str, dict[str, str]] = {}
+    for name in TABLE_FILES:
+        payload = _read_json(version_dir / name)
+        manifest_files[name] = {
+            "version": str(payload["version"]),
+            "sha256": _sha256_file(version_dir / name),
+        }
+    manifest = {"version": version_dir.name, "files": manifest_files}
+    _write_file(version_dir / MANIFEST_FILE, _json_text(manifest))
+    return manifest
+
+
 def _resolve_version_dir(table_root: Path, declared_version: str) -> Path:
     if declared_version != _UNKNOWN:
         version_dir = table_root / declared_version

@@ -83,12 +83,13 @@ DEFAULT_CELL = "all"
 DEFAULT_MODE = "all"
 DEFAULT_GROUP = "native"
 
-# 决策误差复核对照驱动（步骤 7）：产物根冒烟与正式分离，正式根即 data_root()
-# 配置本身，冒烟根取同级 smoke-data/ 目录，两根独立目录树不共用不覆盖。
+# 决策误差复核对照驱动（步骤 7）与逐轮产物按 stage 分根：bench 根取 data_root
+# 的父目录，其下 prod 与 smoke 两个产物根目录树同构（runs/recheck/logs/
+# summary/procs），与 data_root 下的共享数据层（轨迹、底稿语料）互不重叠；
+# 冒烟与正式跑同 cell/mode/rep 的轮目录落各自根下，不共用不覆盖。
 ENV_RECHECK_STAGE = "KVFERRY_BENCH_RECHECK_STAGE"
 RECHECK_STAGE_SMOKE = "smoke"
 RECHECK_STAGE_PROD = "prod"
-RECHECK_SMOKE_DIR_NAME = "smoke-data"
 DEFAULT_RECHECK_STAGE = RECHECK_STAGE_PROD
 DEFAULT_RECHECK_REPS = 3
 
@@ -280,6 +281,14 @@ def normalize_tier(tier: str) -> str:
 
 def parse_cell(cell_id: str) -> Cell:
     cell_id = cell_id.strip()
+    if cell_id == "all":
+        raise ValueError(
+            "--cell all 不适用：本入口按单格组织产物与报告（一次对照或一次单格"
+            "重生成只对应一个格），必须显式给单个格 ID；正确用法示例："
+            "--cell p50-lenmid-high（格 ID 形如 "
+            "p<0|50|80>-len<short|mid|long>-<low|high>；全族批量见 run.py 的 "
+            "--cell all）"
+        )
     if not CELL_RE.match(cell_id) or cell_id not in CELL_BY_ID:
         raise ValueError(
             f"未知格 ID: {cell_id}（形如 p<0|50|80>-len<short|mid|long>-<low|high>）"
@@ -331,10 +340,15 @@ def ensure_data_root() -> Path:
     return root
 
 
-def recheck_root(stage: str | None = None) -> Path:
-    """对照驱动产物根（步骤 7）：正式根即 data_root() 配置本身，冒烟根把
-    data_root 的末段目录名替换为 smoke-data，两根独立目录树不共用不覆盖。
-    stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE，未声明按正式根（正式实验是
+def bench_root() -> Path:
+    """bench 根：data_root 的父目录，prod 与 smoke 两个 stage 根的父目录。"""
+    return data_root().parent
+
+
+def stage_root(stage: str | None = None) -> Path:
+    """stage 产物根（prod/smoke 分根唯一入口）：prod = bench根/prod，
+    smoke = bench根/smoke，与 data_root 下的共享数据层互不重叠。
+    stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE，未声明按 prod（正式实验是
     装置服务对象，冒烟走显式声明隔离）。
     """
     resolved = (
@@ -344,15 +358,16 @@ def recheck_root(stage: str | None = None) -> Path:
     )
     resolved = resolved.strip().lower()
     if resolved == RECHECK_STAGE_PROD:
-        return data_root()
+        return bench_root() / RECHECK_STAGE_PROD
     if resolved == RECHECK_STAGE_SMOKE:
-        return data_root().with_name(RECHECK_SMOKE_DIR_NAME)
+        return bench_root() / RECHECK_STAGE_SMOKE
     raise ValueError(
         f"未知对照阶段: {resolved!r}（取值 {RECHECK_STAGE_SMOKE}/{RECHECK_STAGE_PROD}）"
     )
 
 
 def traces_dir(tier: str) -> Path:
+    # 轨迹是跨 run 复用的共享数据，恒落 data_root（data 层），不随 stage 分根。
     return data_root() / "traces" / tier
 
 
@@ -360,32 +375,45 @@ def trace_path(tier: str, cell_id: str) -> Path:
     return traces_dir(tier) / f"trace-{cell_id}.jsonl"
 
 
-def runs_root(tier: str) -> Path:
-    return data_root() / "runs" / tier
+def runs_root(tier: str, stage: str | None = None) -> Path:
+    return stage_root(stage) / "runs" / tier
 
 
-def cell_dir(tier: str, group: str, cell_id: str) -> Path:
-    return runs_root(tier) / group / cell_id
+def cell_dir(
+    tier: str, group: str, cell_id: str, stage: str | None = None
+) -> Path:
+    return runs_root(tier, stage) / group / cell_id
 
 
-def round_dir(tier: str, group: str, cell_id: str, mode: str, rep: int) -> Path:
-    return cell_dir(tier, group, cell_id) / f"{mode}-{rep}"
+def round_dir(
+    tier: str,
+    group: str,
+    cell_id: str,
+    mode: str,
+    rep: int,
+    stage: str | None = None,
+) -> Path:
+    return cell_dir(tier, group, cell_id, stage) / f"{mode}-{rep}"
 
 
-def quarantine_dir(tier: str, group: str, cell_id: str) -> Path:
-    return cell_dir(tier, group, cell_id) / "quarantine"
+def quarantine_dir(
+    tier: str, group: str, cell_id: str, stage: str | None = None
+) -> Path:
+    return cell_dir(tier, group, cell_id, stage) / "quarantine"
 
 
-def summary_path(tier: str) -> Path:
-    return data_root() / "summary" / tier / "summary.csv"
+def summary_path(tier: str, stage: str | None = None) -> Path:
+    return stage_root(stage) / "summary" / tier / "summary.csv"
 
 
-def procs_path(tier: str) -> Path:
-    return data_root() / "procs" / f"{tier}.json"
+def procs_path(tier: str, stage: str | None = None) -> Path:
+    return stage_root(stage) / "procs" / f"{tier}.json"
 
 
-def logs_dir(tier: str) -> Path:
-    return data_root() / "logs" / tier
+def logs_dir(tier: str, stage: str | None = None) -> Path:
+    # 引擎日志与预热日志按 stage 分根：冒烟拉起的副本与正式跑的副本日志分开，
+    # 与副本登记（procs_path）同根。
+    return stage_root(stage) / "logs" / tier
 
 
 def default_model_path(tier: str) -> Path:

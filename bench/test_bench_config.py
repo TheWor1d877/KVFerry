@@ -108,6 +108,20 @@ def test_group_endpoint_predicates():
     assert not config.group_needs_decision_service("fetch-all")
 
 
+# ---- 格解析：单格入口拒绝 all，报错给原因与正确用法示例 ----
+
+
+def test_parse_cell_rejects_all_with_usage():
+    # 单格入口按单格组织产物与报告，all 被拒绝时说明原因并给出单格 ID 示例。
+    with pytest.raises(ValueError, match=r"all 不适用.*显式.*示例.*p50-lenmid-high"):
+        config.parse_cell("all")
+    with pytest.raises(ValueError, match="all 不适用"):
+        config.parse_cell(" all ")
+    # 全族批量语义走 resolve_cells，不受影响。
+    assert len(config.resolve_cells("all")) == len(config.CELLS)
+    assert config.parse_cell("p50-lenmid-high").cell_id == "p50-lenmid-high"
+
+
 # ---- 代价表版本注入链：表库根扫描 → run_meta 记真实版本 / 缺失记 unknown ----
 
 

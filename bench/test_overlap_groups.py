@@ -388,7 +388,10 @@ def test_summary_columns_extend(bench):
 
 
 def test_aggregate_includes_overlap_columns(bench, tmp_path, monkeypatch):
-    monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path))
+    # 数据根指向 bench 根下的 data 层，轮目录缺省落 prod 根（stage 缺省 prod），
+    # 产物全部收在 tmp_path 内。
+    monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path / "data"))
+    monkeypatch.delenv(bench.config.ENV_RECHECK_STAGE, raising=False)
     _write_round_metas(bench, tmp_path)
     rows = bench.run.aggregate("S", None)
     by_group = {row["group"]: row for row in rows}
@@ -404,7 +407,8 @@ def test_aggregate_includes_overlap_columns(bench, tmp_path, monkeypatch):
 
 
 def test_collect_writes_overlap_columns(bench, tmp_path, monkeypatch):
-    monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path))
+    monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path / "data"))
+    monkeypatch.delenv(bench.config.ENV_RECHECK_STAGE, raising=False)
     _write_round_metas(bench, tmp_path)
     exit_code = bench.run.cmd_collect(SimpleNamespace(tier="S", group="all"))
     assert exit_code == 0

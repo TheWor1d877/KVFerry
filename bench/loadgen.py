@@ -152,6 +152,58 @@ def _vllm_entry() -> list[str]:
     return [sys.executable, "-m", "vllm.entrypoints.openai.api_server"]
 
 
+KVFERRY_CONNECTOR_GROUPS = ("fetch-all", "recompute-all", "kvferry")
+
+
+def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
+    """KVFerryConnector 装配（D125）：强制对照组经 force_action 旁路，kvferry 组
+    不带该键走真实仲裁。决策与存储端点缺失按依赖未就绪报错，不降级为无
+    connector 轮次（与端点探活不降级口径一致）。"""
+    decision_addr = config.decision_endpoint()
+    if not decision_addr:
+        raise DependencyError(
+            f"依赖组件未就绪：组 {group} 需要 {config.ENV_DECISION_ENDPOINT}"
+        )
+    storage_addr = config.storage_endpoint()
+    if not storage_addr:
+        raise DependencyError(
+            f"依赖组件未就绪：组 {group} 需要 {config.ENV_STORAGE_ENDPOINT}"
+        )
+    extra: dict[str, Any] = {
+        "storage_addr": storage_addr,
+        "decision_addr": decision_addr,
+    }
+    force_action = config.group_force_action(group)
+    if force_action is not None:
+        extra["force_action"] = force_action
+    return {
+        "kv_connector": "KVFerryConnector",
+        "kv_connector_module_path": "kvferry_connector.upstream",
+        "kv_role": "kv_consumer",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": extra,
+    }
+
+
+def _group_transfer_config(group: str) -> dict[str, Any] | None:
+    """按组装配 kv-transfer-config：connector 组用 vLLM CPU offload，强制对照组
+    与 kvferry 组用 KVFerryConnector，其余组不装配。"""
+    if group == "connector":
+        budget = config.connector_budget_bytes()
+        if budget is None:
+            raise DependencyError(
+                f"依赖组件未就绪：组 connector 需要 {config.ENV_CONNECTOR_BUDGET}（connector-budget，单位字节）"
+            )
+        return {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"cpu_bytes_to_use": budget},
+        }
+    if group in KVFERRY_CONNECTOR_GROUPS:
+        return _kvferry_connector_transfer(group)
+    return None
+
+
 def build_vllm_command(
     tier: str, model_path: Path, port: int, kv_pool_gib: int, group: str
 ) -> list[str]:
@@ -174,47 +226,8 @@ def build_vllm_command(
         "--kv-cache-memory-bytes",
         str(kv_bytes),
     ]
-    if group == "connector":
-        budget = config.connector_budget_bytes()
-        if budget is None:
-            raise DependencyError(
-                f"依赖组件未就绪：组 connector 需要 {config.ENV_CONNECTOR_BUDGET}（connector-budget，单位字节）"
-            )
-        transfer = {
-            "kv_connector": "OffloadingConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {"cpu_bytes_to_use": budget},
-        }
-        command += [
-            "--kv-transfer-config",
-            json.dumps(transfer, ensure_ascii=False, separators=(",", ":")),
-        ]
-    if group in ("fetch-all", "recompute-all"):
-        # 强制对照组引擎装配（D125）：KVFerryConnector 的决策查询带 force_action
-        # 旁路动作，decision 侧跳过仲裁直接输出指定动作（决策记录标 bypass）。
-        # 决策与存储端点缺失按依赖未就绪报错，不降级为无旁路轮次（与端点探活
-        # 不降级口径一致）；对照组是决策旁路对照，没有决策服务便失去对照意义。
-        decision_addr = config.decision_endpoint()
-        if not decision_addr:
-            raise DependencyError(
-                f"依赖组件未就绪：组 {group} 需要 {config.ENV_DECISION_ENDPOINT}"
-            )
-        storage_addr = config.storage_endpoint()
-        if not storage_addr:
-            raise DependencyError(
-                f"依赖组件未就绪：组 {group} 需要 {config.ENV_STORAGE_ENDPOINT}"
-            )
-        transfer = {
-            "kv_connector": "KVFerryConnector",
-            "kv_connector_module_path": "kvferry_connector.upstream",
-            "kv_role": "kv_consumer",
-            "kv_load_failure_policy": "recompute",
-            "kv_connector_extra_config": {
-                "storage_addr": storage_addr,
-                "decision_addr": decision_addr,
-                "force_action": config.group_force_action(group),
-            },
-        }
+    transfer = _group_transfer_config(group)
+    if transfer is not None:
         command += [
             "--kv-transfer-config",
             json.dumps(transfer, ensure_ascii=False, separators=(",", ":")),

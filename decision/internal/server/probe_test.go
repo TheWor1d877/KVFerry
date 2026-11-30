@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -72,6 +73,61 @@ func TestReportProbeDriftFeedsFallbackTrigger(t *testing.T) {
 	}
 	if m.Fallbacked() {
 		t.Fatalf("fallback not cleared after drift recovery report")
+	}
+}
+
+// TestReportProbeDriftWritesFallbackEvents 覆盖探针偏差退回事件落盘（D74、
+// D86、D130）：连续三窗口越阈上报触发退回，事件文件落退回进入行且退回类型为
+// probe_drift；偏差回落恢复记恢复行，窗口外透传。
+func TestReportProbeDriftWritesFallbackEvents(t *testing.T) {
+	probes := NewProbeSlots()
+	eventPath := filepath.Join(t.TempDir(), "fallback.jsonl")
+	m := fallback.New(fallback.Config{},
+		fallback.WithProbes(probes),
+		fallback.WithEvents(fallback.NewFileWriter(eventPath)),
+	)
+	client, _ := startDecision(t, WithFallback(m), WithProbeSlots(probes))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	query := func() *api.DecisionQueryResponse {
+		t.Helper()
+		resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}})
+		if err != nil {
+			t.Fatalf("query decision: %v", err)
+		}
+		return resp
+	}
+	report := func(drifted bool) {
+		t.Helper()
+		if _, err := client.ReportProbeDrift(ctx, &api.ReportProbeDriftRequest{
+			ProbePath:    "dram",
+			Drifted:      drifted,
+			DeviationPct: 25,
+			TsMs:         1000,
+		}); err != nil {
+			t.Fatalf("report probe drift: %v", err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		report(true)
+		query()
+	}
+	if !m.Fallbacked() {
+		t.Fatal("fallback not entered after three consecutive drifting windows")
+	}
+	events := readFallbackEvents(t, eventPath)
+	if len(events) != 1 || events[0].Kind != fallback.EventEnter || events[0].Reason != fallback.ReasonProbeDrift {
+		t.Fatalf("drift events = %+v, want enter with probe_drift", events)
+	}
+
+	// 偏差回落恢复（D74）：事件记恢复行，窗口外透传。
+	report(false)
+	if resp := query(); resp.GetAction() != api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE {
+		t.Fatalf("action = %v, want passthrough after recovery", resp.GetAction())
+	}
+	events = readFallbackEvents(t, eventPath)
+	if len(events) != 2 || events[1].Kind != fallback.EventRecover || events[1].Reason != fallback.ReasonProbeDrift {
+		t.Fatalf("recover events = %+v, want recover with probe_drift", events)
 	}
 }
 

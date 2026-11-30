@@ -47,6 +47,9 @@ const (
 	envFormAlignmentPad           = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
 )
 
+// 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
+var _ fallback.TableStatusSource = (*costtable.Reloader)(nil)
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -81,11 +84,17 @@ func run(args []string) int {
 
 	// costtable 装载（D30、D36）：表库根与声明版本经 KVFERRY_COST_TABLE_* 注入。
 	// 仲裁接线后装载为必填（D123）：装载失败报错退出，缺表无账可算。
-	tables := loadTables(log)
+	tables, tableCfg := loadTables(log)
 	if tables == nil {
 		fmt.Fprintln(os.Stderr, "cost table load failed, decision cannot arbitrate without tables")
 		return 1
 	}
+
+	// 表版本运行期重读判据源（D132）：以启动装载结果为初始状态，判据读取点经
+	// 表库签名变化触发重读，装载失败判表版本漂移退回、装载成功恢复；重读结果
+	// 只服务退回判据与记录行表版本（D84），仲裁、升温与开销基准维持启动装载表
+	// （R88）。
+	reloader := costtable.StartReloader(tables, tableCfg.Root, tableCfg.DeclaredVersion, costtable.WithReloadLog(log))
 
 	// 形态索引装配（D53、D122）：经 KVFERRY_DECISION_FORM_* 环境变量在启动时
 	// 重建，块字节与每 token 字节数必填，缺项或非法报错退出（D122）。
@@ -149,13 +158,13 @@ func run(args []string) int {
 	arb := arbitrate.New(tables, arbitrate.WithGearSource(gears))
 	arbSvc := server.NewArbiterService(querier, formCfg, arb)
 
-	// 退回状态机装配（D74、D123）：表可用性判据经 TableStatusOf 注入；开销判据
-	// 经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存（D88）注入；探针偏差
-	// 判据的信号源经探针偏差读数槽组注入（D130、D131），未收到路径上报时聚合按
-	// 无偏差处理，判据自然跳过。事件表路径可选注入（D124），未设置时事件只打点
-	// 不落盘。
+	// 退回状态机装配（D74、D123、D132）：表可用性判据经运行期重读判据源注入
+	// （D132）；开销判据经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存
+	// （D88）注入；探针偏差判据的信号源经探针偏差读数槽组注入（D130、D131），
+	// 未收到路径上报时聚合按无偏差处理，判据自然跳过。事件表路径可选注入
+	// （D124），未设置时事件只打点不落盘。
 	fbOpts := []fallback.Option{
-		fallback.WithTables(server.TableStatusOf(tables)),
+		fallback.WithTables(reloader),
 		fallback.WithOverhead(server.OverheadOf(tables, steps)),
 		fallback.WithProbes(probes),
 		fallback.WithLog(log),
@@ -189,7 +198,8 @@ func run(args []string) int {
 	// WithWarmup 注入（R59）：动作是取回时判升温，指令随决策响应下发（D68、D103）。
 	// 档位读数槽组经 WithGearSlots 注入（D117），探针偏差读数槽组经 WithProbeSlots
 	// 注入（D131），决策记录经 WithRecorder 注入（D84、D93），退回状态机经
-	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。保留
+	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。表
+	// 版本来源经 WithTableStatus 注入运行期重读判据源（D84、D132）。保留
 	// 决策入口经 WithRetention 注入、间隔统计经 WithRetentionTracker 注入供决策
 	// 查询处理累计样本（D129、D77），驱逐事件表写入器经 WithRetentionEvents 注入
 	// （D86）。
@@ -200,7 +210,7 @@ func run(args []string) int {
 		server.WithArbiter(arbSvc),
 		server.WithFallback(fb),
 		server.WithRecorder(rec),
-		server.WithTableStatus(server.TableStatusOf(tables)),
+		server.WithTableStatus(reloader),
 		server.WithStepTimeCache(steps),
 		server.WithWarmup(decider),
 		server.WithRetention(retDecider),
@@ -248,15 +258,16 @@ func parseNodes(s string) []string {
 }
 
 // loadTables 装载代价表（D30、D36）：表库定位与 D32 九键经环境变量读入，装载
-// 失败打点返回 nil，调用方按必填口径报错退出（D123）。
-func loadTables(log *telemetry.Logger) *costtable.Tables {
+// 失败打点返回 nil，调用方按必填口径报错退出（D123）。表库定位与声明版本随结
+// 果返回，供运行期重读判据源使用（D132）。
+func loadTables(log *telemetry.Logger) (*costtable.Tables, costtable.Config) {
 	cfg, err := costtable.LoadConfig(os.Getenv)
 	if err != nil {
 		log.Warn("costtable config unavailable", telemetry.Fields{
 			Reason: err.Error(),
 			Result: "skip",
 		})
-		return nil
+		return nil, costtable.Config{}
 	}
 	tables, err := costtable.Load(cfg.Root, cfg.DeclaredVersion)
 	if err != nil {
@@ -264,9 +275,9 @@ func loadTables(log *telemetry.Logger) *costtable.Tables {
 			Reason: err.Error(),
 			Result: "error",
 		})
-		return nil
+		return nil, cfg
 	}
-	return tables
+	return tables, cfg
 }
 
 // getenvInt64 读整型环境变量：未设置或取值非法返回 0，按未配置口径处理。
