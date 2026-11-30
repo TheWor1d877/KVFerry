@@ -110,6 +110,17 @@ func WithGearSlots(g *GearSlots) QueryOption {
 	return func(s *DecisionService) { s.gears = g }
 }
 
+// WithProbeSlots 注入探针偏差读数槽组（D130）：装配持有槽组并把它作为探针偏差
+// 信号源注入退回状态机（D74、D129），未注入时服务自建空槽组，偏差读数仍经
+// ReportProbeDrift 写入。
+func WithProbeSlots(p *ProbeSlots) QueryOption {
+	return func(s *DecisionService) { s.probes = p }
+}
+
+// ProbeSource 返回探针偏差读数槽组（D130）：装配把本值作为信号源注入退回状态机
+// （D74），ReportProbeDrift 写入与判据读取共用同一组槽。
+func (s *DecisionService) ProbeSource() fallback.ProbeSource { return s.probes }
+
 // GearSource 返回档位读数槽组（D117）：装配把本值作为读数源注入仲裁（D116），
 // ReportGear 写入与仲裁读取共用同一组槽。
 func (s *DecisionService) GearSource() arbitrate.GearSource { return s.gears }
@@ -224,6 +235,7 @@ type DecisionService struct {
 	tbl            fallback.TableStatusSource
 	warm           WarmupDecider
 	gears          *GearSlots     // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
+	probes         *ProbeSlots    // 探针偏差读数按路径分槽（D130），装配信号源注入退回状态机（D74）
 	steps          *StepTimeCache // 钩子聚合步时间缓存（D88），开销判据分母来源（D75）
 	promise        promise.Writer // 违约事件清单写入器（D126），未注入时事件只打点不落盘
 	tokensPerBlock int64          // 单块 token 数（D126），违约事件重算代价折算用
@@ -237,6 +249,7 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 		arbiter: placeholderArbiter{},
 		log:     telemetry.New(),
 		gears:   NewGearSlots(),
+		probes:  NewProbeSlots(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -490,6 +503,32 @@ func (s *DecisionService) ReportGear(ctx context.Context, req *api.ReportGearReq
 		Result:      "ok",
 	})
 	return &api.ReportGearResponse{Accepted: true}, nil
+}
+
+// ReportProbeDrift 接收探针偏差上报（D129）：按消息传输路径把窗口偏差读数更新
+// 到对应槽（D130）并在日志落偏差记录，仍回确认。读数按路径分槽保存、每路径一槽
+// 存最新值，槽在服务重启后随进程内存归零，未收到路径上报时聚合按无偏差处理，
+// 探针偏差判据自然跳过（D74）；判据消费经装配把槽组作为信号源注入退回状态机
+// （D130 ProbeSource）。路径标识缺失或偏差读数、上报时刻为负按 InvalidArgument
+// 拒绝。
+func (s *DecisionService) ReportProbeDrift(ctx context.Context, req *api.ReportProbeDriftRequest) (*api.ReportProbeDriftResponse, error) {
+	start := time.Now()
+	if req.GetProbePath() == "" {
+		return nil, status.Error(codes.InvalidArgument, "probe_path is required")
+	}
+	if req.GetDeviationPct() < 0 || req.GetTsMs() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "deviation_pct and ts_ms must not be negative")
+	}
+	s.probes.store(req.GetProbePath(), req.GetDrifted(), req.GetDeviationPct(), req.GetTsMs())
+	s.log.Info("probe drift report", telemetry.Fields{
+		ProbePath:    req.GetProbePath(),
+		Drifted:      req.GetDrifted(),
+		DeviationPct: req.GetDeviationPct(),
+		ProbeTsMs:    req.GetTsMs(),
+		DurationMs:   time.Since(start).Milliseconds(),
+		Result:       "ok",
+	})
+	return &api.ReportProbeDriftResponse{Accepted: true}, nil
 }
 
 // actionLabel 把决策动作枚举转成日志标签。

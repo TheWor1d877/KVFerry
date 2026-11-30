@@ -123,9 +123,24 @@ message ReportGearResponse {
   bool accepted = 1;
 }
 
-// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
+// D129：探针偏差上报请求，四字段按 D129，上报时刻取探针进程单调时钟毫秒。
+message ReportProbeDriftRequest {
+  string probe_path = 1;    // D129：传输路径标识，探针按路径比对（D33 路径口径）
+  bool drifted = 2;         // D129：当前窗口读数对表基准的偏差是否越阈（D32、D74）
+  double deviation_pct = 3; // D129：偏差读数绝对值百分比，供打点对账
+  int64 ts_ms = 4;          // D129：上报时刻，探针进程单调时钟毫秒
+}
+
+// D129：探针偏差上报响应，决策服务确认接收。
+message ReportProbeDriftResponse {
+  bool accepted = 1;
+}
+
+// D73：决策查询、取回完成回填、档位上报与探针偏差上报，与存储节点上报同进程
+// 同监听并存的服务方法。
 service DecisionQuery {
   rpc QueryDecision(DecisionQueryRequest) returns (DecisionQueryResponse);
   rpc ReportCompletion(ReportCompletionRequest) returns (ReportCompletionResponse);
   rpc ReportGear(ReportGearRequest) returns (ReportGearResponse);
+  rpc ReportProbeDrift(ReportProbeDriftRequest) returns (ReportProbeDriftResponse);
 }

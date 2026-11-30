@@ -21,29 +21,35 @@ import (
 // ReplicaID、GearBlocks、FullBlocks、GearChanged、GearTsMs 是档位记录五字段（D106），
 // 档位上报打点全字段设置；决策查询返回打点按当次算账读数设置 GearBlocks 与
 // FullBlocks（D116），GearChanged 与 GearTsMs 取零值。档位块数大于零时随行输出。
+// ProbePath、Drifted、DeviationPct、ProbeTsMs 是探针偏差记录四字段（D129），
+// 探针偏差上报打点全字段设置；路径标识非空即探针偏差上报打点，四字段随行输出。
 type Fields struct {
-	TraceID     string
-	NodeID      string
-	ReplicaID   string
-	Session     string
-	RequestID   string
-	Action      string
-	Confidence  string
-	ShardIndex  int64
-	Entries     int64
-	Nodes       int64
-	Shards      int64
-	DurationMs  int64
-	WastedBytes int64
-	GearBlocks  int64
-	FullBlocks  int64
-	GearTsMs    int64
-	GearChanged bool
-	Result      string
-	Reason      string
-	FromState   string
-	ToState     string
-	Retry       int64
+	TraceID      string
+	NodeID       string
+	ReplicaID    string
+	Session      string
+	RequestID    string
+	Action       string
+	Confidence   string
+	ShardIndex   int64
+	Entries      int64
+	Nodes        int64
+	Shards       int64
+	DurationMs   int64
+	WastedBytes  int64
+	GearBlocks   int64
+	FullBlocks   int64
+	GearTsMs     int64
+	GearChanged  bool
+	ProbePath    string
+	Drifted      bool
+	DeviationPct float64
+	ProbeTsMs    int64
+	Result       string
+	Reason       string
+	FromState    string
+	ToState      string
+	Retry        int64
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希或节点与分片序号加时间戳，
@@ -114,6 +120,15 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 		attrs = append(attrs, slog.Int64("full_blocks", f.FullBlocks))
 		attrs = append(attrs, slog.Bool("gear_changed", f.GearChanged))
 		attrs = append(attrs, slog.Int64("gear_ts_ms", f.GearTsMs))
+	}
+	if f.ProbePath != "" {
+		// 探针偏差记录四字段随路径标识一起输出（D129）：probe_path 非空即探针
+		// 偏差上报打点，drifted 与 probe_ts_ms 是布尔与上报时刻的合法值域，
+		// deviation_pct 取绝对值百分比（D35 口径）。
+		attrs = append(attrs, slog.String("probe_path", f.ProbePath))
+		attrs = append(attrs, slog.Bool("drifted", f.Drifted))
+		attrs = append(attrs, slog.Float64("deviation_pct", f.DeviationPct))
+		attrs = append(attrs, slog.Int64("probe_ts_ms", f.ProbeTsMs))
 	}
 	if f.Action != "" {
 		attrs = append(attrs, slog.String("action", f.Action))

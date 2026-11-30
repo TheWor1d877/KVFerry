@@ -22,17 +22,20 @@ const (
 	DecisionQuery_QueryDecision_FullMethodName    = "/kvferry.decision.v1.DecisionQuery/QueryDecision"
 	DecisionQuery_ReportCompletion_FullMethodName = "/kvferry.decision.v1.DecisionQuery/ReportCompletion"
 	DecisionQuery_ReportGear_FullMethodName       = "/kvferry.decision.v1.DecisionQuery/ReportGear"
+	DecisionQuery_ReportProbeDrift_FullMethodName = "/kvferry.decision.v1.DecisionQuery/ReportProbeDrift"
 )
 
 // DecisionQueryClient is the client API for DecisionQuery service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
+// D73：决策查询、取回完成回填、档位上报与探针偏差上报，与存储节点上报同进程
+// 同监听并存的服务方法。
 type DecisionQueryClient interface {
 	QueryDecision(ctx context.Context, in *DecisionQueryRequest, opts ...grpc.CallOption) (*DecisionQueryResponse, error)
 	ReportCompletion(ctx context.Context, in *ReportCompletionRequest, opts ...grpc.CallOption) (*ReportCompletionResponse, error)
 	ReportGear(ctx context.Context, in *ReportGearRequest, opts ...grpc.CallOption) (*ReportGearResponse, error)
+	ReportProbeDrift(ctx context.Context, in *ReportProbeDriftRequest, opts ...grpc.CallOption) (*ReportProbeDriftResponse, error)
 }
 
 type decisionQueryClient struct {
@@ -73,15 +76,27 @@ func (c *decisionQueryClient) ReportGear(ctx context.Context, in *ReportGearRequ
 	return out, nil
 }
 
+func (c *decisionQueryClient) ReportProbeDrift(ctx context.Context, in *ReportProbeDriftRequest, opts ...grpc.CallOption) (*ReportProbeDriftResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReportProbeDriftResponse)
+	err := c.cc.Invoke(ctx, DecisionQuery_ReportProbeDrift_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DecisionQueryServer is the server API for DecisionQuery service.
 // All implementations must embed UnimplementedDecisionQueryServer
 // for forward compatibility.
 //
-// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
+// D73：决策查询、取回完成回填、档位上报与探针偏差上报，与存储节点上报同进程
+// 同监听并存的服务方法。
 type DecisionQueryServer interface {
 	QueryDecision(context.Context, *DecisionQueryRequest) (*DecisionQueryResponse, error)
 	ReportCompletion(context.Context, *ReportCompletionRequest) (*ReportCompletionResponse, error)
 	ReportGear(context.Context, *ReportGearRequest) (*ReportGearResponse, error)
+	ReportProbeDrift(context.Context, *ReportProbeDriftRequest) (*ReportProbeDriftResponse, error)
 	mustEmbedUnimplementedDecisionQueryServer()
 }
 
@@ -100,6 +115,9 @@ func (UnimplementedDecisionQueryServer) ReportCompletion(context.Context, *Repor
 }
 func (UnimplementedDecisionQueryServer) ReportGear(context.Context, *ReportGearRequest) (*ReportGearResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportGear not implemented")
+}
+func (UnimplementedDecisionQueryServer) ReportProbeDrift(context.Context, *ReportProbeDriftRequest) (*ReportProbeDriftResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReportProbeDrift not implemented")
 }
 func (UnimplementedDecisionQueryServer) mustEmbedUnimplementedDecisionQueryServer() {}
 func (UnimplementedDecisionQueryServer) testEmbeddedByValue()                       {}
@@ -176,6 +194,24 @@ func _DecisionQuery_ReportGear_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DecisionQuery_ReportProbeDrift_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReportProbeDriftRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DecisionQueryServer).ReportProbeDrift(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DecisionQuery_ReportProbeDrift_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DecisionQueryServer).ReportProbeDrift(ctx, req.(*ReportProbeDriftRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DecisionQuery_ServiceDesc is the grpc.ServiceDesc for DecisionQuery service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -194,6 +230,10 @@ var DecisionQuery_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportGear",
 			Handler:    _DecisionQuery_ReportGear_Handler,
+		},
+		{
+			MethodName: "ReportProbeDrift",
+			Handler:    _DecisionQuery_ReportProbeDrift_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

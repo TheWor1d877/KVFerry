@@ -136,9 +136,11 @@ func run(args []string) int {
 
 	// 档位读数槽组（D117）：装配持有槽组，ReportGear 写入与仲裁读取共用同一组
 	// 槽，槽组作为读数源注入仲裁（D116）。步时间缓存（D88）由装配持有，决策
-	// 查询处理写入，开销判据读出（D75、D90）。
+	// 查询处理写入，开销判据读出（D75、D90）。探针偏差读数槽组（D130）由装配
+	// 持有，ReportProbeDrift 写入与退回判据读取共用同一组槽。
 	gears := server.NewGearSlots()
 	steps := server.NewStepTimeCache()
+	probes := server.NewProbeSlots()
 
 	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，档位读数源注入后按
 	// 请求副本标识取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位
@@ -148,11 +150,13 @@ func run(args []string) int {
 
 	// 退回状态机装配（D74、D123）：表可用性判据经 TableStatusOf 注入；开销判据
 	// 经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存（D88）注入；探针偏差
-	// 判据的信号源未装配，该触发判据按注入口径跳过。事件表路径可选注入（D124），
-	// 未设置时事件只打点不落盘。
+	// 判据的信号源经探针偏差读数槽组注入（D129、D130），未收到路径上报时聚合按
+	// 无偏差处理，判据自然跳过。事件表路径可选注入（D124），未设置时事件只打点
+	// 不落盘。
 	fbOpts := []fallback.Option{
 		fallback.WithTables(server.TableStatusOf(tables)),
 		fallback.WithOverhead(server.OverheadOf(tables, steps)),
+		fallback.WithProbes(probes),
 		fallback.WithLog(log),
 	}
 	if eventPath := os.Getenv(envDecisionFallbackEventPath); eventPath != "" {
@@ -172,12 +176,13 @@ func run(args []string) int {
 
 	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。升温判定经
 	// WithWarmup 注入（R59）：动作是取回时判升温，指令随决策响应下发（D68、D103）。
-	// 档位读数槽组经 WithGearSlots 注入（D117），决策记录经 WithRecorder 注入
-	// （D84、D93），退回状态机经 WithFallback 注入（D74），步时间缓存经
-	// WithStepTimeCache 注入（D88）。
+	// 档位读数槽组经 WithGearSlots 注入（D117），探针偏差读数槽组经 WithProbeSlots
+	// 注入（D130），决策记录经 WithRecorder 注入（D84、D93），退回状态机经
+	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。
 	svc := server.NewDecisionService(
 		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
 		server.WithGearSlots(gears),
+		server.WithProbeSlots(probes),
 		server.WithArbiter(arbSvc),
 		server.WithFallback(fb),
 		server.WithRecorder(rec),

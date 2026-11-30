@@ -19,10 +19,14 @@ class ProbeLoop:
     """常驻探针主体：每 probe_interval_s 对每条传输路径比对实测耗时与表值。"""
 
     def __init__(
-        self, cfg: config.RuntimeConfig, nominal: dict[str, float] | None = None
+        self,
+        cfg: config.RuntimeConfig,
+        nominal: dict[str, float] | None = None,
+        drift_reporter=None,
     ) -> None:
         self._cfg = cfg
         self._nominal = dict(nominal) if nominal else {}
+        self._drift_reporter = drift_reporter
         try:
             # 按 D30 加载表：声明版本与表文件 version 不一致时拒绝加载，
             # 探针没有表不启动，以退出码 1 结束
@@ -52,7 +56,10 @@ class ProbeLoop:
             # 过期态跳过常规比对直接重试重标，直到某次成功（D33）
             self._recalibrate(path)
             return
-        if self.probe_once(path, self._tables):
+        drifted = self.probe_once(path, self._tables)
+        # D129：窗口越阈状态经通道上报，决策侧按路径分槽取最新读数（D130）
+        self._report(path, drifted)
+        if drifted:
             self._consecutive[path] = self._consecutive.get(path, 0) + 1
         else:
             self._consecutive[path] = 0  # 不越阈窗口把连续计数清零（D33）
@@ -63,6 +70,15 @@ class ProbeLoop:
             self._expired.add(path)
             # 重标同步执行，换取实现简单：探针进程没有其他职责
             self._recalibrate(path)
+
+    def _report(self, path: str, drifted: bool) -> None:
+        # D129：每轮窗口比对后把越阈状态上报决策服务，偏差读数取最近观测的
+        # 绝对值；通道未装配时跳过（判据侧按无偏差处理，D130），上报失败由
+        # reporter 兜底记 warning 丢弃，不重试不阻塞循环（10.1 失败口径）。
+        if self._drift_reporter is None:
+            return
+        _, _, deviation_pct = self._last[path]
+        self._drift_reporter.report(path, drifted, deviation_pct)
 
     def probe_once(self, path: str, tables: tables.CostTables) -> bool:
         # 参数名 tables 沿用设计签名（D33）；探针块固定 probe_block_mib 一个大小

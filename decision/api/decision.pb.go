@@ -873,6 +873,120 @@ func (x *ReportGearResponse) GetAccepted() bool {
 	return false
 }
 
+// D129：探针偏差上报请求，四字段按 D129，上报时刻取探针进程单调时钟毫秒。
+type ReportProbeDriftRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProbePath     string                 `protobuf:"bytes,1,opt,name=probe_path,json=probePath,proto3" json:"probe_path,omitempty"`            // D129：传输路径标识，探针按路径比对（D33 路径口径）
+	Drifted       bool                   `protobuf:"varint,2,opt,name=drifted,proto3" json:"drifted,omitempty"`                                // D129：当前窗口读数对表基准的偏差是否越阈（D32、D74）
+	DeviationPct  float64                `protobuf:"fixed64,3,opt,name=deviation_pct,json=deviationPct,proto3" json:"deviation_pct,omitempty"` // D129：偏差读数绝对值百分比，供打点对账
+	TsMs          int64                  `protobuf:"varint,4,opt,name=ts_ms,json=tsMs,proto3" json:"ts_ms,omitempty"`                          // D129：上报时刻，探针进程单调时钟毫秒
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportProbeDriftRequest) Reset() {
+	*x = ReportProbeDriftRequest{}
+	mi := &file_decision_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportProbeDriftRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportProbeDriftRequest) ProtoMessage() {}
+
+func (x *ReportProbeDriftRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportProbeDriftRequest.ProtoReflect.Descriptor instead.
+func (*ReportProbeDriftRequest) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ReportProbeDriftRequest) GetProbePath() string {
+	if x != nil {
+		return x.ProbePath
+	}
+	return ""
+}
+
+func (x *ReportProbeDriftRequest) GetDrifted() bool {
+	if x != nil {
+		return x.Drifted
+	}
+	return false
+}
+
+func (x *ReportProbeDriftRequest) GetDeviationPct() float64 {
+	if x != nil {
+		return x.DeviationPct
+	}
+	return 0
+}
+
+func (x *ReportProbeDriftRequest) GetTsMs() int64 {
+	if x != nil {
+		return x.TsMs
+	}
+	return 0
+}
+
+// D129：探针偏差上报响应，决策服务确认接收。
+type ReportProbeDriftResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportProbeDriftResponse) Reset() {
+	*x = ReportProbeDriftResponse{}
+	mi := &file_decision_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportProbeDriftResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportProbeDriftResponse) ProtoMessage() {}
+
+func (x *ReportProbeDriftResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportProbeDriftResponse.ProtoReflect.Descriptor instead.
+func (*ReportProbeDriftResponse) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ReportProbeDriftResponse) GetAccepted() bool {
+	if x != nil {
+		return x.Accepted
+	}
+	return false
+}
+
 var File_decision_proto protoreflect.FileDescriptor
 
 const file_decision_proto_rawDesc = "" +
@@ -935,6 +1049,14 @@ const file_decision_proto_rawDesc = "" +
 	"\achanged\x18\x04 \x01(\bR\achanged\x12\x13\n" +
 	"\x05ts_ms\x18\x05 \x01(\x03R\x04tsMs\"0\n" +
 	"\x12ReportGearResponse\x12\x1a\n" +
+	"\baccepted\x18\x01 \x01(\bR\baccepted\"\x8c\x01\n" +
+	"\x17ReportProbeDriftRequest\x12\x1d\n" +
+	"\n" +
+	"probe_path\x18\x01 \x01(\tR\tprobePath\x12\x18\n" +
+	"\adrifted\x18\x02 \x01(\bR\adrifted\x12#\n" +
+	"\rdeviation_pct\x18\x03 \x01(\x01R\fdeviationPct\x12\x13\n" +
+	"\x05ts_ms\x18\x04 \x01(\x03R\x04tsMs\"6\n" +
+	"\x18ReportProbeDriftResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted*\x93\x01\n" +
 	"\x0eDecisionAction\x12\x1f\n" +
 	"\x1bDECISION_ACTION_UNSPECIFIED\x10\x00\x12\x1c\n" +
@@ -954,12 +1076,13 @@ const file_decision_proto_rawDesc = "" +
 	"\"FETCH_FAILURE_KIND_DEADLINE_MISSED\x10\x01\x12%\n" +
 	"!FETCH_FAILURE_KIND_BINDING_FAILED\x10\x02\x12+\n" +
 	"'FETCH_FAILURE_KIND_WORKER_REPORT_FAILED\x10\x03\x12\x1c\n" +
-	"\x18FETCH_FAILURE_KIND_OTHER\x10\x042\xc7\x02\n" +
+	"\x18FETCH_FAILURE_KIND_OTHER\x10\x042\xb8\x03\n" +
 	"\rDecisionQuery\x12f\n" +
 	"\rQueryDecision\x12).kvferry.decision.v1.DecisionQueryRequest\x1a*.kvferry.decision.v1.DecisionQueryResponse\x12o\n" +
 	"\x10ReportCompletion\x12,.kvferry.decision.v1.ReportCompletionRequest\x1a-.kvferry.decision.v1.ReportCompletionResponse\x12]\n" +
 	"\n" +
-	"ReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a'.kvferry.decision.v1.ReportGearResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3"
+	"ReportGear\x12&.kvferry.decision.v1.ReportGearRequest\x1a'.kvferry.decision.v1.ReportGearResponse\x12o\n" +
+	"\x10ReportProbeDrift\x12,.kvferry.decision.v1.ReportProbeDriftRequest\x1a-.kvferry.decision.v1.ReportProbeDriftResponseB-Z+github.com/TheWor1d877/KVFerry/decision/apib\x06proto3"
 
 var (
 	file_decision_proto_rawDescOnce sync.Once
@@ -974,7 +1097,7 @@ func file_decision_proto_rawDescGZIP() []byte {
 }
 
 var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_decision_proto_goTypes = []any{
 	(DecisionAction)(0),              // 0: kvferry.decision.v1.DecisionAction
 	(ForceAction)(0),                 // 1: kvferry.decision.v1.ForceAction
@@ -989,10 +1112,12 @@ var file_decision_proto_goTypes = []any{
 	(*ReportCompletionResponse)(nil), // 10: kvferry.decision.v1.ReportCompletionResponse
 	(*ReportGearRequest)(nil),        // 11: kvferry.decision.v1.ReportGearRequest
 	(*ReportGearResponse)(nil),       // 12: kvferry.decision.v1.ReportGearResponse
-	(api.BlockLayer)(0),              // 13: kvferry.storage.v1.BlockLayer
+	(*ReportProbeDriftRequest)(nil),  // 13: kvferry.decision.v1.ReportProbeDriftRequest
+	(*ReportProbeDriftResponse)(nil), // 14: kvferry.decision.v1.ReportProbeDriftResponse
+	(api.BlockLayer)(0),              // 15: kvferry.storage.v1.BlockLayer
 }
 var file_decision_proto_depIdxs = []int32{
-	13, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
+	15, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
 	5,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
 	1,  // 2: kvferry.decision.v1.DecisionQueryRequest.force_action:type_name -> kvferry.decision.v1.ForceAction
 	0,  // 3: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
@@ -1003,11 +1128,13 @@ var file_decision_proto_depIdxs = []int32{
 	7,  // 8: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
 	9,  // 9: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
 	11, // 10: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
-	8,  // 11: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
-	10, // 12: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
-	12, // 13: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
-	11, // [11:14] is the sub-list for method output_type
-	8,  // [8:11] is the sub-list for method input_type
+	13, // 11: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:input_type -> kvferry.decision.v1.ReportProbeDriftRequest
+	8,  // 12: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
+	10, // 13: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
+	12, // 14: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
+	14, // 15: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:output_type -> kvferry.decision.v1.ReportProbeDriftResponse
+	12, // [12:16] is the sub-list for method output_type
+	8,  // [8:12] is the sub-list for method input_type
 	8,  // [8:8] is the sub-list for extension type_name
 	8,  // [8:8] is the sub-list for extension extendee
 	0,  // [0:8] is the sub-list for field type_name
@@ -1024,7 +1151,7 @@ func file_decision_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_decision_proto_rawDesc), len(file_decision_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   9,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import config
 import fetchbench
 import probe
+import probe_report
 import pytest
 import recalib
 import recompbench
@@ -277,3 +279,87 @@ def test_run_ticks_each_path_per_interval(tmp_path, monkeypatch):
     # 每 probe_interval_s 对每条路径执行一轮 probe_once（D33）
     assert sleeps == [interval, interval]
     assert len(ticks) == len(fetchbench.PATH_BLOCK_LADDERS) * 2
+
+class _RecordingReporter:
+    """记录上报序列的桩，替换网络通道验证上报内容（D129）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool, float]] = []
+
+    def report(self, path: str, drifted: bool, deviation_pct: float) -> None:
+        self.calls.append((path, drifted, deviation_pct))
+
+
+def test_probe_reports_drift_status_after_each_window(tmp_path, monkeypatch):
+    # D129：每轮窗口比对后把越阈状态经通道上报，字段为路径、越阈布尔与偏差
+    # 读数绝对值；越阈真值随窗口走，连续计数与过期判定不受上报影响（D33）
+    reporter = _RecordingReporter()
+    measure_calls: list[str] = []
+    recalib_calls: list[tuple] = []
+    root = tmp_path / "tables"
+    tables.write_version(root, _make_tables())
+    _patch_measure(
+        monkeypatch,
+        [_OVER_S, _OK_S, _OVER_S, _OVER_S, _OVER_S],
+        measure_calls,
+    )
+
+    def fake_recalib(root_, path_, trigger, nominal):
+        recalib_calls.append((path_, trigger, nominal))
+        return True
+
+    monkeypatch.setattr(recalib, "recalibrate_t1_path", fake_recalib)
+    loop = probe.ProbeLoop(_make_cfg(tmp_path), drift_reporter=reporter)
+    loop._check_path(_PATH)  # 越阈窗
+    loop._check_path(_PATH)  # 不越阈窗
+    loop._check_path(_PATH)  # 越阈窗，连续计数 1
+    loop._check_path(_PATH)  # 越阈窗，连续计数 2
+    assert reporter.calls == [
+        (_PATH, True, pytest.approx(25.0)),
+        (_PATH, False, pytest.approx(0.0)),
+        (_PATH, True, pytest.approx(25.0)),
+        (_PATH, True, pytest.approx(25.0)),
+    ]
+    loop._check_path(_PATH)  # 越阈窗，连续计数 3 判过期并重标
+    assert len(reporter.calls) == 5
+    assert recalib_calls == [(_PATH, "probe", None)]
+
+
+def test_probe_report_failure_does_not_block_loop(tmp_path, monkeypatch, caplog):
+    # D129、10.1 失败口径：通道 send 抛错由 ProbeDriftReporter 兜底记 warning
+    # 丢弃，探针循环不被网络抖动阻塞，越阈计数与过期判定照常（D33）
+    class _FailingTransport:
+        def send(self, **kwargs):
+            raise RuntimeError("stub transport failure")
+
+    reporter = probe_report.ProbeDriftReporter(_FailingTransport())
+    measure_calls: list[str] = []
+    recalib_calls: list[tuple] = []
+    loop, _, _ = _make_loop(
+        tmp_path,
+        monkeypatch,
+        _OVER_S,
+        measure_calls,
+        [],
+        recalib_calls,
+        {"drift_trigger_consecutive": 2},
+    )
+    loop._drift_reporter = reporter
+    with caplog.at_level(logging.WARNING, logger="probe_report"):
+        loop._check_path(_PATH)
+        loop._check_path(_PATH)
+    assert any(
+        "kvferry probe drift report failed" in record.message
+        for record in caplog.records
+    )
+    assert recalib_calls == [(_PATH, "probe", None)]
+
+
+def test_probe_without_reporter_skips_report(tmp_path, monkeypatch):
+    # D130：通道未装配时探针照常运行，判据侧按无偏差处理
+    measure_calls: list[str] = []
+    recalib_calls: list[tuple] = []
+    loop, _, _ = _make_loop(tmp_path, monkeypatch, _OK_S, measure_calls, [], recalib_calls)
+    loop._check_path(_PATH)
+    assert measure_calls == [_PATH]
+    assert loop._consecutive[_PATH] == 0
