@@ -22,17 +22,20 @@ const (
 	DecisionQuery_QueryDecision_FullMethodName    = "/kvferry.decision.v1.DecisionQuery/QueryDecision"
 	DecisionQuery_ReportCompletion_FullMethodName = "/kvferry.decision.v1.DecisionQuery/ReportCompletion"
 	DecisionQuery_ReportGear_FullMethodName       = "/kvferry.decision.v1.DecisionQuery/ReportGear"
+	DecisionQuery_QueryRetention_FullMethodName   = "/kvferry.decision.v1.DecisionQuery/QueryRetention"
 )
 
 // DecisionQueryClient is the client API for DecisionQuery service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
+// D73、D129：决策查询、取回完成回填、档位上报与保留查询，与存储节点上报同
+// 进程同监听并存的服务方法。
 type DecisionQueryClient interface {
 	QueryDecision(ctx context.Context, in *DecisionQueryRequest, opts ...grpc.CallOption) (*DecisionQueryResponse, error)
 	ReportCompletion(ctx context.Context, in *ReportCompletionRequest, opts ...grpc.CallOption) (*ReportCompletionResponse, error)
 	ReportGear(ctx context.Context, in *ReportGearRequest, opts ...grpc.CallOption) (*ReportGearResponse, error)
+	QueryRetention(ctx context.Context, in *RetentionQueryRequest, opts ...grpc.CallOption) (*RetentionQueryResponse, error)
 }
 
 type decisionQueryClient struct {
@@ -73,15 +76,27 @@ func (c *decisionQueryClient) ReportGear(ctx context.Context, in *ReportGearRequ
 	return out, nil
 }
 
+func (c *decisionQueryClient) QueryRetention(ctx context.Context, in *RetentionQueryRequest, opts ...grpc.CallOption) (*RetentionQueryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RetentionQueryResponse)
+	err := c.cc.Invoke(ctx, DecisionQuery_QueryRetention_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DecisionQueryServer is the server API for DecisionQuery service.
 // All implementations must embed UnimplementedDecisionQueryServer
 // for forward compatibility.
 //
-// D73：决策查询、取回完成回填与档位上报，与存储节点上报同进程同监听并存的服务方法。
+// D73、D129：决策查询、取回完成回填、档位上报与保留查询，与存储节点上报同
+// 进程同监听并存的服务方法。
 type DecisionQueryServer interface {
 	QueryDecision(context.Context, *DecisionQueryRequest) (*DecisionQueryResponse, error)
 	ReportCompletion(context.Context, *ReportCompletionRequest) (*ReportCompletionResponse, error)
 	ReportGear(context.Context, *ReportGearRequest) (*ReportGearResponse, error)
+	QueryRetention(context.Context, *RetentionQueryRequest) (*RetentionQueryResponse, error)
 	mustEmbedUnimplementedDecisionQueryServer()
 }
 
@@ -100,6 +115,9 @@ func (UnimplementedDecisionQueryServer) ReportCompletion(context.Context, *Repor
 }
 func (UnimplementedDecisionQueryServer) ReportGear(context.Context, *ReportGearRequest) (*ReportGearResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportGear not implemented")
+}
+func (UnimplementedDecisionQueryServer) QueryRetention(context.Context, *RetentionQueryRequest) (*RetentionQueryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method QueryRetention not implemented")
 }
 func (UnimplementedDecisionQueryServer) mustEmbedUnimplementedDecisionQueryServer() {}
 func (UnimplementedDecisionQueryServer) testEmbeddedByValue()                       {}
@@ -176,6 +194,24 @@ func _DecisionQuery_ReportGear_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DecisionQuery_QueryRetention_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RetentionQueryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DecisionQueryServer).QueryRetention(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DecisionQuery_QueryRetention_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DecisionQueryServer).QueryRetention(ctx, req.(*RetentionQueryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DecisionQuery_ServiceDesc is the grpc.ServiceDesc for DecisionQuery service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -194,6 +230,10 @@ var DecisionQuery_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportGear",
 			Handler:    _DecisionQuery_ReportGear_Handler,
+		},
+		{
+			MethodName: "QueryRetention",
+			Handler:    _DecisionQuery_QueryRetention_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

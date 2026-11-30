@@ -15,6 +15,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
+	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	"github.com/TheWor1d877/KVFerry/decision/internal/warmup"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
@@ -96,6 +97,25 @@ func WithWarmup(w WarmupDecider) QueryOption {
 // WithPromiseEvents 注入违约事件清单写入器（D126），未注入时事件只打点不落盘。
 func WithPromiseEvents(w promise.Writer) QueryOption {
 	return func(s *DecisionService) { s.promise = w }
+}
+
+// WithRetention 注入保留决策入口（D129、D76）：保留查询 rpc 经它逐块执行保留
+// 判据输出处置指令，未注入时服务自建缺省决策入口，判据按缺省口径执行。
+func WithRetention(r *retention.Decider) QueryOption {
+	return func(s *DecisionService) { s.ret = r }
+}
+
+// WithRetentionTracker 注入会话间隔统计（D129、D77）：决策查询处理对请求会话
+// 累计间隔样本（D76 请求到达即再活跃信号），保留查询按同一组样本取分布读数，
+// 两侧共用同一 Tracker 实例。
+func WithRetentionTracker(t *retention.Tracker) QueryOption {
+	return func(s *DecisionService) { s.retTracker = t }
+}
+
+// WithRetentionEvents 注入驱逐事件表写入器（D86、D129），未注入时事件只打点
+// 不落盘。
+func WithRetentionEvents(w retention.Writer) QueryOption {
+	return func(s *DecisionService) { s.retEvents = w }
 }
 
 // WithTokensPerBlock 注入单块 token 数（D126）：违约事件的重算代价按命中段块数
@@ -223,23 +243,36 @@ type DecisionService struct {
 	fb             *fallback.Machine
 	tbl            fallback.TableStatusSource
 	warm           WarmupDecider
-	gears          *GearSlots     // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
-	steps          *StepTimeCache // 钩子聚合步时间缓存（D88），开销判据分母来源（D75）
-	promise        promise.Writer // 违约事件清单写入器（D126），未注入时事件只打点不落盘
-	tokensPerBlock int64          // 单块 token 数（D126），违约事件重算代价折算用
+	gears          *GearSlots         // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
+	steps          *StepTimeCache     // 钩子聚合步时间缓存（D88），开销判据分母来源（D75）
+	promise        promise.Writer     // 违约事件清单写入器（D126），未注入时事件只打点不落盘
+	tokensPerBlock int64              // 单块 token 数（D126），违约事件重算代价折算用
+	ret            *retention.Decider // 保留决策入口（D129、D76），保留查询逐块执行判据
+	retTracker     *retention.Tracker // 会话间隔统计（D129、D77），决策查询处理累计样本
+	retEvents      retention.Writer   // 驱逐事件表写入器（D86），未注入时事件只打点不落盘
+	retDefault     bool               // 保留决策入口是否为缺省自建，供样本源归一
 }
 
 // NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
-// QueryOption 注入。
+// QueryOption 注入。保留决策入口缺省自建（D129），判据按缺省口径执行；决策入口
+// 与会话间隔统计共用同一 Tracker（D129、D77）：显式注入的 Tracker 优先，缺省
+// 入口按它重建；未注入 Tracker 时以决策入口持有的实例为准。
 func NewDecisionService(opts ...QueryOption) *DecisionService {
 	s := &DecisionService{
-		timeout: DefaultTimeoutMs * time.Millisecond,
-		arbiter: placeholderArbiter{},
-		log:     telemetry.New(),
-		gears:   NewGearSlots(),
+		timeout:    DefaultTimeoutMs * time.Millisecond,
+		arbiter:    placeholderArbiter{},
+		log:        telemetry.New(),
+		gears:      NewGearSlots(),
+		ret:        retention.NewDecider(retention.Options{}),
+		retDefault: true,
 	}
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.retTracker == nil {
+		s.retTracker = s.ret.Tracker()
+	} else if s.retDefault {
+		s.ret = retention.NewDecider(retention.Options{Tracker: s.retTracker})
 	}
 	return s
 }
@@ -276,6 +309,11 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	// 装配读取（D75、D90）。
 	if s.steps != nil {
 		s.steps.Observe(req.GetLastAvgStepMs())
+	}
+	// 会话间隔样本累计（D129、D77）：请求到达即再活跃信号（D76），决策查询处理
+	// 对请求会话记一次到达，与保留查询共用同一组样本取分布读数。
+	if s.retTracker != nil && req.GetSession() != "" {
+		s.retTracker.Observe(req.GetSession())
 	}
 	tctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -490,6 +528,108 @@ func (s *DecisionService) ReportGear(ctx context.Context, req *api.ReportGearReq
 		Result:      "ok",
 	})
 	return &api.ReportGearResponse{Accepted: true}, nil
+}
+
+// QueryRetention 接收保留查询并执行保留判据（D129、D76）：save 回调侧在 KV 从
+// HBM 逐出时携带会话编号、逐出块哈希清单与近层当前占用发起，服务按该会话再活跃
+// 间隔的分布（D77）与请求携带的占用逐块执行保留判据，输出留近层、沉远层或丢弃
+// 的处置指令与置信档（D76、D78），逐块条目与请求块序一致；保留决策调用失败或
+// 超时逐块沉远层（D79）。逐出的保留动作、层级与置信档记入驱逐事件表（D86），
+// 写入器未注入时事件只打点不落盘，写失败打点不回错。会话缺失、块清单为空或
+// 占用越界按 InvalidArgument 拒绝。
+func (s *DecisionService) QueryRetention(ctx context.Context, req *api.RetentionQueryRequest) (*api.RetentionQueryResponse, error) {
+	start := time.Now()
+	if req.GetSession() == "" {
+		return nil, status.Error(codes.InvalidArgument, "session is required")
+	}
+	if len(req.GetBlockHashes()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "block_hashes is required")
+	}
+	usage := req.GetNearUsage()
+	if usage < 0 || usage > 1 {
+		return nil, status.Error(codes.InvalidArgument, "near_usage must be within 0 and 1")
+	}
+	resp := &api.RetentionQueryResponse{}
+	for _, hash := range req.GetBlockHashes() {
+		d := s.ret.DecideWith(retention.Request{
+			Session:   req.GetSession(),
+			BlockHash: hash,
+		}, usage)
+		resp.Directives = append(resp.Directives, directiveFromRetention(d))
+		s.emitRetentionEvent(d)
+	}
+	s.log.Info("retention query", telemetry.Fields{
+		TraceID:    req.GetTraceId(),
+		Session:    req.GetSession(),
+		Entries:    int64(len(resp.GetDirectives())),
+		DurationMs: time.Since(start).Milliseconds(),
+		Result:     "ok",
+	})
+	return resp, nil
+}
+
+// directiveFromRetention 把保留决策输出转成处置指令（D129）：动作与置信档按枚举
+// 映射，层位沿 D47 口径，丢弃输出不落层级记 unspecified。
+func directiveFromRetention(d retention.Decision) *api.RetentionDirective {
+	dir := &api.RetentionDirective{
+		BlockHash:  d.BlockHash,
+		Action:     actionFromRetention(d.Action),
+		Confidence: confidenceFromRetention(d.Confidence),
+	}
+	switch d.Layer {
+	case retention.LayerLocal:
+		dir.Layer = storageapi.BlockLayer_BLOCK_LAYER_LOCAL
+	case retention.LayerRemote:
+		dir.Layer = storageapi.BlockLayer_BLOCK_LAYER_REMOTE
+	}
+	return dir
+}
+
+// actionFromRetention 把保留决策三态输出转成保留动作枚举（D129、D76）。
+func actionFromRetention(a retention.Action) api.RetentionAction {
+	switch a {
+	case retention.ActionKeep:
+		return api.RetentionAction_RETENTION_ACTION_KEEP_LOCAL
+	case retention.ActionSink:
+		return api.RetentionAction_RETENTION_ACTION_SINK_REMOTE
+	case retention.ActionDrop:
+		return api.RetentionAction_RETENTION_ACTION_DROP
+	default:
+		return api.RetentionAction_RETENTION_ACTION_UNSPECIFIED
+	}
+}
+
+// confidenceFromRetention 把置信档三档转成置信档枚举（D129、D78）。
+func confidenceFromRetention(c retention.Confidence) api.RetentionConfidence {
+	switch c {
+	case retention.ConfidenceLow:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_LOW
+	case retention.ConfidenceMid:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_MID
+	case retention.ConfidenceHigh:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_HIGH
+	default:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_UNSPECIFIED
+	}
+}
+
+// emitRetentionEvent 把逐出保留决策写入驱逐事件表（D86、D129）：写入器未注入时
+// 事件只打点不落盘；写失败打点不回错，保留查询路径不受落盘结果影响。
+func (s *DecisionService) emitRetentionEvent(d retention.Decision) {
+	e := retention.Event{
+		TimestampMs: triggerMs(),
+		Kind:        retention.KindRetention,
+		SessionID:   d.Session,
+		BlockHash:   d.BlockHash,
+		Action:      d.Action.String(),
+		Layer:       d.Layer,
+		Confidence:  d.Confidence.String(),
+	}
+	var err error
+	if s.retEvents != nil {
+		err = s.retEvents.Append(e)
+	}
+	retention.Log(s.log, e, err)
 }
 
 // actionLabel 把决策动作枚举转成日志标签。

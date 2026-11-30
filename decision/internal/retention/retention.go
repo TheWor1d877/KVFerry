@@ -266,15 +266,34 @@ func NewDecider(opts Options) *Decider {
 	}
 }
 
+// Tracker 返回决策入口持有的会话间隔统计（D77）：装配与调用方按它对齐样本源，
+// 决策查询处理的样本累计与保留查询的分布读数共用同一实例（D129）。
+func (d *Decider) Tracker() *Tracker {
+	return d.tracker
+}
+
 // Decide 处理一次 HBM 逐出（D76）：按该会话间隔分布与近层占用调决策函数，输出
 // 三态之一；调用失败或超预算时块沉远层（D79）；输出沉远层时按该输出触发存储节点
 // 的下沉流程（D76）。
 func (d *Decider) Decide(req Request) Decision {
-	stats := d.tracker.Stats(req.Session)
 	var usage float64
 	if d.nearUsage != nil {
 		usage = d.nearUsage()
 	}
+	return d.decideOnce(req, usage)
+}
+
+// DecideWith 处理一次 HBM 逐出并显式携带近层占用（D76、D129）：保留查询 rpc
+// 的近层占用由调用方随请求携带，判据、超时与失败去向语义与 Decide 一致
+// （D76、D79）。
+func (d *Decider) DecideWith(req Request, usage float64) Decision {
+	return d.decideOnce(req, usage)
+}
+
+// decideOnce 是保留决策的单一执行路径（D76）：超时预算内调决策函数，调用失败
+// 或超时块沉远层（D79），输出沉远层时按该输出触发下沉流程（D76）。
+func (d *Decider) decideOnce(req Request, usage float64) Decision {
+	stats := d.tracker.Stats(req.Session)
 	type outcome struct {
 		decision Decision
 		err      error

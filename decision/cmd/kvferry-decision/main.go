@@ -35,15 +35,16 @@ const (
 	envWarmupPathLimitMbps = "KVFERRY_DECISION_PATH_LIMIT_MBPS"       // 当前路径上限 Mbps（D82 折算基准），不可得时不升温（D104）
 	envWarmupBlockBytes    = "KVFERRY_DECISION_WARMUP_BLOCK_BYTES"    // 单块字节（D44 装置口径），非正时整批字节为零
 
-	envDecisionRecordPath        = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
-	envDecisionFallbackEventPath = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"       // 退回事件表落盘路径（D124），可选
-	envFormKVShape               = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
-	envFormBlockBytes            = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
-	envFormBytesPerToken         = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
-	envFormChunked               = "KVFERRY_DECISION_FORM_CHUNKED"              // 能否分块取回（D122），1 或 true 为支持
-	envFormKVPrecision           = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
-	envFormMigrationUnit         = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
-	envFormAlignmentPad          = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
+	envDecisionRecordPath         = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
+	envDecisionFallbackEventPath  = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"       // 退回事件表落盘路径（D124），可选
+	envDecisionRetentionEventPath = "KVFERRY_DECISION_RETENTION_EVENT_PATH"      // 驱逐事件表落盘路径（D129、D86），可选
+	envFormKVShape                = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
+	envFormBlockBytes             = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
+	envFormBytesPerToken          = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
+	envFormChunked                = "KVFERRY_DECISION_FORM_CHUNKED"              // 能否分块取回（D122），1 或 true 为支持
+	envFormKVPrecision            = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
+	envFormMigrationUnit          = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
+	envFormAlignmentPad           = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
 )
 
 func main() {
@@ -160,6 +161,16 @@ func run(args []string) int {
 	}
 	fb := fallback.New(fallback.Config{}, fbOpts...)
 
+	// 保留决策装配（D129、D76）：间隔统计复用升温侧同一 Tracker（D77），决策
+	// 查询处理对请求会话累计样本（D76 请求到达即再活跃信号），保留查询按同一组
+	// 样本取分布读数；近层占用由保留查询请求携带（D129）。驱逐事件表路径可选
+	// 注入（D86、D13 当轮 evict.jsonl），未设置时事件只打点不落盘。
+	retDecider := retention.NewDecider(retention.Options{Tracker: intervals})
+	var retEvents retention.Writer
+	if eventPath := os.Getenv(envDecisionRetentionEventPath); eventPath != "" {
+		retEvents = retention.NewFileWriter(eventPath)
+	}
+
 	rep := server.NewReporter(rb,
 		server.WithIndex(ix),
 		server.WithApplier(applier),
@@ -174,7 +185,9 @@ func run(args []string) int {
 	// WithWarmup 注入（R59）：动作是取回时判升温，指令随决策响应下发（D68、D103）。
 	// 档位读数槽组经 WithGearSlots 注入（D117），决策记录经 WithRecorder 注入
 	// （D84、D93），退回状态机经 WithFallback 注入（D74），步时间缓存经
-	// WithStepTimeCache 注入（D88）。
+	// WithStepTimeCache 注入（D88）。保留决策入口经 WithRetention 注入、间隔
+	// 统计经 WithRetentionTracker 注入供决策查询处理累计样本（D129、D77），
+	// 驱逐事件表写入器经 WithRetentionEvents 注入（D86）。
 	svc := server.NewDecisionService(
 		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
 		server.WithGearSlots(gears),
@@ -184,6 +197,9 @@ func run(args []string) int {
 		server.WithTableStatus(server.TableStatusOf(tables)),
 		server.WithStepTimeCache(steps),
 		server.WithWarmup(decider),
+		server.WithRetention(retDecider),
+		server.WithRetentionTracker(intervals),
+		server.WithRetentionEvents(retEvents),
 		server.WithDecisionLog(log),
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
