@@ -33,9 +33,15 @@ GRPC_PROBE_TIMEOUT_S = 5.0
 # 决策服务按轮生命周期管理（D93 装置接线）：bench 在 recheck 编排中按轮启动
 # 与停止决策服务实例，监听地址与实验部署口径一致（:9200，单节点 node-1）；
 # 端口占用探测与就绪等待复用 TCP 拨号口径（probe_grpc_endpoint 同源）。
+# 就绪等待经决策服务 admin 端口的 /healthz 轮询 D87 判据（重建窗口关闭 +
+# 无失联节点）：TCP 拨号只证明进程监听，重建窗口期查询全降级重算，kvferry
+# 组会整组落空。窗口关闭耗时上界受节点重连与清单上报周期影响（实测 45-70
+# 秒），就绪超时按该上界放大取 180 秒。
 DECISION_LISTEN_ADDR = ":9200"
 DECISION_PORT = 9200
-DECISION_READY_TIMEOUT_S = 60.0
+DECISION_ADMIN_LISTEN_ADDR = "127.0.0.1:9202"
+DECISION_ADMIN_PORT = 9202
+DECISION_READY_TIMEOUT_S = 180.0
 DECISION_PROBE_TIMEOUT_S = 1.0
 
 

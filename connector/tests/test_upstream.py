@@ -1153,6 +1153,32 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
 # --------------------------------------------------------------- 期限撤读改重算（D71/D59/D61）
 
 
+def test_deadline_reattaches_to_alloc_clock_placeholder_path(hub):
+    """占位路径（未配置决策地址）期限同样重锚到入队时刻（D71 锚点口径）。
+
+    deadline_provider 以查询时刻生成期限；命中查询与传输登记之间的调度
+    等待按锚点差值平移进期限，入队即过期的立即撤读不再发生。
+    """
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(2000)
+    connector, _ = _make_connector(
+        set(keys), clock=clock, deadline_ms=500, registrar=lambda binding: None
+    )
+
+    request = _real_request("r1", hashes)
+    tokens, _ = connector.get_num_new_matched_tokens(request, 0)
+    assert tokens == 8
+
+    clock.advance(3000)
+    connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
+
+    binding = connector._bindings["r1"]
+    # 查询时刻 2000 的期限 2500 平移 3000 到入队时刻 5000：2500+3000=5500。
+    assert binding.deadline_ms == 5500
+
+
 def test_deadline_expiry_retract_flows_to_recompute(hub):
     """期限错过撤读改重算端到端（connector 侧可测部分，D71、D59、D61、R41）。
 

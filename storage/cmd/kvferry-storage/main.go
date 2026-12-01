@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
@@ -112,7 +113,22 @@ func run(args []string) int {
 	}
 
 	// 决策连接懒建立，决策不可达不阻塞启动口径编排与节点服务（D51）。
-	decisionConn, err := grpc.NewClient(cfg.DecisionEndpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// 重连退避显式压小：决策服务按轮重启（D93 装置接线），gRPC 默认退避会
+	// 累积到数十秒，重建窗口（D49）随节点接入关闭，接入迟会拖长每轮就绪等待，
+	// 装置轮转期间窗口迟迟不关会让当轮查询全部落空索引。
+	decisionConn, err := grpc.NewClient(
+		cfg.DecisionEndpoint,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  500 * time.Millisecond,
+				Multiplier: 1.5,
+				Jitter:     0.2,
+				MaxDelay:   2 * time.Second,
+			},
+			MinConnectTimeout: 2 * time.Second,
+		}),
+	)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("dial decision endpoint %s: %w", cfg.DecisionEndpoint, err))
 		return 1

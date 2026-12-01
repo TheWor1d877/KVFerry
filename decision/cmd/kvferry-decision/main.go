@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -61,6 +62,7 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("kvferry-decision", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	listen := fs.String("listen", ":9200", "gRPC 监听地址")
+	adminListen := fs.String("admin-listen", "", "HTTP 健康端点监听地址（/healthz 按 D87 判据），空为不监听")
 	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
 	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
 	if err := fs.Parse(args); err != nil {
@@ -234,10 +236,27 @@ func run(args []string) int {
 
 	// 健康端点（D87）：就绪判据挂重建窗口关闭，窗口开着对外报不健康；失联四态
 	// 并存（D51），存在失联节点同样不健康。复用既有 gRPC server 同监听（D73）。
-	hs := health.NewGrpcServer(func() bool {
+	// gRPC health 与 HTTP /healthz 共用同一判据闭包，后者供不引 gRPC 客户端的
+	// 装置侧（bench）就绪门禁轮询。
+	ready := func() bool {
 		return !rb.Open() && !tracker.Unhealthy()
-	})
+	}
+	hs := health.NewGrpcServer(ready)
 	grpc_health_v1.RegisterHealthServer(gsrv, hs)
+
+	if *adminListen != "" {
+		adminLis, err := net.Listen("tcp", *adminListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("listen admin %s: %w", *adminListen, err))
+			return 1
+		}
+		adminSrv := &http.Server{
+			Handler:           http.HandlerFunc(healthzHandler(ready)),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() { _ = adminSrv.Serve(adminLis) }()
+		defer adminSrv.Close()
+	}
 
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -254,6 +273,20 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// healthzHandler 把 D87 就绪判据接到 HTTP 探针：就绪 200，未就绪 503。装置
+// 侧就绪门禁（bench）不引 gRPC 客户端，经本探针等窗口关闭（D93 约定 4）。
+func healthzHandler(ready func() bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if ready() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("serving\n"))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("not_serving\n"))
+	}
 }
 
 // parseNodes 把逗号分隔的节点名单拆成集合入参，空白段忽略。

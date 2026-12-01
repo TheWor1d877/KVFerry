@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -60,5 +62,19 @@ func TestRunExitsWhenCostTableMissing(t *testing.T) {
 	t.Setenv("KVFERRY_COST_TABLE_ROOT", "/nonexistent-kvferry-table-root")
 	if code := run(nil); code == 0 {
 		t.Fatal("run exit = 0, want nonzero when cost table load fails")
+	}
+}
+// TestHealthzHandlerMirrorsReadyCriterion 覆盖 HTTP 健康探针与 D87 判据的
+// 对应：判据真 200 serving，判据假 503 not_serving。
+func TestHealthzHandlerMirrorsReadyCriterion(t *testing.T) {
+	serving := httptest.NewRecorder()
+	healthzHandler(func() bool { return true }).ServeHTTP(serving, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if serving.Code != http.StatusOK || !strings.Contains(serving.Body.String(), "serving") {
+		t.Fatalf("ready handler: code=%d body=%q, want 200 serving", serving.Code, serving.Body.String())
+	}
+	notServing := httptest.NewRecorder()
+	healthzHandler(func() bool { return false }).ServeHTTP(notServing, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if notServing.Code != http.StatusServiceUnavailable || !strings.Contains(notServing.Body.String(), "not_serving") {
+		t.Fatalf("not-ready handler: code=%d body=%q, want 503 not_serving", notServing.Code, notServing.Body.String())
 	}
 }

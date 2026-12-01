@@ -413,23 +413,28 @@ def _decision_port_free(port: int) -> bool:
         return True
 
 
-def _wait_decision_ready(port: int, pid: int, timeout_s: float) -> None:
-    # 决策服务就绪等待（D93 装置接线约定 4）：TCP 拨号连上即视为就绪，与
-    # probe_grpc_endpoint 的探活口径同源；进程提前退出立即报错不等到超时。
+def _wait_decision_ready(admin_addr: str, pid: int, timeout_s: float) -> None:
+    # 决策服务就绪等待（D93 装置接线约定 4）：轮询决策服务 admin 端点的
+    # /healthz，等 D87 就绪判据翻转（重建窗口关闭 + 无失联节点）。TCP 拨号
+    # 只证明进程监听，重建窗口期查询全降级重算，kvferry 组会整组落空，因此
+    # 就绪门禁等健康判据；进程提前退出立即报错不等到超时。
+    import httpx
+
+    url = f"http://{admin_addr}/healthz"
     deadline = time.monotonic() + timeout_s
     last = "尚无响应"
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
             raise DecisionError(f"决策服务进程提前退出（pid={pid}）")
         try:
-            with socket.create_connection(
-                ("127.0.0.1", port), timeout=config.DECISION_PROBE_TIMEOUT_S
-            ):
+            response = httpx.get(url, timeout=config.DECISION_PROBE_TIMEOUT_S)
+            if response.status_code == 200:
                 return
-        except OSError as exc:
+            last = f"HTTP {response.status_code}"
+        except Exception as exc:
             last = f"{type(exc).__name__}: {exc}"
         time.sleep(0.5)
-    raise DecisionError(f"决策服务端口 {port} 就绪检查未通过: {last}")
+    raise DecisionError(f"决策服务健康端点 {url} 就绪检查未通过: {last}")
 
 
 def start_decision_for_round(
@@ -465,6 +470,8 @@ def start_decision_for_round(
         str(config.decision_bin()),
         "-listen",
         config.DECISION_LISTEN_ADDR,
+        "-admin-listen",
+        config.DECISION_ADMIN_LISTEN_ADDR,
         "-nodes",
         DECISION_NODES,
     ]
@@ -474,7 +481,11 @@ def start_decision_for_round(
     process = _spawn(command, log_path, env)
     _managed_decision = {"pid": process.pid}
     try:
-        _wait_decision_ready(port, process.pid, config.DECISION_READY_TIMEOUT_S)
+        _wait_decision_ready(
+            config.DECISION_ADMIN_LISTEN_ADDR,
+            process.pid,
+            config.DECISION_READY_TIMEOUT_S,
+        )
     except Exception:
         stop_managed_decision()
         raise

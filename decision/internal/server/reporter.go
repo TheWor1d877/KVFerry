@@ -151,6 +151,16 @@ func (r *Reporter) StreamEvents(stream api.StorageReporter_StreamEventsServer) e
 		}
 		if r.applier != nil {
 			r.applier.Apply(ev)
+			if r.log != nil && (ev.GetKind() == "register" || ev.GetKind() == "evict") {
+				r.log.Info("debug event applied", telemetry.Fields{
+					NodeID:     ev.GetNodeId(),
+					Entries:    ev.GetSeq(),
+					TraceID:    ev.GetBlockHash(),
+					Result:     ev.GetKind(),
+					Reason:     fmt.Sprintf("resync=%v evflag=%v", ev.GetResync(), ev.GetResync()),
+					DurationMs: r.applier.Applied(ev.GetNodeId()),
+				})
+			}
 			ack := &api.EventAck{LastConfirmedSeq: r.applier.Applied(node)}
 			if err := stream.Send(ack); err != nil {
 				return err

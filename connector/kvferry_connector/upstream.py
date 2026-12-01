@@ -388,6 +388,10 @@ class Binding:
     deadline_ms: int
     num_computed_tokens: int
     external_tokens: int
+    # 期限锚点（D71）：决策查询发起时刻的自钟读数（毫秒），0 表示无锚不平移。
+    # 传输登记推迟到 update_state_after_alloc，期限在登记时按锚点差值平移到
+    # 入队时刻，决策与登记之间的调度等待不进取回预算。
+    deadline_anchor_ms: int = 0
     # 决策输出的逐块期限（D68）；空时统一用 deadline_ms（D56 同请求各块同值）。
     block_deadlines: tuple[int, ...] = ()
     # 决策输出的逐块来源节点（D68）；空串回退统一来源节点，跨节点拆条以此分组（D56）。
@@ -1841,6 +1845,10 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return 0, False
 
+        # 期限锚点（D71）：两条命中路径统一取查询发起时刻。占位路径在
+        # _lookup_plan 里生成期限，决策路径期限来自决策服务；锚点差值在
+        # update_state_after_alloc 平移，锚点偏晚只让期限偏紧（毫秒级），无碍。
+        queried_ms = self._clock()
         if self._decision is not None:
             # 配置 decision_addr：命中查询先调决策服务（D67），决策输出替代
             # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。must_fetch
@@ -1889,6 +1897,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             matched_blocks=matched,
             source_node=self._source_node,
             deadline_ms=deadline_ms,
+            deadline_anchor_ms=queried_ms,
             block_deadlines=deadlines,
             block_nodes=nodes,
             block_layer_nos=layer_nos,
@@ -1970,6 +1979,16 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 先落映射与占位状态再放锁：登记回调可能同步触发 D61 回调
             # （期限立即到期时撤读链路会回到 on_request_done），回调需要
             # 重新拿本锁，不能在锁内调用。
+            # 期限重锚到入队时刻（D71 锚点口径）：决策期限锚在决策服务的
+            # 决策时刻，决策查询与传输登记之间隔着引擎调度放行，槽位等待
+            # 不可预知；等待期内传输未开始、重算也未开始，期限按锚点差值
+            # 平移，相对预算（等待项加重算项）不被调度等待吃掉，入队即
+            # 过期的立即撤读不再发生。
+            shift = max(0, self._clock() - binding.deadline_anchor_ms)
+            binding.deadline_ms += shift
+            binding.block_deadlines = tuple(
+                deadline + shift for deadline in binding.block_deadlines
+            )
             binding.mappings = mappings
             binding.phase = BindingPhase.TRANSFERRING
 

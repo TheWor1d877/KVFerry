@@ -27,6 +27,18 @@ type fakeDecision struct {
 	dropped   bool
 	conns     [][]*api.StorageEvent
 	connReady chan struct{}
+	gsrv      *grpc.Server
+	conn      *grpc.ClientConn
+}
+
+// stopFake 停掉决策端替身服务与连接：客户端保留，open 调用按不可达失败。
+func (f *fakeDecision) stopFake() {
+	if f.gsrv != nil {
+		f.gsrv.Stop()
+	}
+	if f.conn != nil {
+		f.conn.Close()
+	}
 }
 
 func (f *fakeDecision) StreamEvents(stream api.StorageReporter_StreamEventsServer) error {
@@ -97,6 +109,8 @@ func startFake(t *testing.T, f *fakeDecision) {
 		gsrv.Stop()
 	})
 	f.client = api.NewStorageReporterClient(conn)
+	f.gsrv = gsrv
+	f.conn = conn
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -163,6 +177,30 @@ func TestReconnectResumesFromAck(t *testing.T) {
 	last := evs[len(evs)-1]
 	if last.Kind != KindOffline || last.Seq != 6 {
 		t.Fatalf("last resent event = kind %s seq %d, want offline at seq 6", last.Kind, last.Seq)
+	}
+}
+
+// TestOpenFailureDoesNotBufferOffline 覆盖连接从未建立时 offline 不入缓冲（D47
+// offline 断线语义的边界）：决策不可达的 open 失败重试只记断连打点，不产生
+// offline 事件——重复 offline 会挤占环形缓冲触发 resync，装置轮转期间决策
+// 按轮重启的重试窗口可达数十秒，逐秒写 offline 会把未确认事件覆盖丢失。
+func TestOpenFailureDoesNotBufferOffline(t *testing.T) {
+	f := &fakeDecision{}
+	startFake(t, f)
+	f.stopFake()
+	b := NewBuffer("node-1", 0, t.TempDir(), nil)
+	s := NewStream("node-1", b, f.client, nil, StreamOptions{Backoff: 5 * time.Millisecond, Tick: 5 * time.Millisecond})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+	for i := 0; i < 3; i++ {
+		b.Consume(segment.Event{Kind: KindRegister, BlockHash: "h", SegmentSeq: int64(i)})
+	}
+	// open 失败重试多轮后缓冲 seq 仍是入队事件本身，无 offline 追加。
+	// Backoff 5ms 下 60ms 足够跑约十轮重试。
+	time.Sleep(60 * time.Millisecond)
+	if got := b.LastSeq(); got != 3 {
+		t.Fatalf("last seq = %d, want 3 (no offline buffered on open failure)", got)
 	}
 }
 
