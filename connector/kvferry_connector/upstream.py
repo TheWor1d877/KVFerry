@@ -72,6 +72,7 @@ from .hooks import (
 from .layer import LayerAggregator
 from .lookup import GrpcLookupClient, LookupResult
 from .path import select_path
+from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader, build_channel
 from .report import (
     FETCH_FAILURE_KIND_BINDING_FAILED,
     FETCH_FAILURE_KIND_DEADLINE_MISSED,
@@ -129,6 +130,18 @@ _TRANSFER_CFG_KEYS: dict[str, type] = {
     "recv_buffer_mib": int,
     "pinned_fallback": bool,
     "rate_window_ms": int,
+}
+
+# 写块通路配置键（D143）：与回路口径、运输引擎键分开解析；非法值装配期报
+# ConfigError，未配置存储地址或开关关闭时写块通路不装配。
+_SAVE_CFG_KEYS: dict[str, type] = {
+    "put_kv_enabled": bool,
+    "kv_spec_block_bytes": int,
+    "kv_spec_precision": str,
+    "kv_spec_bytes_per_token": int,
+    "kv_spec_alignment_pad": int,
+    "put_kv_concurrency": int,
+    "put_kv_timeout_ms": int,
 }
 
 
@@ -244,6 +257,75 @@ def _transfer_addr(extra: dict[str, Any], storage_addr: str) -> str | None:
     return f"{host}:{value + 1}"
 
 
+@dataclass(frozen=True)
+class _SaveConfig:
+    """写块通路装配参数（D143）：口径四项、上传并发与超时。"""
+
+    spec: KVSpec
+    concurrency: int
+    timeout_ms: int
+
+
+def _build_save_config(
+    extra: dict[str, Any], block_size: int, kv_cache_config: Any
+) -> _SaveConfig | None:
+    """从 extra_config 解析写块通路七键（D143），开关关闭时返回 None。
+
+    非法值在装配期报 ConfigError（配置错误早失败），与回路口径七键同一
+    处理方式；口径四项缺省按 D143：block_bytes 从引擎缓存布局推导，
+    bytes_per_token 按调度块大小换算，precision 取 fp16，对齐修正取 0。
+    """
+    enabled = extra.get("put_kv_enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"put_kv_enabled must be a bool, got {enabled!r}")
+    if not enabled:
+        return None
+    configured_bytes = extra.get("kv_spec_block_bytes")
+    if configured_bytes is not None:
+        # 显式配置非法值装配期报错（配置错误早失败）。
+        block_bytes = int(configured_bytes)
+        if block_bytes <= 0:
+            raise ConfigError(
+                f"kv_spec_block_bytes must be positive, got {block_bytes}"
+            )
+    else:
+        block_bytes = _cache_block_bytes(kv_cache_config)
+        if block_bytes <= 0:
+            # 缓存布局推导不出块字节（配置缺席）：写块通路不装配，与未配置
+            # 存储地址同口径（依赖未就绪不装配），不在构造期硬报错。
+            return None
+    precision = str(extra.get("kv_spec_precision", "fp16"))
+    bytes_per_token = extra.get("kv_spec_bytes_per_token")
+    if bytes_per_token is None:
+        bytes_per_token = block_bytes // block_size
+    bytes_per_token = int(bytes_per_token)
+    if bytes_per_token <= 0:
+        raise ConfigError(
+            f"kv_spec_bytes_per_token must be positive, got {bytes_per_token}"
+        )
+    alignment_pad = int(extra.get("kv_spec_alignment_pad", 0))
+    if alignment_pad < 0:
+        raise ConfigError(
+            f"kv_spec_alignment_pad must be non-negative, got {alignment_pad}"
+        )
+    concurrency = int(extra.get("put_kv_concurrency", 2))
+    if concurrency <= 0:
+        raise ConfigError(f"put_kv_concurrency must be positive, got {concurrency}")
+    timeout_ms = int(extra.get("put_kv_timeout_ms", 5000))
+    if timeout_ms <= 0:
+        raise ConfigError(f"put_kv_timeout_ms must be positive, got {timeout_ms}")
+    return _SaveConfig(
+        spec=KVSpec(
+            block_bytes=block_bytes,
+            kv_precision=precision,
+            bytes_per_token=bytes_per_token,
+            alignment_pad=alignment_pad,
+        ),
+        concurrency=concurrency,
+        timeout_ms=timeout_ms,
+    )
+
+
 class LookupProtocol(Protocol):
     """批量查询的最小接口，便于测试注入，不绑定 gRPC 实现。"""
 
@@ -342,6 +424,20 @@ class LoadPlan:
     block_deadlines: tuple[int, ...] = ()
 
 
+@dataclass(frozen=True)
+class SavePlan:
+    """一个请求的保存计划（D141），scheduler 侧经 meta 下发给 worker。
+
+    block_hashes 是请求满块的哈希文本，按块序排列；vllm_block_ids 与哈希
+    同序同长，是请求终局时调度器给出的块槽位；两列按序一一对应，长度取
+    两者中的较小值截断。worker 按计划逐块读整块字节上传（D141）。
+    """
+
+    request_id: str
+    block_hashes: tuple[str, ...]
+    vllm_block_ids: tuple[int, ...]
+
+
 @dataclass
 class _AsyncLoad:
     """一个请求的异步装配在飞状态（worker 侧）。
@@ -367,6 +463,9 @@ class KVFerryConnectorMetadata(KVConnectorMetadata):
     """
 
     loads: tuple[LoadPlan, ...] = ()
+    # 写块通路的保存计划集合（D141）：与装配计划同一条 pickle 通道，下发
+    # 即从调度器侧待下发表移除。
+    saves: tuple[SavePlan, ...] = ()
 
 
 # KVFerryConnectorStats 的层号读数键（D135）：层号从 0 起计数，零值表示
@@ -764,6 +863,31 @@ class AssemblyHub:
             return None
         return executor(vllm_block_id, memoryview(data), on_done)
 
+    def read_block(self, vllm_block_id: int) -> bytes | None:
+        """读一个 vLLM 块的全部 KV 字节，布局与 write_block 同一解析链。
+
+        层主导布局每层一个区域，整块字节按区域 base 偏移拼接；打包布局单
+        区域整读。区域未绑定或槽位越界返回 None；拷贝在调用线程执行，写块
+        通路上传池在上传线程调用本方法（R104），GPU 张量在拷贝时转主存。
+        """
+        with self._lock:
+            regions = list(self._regions)
+        if not regions:
+            return None
+        span_total = max(region.base + region.tensor.shape[1] for region in regions)
+        num_blocks = regions[0].tensor.shape[0]
+        if vllm_block_id < 0 or vllm_block_id >= num_blocks:
+            return None
+        payload = bytearray(span_total)
+        for region in regions:
+            segment = region.tensor[vllm_block_id]
+            if segment.is_cuda:
+                segment = segment.cpu()
+            payload[region.base : region.base + region.tensor.shape[1]] = (
+                segment.numpy().tobytes()
+            )
+        return bytes(payload)
+
     def _block_span(self) -> int | None:
         if not self._regions:
             return None
@@ -977,6 +1101,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         layer_aggregator: LayerAggregator | None = None,
         block_states: BlockStateView | None = None,
         layer_wait_poll: Callable[[], None] | None = None,
+        put_client: GrpcPutBlockClient | None = None,
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
 
@@ -1083,6 +1208,29 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 构造参数显式注入与装配中心既有接线优先，缺存储地址或装配失败时保持
         # 未装配，由命中守卫按原语义拒绝（依赖未就绪拒绝拉起口径）。
         self._transfer_engine = self._assemble_transfer(extra, role, registrar, fetch)
+
+        # 写块通路装配（D143）：口径七键解析，开关关闭或口径非法在此报错或
+        # 降级。客户端与上传池只在 worker 角色装配（上传在 worker 进程执行，
+        # R104）；未配置存储地址时两侧都保持未装配，request_finished 不接管
+        # 块释放（D142），行为与未启用一致。
+        self._save_cfg = _build_save_config(
+            extra, self._block_size, self._kv_cache_config
+        )
+        save_storage_addr = str(extra.get("storage_addr", "") or "")
+        self._save_ready = bool(self._save_cfg is not None and save_storage_addr)
+        self._put_client: GrpcPutBlockClient | None = None
+        self._uploader: SaveUploader | None = None
+        if self._save_ready and role == KVConnectorRole.WORKER:
+            # put 客户端注入口供测试替身使用；生产装配按 storage_addr 建通道。
+            self._put_client = put_client or GrpcPutBlockClient(
+                build_channel(save_storage_addr), timeout_ms=self._save_cfg.timeout_ms
+            )
+            self._uploader = self._build_uploader(self._save_cfg)
+        # 保存计划登记（D141）：scheduler 角色在 request_finished 登记，
+        # build_connector_meta 下发即移除；_delay_freed 记已声明接管的请求，
+        # 防重复调用二次接管（D142）。
+        self._save_plans: dict[str, SavePlan] = {}
+        self._delay_freed: set[str] = set()
 
         # scheduler 侧状态：一次命中登记的生命周期，全部留在本实例内。
         self._bindings: dict[str, Binding] = {}
@@ -1915,7 +2063,11 @@ class KVFerryConnector(KVConnectorBase_V1):
                 if binding.phase is BindingPhase.PENDING:
                     continue
                 plans.append(self._plan_of(binding))
-        return KVFerryConnectorMetadata(loads=tuple(plans))
+            # 保存计划随本步 meta 下发，下发即移除（D141）；重复下发由 worker
+            # 侧上传幂等兜底（PutBlock 同哈希覆盖）。
+            saves = tuple(self._save_plans.values())
+            self._save_plans.clear()
+        return KVFerryConnectorMetadata(loads=tuple(plans), saves=saves)
 
     def _plan_of(self, binding: Binding) -> LoadPlan:
         mapped = bool(binding.mappings)
@@ -2132,6 +2284,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             reading = stats.data.get(LAYER_NO_STAT_KEY)
             if reading is not None:
                 self._hooks.set_layer_no(int(reading))
+        # 写块通路的收尾回流（D142）：收尾请求解除接管标记，重复终局不再
+        # 二次接管。
+        self._delay_freed.difference_update(
+            set(getattr(connector_output, "finished_sending", None) or ())
+        )
         recved = set(connector_output.finished_recving or ())
         failed = set(connector_output.failed_recving or ())
         for request_id in recved:
@@ -2180,18 +2337,82 @@ class KVFerryConnector(KVConnectorBase_V1):
     def request_finished(
         self, request: Any, block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
-        """请求结束，释放登记；不接管块释放，重复调用幂等。"""
+        """请求结束：释放取回登记；写块通路就绪时登记保存计划并接管块释放。
+
+        接管（D142）后调度器把块保留到 worker 上传收尾，完成回流经
+        finished_sending 释放；未就绪或无满块可保存时不接管，块释放与未启用
+        一致。重复调用幂等：已声明接管的请求不再重复登记（D141）。
+        """
         request_id = self._request_id(request)
         with self._bindings_lock:
             self._bindings.pop(request_id, None)
         self._async.pop(request_id, None)
         self._completion_reported.discard(request_id)
+        accepted = self._register_save_plan(request_id, request, block_ids)
         logger.info(
-            "kvferry upstream request finished request_id=%s blocks=%d result=cleanup",
+            "kvferry upstream request finished request_id=%s blocks=%d result=%s",
             request_id,
             len(block_ids or ()),
+            "save_registered" if accepted else "cleanup",
         )
-        return False, None
+        return accepted, None
+
+    def _register_save_plan(
+        self, request_id: str, request: Any, block_ids: list[int] | None
+    ) -> bool:
+        """构建并登记保存计划（D141），返回是否声明接管块释放（D142）。
+
+        槽位与满块哈希按序一一对应，长度取较小值截断；无满块可保存时不
+        接管，调度器立即释放块。
+        """
+        if not self._save_ready or request_id in self._delay_freed:
+            return False
+        raw_hashes = list(getattr(request, "block_hashes", None) or [])
+        hashes = tuple(self._hash_to_id(block_hash) for block_hash in raw_hashes)
+        slots = tuple(int(block_id) for block_id in (block_ids or ()))
+        count = min(len(hashes), len(slots))
+        if count == 0:
+            return False
+        with self._bindings_lock:
+            if request_id in self._save_plans:
+                return True
+            self._save_plans[request_id] = SavePlan(
+                request_id=request_id,
+                block_hashes=hashes[:count],
+                vllm_block_ids=slots[:count],
+            )
+        self._delay_freed.add(request_id)
+        return True
+
+    def _build_uploader(self, cfg: _SaveConfig) -> SaveUploader | None:
+        """worker 角色装配上传池（R104）：put 回调绑定节点与口径并打点。
+
+        单块打点字段按写块通路日志节：请求 id、块哈希、字节、耗时毫秒与
+        结果，打点不改变业务行为。
+        """
+        if self._put_client is None:
+            return None
+        node_id = self._source_node
+        client = self._put_client
+
+        def _put(request_id: str, block_hash: str, data: bytes) -> bool:
+            started = time.monotonic_ns()
+            ok = client.put(node_id, block_hash, cfg.spec, data)
+            duration_ms = (time.monotonic_ns() - started) // 1_000_000
+            logger.log(
+                logging.INFO if ok else logging.WARNING,
+                "kvferry put block request_id=%s block_id=%s bytes=%d "
+                "duration_ms=%d result=%s",
+                request_id,
+                block_hash,
+                len(data),
+                duration_ms,
+                "ok" if ok else "rpc_error",
+            )
+            return ok
+
+        return SaveUploader(_put, concurrency=cfg.concurrency)
+
 
     # ------------------------------------------------------------- worker 侧
 
@@ -2407,7 +2628,7 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _await_layer(self, layer_no: int) -> None:
         """单层等待出口（D112）。
 
-        等待回调无请求级上下文（引擎按层调用），等待集合取本步 meta 里
+        等待回调入参只有层名（引擎按层调用），等待集合取本步 meta 里
         该层的未终态装配计划。等待视图未接线（生产多进程装配下 worker 侧
         无调度器对象）、层间流水开关关闭（D113）或本步无该层等待项时无
         等待量，直接返回。
@@ -2573,10 +2794,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         exit_type: str,
     ) -> None:
         """等待回调返回打点（11.1 日志节）：请求 id、层号、等待时长毫秒、
-        出口类型与档位块数。打点在 worker 进程引擎回调内产生，无请求级
-        上下文（11.1 修订说明句）：单请求等待项记请求 id，多请求合并记
-        none；档位块数经块状态视图可选读数，未接线记 0。打点不改变业务
-        行为。"""
+        出口类型与档位块数。打点在 worker 进程引擎回调内产生，请求 id
+        取自等待回调入参：单请求等待项记该请求 id，多请求合并记 none，
+        回调入参不含完整请求对象。档位块数经块状态视图可选读数，未接线
+        记 0。打点不改变业务行为。"""
         gear_blocks = getattr(self._block_states, "gear_blocks", None)
         logger.info(
             "kvferry layer wait request_id=%s layer_no=%d wait_ms=%d "
@@ -2610,11 +2831,26 @@ class KVFerryConnector(KVConnectorBase_V1):
     def save_kv_layer(
         self, layer_name: str, kv_layer: Any, attn_metadata: Any, **kwargs: Any
     ) -> None:
-        # 消费端不保存 KV。
+        # 保存提交全部挂在 wait_for_save（R101）：capture 期间逐层钩子被禁用，
+        # 逐层保存会丢层。
         return
 
     def wait_for_save(self) -> None:
-        return
+        """每步一次、含空步（R101）：saves 非空时把保存计划交上传池（R104）。
+
+        提交后即返回，不阻塞推理计算；源块持有由调度器侧 delay_free 承接
+        （D142）。空步与无计划步直接返回，逻辑不依赖空步。
+        """
+        uploader = self._uploader
+        if uploader is None or not self.has_connector_metadata():
+            return
+        meta = self._get_connector_metadata()
+        if not isinstance(meta, KVFerryConnectorMetadata):
+            return
+        for plan in getattr(meta, "saves", ()) or ():
+            blocks = tuple(zip(plan.block_hashes, plan.vllm_block_ids, strict=False))
+            if blocks:
+                uploader.submit(plan.request_id, blocks, self._hub.read_block)
 
     def on_blocks_evicted(
         self,
@@ -2658,14 +2894,19 @@ class KVFerryConnector(KVConnectorBase_V1):
         """返回 (finished_sending, finished_recving)。
 
         D61 请求级事件或接收侧快照终态一到就把请求放进 finished_recving，
-        即使含失败块；重复终态计划由 _reported 去重，绝不重复上报。
+        即使含失败块；重复终态计划由 _reported 去重，绝不重复上报。写块通路
+        的收尾集合（成功与失败皆收尾，D145）进 finished_sending，调度器按
+        回流释放 delay_free 块（D142）。
         """
         recving = set(self._finished_recving)
         self._finished_recving.clear()
         for request_id in finished_req_ids or ():
             self._reported.discard(request_id)
             self._failed_reqs.discard(request_id)
-        return set(), recving
+        sending = set()
+        if self._uploader is not None:
+            sending = self._uploader.take_finished()
+        return sending, recving
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
@@ -2704,4 +2945,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         engine = getattr(self, "_transfer_engine", None)
         if engine is not None:
             engine.close()
+        uploader = getattr(self, "_uploader", None)
+        if uploader is not None:
+            # 上传池等在飞任务收尾，delay_free 块对应的请求 id 进完成集合。
+            uploader.shutdown()
         self._hub.unbind_worker()
