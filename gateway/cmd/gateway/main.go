@@ -19,6 +19,9 @@ import (
 	"github.com/TheWor1d877/KVFerry/internal/sticky"
 )
 
+// version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
+var version = "dev"
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -44,6 +47,7 @@ func run(args []string) int {
 		"component", "gateway",
 		"listen", addr,
 		"upstreams", cfg.Upstreams,
+		"version", version,
 	)
 
 	table := sticky.NewTable()

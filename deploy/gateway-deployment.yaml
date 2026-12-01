@@ -1,0 +1,53 @@
+# 网关 Deployment：把上游存储节点聚合为一个 HTTP 入口。
+# 镜像名规范见 CLAUDE.md；版本标签以 git tag 为唯一权威来源，发布清单由
+# kustomization 渲染为 @sha256 digest（docs/RELEASE.md）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kvferry-gateway
+  namespace: kvferry
+  labels:
+    app: kvferry-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kvferry-gateway
+  template:
+    metadata:
+      labels:
+        app: kvferry-gateway
+    spec:
+      containers:
+        - name: kvferry-gateway
+          image: ghcr.io/thewor1d877/kvferry/kvferry-gateway:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/etc/kvferry/config.yaml"
+          ports:
+            - containerPort: 9000
+              name: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 9000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 9000
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kvferry
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: kvferry-gateway-config

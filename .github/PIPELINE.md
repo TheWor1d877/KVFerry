@@ -8,8 +8,8 @@
 | 层 | 触发 | 内容 | 状态 |
 |----|------|------|------|
 | L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate） | ✅ 已实现 |
-| L2 | push 到 main | L1 + 全量 e2e/smoke | 规划中 |
-| L3 | push tag `v*` | 对 tag commit 重跑全量 e2e/smoke，通过后构建并发布 | 规划中 |
+| L2 | push 到 main | L1 + 网关起服冒烟（`.github/workflows/main.yml`） | ✅ 已实现，e2e 实体扩容待定 |
+| L3 | push tag `v*` | 对 tag commit 重跑 L2，通过后构建镜像并发布（`.github/workflows/release.yml`） | ✅ 已实现 |
 
 范围约定：进 CI 的只有 `gateway/`（Go）与 `calibrate/`（Python）。
 `survey/`、`bench/`、`docs/`、`scripts/` 为调研/环境脚本，不进 CI 卡点。
@@ -22,20 +22,18 @@
 - `gate` job（`if: always()`）汇总：skip 视为通过，failure/cancelled 视为失败。分支保护唯一 required check。
 - 工具版本钉死：golangci-lint v2.15.0、ruff 0.17.6、pytest 9.2.0、Python 3.12。
 
-## L2 规划：main 全量验证（main.yml）
+## L2 现状（main.yml）
 
-- 触发：`push` 到 `main`。
-- 内容：reusable workflow 复用 L1（workflow_call）+ 新增 e2e/smoke job。
-- e2e/smoke 实体**待定**（候选：网关起服 + calibrate 冒烟联通）。实体定型前不建此 workflow。
+- 触发：`push` 到 `main`，另支持 `workflow_dispatch` 与 `workflow_call`（供 L3 复用）。
+- 结构：`verify` job 复用 L1（`uses: ./.github/workflows/ci.yml`），加 `smoke` job。
+- smoke 实体：构建网关二进制，起一个本地假上游（`/health` 与任意路径都 200），起网关探活 `/health` 200，再经网关代理一次请求断言透传。calibrate 联通类 e2e 实体仍待定，定型时先更新本文档再回填 `main.yml`。
 - 语义：事后验证（merge 后跑），红则 revert。main 的 required check 仍只挂 L1 的 `gate`。
 
-## L3 规划：tag 门禁 + 自动发布（release.yml）
+## L3 现状（release.yml）
 
 - 触发：push tag `vX.Y.Z`。
-- 门禁（路径 C）：第一步对 tag 指向的 commit 重跑全量 e2e/smoke；不通过 → workflow 失败，人工删 tag。
-- 通过后：构建 Go 网关二进制 + 镜像，按 CLAUDE.md 版本与镜像规范发布：
-  - 版本唯一来源为 git tag `vX.Y.Z`，镜像 tag、二进制注入版本、CHANGELOG 标题三处逐字一致；
-  - 镜像名 `ghcr.io/<owner>/<repo>/<组件>`：开发镜像用版本标签，候选镜像 `sha-<7位短sha>`，发布清单用 `@sha256` 固定摘要。
+- 门禁（路径 C）：`verify` job 对 tag 指向的 commit 调用 `main.yml` 重跑 L2 全量验证；不通过 → workflow 失败，人工删 tag。
+- 通过后 `release` job 执行：校验 tag 格式与 CHANGELOG 版本条目（无条目即失败，不空发版本）；构建三组件镜像（`--build-arg VERSION=<tag>` 注入二进制）推 GHCR `:vX.Y.Z`；kustomization `images:` 的 `newTag` 改写为 `@sha256` digest 后渲染 `install.yaml`（断言三处 digest 引用）；生成 `SHA256SUMS`；`gh release create` 建档，正文取 CHANGELOG 版本段落，附件传发布物。发布物形态与版本规则见 `docs/RELEASE.md`。
 
 ### 决策记录：为什么选路径 C
 

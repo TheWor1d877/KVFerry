@@ -5,12 +5,15 @@ ARG GOPROXY=https://goproxy.cn,direct
 
 FROM golang:1.22-alpine AS build
 ARG GOPROXY
+ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}
 WORKDIR /src
-COPY go.work go.work
 COPY storage/ storage/
 COPY decision/ decision/
-RUN cd decision && go build -trimpath -ldflags "-s -w" -o /out/kvferry-decision ./cmd/kvferry-decision
+# decision 模块 import storage/api，go.work 同时收录两模块；gateway 不进
+# 上下文，单独生成的 go.work 不引用它。
+RUN printf 'go 1.22\n\nuse ./storage\nuse ./decision\n' > go.work \
+    && cd decision && go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/kvferry-decision ./cmd/kvferry-decision
 
 FROM alpine:3.20
 RUN addgroup -S kvferry && adduser -S -u 10001 -G kvferry kvferry

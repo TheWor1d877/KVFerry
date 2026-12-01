@@ -1,0 +1,16 @@
+# docker 构建上下文最小化：三份 deploy/Dockerfile.* 只需要 go.work 与
+# storage/、decision/、gateway/，其余一律不进上下文。
+.git
+.venv
+.idea
+.github
+.pytest_cache
+.ruff_cache
+bench
+calibrate
+connector
+deploy
+docs
+issue
+scripts
+survey
