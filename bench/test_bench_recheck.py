@@ -601,8 +601,10 @@ def test_local_hit_request_ids_strips_round_prefix(recheck, monkeypatch, tmp_pat
 
 
 def test_run_recheck_exempts_local_hits_from_decision_missing(recheck, monkeypatch, tmp_path):
-    # 000001 在 kvferry rep2 无决策行：无豁免会按硬断言 2 终止；引擎日志判定
-    # 本地全命中（D67）后该请求被豁免并从对照行排除。
+    # 000001 在 kvferry rep2 无决策行（引擎日志判定本地全命中，D67）：按 rep
+    # 豁免使其不触发硬断言 2；该请求在 rep1/rep3 进过决策查询，跨 rep 豁免集
+    # 交集不含它，仍进对照行，决策 action 按多数（retrieve）计，不因单 rep 缺
+    # 行炸键。
     monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
     monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
     log_dir = tmp_path / "smoke" / "logs" / "M"
@@ -627,5 +629,5 @@ def test_run_recheck_exempts_local_hits_from_decision_missing(recheck, monkeypat
         round_runner=_CollectRunner(recheck, tmp_path, kvferry_decisions),
         root=tmp_path,
     )
-    assert summary["n_requests"] == 2
+    assert summary["n_requests"] == 3
     assert summary["n_mismatch"] == 1
