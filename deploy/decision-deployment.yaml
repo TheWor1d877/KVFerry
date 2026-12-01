@@ -30,6 +30,11 @@ spec:
             # 重建窗口登记节点集合（D49）：逐机替换为实际 node_id 名单。
             - "-nodes"
             - "node-1"
+            # sink_remote 下发地址（D76）：存储节点为 hostNetwork DaemonSet，业务
+            # gRPC 在节点 :9100，按部署机清单逐机填入，与网关 upstreams 口径一致
+            # （gateway-configmap.yaml）；存储管理端点不在此列。
+            - "-sink-addr"
+            - "10.0.0.11:9100"
           ports:
             - containerPort: 9200
               name: grpc

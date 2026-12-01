@@ -74,10 +74,22 @@ message LookupBlocksResponse {
   repeated LookupEntry entries = 1;
 }
 
+// D76：保留决策指定的下沉触发请求，块哈希必携，节点标识随请求携带供链路排查。
+message SinkBlockRequest {
+  string node_id = 1;
+  string block_hash = 2;
+}
+
+// D76：下沉受理响应。受理即同步执行完节点侧下沉流程（D50），本机无该块或下沉
+// 失败按受理完成返回，结果经既有事件链路上报（D47、D51）。
+message SinkBlockResponse {}
+
 // D40
 service BlockStore {
   rpc PutBlock(PutBlockRequest) returns (PutBlockResponse);
   rpc GetBlock(GetBlockRequest) returns (GetBlockResponse);
   // D57：批量查地址，一次调用处理整个块列表。
   rpc LookupBlocks(LookupBlocksRequest) returns (LookupBlocksResponse);
+  // D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
+  rpc SinkBlock(SinkBlockRequest) returns (SinkBlockResponse);
 }

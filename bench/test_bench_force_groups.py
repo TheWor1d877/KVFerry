@@ -88,6 +88,8 @@ def test_group_force_action_none_for_online_groups(loadgen):
 def _endpoints_env(loadgen, monkeypatch):
     monkeypatch.setenv(loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
     monkeypatch.setenv(loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    # 块字节口径是 connector 装配的必配依赖（D143）：缺失按依赖未就绪报错。
+    monkeypatch.setenv(loadgen.config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
 
 
 def _transfer_of(loadgen, command) -> dict:

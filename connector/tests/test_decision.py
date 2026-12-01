@@ -1444,3 +1444,26 @@ def test_upstream_on_blocks_evicted_empty_hashes_skips_query():
     connector.on_blocks_evicted("s1", [])
 
     assert call.requests == []
+
+def test_upstream_on_blocks_evicted_no_sink_dispatch_on_connector():
+    """connector 侧职责按 R86 止于查询发送与逐块指令解析，sink_remote 的真实
+    下发由决策服务在保留查询响应外主动派发（D76）：响应含下沉指令时 connector
+    也只发出保留查询本身，无 SinkBlock 下发请求。"""
+    call = FakeDecisionCall(
+        _retention_response(
+            [
+                (
+                    "h1",
+                    decision_pb2.RETENTION_ACTION_SINK_REMOTE,
+                    decision_pb2.RETENTION_CONFIDENCE_LOW,
+                    storage_pb2.BLOCK_LAYER_REMOTE,
+                )
+            ]
+        )
+    )
+    connector = _make_connector(decision=DecisionClient(call, retention_call=call))
+    connector.on_blocks_evicted("s1", ["h1"], near_usage=0.3)
+
+    assert len(call.requests) == 1
+    assert isinstance(call.requests[0], decision_pb2.RetentionQueryRequest)
+    assert list(call.requests[0].block_hashes) == ["h1"]

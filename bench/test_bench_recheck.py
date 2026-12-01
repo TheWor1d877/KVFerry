@@ -334,7 +334,7 @@ def test_collect_rep_artifacts_parses_run_dir(recheck, tmp_path):
             "ttft_ms": 123,
         },
     )
-    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1)
+    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1, mode="hot")
     assert (art.group, art.rep) == ("kvferry", 1)
     assert (art.n_planned, art.n_completed) == (3, 2)
     assert art.trace_sha256 == "sha-x"
@@ -400,7 +400,7 @@ def test_collect_failed_causes_and_conservation_detail(recheck, tmp_path):
             "trace_sha256": "sha-y",
         },
     )
-    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1)
+    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1, mode="hot")
     assert art.failed_by_cause == {"gateway_no_healthy_upstream": 15}
     with pytest.raises(recheck.HardAssertionError) as excinfo:
         recheck.assert_conservation(
@@ -432,3 +432,200 @@ def test_run_recheck_conservation_detail_carries_cause(recheck, tmp_path):
         )
     assert "gateway_no_healthy_upstream" in str(excinfo.value)
     assert hook_calls == [("kvferry", 1)]
+
+# ---- 对齐键归一：{mode}{rep}- 轮前缀剥除（D125） ----
+
+
+def test_strip_round_prefix_shapes(recheck):
+    assert recheck._strip_round_prefix("hot1-000000", "hot", 1) == "000000"
+    assert recheck._strip_round_prefix("cold3-000042", "cold", 3) == "000042"
+    # rep 不匹配不剥。
+    assert recheck._strip_round_prefix("hot1-000000", "hot", 2) == "hot1-000000"
+    # 无轮前缀或非纯数字尾原样返回，不误伤其他命名。
+    assert recheck._strip_round_prefix("req-000", "hot", 1) == "req-000"
+    assert recheck._strip_round_prefix("hot1-abc", "hot", 1) == "hot1-abc"
+
+
+def test_collect_rep_artifacts_strips_round_prefix(recheck, tmp_path):
+    run_dir = tmp_path / "hot-2"
+    recheck.record.init_round_tables(run_dir)
+    recheck.record.write_run_meta(
+        run_dir,
+        {"metrics": {"n_planned": 2, "n_completed": 2}, "trace_sha256": "sha-p"},
+    )
+    events = [
+        {"event": "request_done", "request_id": "hot2-000001", "ttft_ms": 11.0},
+        {"event": "request_done", "request_id": "keep-me", "ttft_ms": 22.0},
+    ]
+    log_path = run_dir / recheck.LOADGEN_LOG_FILE
+    with open(log_path, "w", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(recheck.record.jsonl_line(event))
+    recheck.record.append_decision(
+        run_dir,
+        {
+            "session": "s",
+            "request_id": "cmpl-hot2-000001-0-ab12cd34",
+            "action": "retrieve",
+            "source": "arbiter",
+        },
+    )
+    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 2, mode="hot")
+    # TTFT 键与决策键统一归一到轨迹请求空间：cmpl 包装与轮前缀都剥净，
+    # 非负载台形态的 id 原样保留。
+    assert art.ttft_ms == {"000001": 11.0, "keep-me": 22.0}
+    assert set(art.decisions) == {"000001"}
+
+
+def _write_round_files(recheck, run_dir, *, rep, ttfts, decisions):
+    """按轮产物真实形态落文件：TTFT id 带 {mode}{rep}- 轮前缀，决策 id 带
+    cmpl 包装；decisions 按 index 顺序给 action 与 source，None 表示缺行。"""
+    recheck.record.init_round_tables(run_dir)
+    recheck.record.write_run_meta(
+        run_dir,
+        {"metrics": {"n_planned": 3, "n_completed": 3}, "trace_sha256": "sha-r"},
+    )
+    log_path = run_dir / recheck.LOADGEN_LOG_FILE
+    with open(log_path, "w", encoding="utf-8") as handle:
+        for index, value in enumerate(ttfts):
+            handle.write(
+                recheck.record.jsonl_line(
+                    {
+                        "event": "request_done",
+                        "request_id": f"hot{rep}-{index:06d}",
+                        "ttft_ms": value,
+                    }
+                )
+            )
+    for index, row in enumerate(decisions):
+        if row is None:
+            continue
+        recheck.record.append_decision(
+            run_dir,
+            {
+                "session": "s",
+                "request_id": f"cmpl-hot{rep}-{index:06d}-0-aa11bb22",
+                "action": row["action"],
+                "source": row["source"],
+            },
+        )
+
+
+_FETCH_TTFTS = {1: [50.0, 100.0, 200.0], 2: [60.0, 100.0, 210.0], 3: [70.0, 100.0, 220.0]}
+_RECOMPUTE_TTFTS = {1: [150.0, 100.0, 80.0], 2: [160.0, 100.0, 90.0], 3: [170.0, 100.0, 100.0]}
+_KVFERRY_TTFTS = {rep: [100.0, 110.0, 120.0] for rep in (1, 2, 3)}
+
+
+class _CollectRunner:
+    """按 rep 落真实形态轮文件并走 collect_rep_artifacts 的 runner。"""
+
+    def __init__(self, recheck, tmp_path, kvferry_decisions):
+        self._recheck = recheck
+        self._tmp_path = tmp_path
+        self._kvferry_decisions = kvferry_decisions
+
+    def __call__(self, group, rep):
+        run_dir = self._tmp_path / "runs" / group / f"hot-{rep}"
+        if group == "kvferry":
+            ttfts, decisions = _KVFERRY_TTFTS[rep], self._kvferry_decisions[rep]
+        elif group == "fetch-all":
+            ttfts = _FETCH_TTFTS[rep]
+            decisions = [{"action": "retrieve", "source": "bypass"}] * 3
+        else:
+            ttfts = _RECOMPUTE_TTFTS[rep]
+            decisions = [{"action": "recompute", "source": "bypass"}] * 3
+        _write_round_files(
+            self._recheck, run_dir, rep=rep, ttfts=ttfts, decisions=decisions
+        )
+        return self._recheck.collect_rep_artifacts(
+            run_dir, group, rep, mode="hot"
+        )
+
+
+def test_run_recheck_aligns_round_prefixed_ids_across_reps(recheck, tmp_path):
+    # reps=3 跨 rep 前缀 id 的编排级回归：collect 层归一后 base_ids 回到单轮
+    # 轨迹请求集，missing 与 decision_missing 为空，median 跨 rep 取中位数。
+    kvferry_decisions = {
+        rep: [{"action": "retrieve", "source": "arbiter"}] * 3 for rep in (1, 2, 3)
+    }
+    summary = recheck.run_recheck(
+        _plan(recheck),
+        engine_hook=lambda group, rep: None,
+        round_runner=_CollectRunner(recheck, tmp_path, kvferry_decisions),
+        root=tmp_path,
+    )
+    assert summary["n_requests"] == 3
+    assert summary["n_mismatch"] == 1
+    report_dir = Path(summary["report_dir"])
+    rows = [
+        json.loads(line)
+        for line in (report_dir / "alignment.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    by_id = {row["request_id"]: row for row in rows}
+    # alignment 输出行用归一后键。
+    assert set(by_id) == {"000000", "000001", "000002"}
+    # median 三 rep 取中位数：000000 fetch [50,60,70] 取 60、recompute 取 160。
+    assert by_id["000000"]["median_ms"]["fetch-all"] == pytest.approx(60.0)
+    assert by_id["000000"]["median_ms"]["recompute-all"] == pytest.approx(160.0)
+    assert by_id["000000"]["best_edge"] == "retrieve"
+    assert by_id["000000"]["mismatch"] is False
+    # 000001 两强制边中位相等记 tie；000002 决策选错边损失 210-90=120。
+    assert by_id["000001"]["best_edge"] == "tie"
+    assert by_id["000002"]["best_edge"] == "recompute"
+    assert by_id["000002"]["decision_action"] == "retrieve"
+    assert by_id["000002"]["mismatch"] is True
+    assert by_id["000002"]["loss_ms"] == pytest.approx(120.0)
+
+
+def test_local_hit_request_ids_strips_round_prefix(recheck, monkeypatch, tmp_path):
+    monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
+    monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
+    log_dir = tmp_path / "smoke" / "logs" / "S"
+    log_dir.mkdir(parents=True)
+    lines = [
+        "kvferry upstream lookup request_id=hot1-000000 blocks=5 matched=0 "
+        "start_block=5 result=decision_retrieve",
+        # 部分命中不构成豁免（D67）。
+        "kvferry upstream lookup request_id=hot2-000003 blocks=5 matched=0 "
+        "start_block=2 result=decision_retrieve",
+        "kvferry upstream lookup request_id=cmpl-hot3-000005-0-cc33dd44 blocks=4 "
+        "matched=0 start_block=4 result=decision_retrieve",
+        # 非负载台形态的全命中 id 原样保留。
+        "kvferry upstream lookup request_id=keep-shape blocks=2 matched=0 "
+        "start_block=2 result=decision_retrieve",
+    ]
+    (log_dir / "engine-8001.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    hits = recheck.local_hit_request_ids("S", [8001], mode="hot", reps=3)
+    # 多 rep 前缀与 cmpl 包装都剥净，归一到轨迹请求空间。
+    assert hits == {"000000", "000005", "keep-shape"}
+
+
+def test_run_recheck_exempts_local_hits_from_decision_missing(recheck, monkeypatch, tmp_path):
+    # 000001 在 kvferry rep2 无决策行：无豁免会按硬断言 2 终止；引擎日志判定
+    # 本地全命中（D67）后该请求被豁免并从对照行排除。
+    monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
+    monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
+    log_dir = tmp_path / "smoke" / "logs" / "M"
+    log_dir.mkdir(parents=True)
+    (log_dir / "engine-8001.log").write_text(
+        "kvferry upstream lookup request_id=hot2-000001 blocks=5 matched=0 "
+        "start_block=5 result=decision_retrieve\n",
+        encoding="utf-8",
+    )
+    kvferry_decisions = {
+        1: [{"action": "retrieve", "source": "arbiter"}] * 3,
+        2: [
+            {"action": "retrieve", "source": "arbiter"},
+            None,
+            {"action": "retrieve", "source": "arbiter"},
+        ],
+        3: [{"action": "retrieve", "source": "arbiter"}] * 3,
+    }
+    summary = recheck.run_recheck(
+        _plan(recheck),
+        engine_hook=lambda group, rep: None,
+        round_runner=_CollectRunner(recheck, tmp_path, kvferry_decisions),
+        root=tmp_path,
+    )
+    assert summary["n_requests"] == 2
+    assert summary["n_mismatch"] == 1

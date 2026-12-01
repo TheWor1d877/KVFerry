@@ -219,9 +219,9 @@ func run(args []string) int {
 	}
 
 	// 下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。决策侧保留决策输出
-	// 沉远层时，块哈希经下发通路到达节点后调 sink.Sink：读本机块字节按环推远端，
-	// 下沉成功后本机段按普通驱逐流程回收（D50）。下发通路落地前本编排待接线，
-	// pin 变更仅走 pin 语义（R25），不再触发下沉。
+	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读本机块字节按环推远端，
+	// 下沉成功后本机段按普通驱逐流程回收（D50）。pin 变更仅走 pin 语义（R25），
+	// 不触发下沉。
 	sink := &sinkRunner{
 		getBlock: func(blockHash string) ([]byte, bool) {
 			data, _, err := store.Get(blockHash)
@@ -237,7 +237,6 @@ func run(args []string) int {
 			store.DropBlock(blockHash, reasonSinkDemoted)
 		},
 	}
-	_ = sink
 
 	// 事件流客户端（D41、D47）：断线续传与重连补传，决策不可达时循环重试不阻塞服务（D51）。
 	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{})
@@ -339,6 +338,7 @@ func run(args []string) int {
 		Emit:            emit,
 		Pins:            pins,
 		Remote:          remoteClient,
+		Sink:            sink.Sink,
 		Log:             log,
 	}))
 	// 标准健康检查（grpc.health.v1，TODO B 类条目一）：与业务 gRPC 同端口，

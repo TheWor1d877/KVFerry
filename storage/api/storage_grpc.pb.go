@@ -22,6 +22,7 @@ const (
 	BlockStore_PutBlock_FullMethodName     = "/kvferry.storage.v1.BlockStore/PutBlock"
 	BlockStore_GetBlock_FullMethodName     = "/kvferry.storage.v1.BlockStore/GetBlock"
 	BlockStore_LookupBlocks_FullMethodName = "/kvferry.storage.v1.BlockStore/LookupBlocks"
+	BlockStore_SinkBlock_FullMethodName    = "/kvferry.storage.v1.BlockStore/SinkBlock"
 )
 
 // BlockStoreClient is the client API for BlockStore service.
@@ -34,6 +35,8 @@ type BlockStoreClient interface {
 	GetBlock(ctx context.Context, in *GetBlockRequest, opts ...grpc.CallOption) (*GetBlockResponse, error)
 	// D57：批量查地址，一次调用处理整个块列表。
 	LookupBlocks(ctx context.Context, in *LookupBlocksRequest, opts ...grpc.CallOption) (*LookupBlocksResponse, error)
+	// D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
+	SinkBlock(ctx context.Context, in *SinkBlockRequest, opts ...grpc.CallOption) (*SinkBlockResponse, error)
 }
 
 type blockStoreClient struct {
@@ -74,6 +77,16 @@ func (c *blockStoreClient) LookupBlocks(ctx context.Context, in *LookupBlocksReq
 	return out, nil
 }
 
+func (c *blockStoreClient) SinkBlock(ctx context.Context, in *SinkBlockRequest, opts ...grpc.CallOption) (*SinkBlockResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SinkBlockResponse)
+	err := c.cc.Invoke(ctx, BlockStore_SinkBlock_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BlockStoreServer is the server API for BlockStore service.
 // All implementations must embed UnimplementedBlockStoreServer
 // for forward compatibility.
@@ -84,6 +97,8 @@ type BlockStoreServer interface {
 	GetBlock(context.Context, *GetBlockRequest) (*GetBlockResponse, error)
 	// D57：批量查地址，一次调用处理整个块列表。
 	LookupBlocks(context.Context, *LookupBlocksRequest) (*LookupBlocksResponse, error)
+	// D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
+	SinkBlock(context.Context, *SinkBlockRequest) (*SinkBlockResponse, error)
 	mustEmbedUnimplementedBlockStoreServer()
 }
 
@@ -102,6 +117,9 @@ func (UnimplementedBlockStoreServer) GetBlock(context.Context, *GetBlockRequest)
 }
 func (UnimplementedBlockStoreServer) LookupBlocks(context.Context, *LookupBlocksRequest) (*LookupBlocksResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method LookupBlocks not implemented")
+}
+func (UnimplementedBlockStoreServer) SinkBlock(context.Context, *SinkBlockRequest) (*SinkBlockResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SinkBlock not implemented")
 }
 func (UnimplementedBlockStoreServer) mustEmbedUnimplementedBlockStoreServer() {}
 func (UnimplementedBlockStoreServer) testEmbeddedByValue()                    {}
@@ -178,6 +196,24 @@ func _BlockStore_LookupBlocks_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockStore_SinkBlock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SinkBlockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockStoreServer).SinkBlock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockStore_SinkBlock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockStoreServer).SinkBlock(ctx, req.(*SinkBlockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // BlockStore_ServiceDesc is the grpc.ServiceDesc for BlockStore service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -196,6 +232,10 @@ var BlockStore_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LookupBlocks",
 			Handler:    _BlockStore_LookupBlocks_Handler,
+		},
+		{
+			MethodName: "SinkBlock",
+			Handler:    _BlockStore_SinkBlock_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

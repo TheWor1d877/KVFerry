@@ -620,6 +620,97 @@ func (x *LookupBlocksResponse) GetEntries() []*LookupEntry {
 	return nil
 }
 
+// D76：保留决策指定的下沉触发请求，块哈希必携，节点标识随请求携带供链路排查。
+type SinkBlockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	BlockHash     string                 `protobuf:"bytes,2,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SinkBlockRequest) Reset() {
+	*x = SinkBlockRequest{}
+	mi := &file_storage_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SinkBlockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SinkBlockRequest) ProtoMessage() {}
+
+func (x *SinkBlockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SinkBlockRequest.ProtoReflect.Descriptor instead.
+func (*SinkBlockRequest) Descriptor() ([]byte, []int) {
+	return file_storage_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *SinkBlockRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *SinkBlockRequest) GetBlockHash() string {
+	if x != nil {
+		return x.BlockHash
+	}
+	return ""
+}
+
+// D76：下沉受理响应。受理即同步执行完节点侧下沉流程（D50），本机无该块或下沉
+// 失败按受理完成返回，结果经既有事件链路上报（D47、D51）。
+type SinkBlockResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SinkBlockResponse) Reset() {
+	*x = SinkBlockResponse{}
+	mi := &file_storage_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SinkBlockResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SinkBlockResponse) ProtoMessage() {}
+
+func (x *SinkBlockResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SinkBlockResponse.ProtoReflect.Descriptor instead.
+func (*SinkBlockResponse) Descriptor() ([]byte, []int) {
+	return file_storage_proto_rawDescGZIP(), []int{10}
+}
+
 var File_storage_proto protoreflect.FileDescriptor
 
 const file_storage_proto_rawDesc = "" +
@@ -672,17 +763,23 @@ const file_storage_proto_rawDesc = "" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
 	"blockBytes\"Q\n" +
 	"\x14LookupBlocksResponse\x129\n" +
-	"\aentries\x18\x01 \x03(\v2\x1f.kvferry.storage.v1.LookupEntryR\aentries*X\n" +
+	"\aentries\x18\x01 \x03(\v2\x1f.kvferry.storage.v1.LookupEntryR\aentries\"J\n" +
+	"\x10SinkBlockRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
+	"\n" +
+	"block_hash\x18\x02 \x01(\tR\tblockHash\"\x13\n" +
+	"\x11SinkBlockResponse*X\n" +
 	"\n" +
 	"BlockLayer\x12\x1b\n" +
 	"\x17BLOCK_LAYER_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11BLOCK_LAYER_LOCAL\x10\x01\x12\x16\n" +
-	"\x12BLOCK_LAYER_REMOTE\x10\x022\x9d\x02\n" +
+	"\x12BLOCK_LAYER_REMOTE\x10\x022\xf7\x02\n" +
 	"\n" +
 	"BlockStore\x12U\n" +
 	"\bPutBlock\x12#.kvferry.storage.v1.PutBlockRequest\x1a$.kvferry.storage.v1.PutBlockResponse\x12U\n" +
 	"\bGetBlock\x12#.kvferry.storage.v1.GetBlockRequest\x1a$.kvferry.storage.v1.GetBlockResponse\x12a\n" +
-	"\fLookupBlocks\x12'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponseB,Z*github.com/TheWor1d877/KVFerry/storage/apib\x06proto3"
+	"\fLookupBlocks\x12'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponse\x12X\n" +
+	"\tSinkBlock\x12$.kvferry.storage.v1.SinkBlockRequest\x1a%.kvferry.storage.v1.SinkBlockResponseB,Z*github.com/TheWor1d877/KVFerry/storage/apib\x06proto3"
 
 var (
 	file_storage_proto_rawDescOnce sync.Once
@@ -697,7 +794,7 @@ func file_storage_proto_rawDescGZIP() []byte {
 }
 
 var file_storage_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_storage_proto_goTypes = []any{
 	(BlockLayer)(0),              // 0: kvferry.storage.v1.BlockLayer
 	(*KVSpec)(nil),               // 1: kvferry.storage.v1.KVSpec
@@ -709,23 +806,27 @@ var file_storage_proto_goTypes = []any{
 	(*LookupBlocksRequest)(nil),  // 7: kvferry.storage.v1.LookupBlocksRequest
 	(*LookupEntry)(nil),          // 8: kvferry.storage.v1.LookupEntry
 	(*LookupBlocksResponse)(nil), // 9: kvferry.storage.v1.LookupBlocksResponse
+	(*SinkBlockRequest)(nil),     // 10: kvferry.storage.v1.SinkBlockRequest
+	(*SinkBlockResponse)(nil),    // 11: kvferry.storage.v1.SinkBlockResponse
 }
 var file_storage_proto_depIdxs = []int32{
-	1, // 0: kvferry.storage.v1.PutBlockRequest.spec:type_name -> kvferry.storage.v1.KVSpec
-	1, // 1: kvferry.storage.v1.GetBlockRequest.spec:type_name -> kvferry.storage.v1.KVSpec
-	0, // 2: kvferry.storage.v1.BlockEntry.layer:type_name -> kvferry.storage.v1.BlockLayer
-	8, // 3: kvferry.storage.v1.LookupBlocksResponse.entries:type_name -> kvferry.storage.v1.LookupEntry
-	2, // 4: kvferry.storage.v1.BlockStore.PutBlock:input_type -> kvferry.storage.v1.PutBlockRequest
-	4, // 5: kvferry.storage.v1.BlockStore.GetBlock:input_type -> kvferry.storage.v1.GetBlockRequest
-	7, // 6: kvferry.storage.v1.BlockStore.LookupBlocks:input_type -> kvferry.storage.v1.LookupBlocksRequest
-	3, // 7: kvferry.storage.v1.BlockStore.PutBlock:output_type -> kvferry.storage.v1.PutBlockResponse
-	5, // 8: kvferry.storage.v1.BlockStore.GetBlock:output_type -> kvferry.storage.v1.GetBlockResponse
-	9, // 9: kvferry.storage.v1.BlockStore.LookupBlocks:output_type -> kvferry.storage.v1.LookupBlocksResponse
-	7, // [7:10] is the sub-list for method output_type
-	4, // [4:7] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	1,  // 0: kvferry.storage.v1.PutBlockRequest.spec:type_name -> kvferry.storage.v1.KVSpec
+	1,  // 1: kvferry.storage.v1.GetBlockRequest.spec:type_name -> kvferry.storage.v1.KVSpec
+	0,  // 2: kvferry.storage.v1.BlockEntry.layer:type_name -> kvferry.storage.v1.BlockLayer
+	8,  // 3: kvferry.storage.v1.LookupBlocksResponse.entries:type_name -> kvferry.storage.v1.LookupEntry
+	2,  // 4: kvferry.storage.v1.BlockStore.PutBlock:input_type -> kvferry.storage.v1.PutBlockRequest
+	4,  // 5: kvferry.storage.v1.BlockStore.GetBlock:input_type -> kvferry.storage.v1.GetBlockRequest
+	7,  // 6: kvferry.storage.v1.BlockStore.LookupBlocks:input_type -> kvferry.storage.v1.LookupBlocksRequest
+	10, // 7: kvferry.storage.v1.BlockStore.SinkBlock:input_type -> kvferry.storage.v1.SinkBlockRequest
+	3,  // 8: kvferry.storage.v1.BlockStore.PutBlock:output_type -> kvferry.storage.v1.PutBlockResponse
+	5,  // 9: kvferry.storage.v1.BlockStore.GetBlock:output_type -> kvferry.storage.v1.GetBlockResponse
+	9,  // 10: kvferry.storage.v1.BlockStore.LookupBlocks:output_type -> kvferry.storage.v1.LookupBlocksResponse
+	11, // 11: kvferry.storage.v1.BlockStore.SinkBlock:output_type -> kvferry.storage.v1.SinkBlockResponse
+	8,  // [8:12] is the sub-list for method output_type
+	4,  // [4:8] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_storage_proto_init() }
@@ -739,7 +840,7 @@ func file_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_storage_proto_rawDesc), len(file_storage_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   9,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

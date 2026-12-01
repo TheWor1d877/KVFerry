@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
@@ -64,6 +65,7 @@ func run(args []string) int {
 	listen := fs.String("listen", ":9200", "gRPC 监听地址")
 	adminListen := fs.String("admin-listen", "", "HTTP 健康端点监听地址（/healthz 按 D87 判据），空为不监听")
 	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
+	sinkAddr := fs.String("sink-addr", "", "存储节点 SinkBlock 下发地址，逗号分隔多节点（D76），空为不下发")
 	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -198,6 +200,21 @@ func run(args []string) int {
 		retEvents = retention.NewFileWriter(eventPath)
 	}
 
+	// sink_remote 下发装配（D76、D129）：保留查询对沉远层指令经下发模块把块
+	// 哈希发到存储节点 SinkBlock 端点（D50 受理即执行下沉），地址经 -sink-addr
+	// 注入，逗号分隔多节点，地址串作目标标识；未配置时返回 nil 不注入，服务侧
+	// 未注入即不下发（D76）。连接随进程退出关闭。
+	sinkDisp, sinkConns, err := buildSinkDispatcher("decision", *sinkAddr, log)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() {
+		for _, conn := range sinkConns {
+			_ = conn.Close()
+		}
+	}()
+
 	rep := server.NewReporter(rb,
 		server.WithIndex(ix),
 		server.WithApplier(applier),
@@ -216,7 +233,8 @@ func run(args []string) int {
 	// 版本来源经 WithTableStatus 注入运行期重读判据源（D84、D132）。保留
 	// 决策入口经 WithRetention 注入、间隔统计经 WithRetentionTracker 注入供决策
 	// 查询处理累计样本（D129、D77），驱逐事件表写入器经 WithRetentionEvents 注入
-	// （D86）。
+	// （D86）。sink_remote 指令下发模块经 WithSinkDispatcher 注入（D76），未配置
+	// 下发地址时注入 nil，服务侧未注入即不下发。
 	svc := server.NewDecisionService(
 		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
 		server.WithGearSlots(gears),
@@ -230,6 +248,7 @@ func run(args []string) int {
 		server.WithRetention(retDecider),
 		server.WithRetentionTracker(intervals),
 		server.WithRetentionEvents(retEvents),
+		server.WithSinkDispatcher(sinkDisp),
 		server.WithDecisionLog(log),
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
@@ -301,6 +320,29 @@ func parseNodes(s string) []string {
 		}
 	}
 	return out
+}
+
+// buildSinkDispatcher 从逗号分隔地址名单构造 sink_remote 下发模块（D76、D129）：
+// 名单按 parseNodes 同口径拆分，地址串作目标标识建 SinkBlock 客户端注册表，
+// nodeID 取决策服务自身标识随下发请求携带供链路排查（storage.proto
+// SinkBlockRequest 口径）；名单为空返回 nil 与 nil 连接，服务侧未注入即不下发
+// （D76）。连接为惰性建连，进程退出时由调用方关闭。
+func buildSinkDispatcher(nodeID, addrs string, log *telemetry.Logger) (*server.SinkDispatcher, []*grpc.ClientConn, error) {
+	list := parseNodes(addrs)
+	if len(list) == 0 {
+		return nil, nil, nil
+	}
+	clients := make(map[string]server.SinkClient, len(list))
+	var conns []*grpc.ClientConn
+	for _, addr := range list {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return nil, nil, fmt.Errorf("sink addr %s: %w", addr, err)
+		}
+		conns = append(conns, conn)
+		clients[addr] = api.NewBlockStoreClient(conn)
+	}
+	return server.NewSinkDispatcher(nodeID, clients, server.WithSinkLog(log)), conns, nil
 }
 
 // loadTables 装载代价表（D30、D36）：表库定位与 D32 九键经环境变量读入，装载

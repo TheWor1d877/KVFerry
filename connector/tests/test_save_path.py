@@ -347,3 +347,82 @@ def test_uploader_shutdown_finalizes_pending_submits():
     # shutdown 后提交按收尾处理，请求 id 进完成集合（D145）。
     assert uploader.submit("r2", (("h0", 7),), lambda slot: b"x") is False
     assert "r2" in uploader.take_finished()
+
+# ------------------------------------------- 端到端链路（D141、D142、D144、D145、D71、R101）
+
+
+def test_save_path_end_to_end_upload_releases_delay_free(hub, no_transfer):
+    """登记 → meta 下发 → worker 提交 → PutBlock 落盘 → 回流释放闭环。
+
+    scheduler 与 worker 用两个实例拼装，meta 直传是引擎通道的替身；上传断言
+    到 PutBlock 客户端替身边界（D144），不连网络、不碰 GPU。
+    """
+    put = FakePutClient()
+    scheduler = _scheduler_connector()
+    worker = _worker_connector(put)
+    _bind_regions(hub)
+    payload = bytes((index * 5 + 11) % 251 for index in range(BLOCK_SPAN))
+    hub._regions[0].tensor[3].copy_(
+        torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+    )
+    # D142 请求终局接管：返回 (True, None)，块保留到上传收尾，请求 id 进
+    # delay_free 接管集。
+    assert scheduler.request_finished(
+        _request(["h0", "h1"], request_id="r9"), [3, 4]
+    ) == (True, None)
+    assert "r9" in scheduler._delay_freed
+    # D141 计划随 meta 下发，下发即移除，下一步 meta 不再携带。
+    meta = scheduler.build_connector_meta(None)
+    assert len(meta.saves) == 1
+    assert meta.saves[0].block_hashes == ("h0", "h1")
+    assert meta.saves[0].vllm_block_ids == (3, 4)
+    assert scheduler.build_connector_meta(None).saves == ()
+    # R101 worker 在 wait_for_save 一次提交，提交后即返回（R104 异步执行）。
+    worker.bind_connector_metadata(meta)
+    worker.wait_for_save()
+    finished = _wait_saving(worker)
+    # D144 PutBlock 客户端边界：逐块读整块字节上传，槽位 3 读出写入模式、
+    # 槽位 4 读出零块；spec 按 D143 四键构造，node_id 取 source_node 缺省空串。
+    assert finished == {"r9"}
+    assert [call[1] for call in put.calls] == ["h0", "h1"]
+    assert put.calls[0][3] == payload
+    assert put.calls[1][3] == bytes(BLOCK_SPAN)
+    assert put.calls[0][0] == ""
+    assert put.calls[0][2].block_bytes == BLOCK_SPAN
+    assert put.calls[0][2].kv_precision == "fp16"
+    assert put.calls[0][2].bytes_per_token == 16
+    assert put.calls[0][2].alignment_pad == 0
+    # D145 回流释放（D142、D71）：调度器消费 finished_sending 解除接管，
+    # 块保留到上传收尾即释放；同请求再次终局可重新接管。
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            finished_sending=finished, finished_recving=set(), failed_recving=set()
+        )
+    )
+    assert "r9" not in scheduler._delay_freed
+    assert scheduler.request_finished(
+        _request(["h2"], request_id="r9"), [5]
+    ) == (True, None)
+
+
+def test_save_path_end_to_end_failed_block_releases_delay_free(hub, no_transfer):
+    """失败块端到端：上传失败不重试不阻塞，收尾回流同样解除接管。"""
+    put = FakePutClient(fail_hashes=("h0",))
+    scheduler = _scheduler_connector()
+    worker = _worker_connector(put)
+    _bind_regions(hub)
+    assert scheduler.request_finished(_request(["h0", "h1"]), [7, 8]) == (True, None)
+    worker.bind_connector_metadata(scheduler.build_connector_meta(None))
+    worker.wait_for_save()
+    finished = _wait_saving(worker)
+    # D144/R103 失败不重试：失败块放弃、剩余块继续上传、请求照常收尾回流。
+    assert finished == {"r1"}
+    assert [call[1] for call in put.calls] == ["h0", "h1"]
+    # D145 回流释放（D142、D71）：失败收尾同样解除接管，调度器块池不滞留。
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            finished_sending=finished, finished_recving=set(), failed_recving=set()
+        )
+    )
+    assert "r1" not in scheduler._delay_freed
+    assert scheduler.request_finished(_request(["h2"]), [9]) == (True, None)

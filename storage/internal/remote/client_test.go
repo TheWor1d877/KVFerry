@@ -41,6 +41,12 @@ func (f *failingPeer) LookupBlocks(ctx context.Context, in *api.LookupBlocksRequ
 	return nil, errors.New("peer lookup failed")
 }
 
+// SinkBlock 是 BlockStoreClient 新增方法的最小桩（D76）：远端传输桩不作为下沉
+// 触发目标，这里只满足接口，调用即失败。
+func (f *failingPeer) SinkBlock(ctx context.Context, in *api.SinkBlockRequest, opts ...grpc.CallOption) (*api.SinkBlockResponse, error) {
+	return nil, errors.New("peer sink failed")
+}
+
 func (f *failingPeer) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

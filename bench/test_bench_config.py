@@ -165,3 +165,97 @@ def test_cost_table_version_no_root_unknown():
 def test_cost_table_version_unreadable_root_unknown(tmp_path, monkeypatch):
     monkeypatch.setenv(config.ENV_COST_TABLE_ROOT, str(tmp_path / "nope"))
     assert config.cost_table_version() == "unknown"
+
+# ---- 写块通路七键注入（D143）：口径四项按部署 env 注入实际值 ----
+
+_PUT_KV_ENVS = (
+    config.ENV_PUT_KV_ENABLED,
+    config.ENV_KV_SPEC_BLOCK_BYTES,
+    config.ENV_KV_SPEC_PRECISION,
+    config.ENV_KV_SPEC_BYTES_PER_TOKEN,
+    config.ENV_KV_SPEC_ALIGNMENT_PAD,
+    config.ENV_PUT_KV_CONCURRENCY,
+    config.ENV_PUT_KV_TIMEOUT_MS,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_put_kv_env(monkeypatch):
+    for name in _PUT_KV_ENVS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_put_kv_extra_config_defaults_from_d143(monkeypatch):
+    # 只注入块字节实际值，其余按 D143 缺省；bytes_per_token 缺省回落
+    # connector 按块字节除以调度块大小换算，bench 无调度块大小读数不注入。
+    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
+    assert config.put_kv_extra_config() == {
+        "put_kv_enabled": True,
+        "kv_spec_block_bytes": 2359296,
+        "kv_spec_precision": "fp16",
+        "kv_spec_alignment_pad": 0,
+        "put_kv_concurrency": 2,
+        "put_kv_timeout_ms": 5000,
+    }
+
+
+def test_put_kv_extra_config_env_overrides_all_keys(monkeypatch):
+    # 七个 env 全注入时逐键取 env 值；bytes_per_token 注入后带键（口径四项
+    # 与 storage 节点 spec 逐项一致，D44）。
+    monkeypatch.setenv(config.ENV_PUT_KV_ENABLED, "0")
+    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
+    monkeypatch.setenv(config.ENV_KV_SPEC_PRECISION, "bf16")
+    monkeypatch.setenv(config.ENV_KV_SPEC_BYTES_PER_TOKEN, "147456")
+    monkeypatch.setenv(config.ENV_KV_SPEC_ALIGNMENT_PAD, "8")
+    monkeypatch.setenv(config.ENV_PUT_KV_CONCURRENCY, "4")
+    monkeypatch.setenv(config.ENV_PUT_KV_TIMEOUT_MS, "8000")
+    assert config.put_kv_extra_config() == {
+        "put_kv_enabled": False,
+        "kv_spec_block_bytes": 2359296,
+        "kv_spec_precision": "bf16",
+        "kv_spec_bytes_per_token": 147456,
+        "kv_spec_alignment_pad": 8,
+        "put_kv_concurrency": 4,
+        "put_kv_timeout_ms": 8000,
+    }
+
+
+def test_put_kv_extra_config_block_bytes_required(monkeypatch):
+    # 块字节无 bench 缺省：缺省回落引擎布局推导，推导失败时写块通路静默
+    # 失效（D143 降级口径），启用即要求注入实际值，缺失报错不降级。
+    with pytest.raises(ValueError, match=config.ENV_KV_SPEC_BLOCK_BYTES):
+        config.put_kv_extra_config()
+
+
+@pytest.mark.parametrize("raw", ("0", "-1"))
+def test_put_kv_extra_config_block_bytes_positive(monkeypatch, raw):
+    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, raw)
+    with pytest.raises(ValueError, match="正整数"):
+        config.put_kv_extra_config()
+
+
+def test_put_kv_extra_config_enabled_parses_bool(monkeypatch):
+    # 布尔取值口径与决策形态键一致（1 或 true 为真，0 或 false 为假）。
+    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
+    for raw, expected in (
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        ("0", False),
+        ("false", False),
+    ):
+        monkeypatch.setenv(config.ENV_PUT_KV_ENABLED, raw)
+        assert config.put_kv_extra_config()["put_kv_enabled"] is expected
+    monkeypatch.setenv(config.ENV_PUT_KV_ENABLED, "maybe")
+    with pytest.raises(ValueError, match=config.ENV_PUT_KV_ENABLED):
+        config.put_kv_extra_config()
+
+
+def test_put_kv_extra_config_precision_blank_falls_back(monkeypatch):
+    # 空串与纯空白回落 D143 缺省 fp16；非法精度值透传，由 storage 节点
+    # 口径校验拒收（D44），bench 不重复校验集合。
+    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
+    monkeypatch.setenv(config.ENV_KV_SPEC_PRECISION, "  ")
+    assert config.put_kv_extra_config()["kv_spec_precision"] == "fp16"
+    monkeypatch.setenv(config.ENV_KV_SPEC_PRECISION, "bf16")
+    assert config.put_kv_extra_config()["kv_spec_precision"] == "bf16"

@@ -5,6 +5,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/server"
+	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 )
 
 // TestLoadFormRequiresPositiveNumbers 覆盖形态配置必填项（D122）：块字节与每
@@ -64,6 +67,7 @@ func TestRunExitsWhenCostTableMissing(t *testing.T) {
 		t.Fatal("run exit = 0, want nonzero when cost table load fails")
 	}
 }
+
 // TestHealthzHandlerMirrorsReadyCriterion 覆盖 HTTP 健康探针与 D87 判据的
 // 对应：判据真 200 serving，判据假 503 not_serving。
 func TestHealthzHandlerMirrorsReadyCriterion(t *testing.T) {
@@ -76,5 +80,60 @@ func TestHealthzHandlerMirrorsReadyCriterion(t *testing.T) {
 	healthzHandler(func() bool { return false }).ServeHTTP(notServing, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if notServing.Code != http.StatusServiceUnavailable || !strings.Contains(notServing.Body.String(), "not_serving") {
 		t.Fatalf("not-ready handler: code=%d body=%q, want 503 not_serving", notServing.Code, notServing.Body.String())
+	}
+}
+
+// TestBuildSinkDispatcherWithoutAddr 覆盖下发地址未配置口径（D76）：名单为空或
+// 仅空白段时返回 nil 模块与 nil 连接，服务侧未注入即不下发。
+func TestBuildSinkDispatcherWithoutAddr(t *testing.T) {
+	for _, addrs := range []string{"", "   ", ", ,"} {
+		disp, conns, err := buildSinkDispatcher("decision", addrs, telemetry.New())
+		if err != nil {
+			t.Fatalf("addrs %q: err = %v, want nil", addrs, err)
+		}
+		if disp != nil || conns != nil {
+			t.Errorf("addrs %q: disp = %v conns = %v, want both nil (no dispatch without addr)",
+				addrs, disp != nil, conns != nil)
+		}
+	}
+}
+
+// TestBuildSinkDispatcherBuildsClients 覆盖地址名单解析（D76）：逗号分隔多地址
+// 各建一条 SinkBlock 客户端连接，地址串作目标标识，空白段忽略；连接可关闭。
+func TestBuildSinkDispatcherBuildsClients(t *testing.T) {
+	disp, conns, err := buildSinkDispatcher("decision", "127.0.0.1:9101, 127.0.0.2:9102 ,", telemetry.New())
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if disp == nil {
+		t.Fatal("dispatcher = nil, want built for non-empty addr list")
+	}
+	if len(conns) != 2 {
+		t.Fatalf("conns = %d, want 2 for two addrs", len(conns))
+	}
+	for i, conn := range conns {
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn[%d] close: %v", i, err)
+		}
+	}
+}
+
+// TestBuildSinkDispatcherInjectsIntoService 覆盖装配注入面（D76、D129）：构造
+// 产出的下发模块经 WithSinkDispatcher 注入决策查询服务成立，未配置（nil 注入）
+// 同样构造成功；注入生效链路（保留查询沉远层指令经模块下发）由 server 包下发
+// 用例覆盖。
+func TestBuildSinkDispatcherInjectsIntoService(t *testing.T) {
+	disp, conns, err := buildSinkDispatcher("decision", "127.0.0.1:9103", telemetry.New())
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if svc := server.NewDecisionService(server.WithSinkDispatcher(disp)); svc == nil {
+		t.Error("service with dispatcher = nil, want built")
+	}
+	if svc := server.NewDecisionService(); svc == nil {
+		t.Error("service without dispatcher = nil, want built")
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
 	}
 }

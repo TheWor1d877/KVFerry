@@ -18,6 +18,17 @@ ENV_STORAGE_ADMIN_ENDPOINT = "KVFERRY_STORAGE_ADMIN_ENDPOINT"
 ENV_DECISION_ENDPOINT = "KVFERRY_DECISION_ENDPOINT"
 ENV_FETCH_BUDGET = "KVFERRY_FETCH_BUDGET_BYTES"
 ENV_CONNECTOR_BUDGET = "KVFERRY_CONNECTOR_BUDGET_BYTES"
+
+# 写块通路七键注入（D143）：键名与 connector 的 kv_connector_extra_config 七键
+# 一一对应。口径四项由部署侧按 storage 节点 spec 口径注入实际值（D44 的
+# PutBlock 校验拒收不一致口径），bench 只透传不改写。
+ENV_PUT_KV_ENABLED = "KVFERRY_PUT_KV_ENABLED"
+ENV_KV_SPEC_BLOCK_BYTES = "KVFERRY_KV_SPEC_BLOCK_BYTES"
+ENV_KV_SPEC_PRECISION = "KVFERRY_KV_SPEC_PRECISION"
+ENV_KV_SPEC_BYTES_PER_TOKEN = "KVFERRY_KV_SPEC_BYTES_PER_TOKEN"
+ENV_KV_SPEC_ALIGNMENT_PAD = "KVFERRY_KV_SPEC_ALIGNMENT_PAD"
+ENV_PUT_KV_CONCURRENCY = "KVFERRY_PUT_KV_CONCURRENCY"
+ENV_PUT_KV_TIMEOUT_MS = "KVFERRY_PUT_KV_TIMEOUT_MS"
 ENV_COST_TABLE_VERSION = "KVFERRY_COST_TABLE_VERSION"
 ENV_COST_TABLE_ROOT = "KVFERRY_COST_TABLE_ROOT"
 ENV_DECISION_BIN = "KVFERRY_DECISION_BIN"
@@ -545,6 +556,61 @@ def fetch_budget_bytes() -> int | None:
 
 def connector_budget_bytes() -> int | None:
     return _int_env(ENV_CONNECTOR_BUDGET)
+
+
+def _int_env_or(name: str, default: int) -> int:
+    # 显式 0 与负值原样透传（connector 装配期报 ConfigError），不用 or 兜底
+    # 静默改写缺省。
+    value = _int_env(name)
+    return default if value is None else value
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    # 布尔取值口径与决策形态键一致（1 或 true 为真，0 或 false 为假）。
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    raise ValueError(f"{name} 取布尔（1/true 或 0/false），got {raw!r}")
+
+
+def put_kv_extra_config() -> dict[str, Any]:
+    """写块通路七键的 bench 注入（D143），供 connector 装配层合进
+    kv_connector_extra_config。取值口径：口径四项须与 storage 节点 spec
+    逐项一致（D44 的 PutBlock 校验拒收不一致口径），bench 无引擎缓存布局
+    读数，kv_spec_block_bytes 不做缺省推导——缺省回落引擎布局推导，推导
+    失败时写块通路静默失效不装配，启用即要求注入实际值，缺失报错不降级
+    （与端点缺失同一口径）；其余键按 D143 缺省：put_kv_enabled true、
+    kv_spec_precision fp16、kv_spec_alignment_pad 0、put_kv_concurrency 2、
+    put_kv_timeout_ms 5000；kv_spec_bytes_per_token 缺省按块字节除以调度
+    块大小换算，bench 无调度块大小读数，未注入时不带该键、回落 connector
+    缺省换算（D143 同一缺省语义）。
+    """
+    block_bytes = _int_env(ENV_KV_SPEC_BLOCK_BYTES)
+    if block_bytes is None:
+        raise ValueError(
+            f"未配置 {ENV_KV_SPEC_BLOCK_BYTES}；写块通路启用要求注入块字节"
+            "实际值（与 storage 节点 spec 口径一致），缺省推导失败会静默失效"
+        )
+    if block_bytes <= 0:
+        raise ValueError(f"{ENV_KV_SPEC_BLOCK_BYTES} 必须为正整数，got {block_bytes}")
+    extra: dict[str, Any] = {
+        "put_kv_enabled": _bool_env(ENV_PUT_KV_ENABLED, True),
+        "kv_spec_block_bytes": block_bytes,
+        "kv_spec_precision": (
+            os.environ.get(ENV_KV_SPEC_PRECISION, "").strip() or "fp16"
+        ),
+        "kv_spec_alignment_pad": _int_env_or(ENV_KV_SPEC_ALIGNMENT_PAD, 0),
+        "put_kv_concurrency": _int_env_or(ENV_PUT_KV_CONCURRENCY, 2),
+        "put_kv_timeout_ms": _int_env_or(ENV_PUT_KV_TIMEOUT_MS, 5000),
+    }
+    bytes_per_token = _int_env(ENV_KV_SPEC_BYTES_PER_TOKEN)
+    if bytes_per_token is not None:
+        extra["kv_spec_bytes_per_token"] = bytes_per_token
+    return extra
 
 
 def cost_table_version() -> str:

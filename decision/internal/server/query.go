@@ -118,6 +118,12 @@ func WithRetentionEvents(w retention.Writer) QueryOption {
 	return func(s *DecisionService) { s.retEvents = w }
 }
 
+// WithSinkDispatcher 注入 sink_remote 指令下发模块（D76）：保留查询对沉远层处置
+// 指令经它把块哈希发到存储节点 SinkBlock 端点，未注入时不下发。
+func WithSinkDispatcher(d *SinkDispatcher) QueryOption {
+	return func(s *DecisionService) { s.sink = d }
+}
+
 // WithTokensPerBlock 注入单块 token 数（D126）：违约事件的重算代价按命中段块数
 // 乘它折算，未注入或非正值时重算代价记零。
 func WithTokensPerBlock(n int64) QueryOption {
@@ -262,6 +268,7 @@ type DecisionService struct {
 	ret            *retention.Decider // 保留决策入口（D129、D76），保留查询逐块执行判据
 	retTracker     *retention.Tracker // 会话间隔统计（D129、D77），决策查询处理累计样本
 	retEvents      retention.Writer   // 驱逐事件表写入器（D86），未注入时事件只打点不落盘
+	sink           *SinkDispatcher    // sink_remote 指令下发模块（D76），保留查询沉远层块哈希经它发到存储节点端点
 	retDefault     bool               // 保留决策入口是否为缺省自建，供样本源归一
 }
 
@@ -574,9 +581,11 @@ func (s *DecisionService) ReportProbeDrift(ctx context.Context, req *api.ReportP
 // HBM 逐出时携带会话编号、逐出块哈希清单与近层当前占用发起，服务按该会话再活跃
 // 间隔的分布（D77）与请求携带的占用逐块执行保留判据，输出留近层、沉远层或丢弃
 // 的处置指令与置信档（D76、D78），逐块条目与请求块序一致；保留决策调用失败或
-// 超时逐块沉远层（D79）。逐出的保留动作、层级与置信档记入驱逐事件表（D86），
-// 写入器未注入时事件只打点不落盘，写失败打点不回错。会话缺失、块清单为空或
-// 占用越界按 InvalidArgument 拒绝。
+// 超时逐块沉远层（D79）。输出沉远层的块哈希在响应返回之外经下发模块异步派发到
+// 存储节点 SinkBlock 端点（D76），下发失败记日志不阻塞响应，下发模块未注入时
+// 不下发。逐出的保留动作、层级与置信档记入驱逐事件表（D86），写入器未注入时
+// 事件只打点不落盘，写失败打点不回错。会话缺失、块清单为空或占用越界按
+// InvalidArgument 拒绝。
 func (s *DecisionService) QueryRetention(ctx context.Context, req *api.RetentionQueryRequest) (*api.RetentionQueryResponse, error) {
 	start := time.Now()
 	if req.GetSession() == "" {
@@ -590,12 +599,17 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 		return nil, status.Error(codes.InvalidArgument, "near_usage must be within 0 and 1")
 	}
 	resp := &api.RetentionQueryResponse{}
+	var sinkHashes []string
 	for _, hash := range req.GetBlockHashes() {
 		d := s.ret.DecideWith(retention.Request{
 			Session:   req.GetSession(),
 			BlockHash: hash,
 		}, usage)
-		resp.Directives = append(resp.Directives, directiveFromRetention(d))
+		dir := directiveFromRetention(d)
+		if dir.GetAction() == api.RetentionAction_RETENTION_ACTION_SINK_REMOTE {
+			sinkHashes = append(sinkHashes, dir.GetBlockHash())
+		}
+		resp.Directives = append(resp.Directives, dir)
 		s.emitRetentionEvent(d)
 	}
 	s.log.Info("retention query", telemetry.Fields{
@@ -605,6 +619,10 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 		DurationMs: time.Since(start).Milliseconds(),
 		Result:     "ok",
 	})
+	// sink_remote 指令在响应返回之外触发下发（D76、D129）：沉远层块哈希经下发
+	// 模块异步派发到存储节点 SinkBlock 端点，下发失败记日志不阻塞响应；下发
+	// 模块未注入时不下发。
+	s.sink.Dispatch(req.GetSession(), sinkHashes)
 	return resp, nil
 }
 

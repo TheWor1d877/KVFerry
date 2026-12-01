@@ -176,6 +176,8 @@ def test_start_engine_clears_storage_after_health(bench, monkeypatch):
     # kvferry 组引擎装配 KVFerryConnector，决策与存储业务端点须就绪（D125）。
     monkeypatch.setenv(bench.loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
     monkeypatch.setenv(bench.loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    # 块字节口径是 connector 装配的必配依赖（D143）：缺失按依赖未就绪报错。
+    monkeypatch.setenv(bench.loadgen.config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
 
     bench.loadgen.start_engine(
         tier="M",

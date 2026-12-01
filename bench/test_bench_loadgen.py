@@ -224,3 +224,73 @@ def test_send_one_logs_failure_reason(loadgen, tmp_path):
     assert events[0]["request_id"] == "hot1-000000"
     assert events[0]["completed"] is False
     assert "no healthy upstream" in events[0]["error"]
+
+# ---- 写块通路七键装配（D143）：extra 携带保存键集，口径四项经 env 注入 ----
+
+
+def _save_endpoints_env(loadgen, monkeypatch):
+    monkeypatch.setenv(loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
+    monkeypatch.setenv(loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    monkeypatch.setenv(loadgen.config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
+
+
+def test_kvferry_transfer_extra_carries_save_keys(loadgen, monkeypatch):
+    # kvferry 组 extra 在端点之外携带保存七键（D143），口径四项取 env 注入
+    # 实际值；kvferry 组不带 force_action（D125 对照力）。
+    _save_endpoints_env(loadgen, monkeypatch)
+    monkeypatch.setenv(loadgen.config.ENV_KV_SPEC_BYTES_PER_TOKEN, "147456")
+    extra = loadgen._kvferry_connector_transfer("kvferry")[
+        "kv_connector_extra_config"
+    ]
+    assert set(extra) == {
+        "storage_addr",
+        "decision_addr",
+        "put_kv_enabled",
+        "kv_spec_block_bytes",
+        "kv_spec_precision",
+        "kv_spec_bytes_per_token",
+        "kv_spec_alignment_pad",
+        "put_kv_concurrency",
+        "put_kv_timeout_ms",
+    }
+    assert extra["kv_spec_block_bytes"] == 2359296
+    assert extra["kv_spec_bytes_per_token"] == 147456
+
+
+def test_kvferry_transfer_save_keys_default_shape(loadgen, monkeypatch):
+    # 只注入块字节时其余按 D143 缺省；bytes_per_token 缺省回落 connector
+    # 换算（块字节除以调度块大小），extra 不带该键。
+    _save_endpoints_env(loadgen, monkeypatch)
+    extra = loadgen._kvferry_connector_transfer("kvferry")[
+        "kv_connector_extra_config"
+    ]
+    assert extra["put_kv_enabled"] is True
+    assert extra["kv_spec_precision"] == "fp16"
+    assert extra["kv_spec_alignment_pad"] == 0
+    assert extra["put_kv_concurrency"] == 2
+    assert extra["put_kv_timeout_ms"] == 5000
+    assert "kv_spec_bytes_per_token" not in extra
+
+
+def test_kvferry_transfer_requires_block_bytes(loadgen, monkeypatch):
+    # 块字节口径缺失按依赖未就绪报错，不降级为无 connector 轮次（缺省推导
+    # 失败会静默失效，D143）。
+    monkeypatch.setenv(loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
+    monkeypatch.setenv(loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    monkeypatch.delenv(loadgen.config.ENV_KV_SPEC_BLOCK_BYTES, raising=False)
+    with pytest.raises(
+        loadgen.DependencyError, match="KVFERRY_KV_SPEC_BLOCK_BYTES"
+    ):
+        loadgen._kvferry_connector_transfer("kvferry")
+
+
+def test_force_group_transfer_extra_also_carries_save_keys(loadgen, monkeypatch):
+    # 三组共用同一装配路径：fetch-all 组 extra 带保存七键与 force_action
+    # （D125），写块开销对三组同等生效。
+    _save_endpoints_env(loadgen, monkeypatch)
+    extra = loadgen._kvferry_connector_transfer("fetch-all")[
+        "kv_connector_extra_config"
+    ]
+    assert extra["force_action"] == 1
+    assert extra["kv_spec_block_bytes"] == 2359296
+    assert extra["put_kv_concurrency"] == 2

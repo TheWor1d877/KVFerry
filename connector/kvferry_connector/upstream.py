@@ -2884,10 +2884,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         通知，本连接器的这两个钩子一直是空实现；驱逐点由装置或后续 vLLM 驱逐
         钩子接线后调用本方法。查询携带会话编号、逐出块哈希清单与近层当前占用
         比例（D129），逐块处置指令的对应动作是留近层跳过驱逐、沉远层触发下沉、
-        丢弃放行驱逐（D129）；下沉流程（D76）在存储节点侧执行，连接器没有 HBM
-        块写远层的通道，跳过驱逐也没有驱逐拦截点，动作逐块打点记录，真实执行
-        留接线（R86）。查询失败或超时客户端按 D79 逐块沉远层返回，不阻塞驱逐
-        路径。未配置决策地址时没有决策服务也就没有保留决策（D76），直接返回。
+        丢弃放行驱逐（D129）。connector 侧职责按 R86 止于查询发送与逐块指令
+        解析，动作逐块打点记录；sink_remote 的真实下发由决策服务在保留查询
+        响应外主动派发（D76），连接器没有 HBM 块写远层的通道。查询失败或超时
+        客户端按 D79 逐块沉远层返回，不阻塞驱逐路径。未配置决策地址时没有
+        决策服务也就没有保留决策（D76），直接返回。
         """
         if self._decision is None or not session or not block_hashes:
             return
@@ -2899,7 +2900,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         for d in outcome.directives:
             logger.info(
                 "kvferry retention directive session=%s block_hash=%s action=%s "
-                "confidence=%s layer=%s result=dispatched",
+                "confidence=%s layer=%s result=parsed",
                 session,
                 d.block_hash,
                 d.action,

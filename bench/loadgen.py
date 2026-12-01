@@ -221,9 +221,11 @@ KVFERRY_CONNECTOR_GROUPS = ("fetch-all", "recompute-all", "kvferry")
 
 
 def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
-    """KVFerryConnector 装配（D125）：强制对照组经 force_action 旁路，kvferry 组
-    不带该键走真实仲裁。决策与存储端点缺失按依赖未就绪报错，不降级为无
-    connector 轮次（与端点探活不降级口径一致）。"""
+    """KVFerryConnector 装配（D125、D143）：强制对照组经 force_action 旁路，
+    kvferry 组不带该键走真实仲裁；extra 携带写块通路七键（D143），口径四项
+    经 bench env 注入实际值，须与 storage 节点 spec 口径一致（D44）。决策与
+    存储端点缺失、块字节口径缺失按依赖未就绪报错，不降级为无 connector 轮次
+    （与端点探活不降级口径一致）。"""
     decision_addr = config.decision_endpoint()
     if not decision_addr:
         raise DependencyError(
@@ -238,6 +240,10 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
         "storage_addr": storage_addr,
         "decision_addr": decision_addr,
     }
+    try:
+        extra.update(config.put_kv_extra_config())
+    except ValueError as exc:
+        raise DependencyError(f"依赖配置未就绪：组 {group} {exc}") from None
     force_action = config.group_force_action(group)
     if force_action is not None:
         extra["force_action"] = force_action
@@ -452,7 +458,9 @@ def start_decision_for_round(
     不允许静默复用常驻实例）；轮目录预创建（决策侧写入器用追加模式，父目录
     必须已存在）；就绪等待失败即杀进程清理（约定 4）。表配置 env
     （KVFERRY_COST_TABLE_*、KVFERRY_DECISION_FORM_*）沿用操作者环境原值，
-    bench 不组装。"""
+    bench 不组装。下发地址 -sink-addr 取存储节点业务 gRPC 端点
+    （config.storage_endpoint，与引擎 extra 的 storage_addr 同源），未配置时
+    省略该参数，决策服务侧未注入下发模块即不下发。"""
     global _managed_decision
     stop_managed_decision()
     port = config.DECISION_PORT
@@ -475,6 +483,13 @@ def start_decision_for_round(
         "-nodes",
         DECISION_NODES,
     ]
+    # sink_remote 下发地址（D76）：存储节点业务 gRPC 端点经 config.storage_endpoint()
+    # 取值，与引擎 extra 的 storage_addr 同源（SinkBlock 在业务 BlockStore 服务上，
+    # 存储管理端点是 KVFERRY_STORAGE_ADMIN_ENDPOINT 另一口径）；未配置时省略该
+    # 参数，决策服务侧未注入下发模块即不下发。
+    storage_endpoint = config.storage_endpoint()
+    if storage_endpoint:
+        command.extend(["-sink-addr", storage_endpoint])
     env = os.environ.copy()
     env.update(env_paths)
     log_path = config.logs_dir(tier) / f"{DECISION_LOG_PREFIX}{group}-{rep}.log"
