@@ -28,9 +28,12 @@ hub 永远缺 worker 一侧，命中守卫按未装配拒绝命中，不再静�
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import weakref
+from pathlib import Path
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -88,6 +91,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_DEADLINE_MS = 5000
 # 读不到 vLLM 配置时的兜底块大小；vLLM 正常路径总会提供 cache_config.block_size。
 DEFAULT_BLOCK_SIZE = 16
+# no_block 追踪集合上限：每请求首次 no_block 查询升 warning 用，超出挤掉最旧
+# request_id（LRU 口径），防长会话内存泄漏。
+_NO_BLOCK_TRACE_LIMIT = 8192
 
 # 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
@@ -1083,6 +1089,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._bindings_lock = threading.Lock()
         # 已回填的请求 id：每请求一次回填调用（计划条目，D85）。
         self._completion_reported: set[str] = set()
+        # no_block 查询追踪：每请求首次查询升 warning，有界集合防内存泄漏。
+        self._no_block_seen: OrderedDict[str, None] = OrderedDict()
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
         self._finished_recving: set[str] = set()
@@ -1496,6 +1504,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         prefix = hashes[start_block:]
         if not prefix:
             return None
+        self._dump_lookup_hashes(request_id, prefix)
         outcome = self._decision.query(
             prefix_hashes=prefix,
             queue_length=int(self._queue_length()),
@@ -1552,6 +1561,22 @@ class KVFerryConnector(KVConnectorBase_V1):
         return len(blocks), deadlines, nodes, min(deadlines)
 
     @staticmethod
+    def _dump_lookup_hashes(request_id: str, prefix: tuple[str, ...]) -> None:
+        """观测开关（实验用）：KVFERRY_HASH_DUMP_DIR 非空时把查询哈希逐行落盘。
+
+        文件名 <request_id>.hashes，内容即决策查询的 prefix_hashes 全列表；写
+        失败静默，不影响查询主链路。缺省关闭，正常轮次零开销。
+        """
+        dump_dir = os.environ.get("KVFERRY_HASH_DUMP_DIR")
+        if not dump_dir or not prefix:
+            return
+        try:
+            path = Path(dump_dir) / f"{request_id}.hashes"
+            path.write_text("\n".join(prefix) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    @staticmethod
     def _request_id(request: Any) -> str:
         request_id = getattr(request, "request_id", None)
         return str(request_id) if request_id is not None else ""
@@ -1577,6 +1602,21 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _fetch_view(self) -> FetchView | None:
         """接收侧视图读数：显式注入优先，其次装配中心接线（D111 同口径）。"""
         return self._fetch if self._fetch is not None else self._hub.fetch
+
+    def _note_no_block(self, request_id: str) -> bool:
+        """登记 no_block 查询并返回是否该请求首次；集合有界防内存泄漏。
+
+        首次查询升 warning 暴露静默出口，同一请求的重复查询（chunked
+        prefill 每步都会进查询口）保持 info；超出上限挤掉最旧记录。
+        """
+        seen = self._no_block_seen
+        if request_id in seen:
+            seen.move_to_end(request_id)
+            return False
+        seen[request_id] = None
+        while len(seen) > _NO_BLOCK_TRACE_LIMIT:
+            seen.popitem(last=False)
+        return True
 
     def get_num_new_matched_tokens(
         self, request: Any, num_computed_tokens: int
@@ -1630,12 +1670,23 @@ class KVFerryConnector(KVConnectorBase_V1):
         start_block = max(0, num_computed_tokens // block_size)
 
         if not hashes or start_block >= len(hashes):
-            logger.info(
+            # 静默出口补结构化字段：block_hashes_present 区分哈希缺失与
+            # start_block 越界；每请求首次查询升 warning，重复查询保 info。
+            first = self._note_no_block(request_id)
+            emit = logger.warning if first else logger.info
+            emit(
                 "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
-                "external_tokens=0 prefix_depth=%d result=no_block",
+                "external_tokens=0 prefix_depth=%d hashes=%d start_block=%d "
+                "num_computed_tokens=%d hash_block_size=%d "
+                "block_hashes_present=%s result=no_block",
                 request_id,
                 len(hashes),
                 start_block,
+                len(hashes),
+                start_block,
+                num_computed_tokens,
+                block_size,
+                bool(raw_hashes),
             )
             return 0, False
 

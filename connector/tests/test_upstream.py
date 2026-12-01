@@ -5,6 +5,7 @@ KVCacheBlock），验证命中守卫、幂等登记、块槽位映射、meta 装
 worker 装配与失败回流。不启动 GPU 之外的真实引擎，clock 与 lookup 都注入。
 """
 
+import logging
 import pickle
 from types import SimpleNamespace
 
@@ -1262,3 +1263,85 @@ def test_assembly_rejects_rdma_path(hub):
             lookup=FakeLookup(set()),
             block_size=BLOCK_SIZE,
         )
+
+# --------------------------------------------------------------- no_block 观测
+
+
+def _no_block_records(caplog) -> list:
+    return [r for r in caplog.records if "result=no_block" in r.getMessage()]
+
+
+def test_no_block_log_fields_on_missing_hashes(hub, caplog):
+    """block_hashes 缺失：no_block 日志带结构化字段，首查询为 warning。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    request = _real_request("r1", [])
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    with caplog.at_level(logging.INFO, logger="kvferry_connector.upstream"):
+        connector.get_num_new_matched_tokens(request, 0)
+    records = _no_block_records(caplog)
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    message = record.getMessage()
+    assert "hashes=0" in message
+    assert "start_block=0" in message
+    assert "num_computed_tokens=0" in message
+    assert f"hash_block_size={BLOCK_SIZE}" in message
+    assert "block_hashes_present=False" in message
+
+
+def test_no_block_log_fields_on_out_of_range_start(hub, caplog):
+    """start_block 越界：哈希在场但深度越界，字段区分开两类静默出口。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    request = _real_request("r1", _hashes(2))
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    with caplog.at_level(logging.INFO, logger="kvferry_connector.upstream"):
+        connector.get_num_new_matched_tokens(request, 3 * BLOCK_SIZE)
+    records = _no_block_records(caplog)
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    message = record.getMessage()
+    assert "hashes=2" in message
+    assert "start_block=3" in message
+    assert f"num_computed_tokens={3 * BLOCK_SIZE}" in message
+    assert "block_hashes_present=True" in message
+
+
+def test_no_block_repeat_query_stays_info(hub, caplog):
+    """同一 request_id 首查询 warning，重复查询回 info。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    request = _real_request("r1", [])
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    with caplog.at_level(logging.INFO, logger="kvferry_connector.upstream"):
+        connector.get_num_new_matched_tokens(request, 0)
+        connector.get_num_new_matched_tokens(request, 0)
+        connector.get_num_new_matched_tokens(request, 0)
+    records = _no_block_records(caplog)
+    assert [r.levelno for r in records] == [
+        logging.WARNING,
+        logging.INFO,
+        logging.INFO,
+    ]
+
+
+def test_no_block_repeat_query_per_request(hub, caplog):
+    """warning 口径按 request_id 区分：新请求重新按首查询计。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    with caplog.at_level(logging.INFO, logger="kvferry_connector.upstream"):
+        connector.get_num_new_matched_tokens(_real_request("r1", []), 0)
+        connector.get_num_new_matched_tokens(_real_request("r2", []), 0)
+    records = _no_block_records(caplog)
+    assert [r.levelno for r in records] == [logging.WARNING, logging.WARNING]
+
+
+def test_no_block_tracker_bounded(hub):
+    """追踪集合有界：超出上限挤掉最旧 request_id，防内存泄漏。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    total = upstream._NO_BLOCK_TRACE_LIMIT + 16
+    for index in range(total):
+        connector._note_no_block(f"r{index}")
+    assert len(connector._no_block_seen) == upstream._NO_BLOCK_TRACE_LIMIT
+    assert "r0" not in connector._no_block_seen
+    assert f"r{total - 1}" in connector._no_block_seen
