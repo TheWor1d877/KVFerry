@@ -200,6 +200,7 @@ def test_remeasure_path_single_path(monkeypatch):
     with pytest.raises(RuntimeError, match="未知传输路径"):
         fetchbench.remeasure_path("fc-direct", None)
 
+
 def test_build_t1_skips_tcp_remote_without_sink(monkeypatch, capsys):
     # D91：单机装置未配置远端地址，tcp-remote 不产出表行，其余路径正常
     fake, calls = _make_fake()
@@ -259,6 +260,7 @@ def test_measure_tcp_remote_end_to_end(monkeypatch):
     assert sample.block_mib == 8
     assert len(sample.elapsed_s) == 1
     assert sample.elapsed_s[0] > 0
+
 
 def test_serve_remote_sink_survives_broken_connection():
     # 常驻语义：单连接半包断流只丢弃该连接，服务不退出，后续连接仍完成一块回确认

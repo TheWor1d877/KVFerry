@@ -599,6 +599,7 @@ def _block_file(block_mib: int) -> Path:
         os.fsync(handle.fileno())
     return target
 
+
 if __name__ == "__main__":
     # 独立入口：python3 calibrate/fetchbench.py --port <port>，双机标定时在
     # 远端机器常驻运行，发送端经标定命令的 --remote-sink 指向该地址（D91）

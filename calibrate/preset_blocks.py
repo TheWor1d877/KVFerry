@@ -60,6 +60,7 @@ import hashlib
 import json
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -125,7 +126,9 @@ def parse_spec_file(path: str) -> KvSpec:
             alignment_pad=int(data["alignment_pad"]),
         )
     except (TypeError, ValueError) as exc:
-        raise PresetError(f"spec 字段类型不符（三个整数一个字符串）：{path}（{exc}）") from exc
+        raise PresetError(
+            f"spec 字段类型不符（三个整数一个字符串）：{path}（{exc}）"
+        ) from exc
     if spec.block_bytes <= 0:
         raise PresetError(f"block_bytes 须为正，got {spec.block_bytes}")
     if spec.bytes_per_token <= 0:
@@ -139,7 +142,7 @@ def parse_spec_file(path: str) -> KvSpec:
     return spec
 
 
-def _iter_strings(value) -> "iter[str]":
+def _iter_strings(value) -> Iterator[str]:
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
@@ -195,8 +198,10 @@ def derive_hashes(path: Path) -> list[str]:
     for record in _iter_records(path):
         seed = record.get("request_id") if isinstance(record, dict) else None
         if not isinstance(seed, str) or not seed:
-            seed = record if isinstance(record, str) else json.dumps(
-                record, ensure_ascii=False, sort_keys=True
+            seed = (
+                record
+                if isinstance(record, str)
+                else json.dumps(record, ensure_ascii=False, sort_keys=True)
             )
         derived.append(hashlib.sha256(f"kvferry-preset:{seed}".encode()).hexdigest())
     return _dedup(derived)
@@ -278,7 +283,11 @@ class StorageClient:
     def _put_failure(block_hash: str, spec: KvSpec, exc: Exception) -> str:
         code_attr = getattr(exc, "code", None)
         raw_code = code_attr() if callable(code_attr) else None
-        code = getattr(raw_code, "name", str(raw_code)) if raw_code is not None else "unknown"
+        code = (
+            getattr(raw_code, "name", str(raw_code))
+            if raw_code is not None
+            else "unknown"
+        )
         detail_attr = getattr(exc, "details", None)
         detail = detail_attr() if callable(detail_attr) else ""
         lines = [f"PutBlock 失败 hash={block_hash} code={code} detail={detail}"]
@@ -292,7 +301,9 @@ class StorageClient:
                 "最常见原因是 --spec-file 与存储节点 spec 不对齐，请核对四字段后重试。",
             ]
         elif code == "UNAVAILABLE":
-            lines.append("存储节点未就绪或地址不可达，请确认 storage 已启动且 --storage-addr 正确。")
+            lines.append(
+                "存储节点未就绪或地址不可达，请确认 storage 已启动且 --storage-addr 正确。"
+            )
         return "\n".join(lines)
 
     def lookup(self, hashes: list[str]) -> dict[str, bool]:
@@ -312,7 +323,9 @@ def run(args: argparse.Namespace) -> int:
     spec = parse_spec_file(args.spec_file)
     hashes, source = collect_hashes(Path(args.decision_log), args.limit)
     if not hashes:
-        raise PresetError(f"决策日志无可预置哈希（提取与派生均为零）：{args.decision_log}")
+        raise PresetError(
+            f"决策日志无可预置哈希（提取与派生均为零）：{args.decision_log}"
+        )
     print(f"[spec] {spec.summary()}")
     print(f"[hash] 来源={source} 条数={len(hashes)}")
     if args.dry_run:

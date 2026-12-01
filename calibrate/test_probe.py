@@ -280,6 +280,7 @@ def test_run_ticks_each_path_per_interval(tmp_path, monkeypatch):
     assert sleeps == [interval, interval]
     assert len(ticks) == len(fetchbench.PATH_BLOCK_LADDERS) * 2
 
+
 class _RecordingReporter:
     """记录上报序列的桩，替换网络通道验证上报内容（D130）。"""
 
@@ -359,7 +360,9 @@ def test_probe_without_reporter_skips_report(tmp_path, monkeypatch):
     # D131：通道未装配时探针照常运行，判据侧按无偏差处理
     measure_calls: list[str] = []
     recalib_calls: list[tuple] = []
-    loop, _, _ = _make_loop(tmp_path, monkeypatch, _OK_S, measure_calls, [], recalib_calls)
+    loop, _, _ = _make_loop(
+        tmp_path, monkeypatch, _OK_S, measure_calls, [], recalib_calls
+    )
     loop._check_path(_PATH)
     assert measure_calls == [_PATH]
     assert loop._consecutive[_PATH] == 0

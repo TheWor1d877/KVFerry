@@ -109,9 +109,7 @@ def test_build_t3_shape_and_order(monkeypatch):
 
     monkeypatch.setattr(interbench, "measure_forward_discount", fake_forward)
     monkeypatch.setattr(interbench, "measure_reverse_amplification", fake_reverse)
-    monkeypatch.setattr(
-        interbench, "measure_decode_baseline_s", lambda batch: 5e-5
-    )
+    monkeypatch.setattr(interbench, "measure_decode_baseline_s", lambda batch: 5e-5)
     monkeypatch.setattr(interbench, "_clear_engine_kv_pool", lambda: cleared.append(1))
     forward, reverse = interbench.build_t3("nvme-direct")
     forward_columns = {*interbench.PREFILL_CHUNK_LADDER_TOKENS, 0}
@@ -121,7 +119,9 @@ def test_build_t3_shape_and_order(monkeypatch):
     assert set(reverse) == set(interbench.INFIGHT_BLOCKS_LADDER)
     for row in reverse.values():
         assert set(row) == set(interbench.DECODE_BATCH_LADDER)
-    assert all(value == 5e-5 for value in reverse[0].values())  # 0 行存基线步时间（D94）
+    assert all(
+        value == 5e-5 for value in reverse[0].values()
+    )  # 0 行存基线步时间（D94）
     total_cells = len(interbench.DECODE_BATCH_LADDER) * len(forward_columns) + len(
         interbench.INFIGHT_BLOCKS_LADDER
     ) * len(interbench.DECODE_BATCH_LADDER)
@@ -314,9 +314,7 @@ def test_rpc_probe_rejects_nonpositive_spec():
 
 
 class _FakeClosedChannel:
-    def unary_unary(
-        self, method, request_serializer=None, response_deserializer=None
-    ):
+    def unary_unary(self, method, request_serializer=None, response_deserializer=None):
         raise AssertionError("非正口径在构造期拒绝，不应建 stub")
 
     def close(self):
@@ -468,4 +466,3 @@ def test_reverse_amplification_requires_engine(monkeypatch):
     monkeypatch.setattr(interbench, "_engine", None)
     with pytest.raises(RuntimeError):
         interbench.measure_reverse_amplification(1, 1)
-

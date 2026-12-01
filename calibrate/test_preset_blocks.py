@@ -88,7 +88,9 @@ def test_parse_spec_reads_four_fields(tmp_path):
 
 def test_parse_spec_rejects_missing_field(tmp_path):
     path = tmp_path / "spec.json"
-    path.write_text(json.dumps({"block_bytes": 4096, "kv_precision": "fp16"}), encoding="utf-8")
+    path.write_text(
+        json.dumps({"block_bytes": 4096, "kv_precision": "fp16"}), encoding="utf-8"
+    )
     with pytest.raises(pb.PresetError, match="缺字段"):
         pb.parse_spec_file(str(path))
 
@@ -147,7 +149,8 @@ def test_extract_hex_hashes_empty_log(tmp_path):
 
 def test_derive_hashes_stable_and_distinct(tmp_path):
     log = _write_log(
-        tmp_path, [{"request_id": "cmpl-1"}, {"request_id": "cmpl-2"}, {"note": "no id"}]
+        tmp_path,
+        [{"request_id": "cmpl-1"}, {"request_id": "cmpl-2"}, {"note": "no id"}],
     )
     first = pb.derive_hashes(log)
     assert len(first) == 3
@@ -172,9 +175,7 @@ def test_collect_prefers_literal_extraction(tmp_path):
 
 
 def test_collect_applies_limit(tmp_path):
-    log = _write_log(
-        tmp_path, [{"request_id": f"r{i}"} for i in range(10)]
-    )
+    log = _write_log(tmp_path, [{"request_id": f"r{i}"} for i in range(10)])
     hashes, _ = pb.collect_hashes(log, limit=3)
     assert len(hashes) == 3
 
@@ -213,7 +214,9 @@ def test_run_dry_run_prints_plan_without_grpc(tmp_path, capsys, monkeypatch):
         raise AssertionError("dry-run 不得实例化 gRPC 客户端")
 
     monkeypatch.setattr(pb, "StorageClient", _boom)
-    code = pb.run(_args(spec_file=_write_spec(tmp_path), decision_log=str(log), dry_run=True))
+    code = pb.run(
+        _args(spec_file=_write_spec(tmp_path), decision_log=str(log), dry_run=True)
+    )
     assert code == 0
     out = capsys.readouterr().out
     assert "[spec] block_bytes=4096" in out
@@ -261,9 +264,13 @@ def test_run_aborts_on_invalid_argument_with_spec_diagnostic(tmp_path, monkeypat
     log = _write_log(tmp_path, [{"request_id": "r1"}])
     spec_path = _write_spec(tmp_path)
     rpc_error = FakeRpcError("INVALID_ARGUMENT", "request spec differs from node spec")
-    fake = FakeStorageClient(put_error=pb.PresetError(
-        pb.StorageClient._put_failure("h", pb.KvSpec(4096, "fp16", 512, 0), rpc_error)
-    ))
+    fake = FakeStorageClient(
+        put_error=pb.PresetError(
+            pb.StorageClient._put_failure(
+                "h", pb.KvSpec(4096, "fp16", 512, 0), rpc_error
+            )
+        )
+    )
     monkeypatch.setattr(pb, "StorageClient", lambda addr, timeout_s: fake)
     with pytest.raises(pb.PresetError) as excinfo:
         pb.run(_args(spec_file=spec_path, decision_log=str(log)))
@@ -296,7 +303,9 @@ def test_main_rejects_negative_limit():
 
 def test_main_reports_preset_error(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(
-        pb, "parse_spec_file", lambda _path: (_ for _ in ()).throw(pb.PresetError("boom"))
+        pb,
+        "parse_spec_file",
+        lambda _path: (_ for _ in ()).throw(pb.PresetError("boom")),
     )
     assert pb.main(["--spec-file", "x"]) == 2
     assert "boom" in capsys.readouterr().err

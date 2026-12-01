@@ -254,6 +254,7 @@ def test_lookup_recompute_p25_ladder():
     with pytest.raises(RuntimeError):
         source.lookup_recompute("nope", 1024)
 
+
 def test_lookup_fetch_missing_path_returns_none():
     # D92/R62：未标定路径不抛异常，返回 None 由调用方按缺行退回重算
     source = _make_tables()

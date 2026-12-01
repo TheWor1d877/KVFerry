@@ -82,7 +82,9 @@ _LOW_FIXED = "t1_fetch.json:t1.nvme-direct.fixed_cost_s_p25=1.3e-4"
 def test_edit_then_reload_passes(tmp_path):
     root = tmp_path / "tables"
     final = tables.write_version(root, _make_tables())
-    code = edit_table.main(["--dir", str(final), "--set", _LOW_BANDWIDTH, "--set", _LOW_FIXED])
+    code = edit_table.main(
+        ["--dir", str(final), "--set", _LOW_BANDWIDTH, "--set", _LOW_FIXED]
+    )
     assert code == 0
     loaded = tables.CostTables.load(root, final.name)
     assert loaded.t1["nvme-direct"].bandwidth_gib_s_p25 == 1.164
@@ -112,9 +114,7 @@ def test_tamper_without_recalc_rejected(tmp_path):
 def test_dry_run_no_write(tmp_path, capsys):
     final = _write_baseline(tmp_path)
     before = _snapshot(final)
-    code = edit_table.main(
-        ["--dir", str(final), "--set", _LOW_BANDWIDTH, "--dry-run"]
-    )
+    code = edit_table.main(["--dir", str(final), "--set", _LOW_BANDWIDTH, "--dry-run"])
     assert code == 0
     assert _snapshot(final) == before
     out = capsys.readouterr().out
@@ -144,22 +144,25 @@ def test_missing_field_atomic_no_change(tmp_path):
 
 def test_bad_spec_and_unknown_file_exit_1(tmp_path):
     final = _write_baseline(tmp_path)
-    assert (
-        edit_table.main(["--dir", str(final), "--set", "nope.json:t1.x=1.0"]) == 1
-    )
-    assert (
-        edit_table.main(["--dir", str(final), "--set", _LOW_BANDWIDTH]) == 0
-    )
+    assert edit_table.main(["--dir", str(final), "--set", "nope.json:t1.x=1.0"]) == 1
+    assert edit_table.main(["--dir", str(final), "--set", _LOW_BANDWIDTH]) == 0
     assert (
         edit_table.main(
-            ["--dir", str(final), "--set", "t1_fetch.json:t1.nvme-direct.bandwidth_gib_s_p25"]
+            [
+                "--dir",
+                str(final),
+                "--set",
+                "t1_fetch.json:t1.nvme-direct.bandwidth_gib_s_p25",
+            ]
         )
         == 1
     )
 
 
 def test_missing_dir_exit_1(tmp_path):
-    assert edit_table.main(["--dir", str(tmp_path / "nope"), "--set", _LOW_BANDWIDTH]) == 1
+    assert (
+        edit_table.main(["--dir", str(tmp_path / "nope"), "--set", _LOW_BANDWIDTH]) == 1
+    )
 
 
 def test_rewrite_manifest_recomputed_and_verified(tmp_path):
