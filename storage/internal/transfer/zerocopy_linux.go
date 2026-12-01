@@ -21,6 +21,11 @@ import (
 // cmsghdr 加 sock_extended_err 不超过 32 字节，128 字节留足余量。
 const maxErrQueueOOB = 128
 
+// zerocopyChunkMax 是单次 MSG_ZEROCOPY sendmsg 的数据分片上限。内核挂页预算
+// 受 net.core.optmem_max 约束（缺省 128 KiB ≈ 32 页），单段超预算恒返 ENOBUFS；
+// 64 KiB 一片留出余量，大块由 sendAll 逐片发送。
+const zerocopyChunkMax = 64 * 1024
+
 // zeroCopySessionImpl 是一条连接的 MSG_ZEROCOPY 会话。
 // pending 按发送顺序记录块哈希，错误队列每收到一条完成通知就从队首 Unpin
 // 一个块，保证内核读完页之前 LRU 不回收该块。
@@ -94,6 +99,9 @@ func (z *zeroCopySessionImpl) Send(hash string, header, data []byte) error {
 
 // sendAll 用 MSG_ZEROCOPY 发送数据。一次 sendmsg 产生一条完成通知，第一次
 // 发送复用 Send 里的 Pin，后续补发各自 Pin 一份，通知线程按 pending 逐条 Unpin。
+// 发送按 zerocopyChunkMax 分片：内核 MSG_ZEROCOPY 的挂页预算受 optmem_max
+// 约束（缺省 128 KiB，约 32 页），超过预算的 sendmsg 恒返 ENOBUFS，大块必须
+// 分片；每片走完整的通知循环后再发下一片。
 // 失败时只有未进入 pending 的引用立即回收，已进入 pending 的等完成通知。
 func (z *zeroCopySessionImpl) sendAll(hash string, data []byte) error {
 	send := z.sendMsg
@@ -102,7 +110,11 @@ func (z *zeroCopySessionImpl) sendAll(hash string, data []byte) error {
 	}
 	off := 0
 	for off < len(data) {
-		n, err := send(data[off:])
+		end := off + zerocopyChunkMax
+		if end > len(data) {
+			end = len(data)
+		}
+		n, err := send(data[off:end])
 		if n > 0 {
 			if off > 0 {
 				z.lru.Pin(hash)
@@ -147,6 +159,15 @@ func (z *zeroCopySessionImpl) sendMsg(p []byte) (int, error) {
 		case serr == unix.EINTR:
 			continue
 		case serr == unix.EAGAIN || serr == unix.EWOULDBLOCK:
+			if n > 0 {
+				return n, nil
+			}
+			if err := waitWritable(z.fd, deadline); err != nil {
+				return 0, err
+			}
+		case serr == unix.ENOBUFS:
+			// 内核 zerocopy 通知内存暂满（大块一次挂页超出 optmem 预算），
+			// 与 EAGAIN 同语义：等完成通知释放后重试，不当作发送失败。
 			if n > 0 {
 				return n, nil
 			}

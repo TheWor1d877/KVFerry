@@ -57,6 +57,10 @@ type Fields struct {
 	// Hit 与 Miss 记批量查询命中与未命中块数。
 	Hit  int64
 	Miss int64
+	// Blocks 记批级聚合的块数，数据面批次打点使用。
+	Blocks int64
+	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
+	Version string
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希与时间戳，经短哈希得到，
@@ -191,6 +195,12 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Miss != 0 {
 		attrs = append(attrs, slog.Int64("miss", f.Miss))
+	}
+	if f.Blocks != 0 {
+		attrs = append(attrs, slog.Int64("blocks", f.Blocks))
+	}
+	if f.Version != "" {
+		attrs = append(attrs, slog.String("version", f.Version))
 	}
 	return attrs
 }

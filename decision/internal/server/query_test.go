@@ -21,6 +21,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
@@ -1381,6 +1382,82 @@ func TestForceActionBypassRetrieveCoveredByFallback(t *testing.T) {
 	}
 	if recs[0].Source != record.SourceBypass || recs[0].Action != record.ActionRecompute {
 		t.Errorf("bypass record = %+v, want bypass source with recompute", recs[0])
+	}
+}
+
+// TestForceRetrieveWithRealArbiterServiceEnumeratesBlocks 覆盖生产仲裁装配
+// （ArbiterService）的旁路枚举出口贯通（D125）：force retrieve 且索引命中时
+// QueryDecision 输出取回且块列表非空，块定位与正常仲裁共用同一索引查找口径；
+// 索引无命中时枚举不可行，退化输出重算、无块列表且原因留空（D125 退回重算语义，
+// 与正常仲裁全未登记输出重算的现状口径一致）。决策记录两行来源均标 bypass。
+func TestForceRetrieveWithRealArbiterServiceEnumeratesBlocks(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ab := newArbiterServiceWith(t, ix)
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	client, _ := startDecision(t, WithArbiter(ab), WithRecorder(rec))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a", "hash-b"},
+		Session:      "sess-real",
+		RequestId:    "req-real",
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	})
+	if err != nil {
+		t.Fatalf("bypass query: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v reason %q, want retrieve with blocks", resp.GetAction(), resp.GetReason())
+	}
+	blocks := 0
+	for _, lb := range resp.GetLayerBlocks() {
+		first := lb.GetBlocks()[0].GetDeadlineMs()
+		if first <= 0 {
+			t.Errorf("deadline = %d, want positive monotonic ms", first)
+		}
+		for _, e := range lb.GetBlocks() {
+			if e.GetBlockHash() != "hash-a" && e.GetBlockHash() != "hash-b" {
+				t.Errorf("block hash = %q, want located prefix hash", e.GetBlockHash())
+			}
+			blocks++
+		}
+	}
+	if blocks != 2 {
+		t.Fatalf("blocks = %d, want 2 located entries", blocks)
+	}
+
+	// 索引无命中：退化输出重算、无块列表、原因留空（bypass 枚举不可行退回语义）。
+	resp2, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-x"},
+		Session:      "sess-real",
+		RequestId:    "req-real-miss",
+		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+	})
+	if err != nil {
+		t.Fatalf("bypass query missed: %v", err)
+	}
+	if resp2.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE ||
+		len(resp2.GetLayerBlocks()) != 0 || resp2.GetReason() != "" {
+		t.Fatalf("missed response = %+v, want recompute without blocks and empty reason", resp2)
+	}
+
+	// 决策记录：命中行动作取回、层位记 local；未命中行动作重算；来源均标 bypass。
+	recs := readRecordLines(t, path)
+	if len(recs) != 2 {
+		t.Fatalf("record lines = %d, want 2", len(recs))
+	}
+	if recs[0].Source != record.SourceBypass || recs[0].Action != record.ActionRetrieve || recs[0].Layer != "local" {
+		t.Errorf("hit record = %+v, want bypass source with retrieve and local layer", recs[0])
+	}
+	if recs[1].Source != record.SourceBypass || recs[1].Action != record.ActionRecompute {
+		t.Errorf("missed record = %+v, want bypass source with recompute", recs[1])
 	}
 }
 

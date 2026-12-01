@@ -33,6 +33,9 @@ import (
 // reasonSinkDemoted 是下沉成功后本机段回收的原因取值（D50）。
 const reasonSinkDemoted = "sink_demoted"
 
+// version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
+var version = "dev"
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -260,6 +263,7 @@ func run(args []string) int {
 		return 1
 	}
 	sender := transfer.NewSender(store, lru, transferMaxBytes, log)
+	sender.SetNodeID(cfg.NodeID)
 	if cfg.RateLimitMbps > 0 {
 		sender.SetLimiter(transfer.NewLimiter(cfg.RateLimitMbps, 0))
 	}
@@ -332,8 +336,9 @@ func run(args []string) int {
 		return 1
 	}
 	log.Info("storage node serving", telemetry.Fields{
-		NodeID: cfg.NodeID,
-		Result: cfg.Listen,
+		NodeID:  cfg.NodeID,
+		Result:  cfg.Listen,
+		Version: version,
 	})
 	if err := gsrv.Serve(lis); err != nil {
 		fmt.Fprintln(os.Stderr, err)

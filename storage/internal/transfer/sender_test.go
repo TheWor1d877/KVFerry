@@ -991,3 +991,102 @@ func TestSendTimeoutReclaimsZeroCopySession(t *testing.T) {
 	waitFor(t, func() bool { return srv.ActiveConns() == 0 })
 	assertConnClosedByServer(t, client)
 }
+// TestSenderBatchLogAggregated 断言同一连接连续两块聚合为一条批次日志，连接
+// 断开兜底落日志，字段覆盖 blocks、bytes、duration 与来源节点。
+func TestSenderBatchLogAggregated(t *testing.T) {
+	st, hash, _, off, n := newSegmentFixture(t)
+
+	var mu sync.Mutex
+	var batches []telemetry.Fields
+	log := telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {
+		if msg != "transfer batch sent" {
+			return
+		}
+		mu.Lock()
+		batches = append(batches, f)
+		mu.Unlock()
+	})
+	snd := NewSender(st, cache.New(0), 1<<20, log)
+	snd.SetNodeID("node-1")
+
+	serverConn, clientConn := startBlockConn(t)
+	drained := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, clientConn)
+		close(drained)
+	}()
+	req := Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: off}
+	if err := snd.sendBlock(serverConn, "conn-batch", req); err != nil {
+		t.Fatalf("sendBlock first: %v", err)
+	}
+	if err := snd.sendBlock(serverConn, "conn-batch", req); err != nil {
+		t.Fatalf("sendBlock second: %v", err)
+	}
+	snd.UnregisterConn("conn-batch")
+	_ = clientConn.Close()
+	<-drained
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 1 {
+		t.Fatalf("batch logs = %d, want 1: %+v", len(batches), batches)
+	}
+	b := batches[0]
+	if b.Blocks != 2 || b.Bytes != 2*n {
+		t.Fatalf("batch blocks=%d bytes=%d, want blocks=2 bytes=%d", b.Blocks, b.Bytes, 2*n)
+	}
+	if b.NodeID != "node-1" || b.ConnID != "conn-batch" || b.Result != "ok" {
+		t.Fatalf("batch node_id=%q conn_id=%q result=%q", b.NodeID, b.ConnID, b.Result)
+	}
+	if b.DurationMs < 0 {
+		t.Fatalf("duration_ms = %d, want >= 0", b.DurationMs)
+	}
+}
+
+// TestSenderBatchIdleGapSplitsBatches 断言相邻块完成间隔超过空闲阈值时拆成
+// 两批各落一条日志，连接断开不再产生额外批次。
+func TestSenderBatchIdleGapSplitsBatches(t *testing.T) {
+	st, hash, _, off, n := newSegmentFixture(t)
+
+	var mu sync.Mutex
+	var batches []telemetry.Fields
+	log := telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {
+		if msg != "transfer batch sent" {
+			return
+		}
+		mu.Lock()
+		batches = append(batches, f)
+		mu.Unlock()
+	})
+	snd := NewSender(st, cache.New(0), 1<<20, log)
+	snd.SetNodeID("node-1")
+
+	serverConn, clientConn := startBlockConn(t)
+	drained := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, clientConn)
+		close(drained)
+	}()
+	req := Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: off}
+	if err := snd.sendBlock(serverConn, "conn-gap", req); err != nil {
+		t.Fatalf("sendBlock first: %v", err)
+	}
+	time.Sleep(batchIdleGap + 20*time.Millisecond)
+	if err := snd.sendBlock(serverConn, "conn-gap", req); err != nil {
+		t.Fatalf("sendBlock second: %v", err)
+	}
+	snd.UnregisterConn("conn-gap")
+	_ = clientConn.Close()
+	<-drained
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 2 {
+		t.Fatalf("batch logs = %d, want 2: %+v", len(batches), batches)
+	}
+	for _, b := range batches {
+		if b.Blocks != 1 || b.Bytes != n {
+			t.Fatalf("batch blocks=%d bytes=%d, want blocks=1 bytes=%d", b.Blocks, b.Bytes, n)
+		}
+	}
+}

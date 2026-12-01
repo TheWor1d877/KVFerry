@@ -69,6 +69,9 @@ class TransferEngine:
         self._recv_thread: threading.Thread | None = None
         self._payloads: dict[str, bytes] = {}
         self._offsets: dict[str, int] = {}
+        # 取回批次起点：register 成功时登记 request_id 的单调时钟读数，
+        # 完成打点取差值后清除。dict 读写受 GIL 保证原子，不引入同步点。
+        self._starts: dict[str, int] = {}
 
         self._table = BlockTable()
         self._buffer: PinnedPool | None = None
@@ -149,6 +152,7 @@ class TransferEngine:
         with self._lock:
             for block_hash, offset in zip(hashes, offsets, strict=True):
                 self._offsets[block_hash] = offset
+            self._starts[binding.request_id] = time.monotonic_ns()
 
         self._registrar(binding)
 
@@ -218,8 +222,37 @@ class TransferEngine:
             self._on_abort(event)
 
     def _handle_request_done(self, event: RequestDoneEvent) -> None:
+        self._log_request_done(event)
         if self._on_request_done is not None:
             self._on_request_done(event)
+
+    def _log_request_done(self, event: RequestDoneEvent) -> None:
+        """取回批次完成打点（批级聚合）：blocks、bytes、耗时与结果。
+
+        一次取回的块集合终态记一条 INFO，不逐块刷屏；打点纯旁路，先于上游
+        完成回调执行，不改变行为与性能语义。
+        """
+        start_ns = self._starts.pop(event.request_id, None)
+        duration_ms = 0
+        if start_ns is not None:
+            duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
+        completed = len(event.completed_block_ids)
+        failed = len(event.failed_block_ids)
+        if failed == 0:
+            result = "ok"
+        elif completed == 0:
+            result = "failed"
+        else:
+            result = "partial"
+        logger.info(
+            "kvferry transfer request done request_id=%s blocks=%d bytes=%d "
+            "duration_ms=%d result=%s",
+            event.request_id,
+            completed + failed,
+            event.transferred_bytes,
+            duration_ms,
+            result,
+        )
 
     def _send_request(self, block: Any) -> None:
         with self._send_lock:

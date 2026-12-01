@@ -152,3 +152,59 @@ func TestArbiterServiceGearReadsThroughReportGear(t *testing.T) {
 		t.Errorf("last gear = (%d, %d), want (2, 8)", gearBlocks, fullBlocks)
 	}
 }
+
+// TestArbiterServiceEnumerateRetrieveMatchesDecide 覆盖旁路枚举与正常仲裁共用
+// 同一块定位（D125）：同一索引数据下枚举输出取回且块列表形状与正常仲裁（取回时）
+// 逐组一致，组内块序与来源节点同口径；枚举不写最近一次裁决出口，LastCosts 保持
+// 正常裁决读数（D125 估计耗时不经旁路记录）。
+func TestArbiterServiceEnumerateRetrieveMatchesDecide(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 8, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	resp := s.Decide(context.Background(), arbReq("hash-a", "hash-b"))
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("decide action = %v reason %q, want retrieve baseline", resp.GetAction(), resp.GetReason())
+	}
+	enumResp, ok := s.EnumerateRetrieve(context.Background(), arbReq("hash-a", "hash-b"))
+	if !ok || enumResp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("enumerate = (%v, %v), want retrieve listed", enumResp, ok)
+	}
+	blocks := 0
+	for _, lb := range enumResp.GetLayerBlocks() {
+		blocks += len(lb.GetBlocks())
+	}
+	if blocks != 2 {
+		t.Fatalf("enumerate blocks = %d, want 2 located entries", blocks)
+	}
+	if got, want := groupsShape(enumResp), groupsShape(resp); len(got) != len(want) {
+		t.Fatalf("groups = %+v, want shape %+v", got, want)
+	} else {
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("group %d = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	}
+	retrieve, recompute := s.LastCosts()
+	if retrieve <= 0 || recompute <= 0 {
+		t.Errorf("last costs after enumerate = (%v, %v), want decide values kept", retrieve, recompute)
+	}
+}
+
+// TestArbiterServiceEnumerateRetrieveMissedUnlisted 覆盖旁路枚举的不可行退化
+// （D125、D70、D92）：索引无命中与形态不支持分块取回都返回未列出、响应为 nil，
+// 不制造空块列表响应，由调用方退回重算语义。
+func TestArbiterServiceEnumerateRetrieveMissedUnlisted(t *testing.T) {
+	s := newArbiterServiceWith(t, index.New())
+	if resp, ok := s.EnumerateRetrieve(context.Background(), arbReq("hash-x")); ok || resp != nil {
+		t.Errorf("all missed = (%v, %v), want unlisted nil response", resp, ok)
+	}
+	form := arbForm()
+	form.ChunkedRetrieval = false
+	q := index.NewQuerier(index.New(), index.BuildForm(form), func() bool { return false }, nil)
+	s2 := NewArbiterService(q, form, arbitrate.New(stubTables{}))
+	if resp, ok := s2.EnumerateRetrieve(context.Background(), arbReq("hash-a")); ok || resp != nil {
+		t.Errorf("form not chunked = (%v, %v), want unlisted nil response", resp, ok)
+	}
+}

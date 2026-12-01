@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -32,9 +33,15 @@ TRACE_META_FIELDS = (
 TRACE_REQUEST_FIELDS = ("t_ms", "n_input", "session", "text")
 WAITING_METRIC = "vllm:num_requests_waiting"
 ENGINE_LOG_PREFIX = "engine-"
+DECISION_LOG_PREFIX = "decision-"
+DECISION_NODES = "node-1"
 WARMUP_LOG_NAME = "warmup.log"
 ROUND_LOG_NAME = "loadgen.log"
 GATEWAY_READY_PATH = "/v1/models"
+
+# bench 按轮启动的决策服务实例登记（D93 装置接线）：单槽——监听 :9200 的实例
+# 至多一个，启动前停旧、主流程收尾停最后一轮，登记即生命周期的事实来源。
+_managed_decision: dict[str, int] | None = None
 
 
 class GatewayError(RuntimeError):
@@ -47,6 +54,30 @@ class EngineError(RuntimeError):
 
 class DependencyError(RuntimeError):
     pass
+
+
+class DecisionError(RuntimeError):
+    pass
+
+
+def decision_round_env(
+    tier: str,
+    group: str,
+    cell_id: str,
+    mode: str,
+    rep: int,
+    stage: str | None = None,
+) -> dict[str, str]:
+    """当轮决策服务三路径 env（D93、D13）：决策记录 decision.jsonl、退回事件表
+    fallback.jsonl（D124）与驱逐事件表 evict.jsonl（D129）按轮目录注入。决策
+    侧三个写入器都以追加模式打开文件，父目录必须已存在，轮目录由
+    start_decision_for_round 在启动前预创建。"""
+    run_dir = config.round_dir(tier, group, cell_id, mode, rep, stage)
+    return {
+        config.ENV_DECISION_RECORD_PATH: str(run_dir / "decision.jsonl"),
+        config.ENV_DECISION_FALLBACK_EVENT_PATH: str(run_dir / "fallback.jsonl"),
+        config.ENV_DECISION_RETENTION_EVENT_PATH: str(run_dir / "evict.jsonl"),
+    }
 
 
 def _probe_component_endpoints(group: str) -> None:
@@ -368,6 +399,107 @@ def stop_engine(tier: str) -> None:
         path.unlink()
     except FileNotFoundError:
         pass
+
+
+def _decision_port_free(port: int) -> bool:
+    # 端口占用探测（D93 装置接线约定 2）：连接成功即已被占用。常驻决策实例的
+    # 记录路径指向别处，静默复用会让当轮记录继续落错位置，占用即显式失败。
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", port), timeout=config.DECISION_PROBE_TIMEOUT_S
+        ):
+            return False
+    except OSError:
+        return True
+
+
+def _wait_decision_ready(port: int, pid: int, timeout_s: float) -> None:
+    # 决策服务就绪等待（D93 装置接线约定 4）：TCP 拨号连上即视为就绪，与
+    # probe_grpc_endpoint 的探活口径同源；进程提前退出立即报错不等到超时。
+    deadline = time.monotonic() + timeout_s
+    last = "尚无响应"
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            raise DecisionError(f"决策服务进程提前退出（pid={pid}）")
+        try:
+            with socket.create_connection(
+                ("127.0.0.1", port), timeout=config.DECISION_PROBE_TIMEOUT_S
+            ):
+                return
+        except OSError as exc:
+            last = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.5)
+    raise DecisionError(f"决策服务端口 {port} 就绪检查未通过: {last}")
+
+
+def start_decision_for_round(
+    tier: str,
+    group: str,
+    cell_id: str,
+    mode: str,
+    rep: int,
+    *,
+    stage: str | None = None,
+) -> dict[str, int]:
+    """按轮启动决策服务实例（D93 装置接线约定 1）：每轮开跑前由 recheck 钩子
+    调用，三个路径 env 指向当轮轮目录（decision_round_env）；启动前先停上一轮
+    实例，组间与轮间切换统一由「启动前停旧」承载。端口占用显式失败（约定 2，
+    不允许静默复用常驻实例）；轮目录预创建（决策侧写入器用追加模式，父目录
+    必须已存在）；就绪等待失败即杀进程清理（约定 4）。表配置 env
+    （KVFERRY_COST_TABLE_*、KVFERRY_DECISION_FORM_*）沿用操作者环境原值，
+    bench 不组装。"""
+    global _managed_decision
+    stop_managed_decision()
+    port = config.DECISION_PORT
+    if not _decision_port_free(port):
+        raise DecisionError(
+            f"决策服务端口 {port} 已被占用；bench 按轮管理决策服务（D93），"
+            "请先停掉常驻决策实例再重跑（常驻实例的记录路径指向别处，"
+            "静默复用会让当轮记录继续落错位置）"
+        )
+    env_paths = decision_round_env(tier, group, cell_id, mode, rep, stage)
+    Path(env_paths[config.ENV_DECISION_RECORD_PATH]).parent.mkdir(
+        parents=True, exist_ok=True
+    )
+    command = [
+        str(config.decision_bin()),
+        "-listen",
+        config.DECISION_LISTEN_ADDR,
+        "-nodes",
+        DECISION_NODES,
+    ]
+    env = os.environ.copy()
+    env.update(env_paths)
+    log_path = config.logs_dir(tier) / f"{DECISION_LOG_PREFIX}{group}-{rep}.log"
+    process = _spawn(command, log_path, env)
+    _managed_decision = {"pid": process.pid}
+    try:
+        _wait_decision_ready(port, process.pid, config.DECISION_READY_TIMEOUT_S)
+    except Exception:
+        stop_managed_decision()
+        raise
+    return dict(_managed_decision)
+
+
+def stop_managed_decision() -> None:
+    """停掉 bench 按轮启动的决策服务实例：幂等（无实例直接返回）。recheck 主
+    流程成功或抛错都要清理（D93 装置接线约定 1 的 finally 语义），真实入口在
+    recheck.main 收尾调用；组间与轮间切换在 start_decision_for_round 内触发。"""
+    global _managed_decision
+    if _managed_decision is None:
+        return
+    procs = [_managed_decision]
+    _managed_decision = None
+    _stop_pids(procs)
+
+
+def ensure_round_dir_available(run_dir: Path) -> None:
+    """轮目录可写检查：run_meta.json 已存在即该轮已执行过，拒绝覆盖；目录被
+    决策服务按轮启动预创建（D93 装置接线）或仅含 0 字节占位表不算产物，允许
+    run_round 继续建表（init_round_tables 对已存在目录与表文件按 exist_ok
+    兼容，不清空）。"""
+    if (run_dir / record.RUN_META_FILE).exists():
+        raise EngineError(f"轮目录已有产物，拒绝覆盖: {run_dir}")
 
 
 def start_engine(
@@ -1064,8 +1196,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
             f"轨迹模型档 {meta.get('model_tier')} 与本次 {spec.tier} 不一致，重新生成轨迹"
         )
     run_dir = config.round_dir(spec.tier, spec.group, spec.cell.cell_id, spec.mode, spec.rep)
-    if run_dir.exists():
-        raise EngineError(f"轮目录已存在，拒绝覆盖: {run_dir}")
+    ensure_round_dir_available(run_dir)
     record.init_round_tables(run_dir)
     identity = {
         "round": f"{spec.mode}-{spec.rep}",

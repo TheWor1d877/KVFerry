@@ -550,7 +550,7 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
 
 def test_upstream_decision_excludes_hbm_hit_prefix(hub):
     _arm_hub(hub)
-    hashes = _hashes(3)
+    hashes = _hashes(4)
     keys = [h.hex() for h in hashes]
     call = FakeDecisionCall(
         _response(
@@ -651,7 +651,7 @@ def test_upstream_decision_blocks_truncated_to_remaining_tokens(hub):
 
 def test_upstream_decision_carries_per_block_nodes(hub):
     _arm_hub(hub)
-    hashes = _hashes(3)
+    hashes = _hashes(4)
     keys = [h.hex() for h in hashes]
     call = FakeDecisionCall(
         _response(

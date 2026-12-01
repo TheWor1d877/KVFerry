@@ -13,6 +13,9 @@ from typing import Any
 import config
 
 
+RUN_META_FILE = "run_meta.json"
+
+
 def jsonl_line(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
 
@@ -60,8 +63,8 @@ def append_drill(run_dir: Path, record: dict[str, Any]) -> None:
 
 
 def write_run_meta(run_dir: Path, meta: dict[str, Any]) -> Path:
-    path = run_dir / "run_meta.json"
-    tmp = run_dir / "run_meta.json.tmp"
+    path = run_dir / RUN_META_FILE
+    tmp = run_dir / (RUN_META_FILE + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(meta, handle, ensure_ascii=False, indent=2)
         handle.write("\n")

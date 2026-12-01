@@ -364,7 +364,7 @@ def test_layer_reading_reported_in_decision_query(hub):
 def test_binding_baseline_equals_latest_reading(hub):
     bindings: list[Binding] = []
     _arm_hub(hub, registrar=bindings.append)
-    hashes = _hashes(2)
+    hashes = _hashes(3)
     agg = HookAggregator()
     reporter = HookReporter(sink=agg.feed, clock=FakeClock(0))
     reporter.on_layer_advance(layer_no=3)
@@ -389,7 +389,7 @@ def test_binding_baseline_equals_latest_reading(hub):
 def test_binding_baseline_roundtrip_through_registrar(hub):
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=4, slots=4)
     _arm_hub(hub, registrar=SchedulerRegistrar(sched))
-    hashes = _hashes(2)
+    hashes = _hashes(3)
     agg = HookAggregator()
     reporter = HookReporter(sink=agg.feed, clock=FakeClock(0))
     reporter.on_layer_advance(layer_no=3)
@@ -411,7 +411,7 @@ def test_binding_baseline_roundtrip_through_registrar(hub):
 def test_layer_nos_mismatch_falls_back_without_baseline(hub):
     bindings: list[Binding] = []
     _arm_hub(hub, registrar=bindings.append)
-    hashes = _hashes(2)
+    hashes = _hashes(3)
     agg = HookAggregator()
     reporter = HookReporter(sink=agg.feed, clock=FakeClock(0))
     reporter.on_layer_advance(layer_no=3)

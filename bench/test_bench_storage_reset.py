@@ -257,6 +257,9 @@ def test_engine_hook_clears_storage_every_rep(bench, monkeypatch):
     monkeypatch.setattr(loadgen, "start_engine", fake_start_engine)
     monkeypatch.setattr(loadgen, "reset_engine", fake_reset_engine)
     monkeypatch.setattr(loadgen, "reset_storage", fake_reset_storage)
+    # D93 装置接线：钩子在引擎清态后按轮启动决策服务，与本测试焦点正交，
+    # 桩掉避免触碰真实二进制与端口。
+    monkeypatch.setattr(loadgen, "start_decision_for_round", lambda **kwargs: {})
     monkeypatch.setenv(loadgen.config.ENV_STORAGE_ADMIN_ENDPOINT, ADMIN_ENDPOINT)
 
     hook = recheck.make_engine_hook(_plan(recheck))

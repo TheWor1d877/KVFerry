@@ -50,6 +50,9 @@ const (
 // 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
 var _ fallback.TableStatusSource = (*costtable.Reloader)(nil)
 
+// version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
+var version = "dev"
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -242,8 +245,9 @@ func run(args []string) int {
 		return 1
 	}
 	log.Info("decision serving", telemetry.Fields{
-		NodeID: "decision",
-		Result: *listen,
+		NodeID:  "decision",
+		Result:  *listen,
+		Version: version,
 	})
 	if err := gsrv.Serve(lis); err != nil {
 		fmt.Fprintln(os.Stderr, err)

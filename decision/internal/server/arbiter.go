@@ -10,6 +10,10 @@ import (
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
 
+// 编译期断言（D125）：生产仲裁装配实现旁路块枚举出口，force_action 强制取回
+// 经同一索引口径产出真实块列表，旁路不再退化空响应。
+var _ RetrieveEnumerator = (*ArbiterService)(nil)
+
 // ArbiterService 把命中查询与决策算术装配成决策查询服务的仲裁出口（D70、D72）：
 // 请求按前缀哈希链逐块查块索引定位命中块（D67、D89），同块多份登记全部进来源层
 // 选路候选，索引未登记的哈希不进账，链上全部未登记时按缺行口径输出重算（D92）。
@@ -29,13 +33,54 @@ func NewArbiterService(querier *index.Querier, form index.FormConfig, arb *arbit
 }
 
 // Decide 把决策查询请求转成仲裁输入执行裁决（D67、D72）：形态裁决在最前，
-// 不支持分块取回直接输出不可取回，不查索引不查表（D70）；排队延迟、在途占用
-// 比例与在飞块数不随请求携带，快照对应项为零值；登记层位到表行路径的映射按
-// 本机 nvme-direct、远端 tcp-remote（D91）。
+// 不支持分块取回直接输出不可取回，不查索引不查表（D70）；块定位经 locate 与
+// 旁路枚举共用同一索引查找口径（D125）；链上全部未登记时按缺行口径输出重算
+// （D92）。
 func (s *ArbiterService) Decide(_ context.Context, req *api.DecisionQueryRequest) *api.DecisionQueryResponse {
 	if !s.form.ChunkedRetrieval {
 		return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
 	}
+	in := s.locate(req)
+	if len(in.Blocks) == 0 {
+		return &api.DecisionQueryResponse{
+			Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE,
+			Reason: arbitrate.ReasonArithmetic,
+		}
+	}
+	d := s.arb.Decide(in)
+	s.mu.Lock()
+	s.last = d
+	s.mu.Unlock()
+	return FromArbitration(d)
+}
+
+// EnumerateRetrieve 旁路强制取回的块枚举（D125）：实现 RetrieveEnumerator，块
+// 定位与正常仲裁共用同一 locate（同一索引查找口径），算术与期限经仲裁实现的
+// 枚举出口执行，只旁路最终动作选择这一步比较；形态不支持分块取回（D70）、索引
+// 无命中（D92 缺行口径，与 Decide 输出重算的现状语义一致）或任一块候选路径缺行
+// 时返回未列出，由调用方退回重算语义，不制造空块列表响应。旁路不做迟滞比较，
+// 不写最近一次裁决出口（D125 估计耗时不经旁路记录）。
+func (s *ArbiterService) EnumerateRetrieve(_ context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, bool) {
+	if !s.form.ChunkedRetrieval {
+		return nil, false
+	}
+	in := s.locate(req)
+	if len(in.Blocks) == 0 {
+		return nil, false
+	}
+	d, ok := s.arb.EnumerateRetrieve(in)
+	if !ok {
+		return nil, false
+	}
+	return FromArbitration(d), true
+}
+
+// locate 把决策查询请求转成仲裁输入（D67、D89）：逐块查块索引定位命中块，同块
+// 多份登记全部进来源层选路候选，索引未登记的哈希不进账；排队延迟、在途占用
+// 比例与在飞块数不随请求携带，快照对应项为零值；登记层位到表行路径的映射按
+// 本机 nvme-direct、远端 tcp-remote（D91）。正常仲裁与旁路枚举共用本定位，
+// 两条路径的索引查找口径一致（D125）。
+func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 	in := arbitrate.Input{
 		PrefixHashes:  req.GetPrefixHashes(),
 		Snapshot:      SnapshotFromRequest(req),
@@ -54,17 +99,7 @@ func (s *ArbiterService) Decide(_ context.Context, req *api.DecisionQueryRequest
 		}
 		in.Blocks = append(in.Blocks, b)
 	}
-	if len(in.Blocks) == 0 {
-		return &api.DecisionQueryResponse{
-			Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE,
-			Reason: arbitrate.ReasonArithmetic,
-		}
-	}
-	d := s.arb.Decide(in)
-	s.mu.Lock()
-	s.last = d
-	s.mu.Unlock()
-	return FromArbitration(d)
+	return in
 }
 
 // LastCosts 返回最近一次裁决的取回与重算估计耗时（D84），并发决策下取完成

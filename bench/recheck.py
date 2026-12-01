@@ -3,9 +3,10 @@
 三遍组（D125）：正常组（kvferry，决策走真实仲裁）与强制对照组（fetch-all
 强制取回、recompute-all 强制重算，决策经 force_action 旁路）在同一固定种子
 轨迹上各跑 reps 轮，每轮前经编排钩子重启引擎清 KV 池，并把存储层经管理端点
-复位回空态（三组同起点，对照成立前置）；逐请求按 request id
-对齐 TTFT，每请求取 reps 轮中位数，强制取回与强制重算的中位数较小者为该
-请求的实测最优边，对照正常组决策结果统计选错边占比与损失分布。
+复位回空态（三组同起点，对照成立前置）；决策服务由 bench 按轮启动与停止
+（D93 装置接线），决策记录与退回、驱逐事件表按当轮轮目录注入；逐请求按
+request id 对齐 TTFT，每请求取 reps 轮中位数，强制取回与强制重算的中位数
+较小者为该请求的实测最优边，对照正常组决策结果统计选错边占比与损失分布。
 
 硬断言清单（任务书步骤 7，任何一条不符立即终止并输出具体条目，禁止跑完再
 统一验收）：
@@ -28,6 +29,7 @@ import argparse
 import json
 import math
 import os
+import re
 import statistics
 import sys
 from collections import Counter
@@ -263,7 +265,9 @@ def _majority_action(actions: list[str]) -> str | None:
 
 
 def align_requests(
-    artifacts: dict[tuple[str, int], RepArtifacts], reps: int
+    artifacts: dict[tuple[str, int], RepArtifacts],
+    reps: int,
+    local_hits: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """逐请求按 request id 对齐三遍组 TTFT 并产出对照行。
 
@@ -273,6 +277,10 @@ def align_requests(
     自身各 rep 间不齐）或正常组决策记录缺行都按硬断言 2 终止，交集基准会把
     共同缺失的请求静默排除，不采用。实测最优边取强制取回与强制重算中位数的
     较小者，两者相等记 tie（决策不选错、损失记零）。
+    local_hits 是引擎日志判定为本地前缀全命中的请求 id（D67：已命中前缀不进
+    决策查询，此类请求合法地无决策行）：从正常组决策缺行检查中豁免，并从对照
+    行排除——三组对该请求都是本地 prefill，取回决策无从谈起，计入误差只会
+    制造假选错。
     """
     base_ids: set[str] = set()
     for group in RECHECK_GROUPS:
@@ -285,15 +293,18 @@ def align_requests(
             if absent:
                 missing[f"{group}-{rep}"] = absent
     decision_missing: dict[str, list[str]] = {}
+    exempt = local_hits or set()
     for rep in range(1, reps + 1):
-        absent = sorted(base_ids - set(artifacts[(NORMAL_GROUP, rep)].decisions))
+        absent = sorted(
+            base_ids - set(artifacts[(NORMAL_GROUP, rep)].decisions) - exempt
+        )
         if absent:
             decision_missing[f"{NORMAL_GROUP}-{rep}"] = absent
     assert_alignment_complete(missing, decision_missing, len(base_ids))
 
     edge_median_group = {"retrieve": "fetch-all", "recompute": "recompute-all"}
     rows: list[dict[str, Any]] = []
-    for request_id in sorted(base_ids):
+    for request_id in sorted(base_ids - exempt):
         medians = {
             group: statistics.median(
                 [
@@ -470,7 +481,10 @@ def run_recheck(
             assert_ttft_sane(
                 list(art.ttft_ms.values()), label=f"组 {group} rep {rep}"
             )
-    rows = align_requests(artifacts, plan.reps)
+    local_hits = local_hit_request_ids(
+        plan.tier, [int(p) for p in plan.engine_ports]
+    )
+    rows = align_requests(artifacts, plan.reps, local_hits=local_hits)
     for group in RECHECK_GROUPS:
         assert_ttft_sane(
             [row["median_ms"][group] for row in rows],
@@ -481,6 +495,50 @@ def run_recheck(
     write_report(directory, rows, summary)
     summary["report_dir"] = str(directory)
     return summary
+
+
+_CMPL_TAIL_RE = re.compile(r"-\d+-[0-9a-f]{8,}$")
+
+_LOOKUP_LINE_RE = re.compile(
+    r"upstream lookup request_id=(\S+) blocks=(\d+) matched=\d+"
+)
+
+
+def _external_request_id(request_id: str) -> str:
+    """把引擎内部请求 id 归一化到负载台 id 空间：vLLM 对带 X-Request-Id 的
+    请求生成 cmpl-<外部id>-<序号>-<哈希> 形式的内部 id（对齐键同空间约定），
+    决策查询携带的是内部 id，对齐前剥去包装；非 cmpl 前缀原样返回。"""
+    if not request_id.startswith("cmpl-"):
+        return request_id
+    return _CMPL_TAIL_RE.sub("", request_id[len("cmpl-"):]).strip()
+
+
+def local_hit_request_ids(tier: str, engine_ports: list[int]) -> set[str]:
+    """从引擎日志收集本地前缀全命中的请求 id（外部 id 空间）。
+
+    D67：已命中前缀不进决策查询，前缀全命中（start_block >= blocks）的请求
+    合法地无决策行。引擎日志是共享 logs 层产物，行含结构化 lookup 字段；解析
+    失败或文件缺失按空集合处理，不阻塞对齐。三组共用引擎端口，日志跨组追加，
+    命中行只需存在即构成豁免证据。"""
+    hits: set[str] = set()
+    from loadgen import ENGINE_LOG_PREFIX
+
+    for port in engine_ports:
+        log_path = config.logs_dir(tier) / f"{ENGINE_LOG_PREFIX}{port}.log"
+        if not log_path.is_file():
+            continue
+        with open(log_path, encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                m = _LOOKUP_LINE_RE.search(line)
+                if not m:
+                    continue
+                blocks, start_block = int(m.group(2)), 0
+                sb = re.search(r"start_block=(\d+)", line)
+                if sb:
+                    start_block = int(sb.group(1))
+                if blocks > 0 and start_block >= blocks:
+                    hits.add(_external_request_id(m.group(1)))
+    return hits
 
 
 def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
@@ -520,7 +578,7 @@ def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
                     continue
                 if not isinstance(row, dict):
                     continue
-                request_id = str(row.get("request_id") or "")
+                request_id = _external_request_id(str(row.get("request_id") or ""))
                 if request_id:
                     decisions[request_id] = row
     causes = metrics.get("n_failed_by_cause")
@@ -549,7 +607,13 @@ def make_engine_hook(plan: RecheckPlan) -> EngineHook:
     正常组的引擎命令不同，组切换即换装配），同组后续 rep 经 reset_engine 重启
     副本清 KV 池。存储层复位接在引擎清态之后（start_engine 与 reset_engine
     内部均经 loadgen._clear_storage 调存储管理端点，此时无在飞写，无在飞请求）。
-    引擎命令构造复用 loadgen.build_vllm_command。"""
+    引擎命令构造复用 loadgen.build_vllm_command。决策服务按轮由 bench 管理
+    生命周期（D93 装置接线）：引擎清态后、run_round 前启动当轮实例，三个路径
+    env 指向当轮轮目录；门槛直接用 RECHECK_GROUPS 而非依赖表的
+    decision-service 标记——两个强制组走 force_action 旁路，决策记录与事件
+    仍由决策服务写入（GROUP_DEPENDENCIES 未给它们标 decision-service）。
+    start_decision_for_round 内部先停上一轮实例，组间与轮间切换统一承载，
+    最后一轮实例由真实入口 main 的 finally 停止（成功或抛错都执行）。"""
     import loadgen
 
     def hook(group: str, rep: int) -> None:
@@ -564,6 +628,14 @@ def make_engine_hook(plan: RecheckPlan) -> EngineHook:
             )
         else:
             loadgen.reset_engine(plan.tier, group)
+        if group in RECHECK_GROUPS:
+            loadgen.start_decision_for_round(
+                tier=plan.tier,
+                group=group,
+                cell_id=plan.cell.cell_id,
+                mode=plan.mode,
+                rep=rep,
+            )
 
     return hook
 
@@ -657,15 +729,20 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         reps=args.reps,
     )
-    summary = run_recheck(
-        plan,
-        engine_hook=make_engine_hook(plan),
-        round_runner=make_round_runner(plan),
-        root=report_root,
-        explicit_report_dir=(
-            Path(args.report_dir).expanduser() if args.report_dir else None
-        ),
-    )
+    try:
+        summary = run_recheck(
+            plan,
+            engine_hook=make_engine_hook(plan),
+            round_runner=make_round_runner(plan),
+            root=report_root,
+            explicit_report_dir=(
+                Path(args.report_dir).expanduser() if args.report_dir else None
+            ),
+        )
+    finally:
+        # D93 装置接线：bench 按轮启动的决策服务实例在主流程成功或抛错后都要
+        # 清理（finally 语义）；hook 内启动时已停旧实例，此处收尾最后一轮实例。
+        loadgen.stop_managed_decision()
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

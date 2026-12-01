@@ -1129,7 +1129,7 @@ def test_hit_query_goes_through_decision_client(hub):
 def test_hbm_hit_prefix_not_in_decision_query(hub):
     """HBM 已命中的前缀不进决策查询（D67）：查询只带剩余前缀。"""
     _arm_hub(hub)
-    hashes = _hashes(3)
+    hashes = _hashes(4)
     keys = [h.hex() for h in hashes]
     call = FakeDecisionCall(
         _decision_response(

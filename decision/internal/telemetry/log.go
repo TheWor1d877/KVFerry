@@ -50,6 +50,8 @@ type Fields struct {
 	FromState    string
 	ToState      string
 	Retry        int64
+	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
+	Version string
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希或节点与分片序号加时间戳，
@@ -162,6 +164,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Retry > 0 {
 		attrs = append(attrs, slog.Int64("retry", f.Retry))
+	}
+	if f.Version != "" {
+		attrs = append(attrs, slog.String("version", f.Version))
 	}
 	return attrs
 }

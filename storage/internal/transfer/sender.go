@@ -34,6 +34,11 @@ var (
 // 否则对端不读时连接会永久占住 goroutine。
 const sendWaitTimeout = 60 * time.Second
 
+// batchIdleGap 是批级聚合的空闲间隔。同一连接上相邻两块的完成时刻间隔超过
+// 该值视为两批，对应接收端两次取回；批尾由下一块到达或连接断开兜底落日志。
+// 纯旁路打点，聚合状态挂在既有连接读循环内，不引入同步点。
+const batchIdleGap = 100 * time.Millisecond
+
 // SegmentSource 是发送端从段层需要的只读能力（最小接口）。
 // Store 实现 File、Lookup、SegmentDataCRC 与 SegmentBlockHash，本包不依赖段内部布局。
 type SegmentSource interface {
@@ -79,6 +84,14 @@ type Sender struct {
 	maxBlockBytes uint32
 	log           *telemetry.Logger
 
+	// nodeID 是本存储节点标识，批级日志的 node_id 字段来源。连接接入前
+	// 通过 SetNodeID 设置，与 SetLimiter 同一装配约定。
+	nodeID string
+
+	// batches 按连接聚合成功搬运批次，读循环 goroutine 独占批内字段，
+	// map 访问走 mu。
+	batches map[string]*sendBatch
+
 	// limiter 只挂在数据帧发送前，nil 表示关闭限速（rate_limit_mbps=0）。
 	limiter *Limiter
 
@@ -112,7 +125,14 @@ func NewSender(segments SegmentSource, lru *cache.LRU, maxBlockBytes uint32, log
 		conns:         make(map[string]net.Conn),
 		zcs:           make(map[string]zeroCopySession),
 		zcDisabled:    make(map[string]bool),
+		batches:       make(map[string]*sendBatch),
 	}
+}
+
+// SetNodeID 设置本存储节点标识，供批级日志的 node_id 字段使用。
+// 应在连接接入前调用。
+func (s *Sender) SetNodeID(nodeID string) {
+	s.nodeID = nodeID
 }
 
 var _ Handler = (*Sender)(nil)
@@ -138,16 +158,22 @@ func (s *Sender) RegisterConn(connID string, c net.Conn) {
 	s.mu.Unlock()
 }
 
-// UnregisterConn 由 Server 在连接断开时回调，同时回收该连接的 zerocopy 会话。
+// UnregisterConn 由 Server 在连接断开时回调，同时回收该连接的 zerocopy 会话
+// 与批级聚合残批：残批在锁内摘除、锁外落日志。
 func (s *Sender) UnregisterConn(connID string) {
 	s.mu.Lock()
 	delete(s.conns, connID)
 	delete(s.zcDisabled, connID)
 	zc := s.zcs[connID]
 	delete(s.zcs, connID)
+	b := s.batches[connID]
+	delete(s.batches, connID)
 	s.mu.Unlock()
 	if zc != nil {
 		zc.Close()
+	}
+	if b != nil {
+		s.emitBatch(connID, b)
 	}
 }
 
@@ -454,6 +480,7 @@ func (s *Sender) zeroCopyFor(connID string, conn net.Conn) zeroCopySession {
 }
 
 func (s *Sender) logSendDone(connID, hash string, seq, bytes int64, start time.Time, medium string, rateWait time.Duration) {
+	done := time.Now()
 	s.log.Info("transfer send done", telemetry.Fields{
 		TraceID:    telemetry.NewTraceID(connID, hash),
 		ConnID:     connID,
@@ -463,10 +490,59 @@ func (s *Sender) logSendDone(connID, hash string, seq, bytes int64, start time.T
 		StateFrom:  "sending",
 		StateTo:    "sent",
 		Bytes:      bytes,
-		DurationMs: time.Since(start).Milliseconds(),
+		DurationMs: done.Sub(start).Milliseconds(),
 		RateWaitMs: rateWait.Milliseconds(),
 		Result:     "ok",
 		Layer:      medium,
+	})
+	s.recordBatch(connID, bytes, start, done)
+}
+
+// sendBatch 聚合一条连接上连续成功搬运的一批块。字段只在连接读循环
+// goroutine 内读写，map 归属由 Sender.mu 保护。
+type sendBatch struct {
+	count int64
+	bytes int64
+	start time.Time
+	last  time.Time
+}
+
+// recordBatch 把一次成功搬运并入该连接的当前批。相邻块完成间隔超过
+// batchIdleGap 时先落上一批日志再开新批；聚合状态不进数据面主路径，
+// mu 只覆盖 map 归属，日志在锁外输出。
+func (s *Sender) recordBatch(connID string, bytes int64, blockStart, blockDone time.Time) {
+	s.mu.Lock()
+	b := s.batches[connID]
+	if b != nil && blockDone.Sub(b.last) > batchIdleGap {
+		delete(s.batches, connID)
+		s.mu.Unlock()
+		s.emitBatch(connID, b)
+		s.mu.Lock()
+		b = nil
+	}
+	if b == nil {
+		b = &sendBatch{}
+		s.batches[connID] = b
+	}
+	if b.count == 0 {
+		b.start = blockStart
+	}
+	b.count++
+	b.bytes += bytes
+	b.last = blockDone
+	s.mu.Unlock()
+}
+
+// emitBatch 落一条批级日志：blocks 数、总字节、批内首块开始到最后一块完成
+// 的耗时与来源节点。
+func (s *Sender) emitBatch(connID string, b *sendBatch) {
+	s.log.Info("transfer batch sent", telemetry.Fields{
+		NodeID:     s.nodeID,
+		ConnID:     connID,
+		Blocks:     b.count,
+		Bytes:      b.bytes,
+		DurationMs: b.last.Sub(b.start).Milliseconds(),
+		Result:     "ok",
 	})
 }
 

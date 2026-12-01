@@ -20,11 +20,23 @@ ENV_FETCH_BUDGET = "KVFERRY_FETCH_BUDGET_BYTES"
 ENV_CONNECTOR_BUDGET = "KVFERRY_CONNECTOR_BUDGET_BYTES"
 ENV_COST_TABLE_VERSION = "KVFERRY_COST_TABLE_VERSION"
 ENV_COST_TABLE_ROOT = "KVFERRY_COST_TABLE_ROOT"
+ENV_DECISION_BIN = "KVFERRY_DECISION_BIN"
+ENV_DECISION_RECORD_PATH = "KVFERRY_DECISION_RECORD_PATH"
+ENV_DECISION_FALLBACK_EVENT_PATH = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"
+ENV_DECISION_RETENTION_EVENT_PATH = "KVFERRY_DECISION_RETENTION_EVENT_PATH"
 
 # 表版本目录命名与 calibrate/tables.py 的 _DIR_NAME_RE 同口径：UTC 时刻目录名，
 # 消费方按目录名字典序取最新（D29）。
 _VERSION_DIR_RE = re.compile(r"^\d{8}T\d{6}Z$")
 GRPC_PROBE_TIMEOUT_S = 5.0
+
+# 决策服务按轮生命周期管理（D93 装置接线）：bench 在 recheck 编排中按轮启动
+# 与停止决策服务实例，监听地址与实验部署口径一致（:9200，单节点 node-1）；
+# 端口占用探测与就绪等待复用 TCP 拨号口径（probe_grpc_endpoint 同源）。
+DECISION_LISTEN_ADDR = ":9200"
+DECISION_PORT = 9200
+DECISION_READY_TIMEOUT_S = 60.0
+DECISION_PROBE_TIMEOUT_S = 1.0
 
 
 DEFAULT_DATA_ROOT = "~/kvferry-bench/data"
@@ -440,6 +452,18 @@ def storage_admin_endpoint() -> str | None:
 def decision_endpoint() -> str | None:
     value = os.environ.get(ENV_DECISION_ENDPOINT, "").strip()
     return value or None
+
+
+def decision_bin() -> Path:
+    """决策服务二进制路径（D93 装置接线）：经 KVFERRY_DECISION_BIN 注入，缺失
+    报错不猜——路径错误若到运行时才暴露，排障会被指向组件而非装置。"""
+    raw = os.environ.get(ENV_DECISION_BIN, "").strip()
+    if not raw:
+        raise ValueError(
+            f"未配置 {ENV_DECISION_BIN}；装置按轮管理决策服务生命周期（D93），"
+            "需要 kvferry-decision 二进制的完整路径"
+        )
+    return Path(raw).expanduser()
 
 
 def group_needs_kvferry_storage(group: str) -> bool:

@@ -1536,7 +1536,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         num_tokens = getattr(request, "num_tokens", None)
         if isinstance(num_tokens, int) and num_tokens > 0:
             remaining = max(0, num_tokens - num_computed_tokens)
-            blocks = blocks[: remaining // block_size]
+            # 外部命中留尾：vLLM 调度要求本地至少有 1 个新 token 可算
+            # （scheduler 的 num_new_tokens>0 断言），全量命中会把请求顶进
+            # 零计算断言；命中块数按 remaining-1 截断，尾块交给本地 prefill。
+            blocks = blocks[: max(0, (remaining - 1) // block_size)]
         if not blocks:
             logger.info(
                 "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
