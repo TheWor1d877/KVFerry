@@ -74,7 +74,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install tools
-        run: pip install ruff==0.17.6 pytest==9.2.0
+        run: pip install ruff==0.17.6 pytest==9.2.0 grpcio==1.85.3 protobuf==7.36.2
+        # grpcio/protobuf 版本取自 scripts/requirements.lock：calibrate 的
+        # interbench 与 preset_blocks 测试加载 connector 生成的 storage_pb2。
       - name: Lint
         run: ruff check calibrate
       - name: Format check
