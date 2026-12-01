@@ -1,0 +1,226 @@
+"""负载台的端到端就绪门禁与失败计数自测（不依赖 GPU 与真实 vLLM）。
+
+覆盖 recheck 冒烟守恒缺口（发送 189 完成 174、发送 30 完成 15）的根因：副本
+重启窗口内网关把上游摘除，最早一批请求收到 503 no healthy upstream；引擎
+/health 已 200 时这段窗口通常还没走完。用本地假网关复现摘除窗口，验证门禁
+等到通路恢复、失败请求按来源归类、request_done 落失败原因。
+
+模块加载口径同 test_bench_recheck.py：config/record/overlap_groups 以别名进
+sys.modules，运行阶段临时覆盖原名，fixture 退出即还原。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+_BENCH_DIR = Path(__file__).resolve().parent
+_BENCH_ALIASES = (
+    "bench_loadgen_config",
+    "bench_loadgen_record",
+    "bench_loadgen_overlap_groups",
+    "bench_loadgen_loadgen",
+)
+
+
+def _load_bench_module(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, _BENCH_DIR / filename)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def loadgen():
+    saved = {name: sys.modules.get(name) for name in ("config", "record", "overlap_groups")}
+    bench_config = _load_bench_module("bench_loadgen_config", "config.py")
+    sys.modules["config"] = bench_config
+    try:
+        bench_record = _load_bench_module("bench_loadgen_record", "record.py")
+        sys.modules["record"] = bench_record
+        bench_overlap = _load_bench_module(
+            "bench_loadgen_overlap_groups", "overlap_groups.py"
+        )
+        sys.modules["overlap_groups"] = bench_overlap
+        yield _load_bench_module("bench_loadgen_loadgen", "loadgen.py")
+    finally:
+        for name in _BENCH_ALIASES:
+            sys.modules.pop(name, None)
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+def _serve(statuses: list[int], fallback: int = 200):
+    """本地假网关：按序返回给定状态码，用尽后按 fallback 返回。
+
+    返回 (server, hits)，hits 记录实际收到的路径，便于断言门禁的轮询次数。
+    """
+    hits: list[str] = []
+    state = {"index": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            hits.append(self.path)
+            index = state["index"]
+            state["index"] += 1
+            code = statuses[index] if index < len(statuses) else fallback
+            body = (
+                b'{"data":[]}'
+                if code < 400
+                else b'{"error":{"message":"no healthy upstream"}}'
+            )
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # 静默测试流量
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, hits
+
+
+def _stop(server):
+    server.shutdown()
+    server.server_close()
+
+
+# ---- 根因复现：网关摘除窗口内开跑，门禁等到通路恢复 ----
+
+
+def test_wait_gateway_ready_waits_out_no_healthy_window(loadgen):
+    server, hits = _serve([503, 503, 503], fallback=200)
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+        loadgen.wait_gateway_ready(endpoint, timeout_s=10.0, interval_s=0.01)
+    finally:
+        _stop(server)
+    assert hits == [loadgen.GATEWAY_READY_PATH] * 4
+    assert len(hits) == 4
+
+
+def test_wait_gateway_ready_timeout_reports_last_status(loadgen):
+    server, _ = _serve([503], fallback=503)
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(loadgen.GatewayError) as excinfo:
+            loadgen.wait_gateway_ready(endpoint, timeout_s=0.05, interval_s=0.01)
+    finally:
+        _stop(server)
+    message = str(excinfo.value)
+    assert "HTTP 503" in message
+    assert loadgen.GATEWAY_READY_PATH in message
+
+
+# ---- 失败请求归类：守恒缺口必须能指明来源 ----
+
+
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [
+        (
+            'RuntimeError: HTTP 503: b\'{"error":{"message":"no healthy upstream"}}\'',
+            "gateway_no_healthy_upstream",
+        ),
+        ("RuntimeError: HTTP 400: b'bad request'", "http_error"),
+        ("httpx.ConnectError: [Errno 111] Connection refused", "connect_error"),
+        ("httpx.ReadTimeout: timed out", "timeout"),
+        ("RuntimeError: boom", "other"),
+        (None, "unknown"),
+    ],
+)
+def test_failure_cause_classifies_errors(loadgen, error, cause):
+    assert loadgen._failure_cause({"error": error}) == cause
+
+
+def test_summarize_counts_failed_by_cause(loadgen):
+    requests = [{"n_input": 10}, {"n_input": 20}, {"n_input": 30}]
+    results = [
+        {
+            "request_id": "req-0",
+            "n_input": 10,
+            "ttft_ms": 100.0,
+            "output_tokens": 4,
+            "cached_tokens": None,
+            "completed": True,
+            "error": None,
+        },
+        {
+            "request_id": "req-1",
+            "n_input": 20,
+            "ttft_ms": None,
+            "output_tokens": 0,
+            "cached_tokens": None,
+            "completed": False,
+            "error": 'RuntimeError: HTTP 503: b\'{"error":{"message":"no healthy upstream"}}\'',
+        },
+        {
+            "request_id": "req-2",
+            "n_input": 30,
+            "ttft_ms": None,
+            "output_tokens": 0,
+            "cached_tokens": None,
+            "completed": False,
+            "error": "httpx.ConnectError: [Errno 111] Connection refused",
+        },
+    ]
+    metrics = loadgen._summarize({}, requests, results, "native")
+    assert metrics["n_planned"] == 3
+    assert metrics["n_completed"] == 1
+    assert metrics["n_failed"] == 2
+    assert metrics["n_failed_by_cause"] == {
+        "gateway_no_healthy_upstream": 1,
+        "connect_error": 1,
+    }
+
+
+# ---- 失败请求逐条落盘：request_done 带 completed 与 error ----
+
+
+class _BoomClient:
+    def stream(self, *args, **kwargs):
+        raise RuntimeError(
+            'HTTP 503: b\'{"error":{"message":"no healthy upstream"}}\''
+        )
+
+
+def test_send_one_logs_failure_reason(loadgen, tmp_path):
+    spec = SimpleNamespace(
+        group="kvferry",
+        group_params={},
+        tier="S",
+        max_output_tokens=4,
+        gateway="http://127.0.0.1:9000",
+    )
+    request = {"session": 1, "n_input": 3, "text": "hello"}
+    log_path = tmp_path / loadgen.ROUND_LOG_NAME
+    logger = loadgen.RoundLogger(log_path, {"round": "hot-1", "group": "kvferry"})
+    result = asyncio.run(
+        loadgen._send_one(_BoomClient(), spec, request, "hot1-000000", logger, None)
+    )
+    logger.close()
+    assert result["completed"] is False
+    assert "no healthy upstream" in result["error"]
+    assert result["ttft_ms"] is None
+    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(events) == 1
+    assert events[0]["event"] == "request_done"
+    assert events[0]["request_id"] == "hot1-000000"
+    assert events[0]["completed"] is False
+    assert "no healthy upstream" in events[0]["error"]

@@ -1,0 +1,19 @@
+# deploy 渲染入口：kubectl kustomize deploy 输出安装清单。
+# 开发渲染用下面 newTag（与仓库最新 git tag 逐字一致，CLAUDE.md 版本规范）；
+# 发布渲染由 release.yml 先把 images 改写为 @sha256 digest 再输出
+# install.yaml（docs/RELEASE.md）。组件 YAML 里的镜像标签不手改。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - storage-daemonset.yaml
+  - decision-deployment.yaml
+  - gateway-configmap.yaml
+  - gateway-deployment.yaml
+  - gateway-service.yaml
+images:
+  - name: ghcr.io/thewor1d877/kvferry/kvferry-storage
+    newTag: v0.1.0
+  - name: ghcr.io/thewor1d877/kvferry/kvferry-decision
+    newTag: v0.1.0
+  - name: ghcr.io/thewor1d877/kvferry/kvferry-gateway
+    newTag: v0.1.0

@@ -1,0 +1,21 @@
+# 网关镜像多阶段构建；从仓库根执行：docker build -f deploy/Dockerfile.gateway .
+# 基础镜像用官方短名，拉取加速由 docker daemon 的 registry-mirrors 处理；
+# Go module 代理经 ARG GOPROXY 注入，默认公共代理；VERSION 经 -ldflags 注入
+# 二进制（docs/RELEASE.md），缺省 dev。
+ARG GOPROXY=https://goproxy.cn,direct
+
+FROM golang:1.22-alpine AS build
+ARG GOPROXY
+ARG VERSION=dev
+ENV GOPROXY=${GOPROXY}
+WORKDIR /src
+COPY gateway/ gateway/
+# gateway 模块无跨模块 import，go.work 单独生成只含本模块。
+RUN printf 'go 1.22\n\nuse ./gateway\n' > go.work \
+    && cd gateway && go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/gateway ./cmd/gateway
+
+FROM alpine:3.20
+RUN addgroup -S kvferry && adduser -S -u 10001 -G kvferry kvferry
+COPY --from=build /out/gateway /usr/local/bin/gateway
+USER kvferry
+ENTRYPOINT ["/usr/local/bin/gateway"]

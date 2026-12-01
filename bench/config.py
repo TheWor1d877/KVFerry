@@ -1,0 +1,671 @@
+"""装置参数唯一来源：默认值、常量、格定义与路径推导。"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import socket
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ENV_DATA_ROOT = "KVFERRY_BENCH_DATA_ROOT"
+ENV_GATEWAY_ENDPOINT = "KVFERRY_GATEWAY_ENDPOINT"
+ENV_STORAGE_ENDPOINT = "KVFERRY_STORAGE_ENDPOINT"
+ENV_STORAGE_ADMIN_ENDPOINT = "KVFERRY_STORAGE_ADMIN_ENDPOINT"
+ENV_DECISION_ENDPOINT = "KVFERRY_DECISION_ENDPOINT"
+ENV_FETCH_BUDGET = "KVFERRY_FETCH_BUDGET_BYTES"
+ENV_CONNECTOR_BUDGET = "KVFERRY_CONNECTOR_BUDGET_BYTES"
+ENV_COST_TABLE_VERSION = "KVFERRY_COST_TABLE_VERSION"
+ENV_COST_TABLE_ROOT = "KVFERRY_COST_TABLE_ROOT"
+ENV_DECISION_BIN = "KVFERRY_DECISION_BIN"
+ENV_DECISION_RECORD_PATH = "KVFERRY_DECISION_RECORD_PATH"
+ENV_DECISION_FALLBACK_EVENT_PATH = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"
+ENV_DECISION_RETENTION_EVENT_PATH = "KVFERRY_DECISION_RETENTION_EVENT_PATH"
+
+# 表版本目录命名与 calibrate/tables.py 的 _DIR_NAME_RE 同口径：UTC 时刻目录名，
+# 消费方按目录名字典序取最新（D29）。
+_VERSION_DIR_RE = re.compile(r"^\d{8}T\d{6}Z$")
+GRPC_PROBE_TIMEOUT_S = 5.0
+
+# 决策服务按轮生命周期管理（D93 装置接线）：bench 在 recheck 编排中按轮启动
+# 与停止决策服务实例，监听地址与实验部署口径一致（:9200，单节点 node-1）；
+# 端口占用探测与就绪等待复用 TCP 拨号口径（probe_grpc_endpoint 同源）。
+DECISION_LISTEN_ADDR = ":9200"
+DECISION_PORT = 9200
+DECISION_READY_TIMEOUT_S = 60.0
+DECISION_PROBE_TIMEOUT_S = 1.0
+
+
+DEFAULT_DATA_ROOT = "~/kvferry-bench/data"
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+TIERS = ("S", "M", "L")
+MODEL_NAME_BY_TIER = {
+    "S": "Qwen/Qwen3-1.7B",
+    "M": "Qwen/Qwen3-4B",
+    "L": "Qwen/Qwen3-8B",
+}
+MODEL_DIR_BY_TIER = {
+    "S": "qwen3-1.7b",
+    "M": "qwen3-4b",
+    "L": "qwen3-8b",
+}
+MODEL_ROOT = Path.home() / "models"
+TOKEN_LIMIT_BY_TIER = {"S": 16 * 1024, "M": 30 * 1024, "L": 16 * 1024}
+MIN_GPU_GIB_BY_TIER = {"S": 7, "M": 22, "L": 18}
+
+LENGTH_SHORT_RANGE = (512, 2048)
+LENGTH_MID_RANGE = (2048, 8192)
+LENGTH_LONG_MAIN_RANGE = (12288, 16384)
+LENGTH_LONG_TAIL_RANGE = (8192, 12288)
+LENGTH_LONG_MAIN_SHARE = 0.9
+LENGTH_TIERS = ("short", "mid", "long")
+
+PREFIX_TAGS = ("p0", "p50", "p80")
+PREFIX_RATIO_BY_TAG = {"p0": 0.0, "p50": 0.5, "p80": 0.8}
+LOAD_TIERS = ("low", "high")
+
+SESSION_MULTI_TURN_SHARE = 0.7   # D25、R14
+SESSION_ROUNDS_RANGE = (2, 4)    # D25：多轮会话轮数采样范围（含端点）
+SESSION_ROUND_GROWTH = (256, 1024)  # D25：轮间增量 token 数范围
+
+LOW_LOAD_SCALE = 0.5
+HIGH_LOAD_SCALE = 1.5
+MEASURE_WINDOW_S = 300
+SAT_SAMPLE_INTERVAL_S = 1
+HIGH_LOAD_MIN_BACKLOG_S = 30
+HIGH_LOAD_MIN_BUSY_RATIO = 0.95
+LOW_LOAD_MAX_BUSY_RATIO = 0.10
+
+LOADGEN_CPU_SAT_PCT = 90.0
+LOADGEN_CONNECTION_SAT = 1024
+
+KV_BYTES_PER_GIB = 1024 ** 3
+DEFAULT_PORT = 8000
+DEFAULT_HEALTH_TIMEOUT_S = 180.0
+DEFAULT_REQUEST_TIMEOUT_S = 3600.0
+DEFAULT_MAX_OUTPUT_TOKENS = 128
+DEFAULT_REPS = 2
+DEFAULT_SEED = 0
+DEFAULT_CELL = "all"
+DEFAULT_MODE = "all"
+DEFAULT_GROUP = "native"
+
+# 决策误差复核对照驱动（步骤 7）与逐轮产物按 stage 分根：bench 根取 data_root
+# 的父目录，其下 prod 与 smoke 两个产物根目录树同构（runs/recheck/logs/
+# summary/procs），与 data_root 下的共享数据层（轨迹、底稿语料）互不重叠；
+# 冒烟与正式跑同 cell/mode/rep 的轮目录落各自根下，不共用不覆盖。
+ENV_RECHECK_STAGE = "KVFERRY_BENCH_RECHECK_STAGE"
+RECHECK_STAGE_SMOKE = "smoke"
+RECHECK_STAGE_PROD = "prod"
+DEFAULT_RECHECK_STAGE = RECHECK_STAGE_PROD
+DEFAULT_RECHECK_REPS = 3
+
+# 重叠执行两表（D101/D102）：overlap.jsonl 是每请求三时刻与占比的逐请求
+# 表，steps.jsonl 是引擎逐步落盘的步时间表（占比分子来源，与钩子 step 上报
+# 同构）；既有组两表保持空表。
+TABLES = (
+    "decision.jsonl",
+    "fallback.jsonl",
+    "evict.jsonl",
+    "warmup.jsonl",
+    "drill.jsonl",
+    "overlap.jsonl",
+    "steps.jsonl",
+)
+
+GROUPS = (
+    "native",
+    "fetch-all",
+    "recompute-all",
+    "sticky-static",
+    "connector",
+    "kvferry",
+    "overlap",
+    "serial",
+)
+
+GROUP_SPEC: dict[str, dict[str, Any]] = {
+    "native": {
+        "storage": None,
+        "fetch_policy": None,
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+    },
+    "fetch-all": {
+        "storage": "kvferry",
+        "fetch_policy": "force-fetch",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+    },
+    "recompute-all": {
+        "storage": "kvferry",
+        "fetch_policy": "force-recompute",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+    },
+    "sticky-static": {
+        "storage": "layered",
+        "fetch_policy": "static",
+        "needs_fetch_budget": True,
+        "needs_connector_budget": False,
+        "offload": None,
+    },
+    "connector": {
+        "storage": "vllm-cpu-offload",
+        "fetch_policy": None,
+        "needs_fetch_budget": False,
+        "needs_connector_budget": True,
+        "offload": "vllm-offloading-connector",
+    },
+    "kvferry": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+    },
+    # 重叠与串行两组（D102）：组配置与 kvferry 组一致，共用同一批轨迹与格子；
+    # 重叠执行开关承载在组配置 overlap_mode，不进 connector 配置键。串行组
+    # 关闭重叠执行：等待取回的请求占住调度器，窗口内不推进其他请求的计算步，
+    # 占比作口径对照点。
+    "overlap": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "overlap_mode": "on",
+    },
+    "serial": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "overlap_mode": "off",
+    },
+}
+
+# force_action 旁路动作枚举值（D125）：与 decision/api/decision.proto 的
+# ForceAction 枚举对齐（RETRIEVE=1、RECOMPUTE=2），0 即不旁路。bench 不依赖
+# connector 侧 proto 生成物，数值以这里为基准，connector 原样透传。
+FORCE_ACTION_RETRIEVE = 1
+FORCE_ACTION_RECOMPUTE = 2
+
+COMPONENT_LABELS = {
+    "kvferry-storage": "KVFerry 存储",
+    "layered-storage": "分层存储",
+    "fetch-engine": "取回组件",
+    "decision-service": "决策服务",
+    "vllm-offloading-connector": "vLLM CPU offload 连接器",
+}
+
+GROUP_DEPENDENCIES = {
+    "native": (),
+    "fetch-all": ("kvferry-storage", "fetch-engine"),
+    "recompute-all": ("kvferry-storage", "fetch-engine"),
+    "sticky-static": ("layered-storage", "fetch-engine"),
+    "connector": ("vllm-offloading-connector",),
+    "kvferry": ("kvferry-storage", "decision-service", "fetch-engine"),
+    # 两组依赖与 kvferry 一致（D102）。
+    "overlap": ("kvferry-storage", "decision-service", "fetch-engine"),
+    "serial": ("kvferry-storage", "decision-service", "fetch-engine"),
+}
+
+# 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列。
+STORAGE_GROUPS = (
+    "fetch-all",
+    "recompute-all",
+    "sticky-static",
+    "kvferry",
+    "overlap",
+    "serial",
+)
+
+SUMMARY_COLUMNS = (
+    "tier",
+    "group",
+    "cell",
+    "mode",
+    "valid_reps",
+    "ttft_p50_ms",
+    "ttft_p90_ms",
+    "prefix_hit_rate",
+    "prompt_tokens",
+    "cached_tokens",
+    "fetch_bytes",
+    # 重叠执行列（D101/D102）：占比为各轮轮值（窗口时长加权）的均值，
+    # pinned 主口径与 pageable 降级口径分列，首 token 时间同口径分列。
+    "overlap_ratio",
+    "overlap_ratio_pageable",
+    "ttft_p50_pinned_ms",
+    "ttft_p50_pageable_ms",
+)
+
+
+@dataclass(frozen=True)
+class Cell:
+    cell_id: str
+    prefix_tag: str
+    prefix_ratio: float
+    length_tier: str
+    load_tier: str
+
+
+def _build_cells() -> tuple[Cell, ...]:
+    cells: list[Cell] = []
+    for prefix_tag in PREFIX_TAGS:
+        for length_tier in LENGTH_TIERS:
+            for load_tier in LOAD_TIERS:
+                cell_id = f"{prefix_tag}-len{length_tier}-{load_tier}"
+                cells.append(
+                    Cell(
+                        cell_id=cell_id,
+                        prefix_tag=prefix_tag,
+                        prefix_ratio=PREFIX_RATIO_BY_TAG[prefix_tag],
+                        length_tier=length_tier,
+                        load_tier=load_tier,
+                    )
+                )
+    return tuple(cells)
+
+
+CELLS = _build_cells()
+CELL_IDS = tuple(cell.cell_id for cell in CELLS)
+CELL_BY_ID = {cell.cell_id: cell for cell in CELLS}
+CELL_RE = re.compile(r"^(p0|p50|p80)-len(short|mid|long)-(low|high)$")
+
+
+def normalize_tier(tier: str) -> str:
+    value = tier.strip().upper()
+    if value not in TIERS:
+        raise ValueError(f"未知模型档: {tier}（取值 {'/'.join(TIERS)}）")
+    return value
+
+
+def parse_cell(cell_id: str) -> Cell:
+    cell_id = cell_id.strip()
+    if cell_id == "all":
+        raise ValueError(
+            "--cell all 不适用：本入口按单格组织产物与报告（一次对照或一次单格"
+            "重生成只对应一个格），必须显式给单个格 ID；正确用法示例："
+            "--cell p50-lenmid-high（格 ID 形如 "
+            "p<0|50|80>-len<short|mid|long>-<low|high>；全族批量见 run.py 的 "
+            "--cell all）"
+        )
+    if not CELL_RE.match(cell_id) or cell_id not in CELL_BY_ID:
+        raise ValueError(
+            f"未知格 ID: {cell_id}（形如 p<0|50|80>-len<short|mid|long>-<low|high>）"
+        )
+    return CELL_BY_ID[cell_id]
+
+
+def resolve_cells(cell: str) -> tuple[Cell, ...]:
+    cell = cell.strip()
+    if cell == "all":
+        return CELLS
+    return (parse_cell(cell),)
+
+
+def resolve_modes(mode: str) -> tuple[str, ...]:
+    mode = mode.strip()
+    if mode == "all":
+        return ("cold", "hot")
+    if mode not in ("cold", "hot"):
+        raise ValueError(f"未知跑法: {mode}（取值 cold/hot/all）")
+    return (mode,)
+
+
+def resolve_group(group: str) -> str:
+    group = group.strip()
+    if group == "all":
+        return "all"
+    if group not in GROUPS:
+        raise ValueError(f"未知组: {group}（取值 {'/'.join(GROUPS)}/all）")
+    return group
+
+
+def load_scale_for(load_tier: str) -> float:
+    if load_tier == "low":
+        return LOW_LOAD_SCALE
+    if load_tier == "high":
+        return HIGH_LOAD_SCALE
+    raise ValueError(f"未知压力档: {load_tier}")
+
+
+def data_root() -> Path:
+    raw = os.environ.get(ENV_DATA_ROOT, DEFAULT_DATA_ROOT)
+    return Path(raw).expanduser()
+
+
+def ensure_data_root() -> Path:
+    root = data_root()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def bench_root() -> Path:
+    """bench 根：data_root 的父目录，prod 与 smoke 两个 stage 根的父目录。"""
+    return data_root().parent
+
+
+def stage_root(stage: str | None = None) -> Path:
+    """stage 产物根（prod/smoke 分根唯一入口）：prod = bench根/prod，
+    smoke = bench根/smoke，与 data_root 下的共享数据层互不重叠。
+    stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE，未声明按 prod（正式实验是
+    装置服务对象，冒烟走显式声明隔离）。
+    """
+    resolved = (
+        stage
+        if stage is not None
+        else os.environ.get(ENV_RECHECK_STAGE, DEFAULT_RECHECK_STAGE)
+    )
+    resolved = resolved.strip().lower()
+    if resolved == RECHECK_STAGE_PROD:
+        return bench_root() / RECHECK_STAGE_PROD
+    if resolved == RECHECK_STAGE_SMOKE:
+        return bench_root() / RECHECK_STAGE_SMOKE
+    raise ValueError(
+        f"未知对照阶段: {resolved!r}（取值 {RECHECK_STAGE_SMOKE}/{RECHECK_STAGE_PROD}）"
+    )
+
+
+def traces_dir(tier: str) -> Path:
+    # 轨迹是跨 run 复用的共享数据，恒落 data_root（data 层），不随 stage 分根。
+    return data_root() / "traces" / tier
+
+
+def trace_path(tier: str, cell_id: str) -> Path:
+    return traces_dir(tier) / f"trace-{cell_id}.jsonl"
+
+
+def runs_root(tier: str, stage: str | None = None) -> Path:
+    return stage_root(stage) / "runs" / tier
+
+
+def cell_dir(
+    tier: str, group: str, cell_id: str, stage: str | None = None
+) -> Path:
+    return runs_root(tier, stage) / group / cell_id
+
+
+def round_dir(
+    tier: str,
+    group: str,
+    cell_id: str,
+    mode: str,
+    rep: int,
+    stage: str | None = None,
+) -> Path:
+    return cell_dir(tier, group, cell_id, stage) / f"{mode}-{rep}"
+
+
+def quarantine_dir(
+    tier: str, group: str, cell_id: str, stage: str | None = None
+) -> Path:
+    return cell_dir(tier, group, cell_id, stage) / "quarantine"
+
+
+def summary_path(tier: str, stage: str | None = None) -> Path:
+    return stage_root(stage) / "summary" / tier / "summary.csv"
+
+
+def procs_path(tier: str, stage: str | None = None) -> Path:
+    return stage_root(stage) / "procs" / f"{tier}.json"
+
+
+def logs_dir(tier: str, stage: str | None = None) -> Path:
+    # 引擎日志与预热日志按 stage 分根：冒烟拉起的副本与正式跑的副本日志分开，
+    # 与副本登记（procs_path）同根。
+    return stage_root(stage) / "logs" / tier
+
+
+def default_model_path(tier: str) -> Path:
+    return MODEL_ROOT / MODEL_DIR_BY_TIER[tier]
+
+
+def gateway_endpoint() -> str | None:
+    value = os.environ.get(ENV_GATEWAY_ENDPOINT, "").strip()
+    return value or None
+
+
+def storage_endpoint() -> str | None:
+    value = os.environ.get(ENV_STORAGE_ENDPOINT, "").strip()
+    return value or None
+
+
+def storage_admin_endpoint() -> str | None:
+    # 存储层复位管理端点（HTTP，kvferry-storage -admin-listen 开启），与业务
+    # gRPC 端点分开；bench 依赖 kvferry 存储的组每 rep 清态经此端点复位。
+    value = os.environ.get(ENV_STORAGE_ADMIN_ENDPOINT, "").strip()
+    return value or None
+
+
+def decision_endpoint() -> str | None:
+    value = os.environ.get(ENV_DECISION_ENDPOINT, "").strip()
+    return value or None
+
+
+def decision_bin() -> Path:
+    """决策服务二进制路径（D93 装置接线）：经 KVFERRY_DECISION_BIN 注入，缺失
+    报错不猜——路径错误若到运行时才暴露，排障会被指向组件而非装置。"""
+    raw = os.environ.get(ENV_DECISION_BIN, "").strip()
+    if not raw:
+        raise ValueError(
+            f"未配置 {ENV_DECISION_BIN}；装置按轮管理决策服务生命周期（D93），"
+            "需要 kvferry-decision 二进制的完整路径"
+        )
+    return Path(raw).expanduser()
+
+
+def group_needs_kvferry_storage(group: str) -> bool:
+    # 依赖表是唯一口径：kvferry-storage 组件依赖即需 KVFERRY_STORAGE_ENDPOINT，
+    # layered-storage 组（sticky-static）不在此列。
+    return "kvferry-storage" in GROUP_DEPENDENCIES[group]
+
+
+def group_needs_decision_service(group: str) -> bool:
+    return "decision-service" in GROUP_DEPENDENCIES[group]
+
+
+def _split_grpc_endpoint(endpoint: str) -> tuple[str, int]:
+    # gRPC 端点格式：host:port；IPv6 写 [host]:port；监听通配 ":port" 与 "0.0.0.0"
+    # 统一按 127.0.0.1 探活。带 scheme 或缺端口属配置错误，直接报错不猜。
+    text = endpoint.strip()
+    if "://" in text:
+        raise ValueError(f"gRPC 端点不接受 URL scheme: {endpoint}")
+    if text.startswith("["):
+        host, sep, rest = text[1:].partition("]")
+        port_text = rest.lstrip(":") if sep else ""
+        if not sep or not port_text or ":" in port_text:
+            raise ValueError(f"gRPC 端点 IPv6 形式须为 [host]:port: {endpoint}")
+    else:
+        host, sep, port_text = text.rpartition(":")
+        if not sep or ":" in port_text or not port_text:
+            raise ValueError(f"gRPC 端点须为 host:port: {endpoint}")
+    try:
+        port = int(port_text)
+    except ValueError:
+        raise ValueError(f"gRPC 端点端口不是整数: {endpoint}") from None
+    if not 0 < port < 65536:
+        raise ValueError(f"gRPC 端点端口越界: {endpoint}")
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    return host, port
+
+
+def probe_grpc_endpoint(endpoint: str | None, env_name: str, label: str) -> str:
+    """gRPC 组件端点连接前探活：读地址、TCP 拨号验证可达，就绪才继续。
+
+    协议选型（TODO B 类条目一）：存储与决策的就绪判定协议统一为 gRPC 标准健康
+    检查（grpc.health.v1），服务端实现见 storage/internal/server/health.go 与
+    decision/internal/health/grpc.go，探活复用业务 gRPC 端口，不另开 HTTP 健康端口。
+    bench 不引入 grpcio（不新增第三方依赖），消费侧探活取 TCP 拨号口径，验证端口
+    监听与进程可达；完整 health.v1 Check 由 Go 侧挂载路径（取回组件）执行。
+    """
+    if not endpoint:
+        raise ValueError(
+            f"未配置 {env_name}；{label} 不降级为无地址轮次（与网关端点不降级口径一致）"
+        )
+    host, port = _split_grpc_endpoint(endpoint)
+    try:
+        with socket.create_connection((host, port), timeout=GRPC_PROBE_TIMEOUT_S):
+            pass
+    except OSError as exc:
+        raise ValueError(
+            f"{label} 端点探活失败: {endpoint}（{type(exc).__name__}: {exc}）"
+        ) from None
+    return endpoint
+
+
+def _int_env(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    return int(raw)
+
+
+def fetch_budget_bytes() -> int | None:
+    return _int_env(ENV_FETCH_BUDGET)
+
+
+def connector_budget_bytes() -> int | None:
+    return _int_env(ENV_CONNECTOR_BUDGET)
+
+
+def cost_table_version() -> str:
+    # 代价表版本注入链（TODO B 类条目二）：calibrate write_version 在
+    # KVFERRY_COST_TABLE_ROOT 下落版本目录（UTC 时刻目录名，D29）→ 本函数读取 →
+    # run_meta.json 的 cost_table_version 记真实版本。优先级：显式
+    # KVFERRY_COST_TABLE_VERSION 最高（校准复跑指定历史版本）；未声明时按
+    # calibrate/tables.py 同口径扫描表库根取字典序最新版本目录名。
+    # 版本目录缺失（根未设、根不可读、根下无版本目录）一律记 unknown，不报错、
+    # 不猜测：unknown 正是决策侧「表缺失退回」的语义基础（D30、D36），掩盖缺失
+    # 会让退回链路失去触发条件。
+    explicit = os.environ.get(ENV_COST_TABLE_VERSION, "").strip()
+    if explicit:
+        return explicit
+    return _latest_table_version(os.environ.get(ENV_COST_TABLE_ROOT, ""))
+
+
+def _latest_table_version(root_text: str) -> str:
+    if not root_text:
+        return "unknown"
+    root = Path(root_text).expanduser()
+    try:
+        candidates = sorted(
+            p.name
+            for p in root.iterdir()
+            if p.is_dir() and _VERSION_DIR_RE.fullmatch(p.name)
+        )
+    except OSError:
+        return "unknown"
+    return candidates[-1] if candidates else "unknown"
+
+
+
+def group_force_action(group: str) -> int | None:
+    """强制对照组的决策旁路动作（D125）：fetch-all 强制取回、recompute-all
+    强制重算，经引擎装配的 kv_connector_extra_config 注入 connector 构造，随
+    决策查询携带，决策侧跳过仲裁直接输出指定动作（决策记录标 bypass）。其余组
+    返回 None 不带旁路动作，kvferry 组决策走真实仲裁。
+    """
+    if group == "fetch-all":
+        return FORCE_ACTION_RETRIEVE
+    if group == "recompute-all":
+        return FORCE_ACTION_RECOMPUTE
+    return None
+
+
+def group_launch_params(group: str) -> dict[str, Any]:
+    spec = GROUP_SPEC[group]
+    params: dict[str, Any] = {"route": "sticky"}
+    if spec["fetch_policy"] is not None:
+        params["fetch-policy"] = spec["fetch_policy"]
+    if spec["needs_fetch_budget"]:
+        params["fetch-budget"] = fetch_budget_bytes()
+    if spec["needs_connector_budget"]:
+        params["connector-budget"] = connector_budget_bytes()
+    if spec["storage"] is not None:
+        params["storage"] = spec["storage"]
+    if spec["offload"] is not None:
+        params["offload"] = spec["offload"]
+    overlap_mode = spec.get("overlap_mode")
+    if overlap_mode is not None:
+        # 重叠执行开关经组启动参数传引擎副本（D102：开关承载在 bench 组配置）。
+        params["overlap-mode"] = overlap_mode
+    return params
+
+
+def group_dependency_error(group: str) -> str | None:
+    dependencies = GROUP_DEPENDENCIES[group]
+    if not dependencies:
+        return None
+    labels = "、".join(COMPONENT_LABELS.get(item, item) for item in dependencies)
+    params = group_launch_params(group)
+    rendered = ", ".join(f"{key}={value}" for key, value in params.items())
+    return (
+        f"依赖组件未就绪：组 {group} 需要 {labels}"
+        f"（装置阶段未实现，D14/D15；已解析配置: {rendered}）"
+    )
+
+
+def seed_for_cell(seed: int, cell_id: str) -> int:
+    digest = hashlib.sha256(f"{seed}:{cell_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bench_code_version() -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def machine_info() -> dict[str, str]:
+    info = {"gpu_name": "unknown", "driver_version": "unknown"}
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,driver_version",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            first = result.stdout.strip().splitlines()[0]
+            parts = [part.strip() for part in first.split(",")]
+            if parts:
+                info["gpu_name"] = parts[0]
+            if len(parts) > 1:
+                info["driver_version"] = parts[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info

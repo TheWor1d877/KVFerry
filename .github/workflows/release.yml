@@ -1,0 +1,101 @@
+# L3 发布：push tag vX.Y.Z 触发。先对 tag commit 重跑 L2 全量验证（路径 C，
+# .github/PIPELINE.md），通过后构建三组件镜像推 GHCR（tag 与镜像 tag 逐字一致，
+# CLAUDE.md 版本规范），kustomization images 改写为 @sha256 digest 渲染
+# install.yaml，建 Release 并上传发布物（docs/RELEASE.md）。
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/main.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      REGISTRY: ghcr.io
+      OWNER: thewor1d877
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag format
+        run: |
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "tag '$TAG' 不符合 vX.Y.Z"; exit 1; }
+
+      - name: Extract changelog section
+        run: |
+          awk -v t="$TAG" 'index($0, "## ["t"]") == 1 {flag=1; next} /^## /{flag=0} flag' \
+            CHANGELOG.md > release-notes.md
+          test -s release-notes.md || {
+            echo "CHANGELOG.md 没有 $TAG 版本条目，不空发版本"; exit 1; }
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push images
+        run: |
+          set -e
+          for img in kvferry-storage kvferry-decision kvferry-gateway; do
+            dockerfile="deploy/Dockerfile.${img#kvferry-}"
+            docker build -f "$dockerfile" --build-arg VERSION="$TAG" \
+              -t "$REGISTRY/$OWNER/kvferry/$img:$TAG" .
+            docker push "$REGISTRY/$OWNER/kvferry/$img:$TAG"
+          done
+
+      - name: Collect digests
+        run: |
+          for img in kvferry-storage kvferry-decision kvferry-gateway; do
+            docker image inspect "$REGISTRY/$OWNER/kvferry/$img:$TAG" \
+              --format '{{index .RepoDigests 0}}'
+          done > /tmp/digests.txt
+          test "$(wc -l < /tmp/digests.txt)" -eq 3
+
+      - name: Render install.yaml with digests
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          refs = [l.strip() for l in open("/tmp/digests.txt") if l.strip()]
+          p = pathlib.Path("deploy/kustomization.yaml")
+          t = p.read_text()
+          for ref in refs:
+              repo, digest = ref.split("@", 1)
+              pat = re.compile(
+                  r"(?m)^(\s*-\s+name:\s*" + re.escape(repo) + r"\n\s*)newTag:\s*\S+\s*$")
+              new, n = pat.subn(lambda m: m.group(1) + "digest: " + digest, t)
+              if n != 1:
+                  sys.exit(f"kustomization images 里没有 {repo} 的 newTag 条目")
+              t = new
+          p.write_text(t)
+          PY
+          kubectl kustomize deploy > install.yaml
+          images=$(grep -c 'image: ghcr.io/thewor1d877/kvferry/.*@sha256:' install.yaml)
+          test "$images" -eq 3 || {
+            echo "install.yaml 的 digest 镜像引用数不符（$images != 3）"; exit 1; }
+
+      - name: Checksums
+        run: sha256sum install.yaml > SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" --title "$TAG" --notes-file release-notes.md \
+            install.yaml SHA256SUMS

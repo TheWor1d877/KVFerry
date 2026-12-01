@@ -1,0 +1,276 @@
+"""数据帧接收装配的端到端测试（D56/D58）。"""
+
+import socket
+import time
+
+import pytest
+
+from kvferry_connector.assembly import Assembly
+from kvferry_connector.buffer import PinnedPool
+from kvferry_connector.conn import recv_frame
+from kvferry_connector.frame import (
+    FRAME_ACK,
+    FRAME_DATA,
+    FRAME_HEADER_SIZE,
+    RESULT_FAILED,
+    RESULT_OK,
+    Frame,
+    FrameTooLargeError,
+    encode,
+)
+
+DATA = b"block-bytes-0123456789"
+MAX_BLOCK_BYTES = 1 << 20
+OFFSET = 8 << 20
+
+
+class _Recorder:
+    """收集 copy_to_hbm 调用与完成事件，替代真实 HBM 与上层上报。"""
+
+    def __init__(self) -> None:
+        self.copies: list[tuple[bytes, str, int]] = []
+        self.events: list = []
+
+    def copy_to_hbm(self, slot_view, block_id: str, offset: int) -> None:
+        self.copies.append((bytes(slot_view), block_id, offset))
+
+    def on_complete(self, event) -> None:
+        self.events.append(event)
+
+
+def _pair():
+    a, b = socket.socketpair()
+    a.settimeout(2.0)
+    b.settimeout(2.0)
+    return a, b
+
+
+def _data_frame(data: bytes = DATA) -> Frame:
+    return Frame(
+        type=FRAME_DATA,
+        block_id="blk1",
+        segment_offset=OFFSET,
+        length=len(data),
+        data=data,
+    )
+
+
+def test_receive_data_assembles_and_acks_ok():
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete)
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        before = time.monotonic_ns() // 1_000_000
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        after = time.monotonic_ns() // 1_000_000
+
+        assert ok is True
+        assert rec.copies == [(DATA, "blk1", OFFSET)]
+        assert len(rec.events) == 1
+        event = rec.events[0]
+        assert event.block_id == "blk1"
+        assert before <= event.completed_at_ms <= after
+        # 完成事件时刻取单调时钟毫秒，字段为整数毫秒。
+        assert isinstance(event.completed_at_ms, int)
+        assert pool.free_count == 1
+
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.type == FRAME_ACK
+        assert ack.result == RESULT_OK
+        assert ack.block_id == "blk1"
+    finally:
+        a.close()
+        b.close()
+
+
+def test_tampered_crc_acks_failed_without_copy():
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete)
+    a, b = _pair()
+    try:
+        buf = bytearray(encode(_data_frame()))
+        buf[-1] ^= 0xFF
+        a.sendall(bytes(buf))
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+
+        assert ok is False
+        assert rec.copies == []
+        assert rec.events == []
+        assert pool.free_count == 1
+
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.type == FRAME_ACK
+        assert ack.result == RESULT_FAILED
+        assert ack.block_id == "blk1"
+    finally:
+        a.close()
+        b.close()
+
+
+def test_half_block_acks_failed_without_copy():
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete)
+    a, b = _pair()
+    try:
+        buf = encode(_data_frame())
+        cut = FRAME_HEADER_SIZE + len(DATA) // 2
+        a.sendall(buf[:cut])
+        a.shutdown(socket.SHUT_WR)
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+
+        assert ok is False
+        assert rec.copies == []
+        assert rec.events == []
+        assert pool.free_count == 1
+
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.type == FRAME_ACK
+        assert ack.result == RESULT_FAILED
+    finally:
+        a.close()
+        b.close()
+
+
+def test_length_over_block_bytes_closes_connection():
+    # 池只有 8 字节，帧声明长度更大，无法安全丢弃未知大小数据，关闭连接并抛错。
+    pool = PinnedPool(8, 8)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete)
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        with pytest.raises(FrameTooLargeError):
+            asm.receive_data(b, request_id="r1", source_node="nodeA")
+
+        assert rec.copies == []
+        assert rec.events == []
+        # 接收端已关闭连接，后续读取得到断线而不是把残留字节错位成下一帧。
+        assert b.fileno() == -1
+        with pytest.raises(ConnectionError):
+            recv_frame(a, MAX_BLOCK_BYTES)
+    finally:
+        a.close()
+        b.close()
+
+
+def test_no_free_slot_discards_payload_and_keeps_stream_sync():
+    pool = PinnedPool(64, 64)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete)
+    a, b = _pair()
+    try:
+        held = pool.acquire()
+        assert held is not None
+        assert pool.free_count == 0
+
+        next_data = b"next-block"
+        next_frame = Frame(
+            type=FRAME_DATA,
+            block_id="blk2",
+            segment_offset=OFFSET + 64,
+            length=len(next_data),
+            data=next_data,
+        )
+        a.sendall(encode(_data_frame()) + encode(next_frame))
+
+        ok1 = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok1 is False
+        assert rec.copies == []
+        assert rec.events == []
+        ack1 = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack1.type == FRAME_ACK
+        assert ack1.result == RESULT_FAILED
+        assert ack1.block_id == "blk1"
+
+        # 数据区已被读掉丢弃，释放槽后下一帧仍能从正确边界解析。
+        pool.release(held)
+        ok2 = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok2 is True
+        assert rec.copies == [(next_data, "blk2", OFFSET + 64)]
+        ack2 = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack2.type == FRAME_ACK
+        assert ack2.result == RESULT_OK
+        assert ack2.block_id == "blk2"
+    finally:
+        a.close()
+        b.close()
+
+
+def test_crc_failure_keeps_stream_sync():
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete)
+    a, b = _pair()
+    try:
+        bad = bytearray(encode(_data_frame()))
+        bad[-1] ^= 0xFF
+        next_data = b"after-crc"
+        next_frame = Frame(
+            type=FRAME_DATA,
+            block_id="blk2",
+            segment_offset=OFFSET + 64,
+            length=len(next_data),
+            data=next_data,
+        )
+        a.sendall(bytes(bad) + encode(next_frame))
+
+        ok1 = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok1 is False
+        ack1 = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack1.result == RESULT_FAILED
+        assert ack1.block_id == "blk1"
+
+        # CRC 失败时已读满数据区，下一帧仍按完整帧边界解析。
+        ok2 = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok2 is True
+        assert rec.copies == [(next_data, "blk2", OFFSET + 64)]
+        ack2 = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack2.result == RESULT_OK
+        assert ack2.block_id == "blk2"
+    finally:
+        a.close()
+        b.close()
+
+def test_defer_slot_release_two_stage_completion():
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    copies: list[tuple[bytes, str, int]] = []
+    data_events: list = []
+    assembly_events: list = []
+
+    asm = Assembly(
+        pool,
+        lambda view, block_id, offset: copies.append((bytes(view), block_id, offset)),
+        lambda event: None,
+        on_data_complete=data_events.append,
+        on_assembly_complete=assembly_events.append,
+        defer_slot_release=True,
+    )
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+
+        assert ok is True
+        # 两段式下接收端不拷贝，拷贝由 worker 从共享中转区完成。
+        assert copies == []
+        assert len(data_events) == 1
+        assert data_events[0].stage == "data"
+        assert data_events[0].block_id == "blk1"
+        assert assembly_events == []
+        assert pool.free_count == 0
+
+        # 回执到达：释放槽并发出装配完成事件。
+        assert asm.complete_assembly("r1", "blk1") is True
+        assert pool.free_count == 1
+        assert len(assembly_events) == 1
+        assert assembly_events[0].stage == "assembled"
+        # 迟到或重复回执不二次释放。
+        assert asm.complete_assembly("r1", "blk1") is False
+        assert pool.free_count == 1
+    finally:
+        a.close()
+        b.close()

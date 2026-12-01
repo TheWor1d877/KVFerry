@@ -1,0 +1,914 @@
+package server
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
+	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
+	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
+	"github.com/TheWor1d877/KVFerry/decision/internal/record"
+	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
+	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
+	"github.com/TheWor1d877/KVFerry/decision/internal/warmup"
+	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
+)
+
+// DefaultTimeoutMs 是决策查询处理时限的缺省毫秒数（D69）：配置键 decision_rpc_timeout_ms
+// 缺省 100，服务端限时与调用方超时共用该口径。
+const DefaultTimeoutMs = 100
+
+// Arbiter 输出决策动作（D70、D72）：按前缀哈希链查形态索引、算两笔耗时并按迟滞输出动作。
+// 服务在时限内等待裁决结果，超时按重算处理（D69、R58）。
+type Arbiter interface {
+	Decide(ctx context.Context, req *api.DecisionQueryRequest) *api.DecisionQueryResponse
+}
+
+// placeholderArbiter 是动作裁决占位（D70）：形态算术未接线前一律输出不可取回，不查带宽表，
+// 响应结构保持完整（D68）。
+type placeholderArbiter struct{}
+
+// Decide 返回不可取回占位响应（D70）。
+func (placeholderArbiter) Decide(_ context.Context, _ *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
+}
+
+// RetrieveEnumerator 是仲裁实现可选提供的旁路块枚举出口（D125）：与正常仲裁
+// 共用同一块定位、形态判定、来源节点选路与逐块期限算式，force_action 强制取回
+// 时按它产出真实块列表；形态或索引判不可取回时返回 false，旁路不制造空响应，
+// 由调用方退回重算语义。占位裁决未提供本出口。
+type RetrieveEnumerator interface {
+	EnumerateRetrieve(ctx context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, bool)
+}
+
+// QueryOption 注入 DecisionService 依赖。
+type QueryOption func(*DecisionService)
+
+// WithTimeout 注入决策查询处理时限（D69）。
+func WithTimeout(d time.Duration) QueryOption {
+	return func(s *DecisionService) { s.timeout = d }
+}
+
+// WithArbiter 注入动作裁决实现（D70、D72）。
+func WithArbiter(a Arbiter) QueryOption {
+	return func(s *DecisionService) { s.arbiter = a }
+}
+
+// WithDecisionLog 注入日志器。
+func WithDecisionLog(l *telemetry.Logger) QueryOption {
+	return func(s *DecisionService) { s.log = l }
+}
+
+// WithRecorder 注入决策记录写入器（D84、D93），回填报文写回对应记录行（D85、R55）。
+func WithRecorder(r *record.Writer) QueryOption {
+	return func(s *DecisionService) { s.rec = r }
+}
+
+// WithFallback 注入退回状态机（D74）：仲裁结果经状态机仲裁后返回，退回窗口内
+// 一律覆盖为重算。
+func WithFallback(m *fallback.Machine) QueryOption {
+	return func(s *DecisionService) { s.fb = m }
+}
+
+// WithTableStatus 注入代价表状态来源（D74、D84）：表版本经 costtable 装载链
+// 提供，供决策记录行取值；未注入时记录行表版本留空。
+func WithTableStatus(t fallback.TableStatusSource) QueryOption {
+	return func(s *DecisionService) { s.tbl = t }
+}
+
+// WarmupDecider 是升温判定注入点（R59、D103）：决策查询处理内调用，指令随响应
+// 填充；条件不满足输出空，响应升温字段置空（D68）。
+type WarmupDecider interface {
+	Judge(in warmup.Input) []warmup.Instruction
+}
+
+// WithWarmup 注入升温判定（R59）。
+func WithWarmup(w WarmupDecider) QueryOption {
+	return func(s *DecisionService) { s.warm = w }
+}
+
+// WithPromiseEvents 注入违约事件清单写入器（D126），未注入时事件只打点不落盘。
+func WithPromiseEvents(w promise.Writer) QueryOption {
+	return func(s *DecisionService) { s.promise = w }
+}
+
+// WithRetention 注入保留决策入口（D129、D76）：保留查询 rpc 经它逐块执行保留
+// 判据输出处置指令，未注入时服务自建缺省决策入口，判据按缺省口径执行。
+func WithRetention(r *retention.Decider) QueryOption {
+	return func(s *DecisionService) { s.ret = r }
+}
+
+// WithRetentionTracker 注入会话间隔统计（D129、D77）：决策查询处理对请求会话
+// 累计间隔样本（D76 请求到达即再活跃信号），保留查询按同一组样本取分布读数，
+// 两侧共用同一 Tracker 实例。
+func WithRetentionTracker(t *retention.Tracker) QueryOption {
+	return func(s *DecisionService) { s.retTracker = t }
+}
+
+// WithRetentionEvents 注入驱逐事件表写入器（D86、D129），未注入时事件只打点
+// 不落盘。
+func WithRetentionEvents(w retention.Writer) QueryOption {
+	return func(s *DecisionService) { s.retEvents = w }
+}
+
+// WithTokensPerBlock 注入单块 token 数（D126）：违约事件的重算代价按命中段块数
+// 乘它折算，未注入或非正值时重算代价记零。
+func WithTokensPerBlock(n int64) QueryOption {
+	return func(s *DecisionService) { s.tokensPerBlock = n }
+}
+
+// WithGearSlots 注入档位读数槽组（D117）：装配持有槽组并把它作为读数源注入仲裁
+// （D116），未注入时服务自建空槽组，档位读数仍经 ReportGear 写入。
+func WithGearSlots(g *GearSlots) QueryOption {
+	return func(s *DecisionService) { s.gears = g }
+}
+
+// WithProbeSlots 注入探针偏差读数槽组（D130）：装配持有槽组并把它作为探针偏差
+// 信号源注入退回状态机（D74、D130、D131），未注入时服务自建空槽组，偏差读数仍经
+// ReportProbeDrift 写入。
+func WithProbeSlots(p *ProbeSlots) QueryOption {
+	return func(s *DecisionService) { s.probes = p }
+}
+
+// ProbeSource 返回探针偏差读数槽组（D130）：装配把本值作为信号源注入退回状态机
+// （D74），ReportProbeDrift 写入与判据读取共用同一组槽。
+func (s *DecisionService) ProbeSource() fallback.ProbeSource { return s.probes }
+
+// GearSource 返回档位读数槽组（D117）：装配把本值作为读数源注入仲裁（D116），
+// ReportGear 写入与仲裁读取共用同一组槽。
+func (s *DecisionService) GearSource() arbitrate.GearSource { return s.gears }
+
+// WithStepTimeCache 注入步时间缓存（D88）：决策查询处理把请求携带的钩子聚合
+// 步时间写入缓存，开销判据经装配读出（D75、D90）。
+func WithStepTimeCache(c *StepTimeCache) QueryOption {
+	return func(s *DecisionService) { s.steps = c }
+}
+
+// WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：远层按远端
+// 路径行、近层按本机 NVMe 直读路径行（D89 本机口径、R57），整批字节按线性加固定
+// 开销计秒；缺行返回 false（D92）。tables 为 nil 时两路查询都缺行。
+func WarmupCosts(tables *costtable.Tables) warmup.CostSource {
+	return warmupTables{tables}
+}
+
+type warmupTables struct{ t *costtable.Tables }
+
+func (w warmupTables) fetch(path arbitrate.Path, totalBytes int64) (float64, bool) {
+	if w.t == nil || totalBytes <= 0 {
+		return 0, false
+	}
+	bw, fixed, ok := w.t.FetchPath(path)
+	if !ok || bw <= 0 {
+		return 0, false
+	}
+	return fixed + float64(totalBytes)/bw, true
+}
+
+func (w warmupTables) RemoteFetchSec(totalBytes int64) (float64, bool) {
+	return w.fetch(arbitrate.PathTCPRemote, totalBytes)
+}
+
+func (w warmupTables) LocalFetchSec(totalBytes int64) (float64, bool) {
+	return w.fetch(arbitrate.PathNVMeDirect, totalBytes)
+}
+
+// CostSource 是仲裁实现可选提供的估计耗时出口（D84）：返回最近一次裁决的取回
+// 与重算估计耗时。arbitrate.Arbiter 装配适配时实现本接口，占位裁决未提供，
+// 记录行两字段保持零值。
+type CostSource interface {
+	LastCosts() (retrieveSec, recomputeSec float64)
+}
+
+// GearCostSource 是仲裁实现可选提供的当次算账档位读数出口（D116）：返回最近
+// 一次裁决实际使用的档位块数与满额块数读数，决策查询返回打点带 gear_blocks
+// 读数对账；占位裁决未提供，打点不带档位字段。
+type GearCostSource interface {
+	LastGear() (gearBlocks, fullBlocks int64)
+}
+
+// GearSlots 是档位读数按副本标识分槽（D117）：每副本一槽存最新读数，后到的
+// 消息覆盖同槽旧值；槽在服务重启后随进程内存归零，对应副本首条消息到达前无槽，
+// 读数按满额缺省（D116）。零值安全：读数为空映射返回零值，由消费侧折算满额。
+type GearSlots struct {
+	mu    sync.Mutex
+	slots map[string]arbitrate.GearReading
+}
+
+// NewGearSlots 建立空档位读数槽组（D117）：装配持有槽组，写入经决策查询服务的
+// ReportGear，读取经读数源注入仲裁（D116）。
+func NewGearSlots() *GearSlots {
+	return &GearSlots{slots: make(map[string]arbitrate.GearReading)}
+}
+
+// store 把读数更新到副本对应槽，最新值生效（D117）。
+func (g *GearSlots) store(replicaID string, r arbitrate.GearReading) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.slots[replicaID] = r
+}
+
+// GearOf 取副本对应槽最新读数（D117）：实现 arbitrate.GearSource，装配把本值
+// 注入仲裁按请求副本标识取槽（D116）；无槽副本返回零值读数按满额缺省（D116）。
+func (g *GearSlots) GearOf(replicaID string) arbitrate.GearReading {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.slots[replicaID]
+}
+
+// TableStatusOf 把代价表装载结果适配成退回判据与记录行的表版本来源（D74、D84）：
+// 生产装配由 main 把本值装配进退回状态机与决策查询服务（D123）。
+func TableStatusOf(t *costtable.Tables) fallback.TableStatusSource {
+	return tableStatus{t}
+}
+
+// tableStatus 把 costtable 装载结果适配成退回判据与记录行的表版本来源（D74、
+// D84）：装载成功即版本校验已通过（D30 装载链拒绝版本不一致），版本号取公开
+// 字段。
+type tableStatus struct{ t *costtable.Tables }
+
+func (s tableStatus) Healthy() bool { return s.t != nil }
+
+func (s tableStatus) Version() string {
+	if s.t == nil {
+		return ""
+	}
+	return s.t.Version
+}
+
+// DecisionService 实现 kvferry.decision.v1.DecisionQuery（D73）：QueryDecision 限时执行
+// 动作裁决并打查询与超时日志，ReportCompletion 接收取回完成回填（D85），ReportGear
+// 接收档位上报（D99、D106）。
+type DecisionService struct {
+	api.UnimplementedDecisionQueryServer
+	timeout        time.Duration
+	arbiter        Arbiter
+	log            *telemetry.Logger
+	rec            *record.Writer
+	fb             *fallback.Machine
+	tbl            fallback.TableStatusSource
+	warm           WarmupDecider
+	gears          *GearSlots         // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
+	probes         *ProbeSlots        // 探针偏差读数按路径分槽（D131），装配信号源注入退回状态机（D74）
+	steps          *StepTimeCache     // 钩子聚合步时间缓存（D88），开销判据分母来源（D75）
+	promise        promise.Writer     // 违约事件清单写入器（D126），未注入时事件只打点不落盘
+	tokensPerBlock int64              // 单块 token 数（D126），违约事件重算代价折算用
+	ret            *retention.Decider // 保留决策入口（D129、D76），保留查询逐块执行判据
+	retTracker     *retention.Tracker // 会话间隔统计（D129、D77），决策查询处理累计样本
+	retEvents      retention.Writer   // 驱逐事件表写入器（D86），未注入时事件只打点不落盘
+	retDefault     bool               // 保留决策入口是否为缺省自建，供样本源归一
+}
+
+// NewDecisionService 建立决策查询服务端（D73），时限缺省 100 毫秒（D69），依赖经
+// QueryOption 注入。保留决策入口缺省自建（D129），判据按缺省口径执行；决策入口
+// 与会话间隔统计共用同一 Tracker（D129、D77）：显式注入的 Tracker 优先，缺省
+// 入口按它重建；未注入 Tracker 时以决策入口持有的实例为准。
+func NewDecisionService(opts ...QueryOption) *DecisionService {
+	s := &DecisionService{
+		timeout:    DefaultTimeoutMs * time.Millisecond,
+		arbiter:    placeholderArbiter{},
+		log:        telemetry.New(),
+		gears:      NewGearSlots(),
+		probes:     NewProbeSlots(),
+		ret:        retention.NewDecider(retention.Options{}),
+		retDefault: true,
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	if s.retTracker == nil {
+		s.retTracker = s.ret.Tracker()
+	} else if s.retDefault {
+		s.ret = retention.NewDecider(retention.Options{Tracker: s.retTracker})
+	}
+	return s
+}
+
+// QueryDecision 校验请求四项（D67）后在时限内执行裁决（D69）：时限内返回透传结果并打
+// 查询日志；超时按重算处理（D69、R58），响应原因留空（D68 的原因两值不含超时），触发
+// 原因记超时日志。参数非法按 InvalidArgument 拒绝；副本标识空值是缺省满额口径（D116、
+// D117），不作非法拒绝，仲裁按它取槽无读数时按满额缺省。force_action 非零时旁路：
+// 跳过仲裁算术的最终动作比较直接输出指定动作（D125）；强制取回的块枚举、来源节点
+// 与逐块期限仍走决策服务既有链路，经仲裁实现的枚举出口产出真实块列表，形态或索引
+// 判不可取回时退回重算并记 bypass 注入违约（D126）；退回状态机照常推进与覆盖（D125），
+// 动作来源标 bypass 写进决策记录（D125）；must_fetch 请求的承诺违约按 D126 判定落清单。
+func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, error) {
+	if len(req.GetPrefixHashes()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "prefix_hashes is required")
+	}
+	if req.GetQueueLength() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "queue_length must not be negative")
+	}
+	if req.GetLastCallbackMs() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "last_callback_ms must not be negative")
+	}
+	// 钩子聚合三项随请求携带（D88）：零值表示无数据，负值非法拒绝（D67 校验口径）。
+	if req.GetLastAvgStepMs() < 0 || req.GetLastDecodeBatch() < 0 || req.GetLastPrefillTokens() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "hook aggregates must not be negative")
+	}
+	// force_action 枚举值校验（D125）：只接受未指定与旁路两值，未知值非法拒绝。
+	switch req.GetForceAction() {
+	case api.ForceAction_FORCE_ACTION_UNSPECIFIED, api.ForceAction_FORCE_ACTION_RETRIEVE, api.ForceAction_FORCE_ACTION_RECOMPUTE:
+	default:
+		return nil, status.Error(codes.InvalidArgument, "force_action is not a valid value")
+	}
+	// 步时间缓存（D88、D136）：请求携带的步时间 p50 与近期平均 decode 步时间
+	// 写入缓存，开销判据装配读取（D75、D90、D136），判据以 p50 优先（D136）。
+	if s.steps != nil {
+		s.steps.Observe(req.GetLastStepP50Ms(), float64(req.GetLastAvgStepMs()))
+	}
+	// 会话间隔样本累计（D129、D77）：请求到达即再活跃信号（D76），决策查询处理
+	// 对请求会话记一次到达，与保留查询共用同一组样本取分布读数。
+	if s.retTracker != nil && req.GetSession() != "" {
+		s.retTracker.Observe(req.GetSession())
+	}
+	tctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	start := time.Now()
+	trigger := triggerMs() // 触发时点取单调毫秒（R54、D84）
+	bypass := req.GetForceAction() != api.ForceAction_FORCE_ACTION_UNSPECIFIED
+	bypassMissed := false
+	var resp *api.DecisionQueryResponse
+	if bypass {
+		if req.GetForceAction() == api.ForceAction_FORCE_ACTION_RETRIEVE {
+			// 强制取回（D125）：旁路只跳过最终动作选择这一步比较，块枚举、来源
+			// 节点与逐块期限仍走既有链路，经仲裁实现的枚举出口产出真实块列表；
+			// 出口未提供或形态、索引判不可取回时不制造空响应，退回重算语义并记
+			// bypass 注入违约（D126、D74）。枚举限时同决策处理时限（D69）。
+			done := make(chan *api.DecisionQueryResponse, 1)
+			go func() { done <- bypassRetrieve(s.arbiter, tctx, req) }()
+			select {
+			case r := <-done:
+				if r == nil {
+					bypassMissed = true
+					resp = &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}
+				} else {
+					resp = r
+				}
+			case <-tctx.Done():
+			}
+		} else {
+			// 强制重算（D125）：动作即重算，无需块列表，维持直接输出。
+			resp = &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}
+		}
+	} else {
+		done := make(chan *api.DecisionQueryResponse, 1)
+		go func() { done <- s.arbiter.Decide(tctx, req) }()
+		select {
+		case resp = <-done:
+		case <-tctx.Done():
+		}
+	}
+	elapsedMs := time.Since(start).Seconds() * 1000
+	dur := int64(elapsedMs)
+	if resp == nil {
+		// 超时按重算处理（D69、R58）：超时以打点代记，不进退回与降级事件表
+		// （D86 记账口径为退回进入与恢复、测量异常），也不推进退回状态机。
+		s.log.Warn("decision query timeout", telemetry.Fields{
+			TraceID:    req.GetTraceId(),
+			RequestID:  req.GetRequestId(),
+			Reason:     "timeout",
+			DurationMs: dur,
+			Result:     "timeout",
+		})
+		return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}, nil
+	}
+	// 仲裁结果先经退回状态机仲裁（D74）：三类触发判据随本次决策推进一次，退回
+	// 窗口内覆盖为重算再返回；开销判据以本次裁决自测耗时（D75 自测口径）与请求
+	// 上报的上一次回调耗时（D67，毫秒小数 D136）为实测输入。旁路状态下退回语义
+	// 不变（D125）。
+	if s.fb != nil {
+		s.fb.Evaluate(elapsedMs, req.GetLastCallbackMs())
+		resp = s.fb.Override(resp)
+	}
+	// 决策记录行（D84、D93）：仲裁后写完整一行，实际取回完成时刻与 TTFT 留空等
+	// 回填（D85）；动作来源随决策写入（D125），must_fetch 标记随决策写入（D126）；
+	// 旁路不做仲裁比较，估计耗时保持零值，强制取回枚举路径的块列表相关字段
+	// （层位）随响应正常记录；写失败打点不回错（R55）。
+	if s.rec != nil {
+		rec := record.Record{
+			Session:      req.GetSession(),
+			RequestID:    req.GetRequestId(),
+			HitDepth:     int64(len(req.GetPrefixHashes())),
+			Layer:        layerOf(resp),
+			Action:       recordAction(resp.GetAction()),
+			Reason:       resp.GetReason(),
+			TriggerMs:    trigger,
+			Confidence:   "", // 置信档当前无来源，传空值；升温与保留侧的置信档复用已有产物（D78、D84）
+			TableVersion: s.tableVersion(),
+			Source:       record.SourceArbiter,
+			MustFetch:    req.GetMustFetch(),
+		}
+		if bypass {
+			rec.Source = record.SourceBypass // 旁路动作来源标 bypass（D125）
+		} else if cs, ok := s.arbiter.(CostSource); ok {
+			rec.RetrieveSec, rec.RecomputeSec = cs.LastCosts() // 估计耗时从仲裁结果取（D84）
+		}
+		if err := s.rec.Add(rec); err != nil {
+			s.log.Warn("decision record add", telemetry.Fields{
+				RequestID: req.GetRequestId(),
+				Result:    "error",
+			})
+		}
+	}
+	// 升温判断嵌在决策查询处理内（R59）：动作是取回时按响应里登记在远层的命中块
+	// 判升温（R57、D65），输出指令按来源节点拆条随响应携带（D103、D56）；条件不
+	// 满足置空（D68）。判定输入的块序沿用前缀深度顺序，升温时记录深度取命中深度（D83）。
+	if s.warm != nil && resp.GetAction() == api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		in := warmup.Input{
+			Session:  req.GetSession(),
+			HitDepth: int64(len(req.GetPrefixHashes())),
+		}
+		for _, lb := range resp.GetLayerBlocks() {
+			if lb.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_REMOTE {
+				continue
+			}
+			for _, e := range lb.GetBlocks() {
+				in.Blocks = append(in.Blocks, warmup.RemoteBlock{Hash: e.GetBlockHash(), Node: e.GetNodeId()})
+			}
+		}
+		for _, ins := range s.warm.Judge(in) {
+			resp.Warmup = append(resp.Warmup, &api.WarmupInstruction{
+				SourceNode:    ins.SourceNode,
+				BlockHashes:   ins.BlockHashes,
+				RateLimitMbps: ins.RateLimitMbps,
+			})
+		}
+	}
+	// 承诺违约判定（D126）：must_fetch 请求最终输出重算或不可取回即违约，本次
+	// 决策可判定的三原因落违约事件清单。
+	if req.GetMustFetch() {
+		s.missOnQuery(req, resp, bypass, bypassMissed, trigger)
+	}
+	// prefix_depth 以 Entries 记命中深度块数（D67）；档位读数从仲裁取当次算账
+	// 用的读数（D116），占位裁决未提供 GearCostSource 时不带档位字段。
+	logFields := telemetry.Fields{
+		TraceID:    req.GetTraceId(),
+		RequestID:  req.GetRequestId(),
+		Session:    req.GetSession(),
+		Action:     actionLabel(resp.GetAction()),
+		Entries:    int64(len(req.GetPrefixHashes())),
+		DurationMs: dur,
+		Result:     "ok",
+	}
+	if gs, ok := s.arbiter.(GearCostSource); ok && !bypass {
+		logFields.GearBlocks, logFields.FullBlocks = gs.LastGear()
+	}
+	s.log.Info("decision query", logFields)
+	return resp, nil
+}
+
+// ReportCompletion 接收取回完成回填（D85）：报文携带请求 id、实际取回完成时刻、
+// TTFT、取回产出标记（D107）、取回结果成败（D85）与失败原因细分（D128），经记
+// 录写入器按请求 id 定位重写对应行（D84、D93、R55），仍回确认；写回失败打点不
+// 回错。成败为失败且该请求带 must_fetch 时触发承诺违约事件（D126），原因按失败
+// 细分映射（D128）：期限错过细分落期限错过，其余细分落存储不可达。
+func (s *DecisionService) ReportCompletion(ctx context.Context, req *api.ReportCompletionRequest) (*api.ReportCompletionResponse, error) {
+	start := time.Now()
+	if req.GetRequestId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "request_id is required")
+	}
+	if req.GetCompletedMs() < 0 || req.GetTtftMs() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "completed_ms and ttft_ms must not be negative")
+	}
+	// fetch_status 枚举值校验（D85）：只接受未携带与成败两值，未知值非法拒绝。
+	switch req.GetFetchStatus() {
+	case api.FetchStatus_FETCH_STATUS_UNSPECIFIED, api.FetchStatus_FETCH_STATUS_SUCCESS, api.FetchStatus_FETCH_STATUS_FAILED:
+	default:
+		return nil, status.Error(codes.InvalidArgument, "fetch_status is not a valid value")
+	}
+	// fetch_failure_kind 枚举值校验（D128）：只接受未携带与四细分值，未知值非法拒绝。
+	switch req.GetFetchFailureKind() {
+	case api.FetchFailureKind_FETCH_FAILURE_KIND_UNSPECIFIED,
+		api.FetchFailureKind_FETCH_FAILURE_KIND_DEADLINE_MISSED,
+		api.FetchFailureKind_FETCH_FAILURE_KIND_BINDING_FAILED,
+		api.FetchFailureKind_FETCH_FAILURE_KIND_WORKER_REPORT_FAILED,
+		api.FetchFailureKind_FETCH_FAILURE_KIND_OTHER:
+	default:
+		return nil, status.Error(codes.InvalidArgument, "fetch_failure_kind is not a valid value")
+	}
+	// 失败原因细分只随失败携带（D128）：成败非失败时携带细分按非法拒绝。
+	if req.GetFetchStatus() != api.FetchStatus_FETCH_STATUS_FAILED &&
+		req.GetFetchFailureKind() != api.FetchFailureKind_FETCH_FAILURE_KIND_UNSPECIFIED {
+		return nil, status.Error(codes.InvalidArgument, "fetch_failure_kind requires fetch_status failed")
+	}
+	result := "ok"
+	if s.rec != nil {
+		if err := s.rec.Update(req.GetRequestId(), req.GetCompletedMs(), req.GetTtftMs(), req.GetFetchOk(), fetchStatusLabel(req.GetFetchStatus())); err != nil {
+			result = "error"
+		}
+		if req.GetFetchStatus() == api.FetchStatus_FETCH_STATUS_FAILED {
+			s.missOnReport(req) // 取回失败退回重算构成承诺违约（D126）
+		}
+	}
+	s.log.Info("completion report", telemetry.Fields{
+		RequestID:  req.GetRequestId(),
+		DurationMs: time.Since(start).Milliseconds(),
+		Result:     result,
+	})
+	return &api.ReportCompletionResponse{Accepted: true}, nil
+}
+
+// ReportGear 接收档位上报（D99、D106）：按消息副本标识把档位读数更新到对应槽
+// （D117）并在日志落档位记录，仍回确认。读数按副本分槽保存、每副本一槽存最新值，
+// 槽在服务重启后随进程内存归零，对应副本首条消息到达前按满额缺省；读数消费
+// （档位折扣进取回侧有效带宽合成）由装配把槽注入仲裁（D116、R78）。副本标识缺失
+// 或块数为负按 InvalidArgument 拒绝。
+func (s *DecisionService) ReportGear(ctx context.Context, req *api.ReportGearRequest) (*api.ReportGearResponse, error) {
+	start := time.Now()
+	if req.GetReplicaId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "replica_id is required")
+	}
+	if req.GetGearBlocks() < 0 || req.GetFullBlocks() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "gear_blocks and full_blocks must not be negative")
+	}
+	s.gears.store(req.GetReplicaId(), arbitrate.GearReading{
+		GearBlocks: req.GetGearBlocks(),
+		FullBlocks: req.GetFullBlocks(),
+	})
+	s.log.Info("gear report", telemetry.Fields{
+		ReplicaID:   req.GetReplicaId(),
+		GearBlocks:  req.GetGearBlocks(),
+		FullBlocks:  req.GetFullBlocks(),
+		GearChanged: req.GetChanged(),
+		GearTsMs:    req.GetTsMs(),
+		DurationMs:  time.Since(start).Milliseconds(),
+		Result:      "ok",
+	})
+	return &api.ReportGearResponse{Accepted: true}, nil
+}
+
+// ReportProbeDrift 接收探针偏差上报（D130）：按消息传输路径把窗口偏差读数更新
+// 到对应槽（D131）并在日志落偏差记录，仍回确认。读数按路径分槽保存、每路径一槽
+// 存最新值，槽在服务重启后随进程内存归零，未收到路径上报时聚合按无偏差处理，
+// 探针偏差判据自然跳过（D74）；判据消费经装配把槽组作为信号源注入退回状态机
+// （D131 ProbeSource）。路径标识缺失或偏差读数、上报时刻为负按 InvalidArgument
+// 拒绝。
+func (s *DecisionService) ReportProbeDrift(ctx context.Context, req *api.ReportProbeDriftRequest) (*api.ReportProbeDriftResponse, error) {
+	start := time.Now()
+	if req.GetProbePath() == "" {
+		return nil, status.Error(codes.InvalidArgument, "probe_path is required")
+	}
+	if req.GetDeviationPct() < 0 || req.GetTsMs() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "deviation_pct and ts_ms must not be negative")
+	}
+	s.probes.store(req.GetProbePath(), req.GetDrifted(), req.GetDeviationPct(), req.GetTsMs())
+	s.log.Info("probe drift report", telemetry.Fields{
+		ProbePath:    req.GetProbePath(),
+		Drifted:      req.GetDrifted(),
+		DeviationPct: req.GetDeviationPct(),
+		ProbeTsMs:    req.GetTsMs(),
+		DurationMs:   time.Since(start).Milliseconds(),
+		Result:       "ok",
+	})
+	return &api.ReportProbeDriftResponse{Accepted: true}, nil
+}
+
+// QueryRetention 接收保留查询并执行保留判据（D129、D76）：save 回调侧在 KV 从
+// HBM 逐出时携带会话编号、逐出块哈希清单与近层当前占用发起，服务按该会话再活跃
+// 间隔的分布（D77）与请求携带的占用逐块执行保留判据，输出留近层、沉远层或丢弃
+// 的处置指令与置信档（D76、D78），逐块条目与请求块序一致；保留决策调用失败或
+// 超时逐块沉远层（D79）。逐出的保留动作、层级与置信档记入驱逐事件表（D86），
+// 写入器未注入时事件只打点不落盘，写失败打点不回错。会话缺失、块清单为空或
+// 占用越界按 InvalidArgument 拒绝。
+func (s *DecisionService) QueryRetention(ctx context.Context, req *api.RetentionQueryRequest) (*api.RetentionQueryResponse, error) {
+	start := time.Now()
+	if req.GetSession() == "" {
+		return nil, status.Error(codes.InvalidArgument, "session is required")
+	}
+	if len(req.GetBlockHashes()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "block_hashes is required")
+	}
+	usage := req.GetNearUsage()
+	if usage < 0 || usage > 1 {
+		return nil, status.Error(codes.InvalidArgument, "near_usage must be within 0 and 1")
+	}
+	resp := &api.RetentionQueryResponse{}
+	for _, hash := range req.GetBlockHashes() {
+		d := s.ret.DecideWith(retention.Request{
+			Session:   req.GetSession(),
+			BlockHash: hash,
+		}, usage)
+		resp.Directives = append(resp.Directives, directiveFromRetention(d))
+		s.emitRetentionEvent(d)
+	}
+	s.log.Info("retention query", telemetry.Fields{
+		TraceID:    req.GetTraceId(),
+		Session:    req.GetSession(),
+		Entries:    int64(len(resp.GetDirectives())),
+		DurationMs: time.Since(start).Milliseconds(),
+		Result:     "ok",
+	})
+	return resp, nil
+}
+
+// directiveFromRetention 把保留决策输出转成处置指令（D129）：动作与置信档按枚举
+// 映射，层位沿 D47 口径，丢弃输出不落层级记 unspecified。
+func directiveFromRetention(d retention.Decision) *api.RetentionDirective {
+	dir := &api.RetentionDirective{
+		BlockHash:  d.BlockHash,
+		Action:     actionFromRetention(d.Action),
+		Confidence: confidenceFromRetention(d.Confidence),
+	}
+	switch d.Layer {
+	case retention.LayerLocal:
+		dir.Layer = storageapi.BlockLayer_BLOCK_LAYER_LOCAL
+	case retention.LayerRemote:
+		dir.Layer = storageapi.BlockLayer_BLOCK_LAYER_REMOTE
+	}
+	return dir
+}
+
+// actionFromRetention 把保留决策三态输出转成保留动作枚举（D129、D76）。
+func actionFromRetention(a retention.Action) api.RetentionAction {
+	switch a {
+	case retention.ActionKeep:
+		return api.RetentionAction_RETENTION_ACTION_KEEP_LOCAL
+	case retention.ActionSink:
+		return api.RetentionAction_RETENTION_ACTION_SINK_REMOTE
+	case retention.ActionDrop:
+		return api.RetentionAction_RETENTION_ACTION_DROP
+	default:
+		return api.RetentionAction_RETENTION_ACTION_UNSPECIFIED
+	}
+}
+
+// confidenceFromRetention 把置信档三档转成置信档枚举（D129、D78）。
+func confidenceFromRetention(c retention.Confidence) api.RetentionConfidence {
+	switch c {
+	case retention.ConfidenceLow:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_LOW
+	case retention.ConfidenceMid:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_MID
+	case retention.ConfidenceHigh:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_HIGH
+	default:
+		return api.RetentionConfidence_RETENTION_CONFIDENCE_UNSPECIFIED
+	}
+}
+
+// emitRetentionEvent 把逐出保留决策写入驱逐事件表（D86、D129）：写入器未注入时
+// 事件只打点不落盘；写失败打点不回错，保留查询路径不受落盘结果影响。
+func (s *DecisionService) emitRetentionEvent(d retention.Decision) {
+	e := retention.Event{
+		TimestampMs: triggerMs(),
+		Kind:        retention.KindRetention,
+		SessionID:   d.Session,
+		BlockHash:   d.BlockHash,
+		Action:      d.Action.String(),
+		Layer:       d.Layer,
+		Confidence:  d.Confidence.String(),
+	}
+	var err error
+	if s.retEvents != nil {
+		err = s.retEvents.Append(e)
+	}
+	retention.Log(s.log, e, err)
+}
+
+// actionLabel 把决策动作枚举转成日志标签。
+func actionLabel(a api.DecisionAction) string {
+	switch a {
+	case api.DecisionAction_DECISION_ACTION_RETRIEVE:
+		return "retrieve"
+	case api.DecisionAction_DECISION_ACTION_RECOMPUTE:
+		return "recompute"
+	case api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE:
+		return "not_retrievable"
+	default:
+		return "unspecified"
+	}
+}
+
+// recordAction 把决策动作枚举转成记录取值（D68、D84）。
+func recordAction(a api.DecisionAction) string {
+	switch a {
+	case api.DecisionAction_DECISION_ACTION_RETRIEVE:
+		return record.ActionRetrieve
+	case api.DecisionAction_DECISION_ACTION_RECOMPUTE:
+		return record.ActionRecompute
+	case api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE:
+		return record.ActionNotRetrievable
+	default:
+		return ""
+	}
+}
+
+// bypassRetrieve 旁路强制取回的块枚举（D125）：仲裁实现提供枚举出口时按既有
+// 链路产出真实块列表；出口未提供或形态、索引判不可取回时返回 nil，由调用方
+// 退回重算语义，不制造空块列表响应。
+func bypassRetrieve(a Arbiter, ctx context.Context, req *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	en, ok := a.(RetrieveEnumerator)
+	if !ok {
+		return nil
+	}
+	resp, listed := en.EnumerateRetrieve(ctx, req)
+	if !listed {
+		return nil
+	}
+	return resp
+}
+
+// fetchStatusLabel 把回填报文的成败枚举转成记录取值（D85）：未携带返回空串，
+// 记录行成败字段写空值按旧口径（D85）。
+func fetchStatusLabel(v api.FetchStatus) string {
+	switch v {
+	case api.FetchStatus_FETCH_STATUS_SUCCESS:
+		return record.FetchStatusSuccess
+	case api.FetchStatus_FETCH_STATUS_FAILED:
+		return record.FetchStatusFailed
+	default:
+		return ""
+	}
+}
+
+// missOnQuery 判 must_fetch 请求本次决策的承诺违约并落违约事件清单（D126）：
+// 旁路注入重算与旁路取回枚举不可行退回重算同记 bypass 注入，表缺失退回覆盖
+// 次之，形态不可取回第三；重算代价按命中段块数乘单块 token 数折算，档位记
+// 当次决策档位读数。
+func (s *DecisionService) missOnQuery(req *api.DecisionQueryRequest, resp *api.DecisionQueryResponse, bypass, bypassMissed bool, triggerMs int64) {
+	reason := ""
+	switch {
+	case bypass && req.GetForceAction() == api.ForceAction_FORCE_ACTION_RECOMPUTE:
+		reason = promise.ReasonBypassInject
+	case bypassMissed:
+		reason = promise.ReasonBypassInject
+	case s.fb != nil && s.fb.Fallbacked() &&
+		resp.GetAction() == api.DecisionAction_DECISION_ACTION_RECOMPUTE &&
+		s.tbl != nil && !s.tbl.Healthy():
+		reason = promise.ReasonTableMissing
+	case !bypass && resp.GetAction() == api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE:
+		reason = promise.ReasonFormNotRetrievable
+	}
+	if reason == "" {
+		return
+	}
+	gearBlocks, fullBlocks := s.lastGearReading(req, bypass)
+	s.emitPromiseMissed(promise.Event{
+		TimestampMs:     triggerMs,
+		Kind:            promise.KindMissed,
+		SessionID:       req.GetSession(),
+		RequestID:       req.GetRequestId(),
+		Promise:         promise.PromiseMustFetch,
+		Reason:          reason,
+		RecomputeTokens: int64(len(req.GetPrefixHashes())) * s.tokensPerBlock,
+		TableVersion:    s.tableVersion(),
+		GearBlocks:      gearBlocks,
+		FullBlocks:      fullBlocks,
+	})
+}
+
+// missOnReport 判回填侧的承诺违约（D126）：取回结果成败为失败且决策记录行带
+// must_fetch 即取回失败退回重算构成违约，原因按失败原因细分映射（D128）。会话
+// 与表版本经记录行取回（D126），回填报文不携带副本标识，档位记零。
+func (s *DecisionService) missOnReport(req *api.ReportCompletionRequest) {
+	rec, ok := s.rec.Lookup(req.GetRequestId())
+	if !ok || !rec.MustFetch {
+		return
+	}
+	s.emitPromiseMissed(promise.Event{
+		TimestampMs:  triggerMs(),
+		Kind:         promise.KindMissed,
+		SessionID:    rec.Session,
+		RequestID:    req.GetRequestId(),
+		Promise:      promise.PromiseMustFetch,
+		Reason:       reportFailureReason(req.GetFetchFailureKind()),
+		TableVersion: rec.TableVersion,
+	})
+}
+
+// reportFailureReason 把回填报文的失败原因细分转成违约原因（D128）：期限错过
+// 细分落期限错过；装配前置失败按 D126 既定口径归存储不可达（装配前置失败即取
+// 回通路未建立、数据不可达），worker 回执失败的失败块来自传输链路取不到数据，
+// 同归存储不可达；其他与未携带细分维持旧口径落存储不可达。
+func reportFailureReason(k api.FetchFailureKind) string {
+	if k == api.FetchFailureKind_FETCH_FAILURE_KIND_DEADLINE_MISSED {
+		return promise.ReasonDeadlineMissed
+	}
+	return promise.ReasonStorageUnreachable
+}
+
+// lastGearReading 取违约事件的档位读数（D126）：正常路径取仲裁当次算账读数
+// （D116），旁路无算术取请求副本标识对应槽的最新读数（D117），占位裁决未提供
+// 读数出口时取槽，无槽副本按零值（D116 满额缺省由消费侧折算）。
+func (s *DecisionService) lastGearReading(req *api.DecisionQueryRequest, bypass bool) (gearBlocks, fullBlocks int64) {
+	if !bypass {
+		if gs, ok := s.arbiter.(GearCostSource); ok {
+			return gs.LastGear()
+		}
+	}
+	r := s.gears.GearOf(req.GetReplicaId())
+	return r.GearBlocks, r.FullBlocks
+}
+
+// emitPromiseMissed 把违约事件写入违约事件清单（D126）：写入器未注入时打点不
+// 落盘；写失败打点不回错，决策与回填路径不受落盘结果影响。
+func (s *DecisionService) emitPromiseMissed(e promise.Event) {
+	var err error
+	if s.promise != nil {
+		err = s.promise.Append(e)
+	}
+	promise.Log(s.log, e, err)
+}
+
+// layerOf 取首个来源层组的层位作为记录层位（D68、D84）：层位是单字段，多来源
+// 层时记首组；无块列表时留空。
+func layerOf(resp *api.DecisionQueryResponse) string {
+	for _, lb := range resp.GetLayerBlocks() {
+		switch lb.GetLayer() {
+		case storageapi.BlockLayer_BLOCK_LAYER_LOCAL:
+			return "local"
+		case storageapi.BlockLayer_BLOCK_LAYER_REMOTE:
+			return "remote"
+		}
+	}
+	return ""
+}
+
+// tableVersion 取注入的表版本来源（D84）：未注入时记录行表版本留空。
+func (s *DecisionService) tableVersion() string {
+	if s.tbl == nil {
+		return ""
+	}
+	return s.tbl.Version()
+}
+
+// triggerMs 返回触发时点读数，单调毫秒（R54），与块期限时钟同源（D56）。
+func triggerMs() int64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return time.Now().UnixMilli()
+	}
+	return ts.Sec*1000 + ts.Nsec/1e6
+}
+
+// SnapshotFromRequest 把决策查询请求的快照输入字段填进仲裁快照（D67、D88）：
+// 等待队列长度进期限算式（D71）；钩子聚合三项随请求携带（D88）——近期平均
+// decode 步时间毫秒换算秒域，最近 decode 批与最近 prefill 段量进 T3 查表坐标
+// （D28）。聚合值零值表示无数据，期限算式按保守缺省计（D71、D88）。排队延迟、
+// 在途占用比例与在飞块数不随请求携带，由装配适配补齐，本函数不填。
+func SnapshotFromRequest(req *api.DecisionQueryRequest) arbitrate.Snapshot {
+	return arbitrate.Snapshot{
+		QueueLength:      int(req.GetQueueLength()),
+		AvgDecodeStepSec: float64(req.GetLastAvgStepMs()) / 1000,
+		DecodeBatch:      int(req.GetLastDecodeBatch()),
+		PrefillTokens:    int(req.GetLastPrefillTokens()),
+	}
+}
+
+// FromArbitration 把仲裁输出转成决策查询响应（D68）：来源层块列表按（层路径，来源节点）
+// 分组，组内块序即前缀深度顺序，每块携带来源节点标识（D68），每块期限取同值（D71、D56、R54）。
+// 动作非取回时无块列表，原因随仲裁输出透传（D68）。
+func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
+	resp := &api.DecisionQueryResponse{
+		Action: actionFromArbitration(d.Action),
+		Reason: d.Reason,
+	}
+	if d.Action != arbitrate.ActionRetrieve {
+		return resp
+	}
+	for _, group := range d.Layers {
+		lb := &api.LayerBlocks{Layer: layerFromArbitration(group.Layer)}
+		for _, hash := range group.Hashes {
+			lb.Blocks = append(lb.Blocks, &api.BlockEntry{
+				BlockHash:  hash,
+				DeadlineMs: d.DeadlineMs,
+				NodeId:     group.Node,
+			})
+		}
+		resp.LayerBlocks = append(resp.LayerBlocks, lb)
+	}
+	return resp
+}
+
+// actionFromArbitration 把仲裁动作转成决策动作枚举（D68）。
+func actionFromArbitration(a arbitrate.Action) api.DecisionAction {
+	switch a {
+	case arbitrate.ActionRetrieve:
+		return api.DecisionAction_DECISION_ACTION_RETRIEVE
+	case arbitrate.ActionRecompute:
+		return api.DecisionAction_DECISION_ACTION_RECOMPUTE
+	case arbitrate.ActionNotRetrievable:
+		return api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE
+	default:
+		return api.DecisionAction_DECISION_ACTION_UNSPECIFIED
+	}
+}
+
+// layerFromArbitration 把来源层路径转成块层位（D68）：本机路径记近层，远端路径记远层。
+func layerFromArbitration(p arbitrate.Path) storageapi.BlockLayer {
+	switch p {
+	case arbitrate.PathDRAM, arbitrate.PathNVMeDirect, arbitrate.PathNVMeStaged:
+		return storageapi.BlockLayer_BLOCK_LAYER_LOCAL
+	case arbitrate.PathTCPRemote:
+		return storageapi.BlockLayer_BLOCK_LAYER_REMOTE
+	default:
+		return storageapi.BlockLayer_BLOCK_LAYER_UNSPECIFIED
+	}
+}

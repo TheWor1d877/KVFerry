@@ -1,0 +1,309 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
+	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
+	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
+	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
+	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
+)
+
+// fakeSegments 是段层替身：块哈希到块字节，drop 记录回收调用（D50）。
+type fakeSegments struct {
+	mu    sync.Mutex
+	data  map[string][]byte
+	drops []string
+}
+
+func newFakeSegments(data map[string][]byte) *fakeSegments {
+	return &fakeSegments{data: data}
+}
+
+func (f *fakeSegments) get(blockHash string) ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d, ok := f.data[blockHash]
+	return d, ok
+}
+
+func (f *fakeSegments) drop(blockHash string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drops = append(f.drops, blockHash)
+	delete(f.data, blockHash)
+}
+
+func (f *fakeSegments) dropped() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.drops...)
+}
+
+// fakeRemote 记录下沉调用并按脚本回结果（D50、D51）。
+type fakeRemote struct {
+	mu      sync.Mutex
+	hashes  []string
+	datas   [][]byte
+	outcome remote.Outcome
+	err     error
+}
+
+func (f *fakeRemote) sink(_ context.Context, blockHash string, data []byte) (remote.Outcome, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hashes = append(f.hashes, blockHash)
+	f.datas = append(f.datas, data)
+	return f.outcome, f.err
+}
+
+func (f *fakeRemote) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.hashes)
+}
+
+// newTestSinkRunner 按替身装配下沉编排（D50、D76）。
+func newTestSinkRunner(segs *fakeSegments, rem *fakeRemote) *sinkRunner {
+	return &sinkRunner{
+		getBlock: segs.get,
+		sink:     rem.sink,
+		drop:     segs.drop,
+	}
+}
+
+// TestSinkSpecifiedBlockSinksAndDrops 覆盖保留决策指定的块触发下沉（D76、D50）：
+// 指定块哈希读本机字节按环推远端，下沉成功后本机段按普通驱逐流程回收（D50）。
+func TestSinkSpecifiedBlockSinksAndDrops(t *testing.T) {
+	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
+	rem := &fakeRemote{outcome: remote.SinkRemote}
+	s := newTestSinkRunner(segs, rem)
+
+	s.Sink("b1")
+
+	if rem.calls() != 1 {
+		t.Fatalf("sink calls = %d, want 1", rem.calls())
+	}
+	if got := segs.dropped(); len(got) != 1 || got[0] != "b1" {
+		t.Fatalf("dropped = %v, want [b1]", got)
+	}
+}
+
+// TestSinkKeepsSegmentOnFallback 覆盖远端写失败回退落本机（D51）：回退落本机与
+// 双方写失败两种结果都不回收本机段（D50）。
+func TestSinkKeepsSegmentOnFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome remote.Outcome
+		err     error
+	}{
+		{"fallback keep local", remote.KeepLocal, nil},
+		{"discard on double failure", remote.Discard, context.DeadlineExceeded},
+	} {
+		segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
+		rem := &fakeRemote{outcome: tc.outcome, err: tc.err}
+		s := newTestSinkRunner(segs, rem)
+
+		s.Sink("b1")
+
+		if rem.calls() != 1 {
+			t.Fatalf("%s: sink calls = %d, want 1", tc.name, rem.calls())
+		}
+		if got := segs.dropped(); len(got) != 0 {
+			t.Fatalf("%s: dropped = %v, want none", tc.name, got)
+		}
+	}
+}
+
+// TestSinkSkipsUnregisteredBlock 覆盖本机无该块时不下沉（D76）：指定块未登记时
+// 不读远端不回收段。
+func TestSinkSkipsUnregisteredBlock(t *testing.T) {
+	segs := newFakeSegments(nil)
+	rem := &fakeRemote{outcome: remote.SinkRemote}
+	s := newTestSinkRunner(segs, rem)
+
+	s.Sink("missing")
+
+	if rem.calls() != 0 {
+		t.Fatalf("sink calls = %d, want 0", rem.calls())
+	}
+	if got := segs.dropped(); len(got) != 0 {
+		t.Fatalf("dropped = %v, want none", got)
+	}
+}
+
+// TestSinkInactiveWithoutRemoteClient 覆盖下沉编排未接线（D50）：远端块服务未启用
+// 时 sink 为 nil，Sink 指定直接返回，段层无动作。
+func TestSinkInactiveWithoutRemoteClient(t *testing.T) {
+	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
+	s := &sinkRunner{
+		getBlock: segs.get,
+		sink:     nil,
+		drop:     segs.drop,
+	}
+
+	s.Sink("b1")
+
+	if got := segs.dropped(); len(got) != 0 {
+		t.Fatalf("dropped = %v, want none", got)
+	}
+}
+
+// TestPinChangeAppliesPinOnly 覆盖 pin 变更仅走 pin 语义本身（R25）：pin 变更写进
+// pin 表并落盘，不再触发下沉（D76 触发源替换后的行为）。
+func TestPinChangeAppliesPinOnly(t *testing.T) {
+	pins := pin.New(pin.Options{
+		DataDir:    t.TempDir(),
+		BlockBytes: 4096,
+		DefaultTTL: time.Minute,
+	})
+	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
+	rem := &fakeRemote{outcome: remote.SinkRemote}
+	s := newTestSinkRunner(segs, rem)
+	consumer := newPinConsumer("node-1", pins, telemetry.New())
+
+	consumer.ApplyPin(&api.PinChange{BlockHash: "b1", Pinned: true, PinTtlS: 60})
+	if !pins.Pinned("b1") {
+		t.Fatal("pin change must mark block pinned")
+	}
+	if rem.calls() != 0 || len(segs.dropped()) != 0 {
+		t.Fatalf("pin change must not trigger sink: sink calls = %d, dropped = %v",
+			rem.calls(), segs.dropped())
+	}
+
+	consumer.ApplyPin(&api.PinChange{BlockHash: "b1", Pinned: false})
+	if pins.Pinned("b1") {
+		t.Fatal("unpin change must clear pin mark")
+	}
+	if rem.calls() != 0 || len(segs.dropped()) != 0 {
+		t.Fatalf("unpin change must not trigger sink: sink calls = %d, dropped = %v",
+			rem.calls(), segs.dropped())
+	}
+
+	// 下沉只由保留决策指定的下沉块触发（D76），pin 变更路径之外显式指定才生效。
+	s.Sink("b1")
+	if rem.calls() != 1 {
+		t.Fatalf("sink calls = %d, want 1 for decision-specified sink", rem.calls())
+	}
+}
+
+// TestRunFailsFastOnRDMAPath 覆盖 rdma 空实现装配期失败（D60）：transfer_path
+// 配 rdma 时 run 在启动早期（段区恢复与服务状态之前）退出，返回 1。
+func TestRunFailsFastOnRDMAPath(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cfg.yaml")
+	content := "node_id: node-1\n" +
+		"decision_endpoint: \"localhost:9200\"\n" +
+		"data_dir: " + dir + "\n" +
+		"capacity_bytes: 1073741824\n" +
+		"engine_endpoint: \"localhost:9300\"\n" +
+		"transfer_path: rdma\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	// 路径装配先于 spec 读取，spec 文件不存在不影响本用例。
+	if code := run([]string{"--config", cfgPath, "--spec-file", filepath.Join(dir, "spec.json")}); code != 1 {
+		t.Fatalf("run with transfer_path=rdma exit = %d, want 1", code)
+	}
+}
+
+func adminTestSpec() spec.KVCacheSpec {
+	return spec.KVCacheSpec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
+}
+
+func openAdminStore(t *testing.T) *segment.Store {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := segment.Open(filepath.Join(dir, "data"), "node-1", adminTestSpec(), 256*4, segment.Options{
+		Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func adminQuietLogger() *telemetry.Logger {
+	return telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})
+}
+
+// TestAdminResetClearsStore 覆盖复位管理端点：POST /admin/reset 把已写段清回
+// 空态，Lookup 全 miss、占用段数归零，响应携带 ok 载荷。
+func TestAdminResetClearsStore(t *testing.T) {
+	s := openAdminStore(t)
+	data := make([]byte, 64)
+	for _, h := range []string{"hash-a", "hash-b"} {
+		if _, _, err := s.Put(h, data); err != nil {
+			t.Fatalf("put %s: %v", h, err)
+		}
+	}
+	handler := adminResetHandler(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/reset", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reset status = %d, want 200", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "\"reset\":\"ok\"") {
+		t.Errorf("reset body = %q, want ok payload", body)
+	}
+	for _, h := range []string{"hash-a", "hash-b"} {
+		if _, _, _, ok := s.Lookup(h); ok {
+			t.Errorf("lookup %s after reset = hit, want miss", h)
+		}
+	}
+	if got := s.UsedSegments(); got != 0 {
+		t.Errorf("used after reset = %d, want 0", got)
+	}
+}
+
+// TestAdminResetRejectsMethodAndPath 覆盖端点路由约束：非 POST 方法按 405 并带
+// Allow 头，其余路径按 404 拒绝。
+func TestAdminResetRejectsMethodAndPath(t *testing.T) {
+	s := openAdminStore(t)
+	handler := adminResetHandler(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/reset", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET status = %d, want 405", rec.Code)
+	}
+	if allow := rec.Header().Get("Allow"); allow != http.MethodPost {
+		t.Errorf("Allow header = %q, want POST", allow)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/other", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("other path status = %d, want 404", rec.Code)
+	}
+}
+
+// TestAdminResetFailureReturns500 覆盖复位失败路径：段头写盘失败按 500 返回，
+// 不把部分复位伪装成成功。
+func TestAdminResetFailureReturns500(t *testing.T) {
+	s := openAdminStore(t)
+	// 关闭数据文件后段头写入失败，复位按 500 返回。
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	handler := adminResetHandler(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/reset", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("reset after close status = %d, want 500", rec.Code)
+	}
+}
