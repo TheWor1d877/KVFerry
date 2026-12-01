@@ -271,6 +271,16 @@ def test_request_carries_hook_aggregates():
     assert (request.last_avg_step_ms, request.last_decode_batch, request.last_prefill_tokens) == (0, 0, 0)
 
 
+def test_request_carries_step_p50_ms():
+    """步时间 p50 随请求携带（D136）：显式值直填，缺省零值表示无 p50 样本。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    client = DecisionClient(call)
+    client.query(prefix_hashes=["h1"], queue_length=1, last_step_p50_ms=1.37)
+    assert call.requests[0].last_step_p50_ms == 1.37
+    client.query(prefix_hashes=["h2"], queue_length=1)
+    assert call.requests[1].last_step_p50_ms == 0
+
+
 def test_callback_duration_lags_one_beat():
     clock = FakeClock(1000)
     calls: list = []
@@ -289,6 +299,43 @@ def test_callback_duration_lags_one_beat():
     # 请求携带上一拍测得的回调耗时（D67、D75）。
     assert calls[0].last_callback_ms == 0
     assert calls[1].last_callback_ms == 12
+
+
+def test_callback_duration_keeps_submillisecond_precision():
+    """回调耗时亚毫秒粒度（D136）：1.37ms 以毫秒小数记账，不被整毫秒截断。"""
+    clock = FakeClock(1000)
+    calls: list = []
+
+    def call(request, timeout):
+        calls.append(request)
+        clock.advance(1.37)  # 本次决策回调耗时 1.37ms
+        return _response(decision_pb2.DECISION_ACTION_RECOMPUTE)
+
+    client = DecisionClient(call, clock=clock)
+    client.query(prefix_hashes=["h1"], queue_length=0)
+    assert client.last_callback_ms == pytest.approx(1.37)
+
+    client.query(prefix_hashes=["h1"], queue_length=0)
+
+    assert calls[0].last_callback_ms == 0
+    assert calls[1].last_callback_ms == pytest.approx(1.37)
+
+
+def test_callback_timeout_duration_keeps_submillisecond_precision():
+    """超时路径回调耗时同样保留毫秒小数（D75、D136）。"""
+    clock = FakeClock(1000)
+    calls: list = []
+
+    def call(request, timeout):
+        calls.append(request)
+        clock.advance(0.5)
+        raise TimeoutError("deadline exceeded")
+
+    client = DecisionClient(call, clock=clock)
+    client.query(prefix_hashes=["h1"], queue_length=0)
+    client.query(prefix_hashes=["h1"], queue_length=0)
+
+    assert calls[1].last_callback_ms == 0.5
 
 
 def test_timeout_duration_also_recorded_for_next_beat():

@@ -89,7 +89,7 @@ def recv_frame(sock: socket.socket, max_block_bytes: int) -> Frame:
     return decode_frame(head + body, max_block_bytes)
 
 class StepStatsHub:
-    """get_kv_connector_stats 的 connector 侧聚合点（99.0 stats 接线项）。
+    """get_kv_connector_stats 的 connector 侧聚合点（10.1 引擎内接线项）。
 
     vllm 适配器（upstream.py）实现 get_kv_connector_stats 时经本聚合点
     转发：每步读一次注入的步时间测量喂进回路窗口，读数包装进

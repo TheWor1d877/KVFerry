@@ -43,11 +43,12 @@ const (
 	EventMeasurementAnomaly = "measurement_anomaly"
 )
 
-// 判据参数缺省值（D32、D90）：次数与倍数可调，经 Config 覆盖。
+// 判据参数缺省值（D32、D90、D75）：次数、倍数与下限可调，经 Config 或环境变量覆盖。
 const (
-	DefaultDriftConsecutive   = 3 // 探针偏差连续窗口数缺省（D32 drift_trigger_consecutive）
-	DefaultAnomalyConsecutive = 3 // 测量异常连续次数缺省（D90 overhead_anomaly_consecutive）
-	DefaultAnomalyRatio       = 5 // 测量异常偏离倍数缺省（D90 overhead_anomaly_ratio）
+	DefaultDriftConsecutive   = 3   // 探针偏差连续窗口数缺省（D32 drift_trigger_consecutive）
+	DefaultAnomalyConsecutive = 3   // 测量异常连续次数缺省（D90 overhead_anomaly_consecutive）
+	DefaultAnomalyRatio       = 5   // 测量异常偏离倍数缺省（D90 overhead_anomaly_ratio）
+	DefaultOverheadFloorMs    = 2.0 // 开销闸门绝对下限缺省毫秒（D75：decode 步长 30ms 时 1% 仅 0.3ms，低于整毫秒上报粒度）
 )
 
 // TableStatusSource 是代价表可用性信号源（D74）：表版本校验失败或表缺失时
@@ -83,11 +84,12 @@ type OverheadSource interface {
 	DecodeStepMs() (float64, bool)
 }
 
-// Config 是状态机判据参数（D32、D74、D90）：零值字段在 New 内取缺省值。
+// Config 是状态机判据参数（D32、D74、D90、D75）：零值字段在 New 内取缺省值。
 type Config struct {
 	DriftConsecutive   int     // 探针偏差连续窗口数（D32 drift_trigger_consecutive）
 	AnomalyConsecutive int     // 测量异常连续次数（D90 overhead_anomaly_consecutive）
 	AnomalyRatio       float64 // 测量异常偏离倍数（D90 overhead_anomaly_ratio）
+	OverheadFloorMs    float64 // 开销闸门绝对下限毫秒（D75 整毫秒上报粒度补偿，KVFERRY_OVERHEAD_FLOOR_MS）
 }
 
 // Option 注入 Machine 依赖。
@@ -165,6 +167,9 @@ func New(cfg Config, opts ...Option) *Machine {
 	if m.cfg.AnomalyRatio <= 0 {
 		m.cfg.AnomalyRatio = DefaultAnomalyRatio // D90
 	}
+	if m.cfg.OverheadFloorMs <= 0 {
+		m.cfg.OverheadFloorMs = DefaultOverheadFloorMs // D75
+	}
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -218,7 +223,8 @@ func (m *Machine) Evaluate(lookupMs, reportedMs float64) bool {
 // evaluateOverhead 推进开销判据（D75、D90）：先做测量健康检查，实测连续偏离
 // T4 同口径基准超倍数阈值判测量异常，改用基准值做开销判定并记测量异常事件
 // （D90）；实测回到基准倍数内回实测判定。主判定为两项合计对照 decode 步时间
-// 的 1%，越线触发退回，回落恢复（D75）。
+// 的 1% 与绝对下限的较大者，越线触发退回，回落恢复（D75：下限是整毫秒上报
+// 粒度的补偿，降级判定同用该下限）。
 func (m *Machine) evaluateOverhead(lookupMs, reportedMs float64, touched *string) {
 	if m.overhead == nil {
 		return // 判定数据未接线（T4 公开通路与 D88 钩子装配前），跳过
@@ -257,7 +263,7 @@ func (m *Machine) evaluateOverhead(lookupMs, reportedMs float64, touched *string
 	}
 	if m.anomalyMode && lok && rok {
 		// 降级判定：改用 T4 基准合计（D90）；基准不可得时保持实测。
-		if !arbitrate.OverheadWithinLimit(baseLookup, baseRPC, stepMs) {
+		if !arbitrate.OverheadWithinLimit(baseLookup, baseRPC, stepMs, m.cfg.OverheadFloorMs) {
 			if m.setTrigger(ReasonOverhead) {
 				*touched = ReasonOverhead
 			}
@@ -266,7 +272,7 @@ func (m *Machine) evaluateOverhead(lookupMs, reportedMs float64, touched *string
 		}
 		return
 	}
-	if !arbitrate.OverheadWithinLimit(lookupMs, reportedMs, stepMs) {
+	if !arbitrate.OverheadWithinLimit(lookupMs, reportedMs, stepMs, m.cfg.OverheadFloorMs) {
 		if m.setTrigger(ReasonOverhead) {
 			*touched = ReasonOverhead
 		}

@@ -233,6 +233,21 @@ class HookAggregator:
                 return 0
             return round(sum(self._steps) / len(self._steps))
 
+    def p50_step_ms(self) -> float:
+        """近期 decode 步时间 p50，毫秒小数；无样本返回 0（D136）。
+
+        窗口内样本排序后取中位：奇数个取中间样本，偶数个取中间两值均值，
+        亚毫秒粒度不被整毫秒截断（D136）。开销判据以它优先于平均口径（D136）。
+        """
+        with self._lock:
+            if not self._steps:
+                return 0.0
+            samples = sorted(self._steps)
+            mid = len(samples) // 2
+            if len(samples) % 2 == 1:
+                return float(samples[mid])
+            return (samples[mid - 1] + samples[mid]) / 2.0
+
     def decode_batch(self) -> int:
         """最近一次上报的 decode 批；无样本返回 0（D88）。"""
         with self._lock:
@@ -250,9 +265,9 @@ class HookAggregator:
             return self._layer_no
 
     def set_layer_no(self, layer_no: int) -> None:
-        """层号读数外部回填（D122 回流消费、D112 撤读收尾清零）：读数按
+        """层号读数外部回填（D135 回流消费、D112 撤读收尾清零）：读数按
         注入值记录，零值语义同 D110（prefill 未推进）。worker 侧读数经
-        stats 通道回流后由调度侧 connector 回填（D122），撤读收尾清零经
+        stats 通道回流后由调度侧 connector 回填（D135），撤读收尾清零经
         connector 的 on_request_abort 落（D112）。"""
         with self._lock:
             self._layer_no = int(layer_no)

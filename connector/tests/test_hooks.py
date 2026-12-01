@@ -264,6 +264,40 @@ def test_aggregator_window_shift():
     assert agg.avg_step_ms() == 20
 
 
+def test_aggregator_p50_step_ms_odd_samples():
+    """p50 步时间聚合，奇数样本取中间样本（D136）。"""
+    agg = HookAggregator()
+    assert agg.p50_step_ms() == 0.0
+    for step in (40, 10, 50):
+        agg.feed(HookReport(kind=HOOK_KIND_STEP, monotonic_ms=0, step_ms=step))
+    assert agg.p50_step_ms() == 40.0
+
+
+def test_aggregator_p50_step_ms_even_samples():
+    """p50 步时间聚合，偶数样本取中间两值均值（D136）。"""
+    agg = HookAggregator()
+    for step in (40, 10, 50, 60):
+        agg.feed(HookReport(kind=HOOK_KIND_STEP, monotonic_ms=0, step_ms=step))
+    # 排序后 (10, 40, 50, 60)，中间两值 40 与 50 取均值。
+    assert agg.p50_step_ms() == 45.0
+
+
+def test_aggregator_p50_step_ms_window_and_zero_samples():
+    """p50 与平均同窗取数：滑窗移出与非正样本忽略口径一致（D88、D136）。"""
+    agg = HookAggregator()
+    for _ in range(HOOK_STEP_WINDOW):
+        agg.feed(HookReport(kind=HOOK_KIND_STEP, monotonic_ms=0, step_ms=100))
+    assert agg.p50_step_ms() == 100.0
+    assert agg.avg_step_ms() == 100
+    # 滑窗移出最旧样本：窗口为 15 条 100 与 1 条 50，中位仍取 100（D88）。
+    agg.feed(HookReport(kind=HOOK_KIND_STEP, monotonic_ms=0, step_ms=50))
+    assert agg.p50_step_ms() == 100.0
+    assert agg.avg_step_ms() == 97
+    # 非正步时间样本不进窗口，p50 不受影响（D88）。
+    agg.feed(HookReport(kind=HOOK_KIND_STEP, monotonic_ms=0, step_ms=0))
+    assert agg.p50_step_ms() == 100.0
+
+
 def test_aggregator_reporter_wiring():
     """聚合器作为打点器 sink 接线：打点即聚合，读数供请求携带（D88、D67）。"""
     agg = HookAggregator()

@@ -172,7 +172,16 @@ func run(args []string) int {
 	if eventPath := os.Getenv(envDecisionFallbackEventPath); eventPath != "" {
 		fbOpts = append(fbOpts, fallback.WithEvents(fallback.NewFileWriter(eventPath)))
 	}
-	fb := fallback.New(fallback.Config{}, fbOpts...)
+	// 开销闸门绝对下限（D75）：整毫秒上报粒度的补偿，经 KVFERRY_OVERHEAD_FLOOR_MS
+	// 覆盖；未设置时零值由 New 落缺省 2.0ms。
+	fbCfg := fallback.Config{}
+	if v, set, err := fallback.LoadOverheadFloorMs(os.Getenv); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	} else if set {
+		fbCfg.OverheadFloorMs = v
+	}
+	fb := fallback.New(fbCfg, fbOpts...)
 
 	// 保留决策装配（D129、D76）：间隔统计复用升温侧同一 Tracker（D77），决策
 	// 查询处理对请求会话累计样本（D76 请求到达即再活跃信号），保留查询按同一组

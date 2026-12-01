@@ -74,7 +74,7 @@ message DecisionQueryRequest {
   string session = 3;
   repeated string prefix_hashes = 4; // D67：前缀哈希链，按前缀深度顺序
   int64 queue_length = 5;            // D67：当前引擎等待队列长度
-  int64 last_callback_ms = 6;        // D67：上一次决策回调耗时，毫秒，首请求为 0
+  double last_callback_ms = 6;       // D67、D136：上一次决策回调耗时，毫秒小数，首请求为 0
   int64 last_avg_step_ms = 7;        // D88：近期平均 decode 步时间，毫秒，0 表示无数据
   int64 last_decode_batch = 8;       // D88：最近一次上报的 decode 批，0 表示无数据
   int64 last_prefill_tokens = 9;     // D88：最近一次上报的 prefill 段量，0 表示无数据
@@ -82,6 +82,7 @@ message DecisionQueryRequest {
   ForceAction force_action = 11;     // D125：旁路动作，非零时跳过仲裁算术直接输出指定动作（D125）
   bool must_fetch = 12;              // D126：must_fetch 策略随查询携带，承诺违约判定依据（D126）
   int64 last_layer_no = 13;          // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
+  double last_step_p50_ms = 14;      // D136：近期 decode 步时间 p50，毫秒小数，0 表示无 p50 样本
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；

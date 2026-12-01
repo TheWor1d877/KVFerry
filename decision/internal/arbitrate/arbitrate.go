@@ -3,6 +3,7 @@
 package arbitrate
 
 import (
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -261,8 +262,11 @@ func (a *Arbiter) LastGear() (gearBlocks, fullBlocks int64) {
 
 // OverheadWithinLimit 判定决策开销是否落限内（D75）：查表算术自测耗时与调用方
 // 上报的上一次回调耗时合计，对照当前 decode 步时间的 1%；越线后的退回由调用方处理。
-func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs float64) bool {
-	return lookupMs+reportedMs <= decodeStepMs*0.01
+// floorMs 是闸门绝对下限毫秒（D75 追加）：下限是整毫秒上报粒度的补偿——回调耗时
+// 整毫秒上报最小 1ms，decode 步长偏小时 1% 比例闸门低于该粒度使合法开销恒越线，
+// 限值取比例闸门与下限的较大者。
+func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs, floorMs float64) bool {
+	return lookupMs+reportedMs <= math.Max(decodeStepMs*0.01, floorMs)
 }
 
 // retrieveCost 按逐层混合口径算取回总耗时（D62）：每块从登记层位按本层路径口径计

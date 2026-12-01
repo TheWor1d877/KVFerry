@@ -95,7 +95,7 @@ DEFAULT_BLOCK_SIZE = 16
 POLICY_KEY = "n"
 POLICY_MUST_FETCH = "must_fetch"
 
-# stats 装配开关键（99.0 stats 接线）：布尔，缺省 true，与 hook_report_enabled
+# stats 装配开关键（10.1 引擎内接线）：布尔，缺省 true，与 hook_report_enabled
 # 同模式（D88）。关闭时调度进程侧不装配 StepStatsHub，get_kv_connector_stats
 # 返回 None，引擎按空 stats 跳过聚合。
 STEP_STATS_ENABLED_KEY = "step_stats_enabled"
@@ -142,7 +142,7 @@ def _hash_to_text(block_hash: object) -> str:
 
 
 def _step_stats_enabled(extra: dict[str, Any]) -> bool:
-    """从 connector extra_config 解析 stats 装配开关（99.0）：缺省 true。"""
+    """从 connector extra_config 解析 stats 装配开关（10.1）：缺省 true。"""
     return bool(extra.get(STEP_STATS_ENABLED_KEY, DEFAULT_STEP_STATS_ENABLED))
 
 
@@ -363,21 +363,21 @@ class KVFerryConnectorMetadata(KVConnectorMetadata):
     loads: tuple[LoadPlan, ...] = ()
 
 
-# KVFerryConnectorStats 的层号读数键（D122）：层号从 0 起计数，零值表示
+# KVFerryConnectorStats 的层号读数键（D135）：层号从 0 起计数，零值表示
 # prefill 未推进（D110）。
 LAYER_NO_STAT_KEY = "layer_no"
 
 
 class KVFerryConnectorStats(KVConnectorStats):
-    """decode 步时间与层号读数容器（99.0 stats 接线、10.1 decode 步时间挂点、
-    D122 层号读数回流）。
+    """decode 步时间与层号读数容器（10.1 引擎内接线与 decode 步时间挂点、
+    D135 层号读数回流）。
 
     每步一个实例携带一步读数，引擎在调度器侧把 worker 与调度器两侧实例
     aggregate 出区间累计，reduce 出区间均值。decode 步时间两键：
     decode_step_time_seconds_sum 与 decode_step_count，单位秒，与反向子表
     基线行同口径（D94）。层号读数键 layer_no 由 worker 角色实例每步随
-    get_kv_connector_stats 回流（D122），TP 聚合链先到的读数保留（主
-    worker 值为准，D122）；层号是 gauge 读数，reset 不清。
+    get_kv_connector_stats 回流（D135），TP 聚合链先到的读数保留（主
+    worker 值为准，D135）；层号是 gauge 读数，reset 不清。
     """
 
     def __init__(
@@ -395,7 +395,7 @@ class KVFerryConnectorStats(KVConnectorStats):
 
     def reset(self) -> None:
         # decode 步时间计数清零、键保留（区间累计口径）；层号读数是 gauge
-        # 型读数，跨区间保留（D122）。
+        # 型读数，跨区间保留（D135）。
         data: dict[str, int | float] = {
             "decode_step_time_seconds_sum": 0.0,
             "decode_step_count": 0,
@@ -414,7 +414,7 @@ class KVFerryConnectorStats(KVConnectorStats):
             "decode_step_count": self.data.get("decode_step_count", 0)
             + other.data.get("decode_step_count", 0),
         }
-        # D122 层号读数主 worker 值为准：聚合链先到的读数保留，后到的
+        # D135 层号读数主 worker 值为准：聚合链先到的读数保留，后到的
         # （TP 从 worker）不覆盖。
         if LAYER_NO_STAT_KEY in self.data:
             merged.data[LAYER_NO_STAT_KEY] = self.data[LAYER_NO_STAT_KEY]
@@ -428,7 +428,7 @@ class KVFerryConnectorStats(KVConnectorStats):
         reduced: dict[str, int | float] = {
             "decode_step_time_seconds_avg": total / count if count else 0.0
         }
-        # 层号读数是 gauge，随 reduce 透传供日志侧观察（D122）。
+        # 层号读数是 gauge，随 reduce 透传供日志侧观察（D135）。
         if LAYER_NO_STAT_KEY in self.data:
             reduced[LAYER_NO_STAT_KEY] = self.data[LAYER_NO_STAT_KEY]
         return reduced
@@ -455,7 +455,7 @@ LAYER_WAIT_POLL_S = 0.0005
 class LayerWaitRecord:
     """单层等待读数（D114）：指标名 layer_wait_ms，单位毫秒，按层序号逐条
     记录；等待时长为零的层不计（D114）。bench 侧聚合分布归后续里程碑
-    （99.4），connector 侧只落记录与打点。
+    （11.4），connector 侧只落记录与打点。
     """
 
     request_id: str
@@ -979,7 +979,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
         )
         self._clock = clock or _monotonic_ms
-        # stats 聚合点（99.0 stats 接线、10.1 decode 步时间挂点）：显式注入
+        # stats 聚合点（10.1 引擎内接线与 decode 步时间挂点）：显式注入
         # 优先（联调装置口径）；未注入时调度进程侧按 extra_config 开关
         # （step_stats_enabled，缺省启用）在构造期生产装配，worker 角色实例
         # 不装配，get_kv_connector_stats 返回 None。
@@ -1153,12 +1153,12 @@ class KVFerryConnector(KVConnectorBase_V1):
         （引擎对 PIECEWISE 折 NONE、FULL_AND_PIECEWISE 折 FULL 后保持空
         splitting_ops），只补 splitting_ops 不回改捕获模式时，FULL 整图下
         eager_break_during_capture 对 runtime mode 为 FULL 的段直接放行进
-        图（捕获期挂起、重放时不执行等待而产出错误输出，99.1 等待接入
+        图（捕获期挂起、重放时不执行等待而产出错误输出，11.1 等待接入
         节）。逐形态处理：
 
         - VLLM_COMPILE 且 FULL：补 attention 算子后回改
           FULL_AND_PIECEWISE（decode 段整图、prefill 段分段，等待点落在
-          prefill 段间，99.1 混合模式口径）。
+          prefill 段间，11.1 混合模式口径）。
         - 非 VLLM_COMPILE 且 FULL：fx 分段结构不存在，回改 NONE（全 eager，
           等待点图外成立）。
         - NONE（无图）与 FULL_DECODE_ONLY（prefill 全 eager）：等待点均在
@@ -1253,7 +1253,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
 
     def _build_step_stats_hub(self, extra: dict[str, Any]) -> StepStatsHub:
-        """生产装配 StepStatsHub（99.0 stats 接线、10.3 缺口表 stats 挂点）。
+        """生产装配 StepStatsHub（10.1 引擎内接线、10.3 缺口表 stats 挂点）。
 
         vLLM 加载路径只传三个位置参数，stats 显式参数为 None：调度进程侧在
         构造期建基线、档位回路与引擎步时间读数三件套，经 get_kv_connector_stats
@@ -1502,9 +1502,10 @@ class KVFerryConnector(KVConnectorBase_V1):
             request_id=request_id,
             session=self._session_of(request),
             trace_id=self._trace_id_of(request, request_id),
-            # 钩子聚合读数随查询携带（D88、D110）：零值表示无数据（D88），
-            # 层号零值表示 prefill 未推进（D110）。
+            # 钩子聚合读数随查询携带（D88、D110、D136）：零值表示无数据（D88），
+            # 层号零值表示 prefill 未推进（D110），步时间 p50 零值表示无样本（D136）。
             last_avg_step_ms=self._hooks.avg_step_ms(),
+            last_step_p50_ms=self._hooks.p50_step_ms(),
             last_decode_batch=self._hooks.decode_batch(),
             last_prefill_tokens=self._hooks.prefill_tokens(),
             force_action=self._force_action,
@@ -1709,7 +1710,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
         # D112 等待出口的放行口径：层间流水形态下命中以同步口径放行
         # （load_async=False），请求立即 prefill，等待回调在该层 attention
-        # 执行前等本层块装配齐（99.1「prefill 计算第 i 层时第 i+1 层的 KV
+        # 执行前等本层块装配齐（11.1「prefill 计算第 i 层时第 i+1 层的 KV
         # 正在搬」的引擎形态）；async 放行（load_async=True）会让请求停在
         # WAITING_FOR_REMOTE_KVS 直到全请求装配齐才 forward，等待集合恒空，
         # 提前一层交付（R73）的错层形态失效。D113 开关关闭时回主干 async
@@ -2027,7 +2028,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         注入的层事件聚合器清（与调度器 abort_request 收尾清理同一实例，
         幂等），层号读数清零口径对齐 D110 零值语义（prefill 未推进）。
         撤读后剩余段重算，计算层号重新从 0 推进；清空滞后会让重新 prefill
-        的等待回调等一个永不聚合齐的旧账本（99.1 层号回退分支），所以
+        的等待回调等一个永不聚合齐的旧账本（11.1 层号回退分支），所以
         等待回调先判请求状态与块状态（D112），本回调把撤读事实提前落到
         connector 侧状态。
         """
@@ -2040,14 +2041,14 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
-        """上报本步 stats（99.0 stats 接线、10.1 decode 步时间挂点、D122
+        """上报本步 stats（10.1 引擎内接线与 decode 步时间挂点、D135
         层号读数回流）。
 
         调度器角色经 StepStatsHub.collect() 读一次步时间测量并喂进回路
         窗口（D97），读数包装进 KVFerryConnectorStats 返回；hub 未装配或
         本步无读数返回 None，引擎侧按空 stats 跳过聚合。worker 角色每步
-        返回层号读数（D122）：读数取 worker 侧钩子聚合器最近读数，随
-        KVConnectorOutput 经引擎既有 stats 通道回流调度进程（D122、R83），
+        返回层号读数（D135）：读数取 worker 侧钩子聚合器最近读数，随
+        KVConnectorOutput 经引擎既有 stats 通道回流调度进程（D135、R100），
         零值（prefill 未推进，D110）同样回流。
         """
         if self.role is KVConnectorRole.WORKER:
@@ -2069,7 +2070,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         worker 上报后调度器会放行或重算请求；binding 不落终态的话，重算
         请求再次调度时会因幂等分支重复返回命中，请求二次进入等待并卡死。
         """
-        # D122 层号读数消费点：引擎既有 stats 汇总链把 worker 回流的
+        # D135 层号读数消费点：引擎既有 stats 汇总链把 worker 回流的
         # KVConnectorOutput 交到本方法，读数回填调度侧钩子聚合器；此后随
         # 决策查询上报与随指令下发的基线取更新后的读数（D110、D108）。
         stats = getattr(connector_output, "kv_connector_stats", None)
@@ -2376,7 +2377,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         ]
         if not waits:
             # decode 步直接返回（R75）：decode 步没有 prefill 装配计划，
-            # 该请求 KV 在 prefill 结束时已全部 resident（R75、99.1）。
+            # 该请求 KV 在 prefill 结束时已全部 resident（R75、11.1）。
             return
         started_ms = self._clock()
         exit_type = self._wait_for_layer(waits, layer_no)
@@ -2404,9 +2405,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         计算。接收侧视图未接线时退层事件口径（生产多进程形态下等待视图缺
         席，命中守卫拒绝命中，无层间请求）。等待集合内块进改判或失败态
         （D112，提前改判把未发起块置失败后层事件永不聚合齐，不设此出口会
-        挂住计算步线程直到层期限，99.1 竞态分支）、层期限到期（D112）逐轮
+        挂住计算步线程直到层期限，11.1 竞态分支）、层期限到期（D112）逐轮
         检查；请求已撤读时块表已把该请求全部非终态块置失败，经失败出口
-        立即返回（99.1 层号回退分支）。
+        立即返回（11.1 层号回退分支）。
         """
         poll = self._layer_wait_poll or (lambda: time.sleep(LAYER_WAIT_POLL_S))
         deadline_ms = self._layer_deadline(waits, layer_no)
@@ -2517,9 +2518,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         wait_ms: int,
         exit_type: str,
     ) -> None:
-        """等待回调返回打点（99.1 日志节）：请求 id、层号、等待时长毫秒、
+        """等待回调返回打点（11.1 日志节）：请求 id、层号、等待时长毫秒、
         出口类型与档位块数。打点在 worker 进程引擎回调内产生，无请求级
-        上下文（99.1 修订说明句）：单请求等待项记请求 id，多请求合并记
+        上下文（11.1 修订说明句）：单请求等待项记请求 id，多请求合并记
         none；档位块数经块状态视图可选读数，未接线记 0。打点不改变业务
         行为。"""
         gear_blocks = getattr(self._block_states, "gear_blocks", None)

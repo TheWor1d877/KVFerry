@@ -391,25 +391,34 @@ func TestDecideConcurrentSamePrefixStable(t *testing.T) {
 }
 
 // TestOverheadWithinLimit 覆盖开销合计判定：查表算术耗时加上报耗时对照当前
-// decode 步时间的 1%，恰在限内算限内（D75）。
+// decode 步时间的 1% 与绝对下限的较大者，恰在限内算限内（D75）；下限零值保持
+// 原比例语义，正下限覆盖整毫秒上报粒度补偿的边界（恰低于下限不越线、恰等于
+// 下限算限内、超下限越线），比例闸门高于下限时比例生效。
 func TestOverheadWithinLimit(t *testing.T) {
 	cases := []struct {
 		lookupMs     float64
 		reportedMs   float64
 		decodeStepMs float64
+		floorMs      float64
 		want         bool
 	}{
-		{lookupMs: 0.4, reportedMs: 0.5, decodeStepMs: 100, want: true},
-		{lookupMs: 0.5, reportedMs: 0.5, decodeStepMs: 100, want: true},
-		{lookupMs: 0.6, reportedMs: 0.5, decodeStepMs: 100, want: false},
-		{lookupMs: 0.4, reportedMs: 0.5, decodeStepMs: 0, want: false},
+		{lookupMs: 0.4, reportedMs: 0.5, decodeStepMs: 100, floorMs: 0, want: true},
+		{lookupMs: 0.5, reportedMs: 0.5, decodeStepMs: 100, floorMs: 0, want: true},
+		{lookupMs: 0.6, reportedMs: 0.5, decodeStepMs: 100, floorMs: 0, want: false},
+		{lookupMs: 0.4, reportedMs: 0.5, decodeStepMs: 0, floorMs: 0, want: false},
+		{lookupMs: 0.4, reportedMs: 1.0, decodeStepMs: 30, floorMs: 2, want: true},  // 合计 1.4 低于下限不越线
+		{lookupMs: 1.0, reportedMs: 1.0, decodeStepMs: 30, floorMs: 2, want: true},  // 合计恰等于下限算限内
+		{lookupMs: 0.4, reportedMs: 3.0, decodeStepMs: 30, floorMs: 2, want: false}, // 合计 3.4 超下限越线
+		{lookupMs: 5.0, reportedMs: 0, decodeStepMs: 1000, floorMs: 2, want: true},  // 比例闸门 10ms 高于下限
+		{lookupMs: 11.0, reportedMs: 0, decodeStepMs: 1000, floorMs: 2, want: false},
 	}
 	for _, c := range cases {
-		if got := OverheadWithinLimit(c.lookupMs, c.reportedMs, c.decodeStepMs); got != c.want {
-			t.Errorf("OverheadWithinLimit(%v, %v, %v) = %v, want %v", c.lookupMs, c.reportedMs, c.decodeStepMs, got, c.want)
+		if got := OverheadWithinLimit(c.lookupMs, c.reportedMs, c.decodeStepMs, c.floorMs); got != c.want {
+			t.Errorf("OverheadWithinLimit(%v, %v, %v, %v) = %v, want %v", c.lookupMs, c.reportedMs, c.decodeStepMs, c.floorMs, got, c.want)
 		}
 	}
 }
+
 // fakeGear 是档位读数源桩（D117）：按副本标识回放槽读数，读取计数供单次决策
 // 快照读取断言；readsAfter 之后的读取回放 secondReading，模拟读取间隙新上报
 // 到达（D116 单次一致性算例）。档位算例单 goroutine 执行，槽表不加锁。
@@ -597,6 +606,7 @@ func TestDecideGearChangeTakesEffectNextDecision(t *testing.T) {
 		t.Errorf("retrieve = %v, want 0.8101 by new ratio", d.RetrieveSec)
 	}
 }
+
 // TestEnumerateRetrieveMatchesDecideShape 覆盖旁路枚举与正常仲裁的块列表形状
 // 一致（D125）：同一形态数据下枚举输出的分组、来源节点与组内块序和正常仲裁
 // （迟滞输出取回时）逐组一致，固定决策时刻下块期限同值；枚举不进迟滞比较

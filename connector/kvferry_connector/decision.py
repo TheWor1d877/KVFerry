@@ -73,9 +73,10 @@ _LAYERS = {
 }
 
 
-def _monotonic_ms() -> int:
-    """与传输引擎、决策记录同用一台机器的单调时钟毫秒（R54）。"""
-    return time.monotonic_ns() // 1_000_000
+def _monotonic_ms() -> float:
+    """与传输引擎、决策记录同用一台机器的单调时钟毫秒（R54）；亚毫秒粒度取
+    毫秒小数，供回调耗时不被整毫秒截断（D136）。"""
+    return time.monotonic_ns() / 1e6
 
 
 @dataclass(frozen=True)
@@ -173,7 +174,7 @@ class DecisionClient:
             decision_pb2.DecisionQueryResponse,
         ],
         timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
-        clock: Callable[[], int] | None = None,
+        clock: Callable[[], float] | None = None,
         replica_id: str = "",
         retention_call: Callable[
             [decision_pb2.RetentionQueryRequest, float],
@@ -185,12 +186,12 @@ class DecisionClient:
         self._retention_call = retention_call
         self._timeout = timeout_ms / 1000.0
         self._clock = clock or _monotonic_ms
-        self._last_callback_ms = 0
+        self._last_callback_ms = 0.0
         self._replica_id = replica_id
 
     @property
-    def last_callback_ms(self) -> int:
-        """上一次决策回调耗时，随下一请求携带（D67、D75）。"""
+    def last_callback_ms(self) -> float:
+        """上一次决策回调耗时，毫秒小数，随下一请求携带（D67、D75、D136）。"""
         return self._last_callback_ms
 
     def query(
@@ -202,6 +203,7 @@ class DecisionClient:
         session: str = "",
         trace_id: str = "",
         last_avg_step_ms: int = 0,
+        last_step_p50_ms: float = 0,
         last_decode_batch: int = 0,
         last_prefill_tokens: int = 0,
         force_action: int = decision_pb2.FORCE_ACTION_UNSPECIFIED,
@@ -212,11 +214,12 @@ class DecisionClient:
 
         last_avg_step_ms、last_decode_batch 与 last_prefill_tokens 是钩子
         聚合三项，随请求携带（D88），零值表示无数据，期限估计退回等待队列
-        长度口径（D88）。force_action 是旁路动作（D125），非零即旁路，服务
-        侧对非法值拒绝（D125）；must_fetch 是承诺标记（D126），随查询携带
-        进决策记录（D84），取回失败退回重算时按它判违约（D126）。last_layer_no
-        是钩子聚合的层号读数（D110），层号从 0 起计数，零值表示 prefill
-        未推进（D110）。
+        长度口径（D88）。last_step_p50_ms 是近期 decode 步时间 p50 毫秒
+        小数（D136），零值表示无 p50 样本，开销判据回落平均口径（D136）。
+        force_action 是旁路动作（D125），非零即旁路，服务侧对非法值拒绝
+        （D125）；must_fetch 是承诺标记（D126），随查询携带进决策记录（D84），
+        取回失败退回重算时按它判违约（D126）。last_layer_no 是钩子聚合的
+        层号读数（D110），层号从 0 起计数，零值表示 prefill 未推进（D110）。
         """
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
@@ -226,6 +229,7 @@ class DecisionClient:
             queue_length=int(queue_length),
             last_callback_ms=self._last_callback_ms,
             last_avg_step_ms=max(0, int(last_avg_step_ms)),
+            last_step_p50_ms=max(0.0, float(last_step_p50_ms)),
             last_decode_batch=max(0, int(last_decode_batch)),
             last_prefill_tokens=max(0, int(last_prefill_tokens)),
             last_layer_no=max(0, int(last_layer_no)),
@@ -247,13 +251,13 @@ class DecisionClient:
                     trace_id, request_id, started, "unavailable", "failed"
                 )
             return self._degrade(trace_id, request_id, started, f"rpc:{code}", "failed")
-        duration_ms = max(0, self._clock() - started)
+        duration_ms = max(0.0, self._clock() - started)
         self._last_callback_ms = duration_ms
         outcome = _parse(response)
         layer_text = ",".join(dict.fromkeys(layer for _, layer in outcome.layers))
         logger.info(
             "kvferry decision query trace_id=%s request_id=%s session=%s action=%s "
-            "prefix_depth=%d layer=%s duration_ms=%d result=ok",
+            "prefix_depth=%d layer=%s duration_ms=%.3f result=ok",
             trace_id,
             request_id,
             session or "none",
@@ -268,12 +272,12 @@ class DecisionClient:
         self,
         trace_id: str,
         request_id: str,
-        started: int,
+        started: float,
         reason: str,
         result: str,
     ) -> DecisionOutcome:
         # 超时或失败的回调耗时同样计入下一拍请求（D75）。
-        self._last_callback_ms = max(0, self._clock() - started)
+        self._last_callback_ms = max(0.0, self._clock() - started)
         logger.warning(
             "kvferry decision timeout trace_id=%s request_id=%s reason=%s result=%s",
             trace_id,

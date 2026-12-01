@@ -930,7 +930,7 @@ def test_worker_failed_settle_reports_fetch_status_failed(hub):
     ]
 
 
-# -------------------------------------------- decode 步时间挂点（99.0 stats 接线、10.1）
+# -------------------------------------------- decode 步时间挂点（10.1）
 
 
 class _RecordingLoop:
@@ -969,7 +969,7 @@ def test_get_kv_connector_stats_forwards_step_stats(hub):
 def test_get_kv_connector_stats_without_hub_returns_none(hub):
     """调度器角色 hub 未装配时返回 None，引擎按空 stats 跳过聚合。
 
-    worker 角色按 D122 每步回层号读数（零值同样回流），不复用 None 口径。
+    worker 角色按 D135 每步回层号读数（零值同样回流），不复用 None 口径。
     """
     _arm_hub(hub)
     scheduler, _ = _make_connector(set())
@@ -982,7 +982,7 @@ def test_get_kv_connector_stats_without_hub_returns_none(hub):
 
 
 def test_production_assembly_wires_step_stats_hub(hub):
-    """生产装配（99.0 stats 接线、10.3 缺口表 stats 挂点）。
+    """生产装配（10.1 引擎内接线、10.3 缺口表 stats 挂点）。
 
     vLLM 加载路径只传 vllm_config/role/kv_cache_config 三个位置参数：调度
     进程侧构造期按缺省开关注册 StepStatsHub，stats 参数保持 None；引擎每步

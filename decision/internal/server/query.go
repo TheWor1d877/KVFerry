@@ -318,10 +318,10 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	default:
 		return nil, status.Error(codes.InvalidArgument, "force_action is not a valid value")
 	}
-	// 步时间缓存（D88）：请求携带的近期平均 decode 步时间写入缓存，供开销判据
-	// 装配读取（D75、D90）。
+	// 步时间缓存（D88、D136）：请求携带的步时间 p50 与近期平均 decode 步时间
+	// 写入缓存，开销判据装配读取（D75、D90、D136），判据以 p50 优先（D136）。
 	if s.steps != nil {
-		s.steps.Observe(req.GetLastAvgStepMs())
+		s.steps.Observe(req.GetLastStepP50Ms(), float64(req.GetLastAvgStepMs()))
 	}
 	// 会话间隔样本累计（D129、D77）：请求到达即再活跃信号（D76），决策查询处理
 	// 对请求会话记一次到达，与保留查询共用同一组样本取分布读数。
@@ -381,9 +381,10 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	}
 	// 仲裁结果先经退回状态机仲裁（D74）：三类触发判据随本次决策推进一次，退回
 	// 窗口内覆盖为重算再返回；开销判据以本次裁决自测耗时（D75 自测口径）与请求
-	// 上报的上一次回调耗时（D67）为实测输入。旁路状态下退回语义不变（D125）。
+	// 上报的上一次回调耗时（D67，毫秒小数 D136）为实测输入。旁路状态下退回语义
+	// 不变（D125）。
 	if s.fb != nil {
-		s.fb.Evaluate(elapsedMs, float64(req.GetLastCallbackMs()))
+		s.fb.Evaluate(elapsedMs, req.GetLastCallbackMs())
 		resp = s.fb.Override(resp)
 	}
 	// 决策记录行（D84、D93）：仲裁后写完整一行，实际取回完成时刻与 TTFT 留空等

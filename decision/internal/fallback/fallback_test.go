@@ -220,12 +220,13 @@ func TestProbeDriftTriggerNeedsThreeConsecutiveWindows(t *testing.T) {
 
 // TestOverheadTriggerEntersAndRecovers 覆盖开销合计与 1% 越线触发及回落恢复
 // （D75）：取回自测耗时与上一次回调耗时合计对照 decode 步时间的 1%，越线进
-// 退回，回落恢复，合计恰等于闸门不越线。
+// 退回，回落恢复，合计恰等于闸门不越线。下限显式收紧保持比例闸门口径（D75
+// 下限接管限值的行为另见 TestOverheadFloorCompensatesMillisecondGranularity）。
 func TestOverheadTriggerEntersAndRecovers(t *testing.T) {
 	events := &memEvents{}
 	overhead := stubOverhead{stepMs: 10, hasStep: true} // 1% 闸门 = 0.1ms
 	now := int64(3000)
-	m := New(Config{},
+	m := New(Config{OverheadFloorMs: 0.01},
 		WithOverhead(overhead),
 		WithEvents(events),
 		WithNowMs(func() int64 { return now }),
@@ -250,13 +251,14 @@ func TestOverheadTriggerEntersAndRecovers(t *testing.T) {
 // TestMeasurementAnomalySwitchesJudgementToBaseline 覆盖测量异常降级切换（D90）：
 // 实测虚高先按 D75 实测口径越线进退回；连续 3 次偏离 T4 同口径基准超 5 倍判
 // 测量异常，记一条测量异常事件，开销判定改用 T4 基准值——基准合计不越线，退回
-// 解除且实测持续虚高不再触发开销退回；测量恢复后回实测判定。对照组把倍数阈值
-// 拉高使降级永不触发，同样实测直接进入开销退回且不解除。
+// 解除且实测持续虚高不再触发开销退回；测量恢复后回实测判定。下限显式收紧
+// 保持原闸门口径（D75 下限接管限值的行为另见 TestOverheadFloorCompensatesMillisecondGranularity），
+// 对照组把倍数阈值拉高使降级永不触发，同样实测直接进入开销退回且不解除。
 func TestMeasurementAnomalySwitchesJudgementToBaseline(t *testing.T) {
 	events := &memEvents{}
 	overhead := stubOverhead{stepMs: 10, hasStep: true, lookupBaseMs: 0.02, rpcBaseMs: 0.02, hasBase: true}
 	now := int64(4000)
-	m := New(Config{AnomalyConsecutive: 3, AnomalyRatio: 5},
+	m := New(Config{AnomalyConsecutive: 3, AnomalyRatio: 5, OverheadFloorMs: 0.01},
 		WithOverhead(overhead),
 		WithEvents(events),
 		WithNowMs(func() int64 { return now }),
@@ -298,7 +300,7 @@ func TestMeasurementAnomalySwitchesJudgementToBaseline(t *testing.T) {
 	}
 
 	// 对照组：倍数阈值拉高使降级永不触发，同样实测进入开销退回且不解除。
-	control := New(Config{AnomalyConsecutive: 3, AnomalyRatio: 1000},
+	control := New(Config{AnomalyConsecutive: 3, AnomalyRatio: 1000, OverheadFloorMs: 0.01},
 		WithOverhead(overhead),
 		WithEvents(&memEvents{}),
 		WithNowMs(func() int64 { return now }),
@@ -565,5 +567,67 @@ func TestEvaluateAndOverrideConcurrent(t *testing.T) {
 	wg.Wait()
 	if !m.Fallbacked() {
 		t.Error("should stay in fallback with tables unhealthy")
+	}
+}
+
+// TestOverheadFloorCompensatesMillisecondGranularity 覆盖开销闸门绝对下限（D75）：
+// decode 步长 30ms 时 1% 比例闸门仅 0.3ms，低于整毫秒上报粒度（回调耗时整毫秒
+// 上报最小 1ms 加 lookup 自测约 0.5ms），缺省下限 2ms 接管限值：合计 1.4ms 超
+// 比例闸门但落限内不进退回，合计 3.4ms 超下限触发退回；显式配置覆盖缺省下限。
+func TestOverheadFloorCompensatesMillisecondGranularity(t *testing.T) {
+	events := &memEvents{}
+	overhead := stubOverhead{stepMs: 30, hasStep: true} // 1% 比例闸门 = 0.3ms，缺省下限 2ms
+	now := int64(11000)
+	m := New(Config{},
+		WithOverhead(overhead),
+		WithEvents(events),
+		WithNowMs(func() int64 { return now }),
+	)
+
+	if m.Evaluate(0.4, 1.0) {
+		t.Fatal("1.4ms total over the 0.3ms ratio gate but under the 2ms floor should not enter fallback")
+	}
+	if got := events.snapshot(); len(got) != 0 {
+		t.Fatalf("events under the floor = %d, want 0", len(got))
+	}
+	if !m.Evaluate(0.4, 3.0) {
+		t.Fatal("3.4ms total over the 2ms floor should enter fallback")
+	}
+
+	// 显式配置覆盖缺省：下限抬高到 5ms 后同一读数落限内；收紧到 1ms 后合计
+	// 1.4ms 越线（下限仍高于 0.3ms 比例闸门，限值取较大者）。
+	raised := New(Config{OverheadFloorMs: 5},
+		WithOverhead(overhead),
+		WithEvents(&memEvents{}),
+		WithNowMs(func() int64 { return now }),
+	)
+	if raised.Evaluate(0.4, 3.0) {
+		t.Fatal("3.4ms total under the raised 5ms floor should not enter fallback")
+	}
+	tightened := New(Config{OverheadFloorMs: 1},
+		WithOverhead(overhead),
+		WithEvents(&memEvents{}),
+		WithNowMs(func() int64 { return now }),
+	)
+	if !tightened.Evaluate(0.4, 1.0) {
+		t.Fatal("1.4ms total over the tightened 1ms floor should enter fallback")
+	}
+}
+
+// TestLoadOverheadFloorMs 覆盖开销闸门下限环境变量读取（D75）：未设置返回
+// set=false 由装配落缺省 2.0ms，已设置返回正数毫秒值，非数字与非正数报错。
+func TestLoadOverheadFloorMs(t *testing.T) {
+	if v, set, err := LoadOverheadFloorMs(func(string) string { return "" }); set || err != nil || v != 0 {
+		t.Fatalf("unset = (%v, %v, %v), want (0, false, nil)", v, set, err)
+	}
+	env := map[string]string{EnvOverheadFloorMs: "3.5"}
+	if v, set, err := LoadOverheadFloorMs(func(k string) string { return env[k] }); !set || err != nil || v != 3.5 {
+		t.Fatalf("set = (%v, %v, %v), want (3.5, true, nil)", v, set, err)
+	}
+	for _, bad := range []string{"abc", "0", "-1"} {
+		env[EnvOverheadFloorMs] = bad
+		if _, set, err := LoadOverheadFloorMs(func(k string) string { return env[k] }); set || err == nil {
+			t.Fatalf("%s=%q 应报错（D75）", EnvOverheadFloorMs, bad)
+		}
 	}
 }

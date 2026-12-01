@@ -1,4 +1,4 @@
-"""引擎侧端到端：piecewise 下逐层等待生效（99.3 对应行）。
+"""引擎侧端到端：piecewise 下逐层等待生效（11.3 对应行）。
 
 默认跳过。设 KVFERRY_RUN_E2E=1 且本机有模型与显存时，起真实 vLLM 引擎
 （捕获配置保持引擎默认 piecewise，等待点天然落在段间，R74）并挂载
@@ -9,7 +9,7 @@ KVFerryConnector，验证四件事：
 - 每层等待分布落盘：等待读数按层序号逐条成记录，多层数条可聚合（读数
   供 bench 侧消费）；
 - 层号上报到指令基线闭环：worker 读数经 get_kv_connector_stats 回流调度
-  进程（D122），回流后指令基线取更新后的读数（D108）；
+  进程（D135），回流后指令基线取更新后的读数（D108）；
 - pinned 退化下层间交付照常：共享中转区注册失败退 pageable（D60、R52）
   口径下，层间交付与输出语义不变。
 
@@ -232,7 +232,7 @@ def _build_llm(extra_config: dict):
 
     return LLM(
         model=str(MODEL),
-        # 捕获配置保持引擎默认 piecewise（99.3 命令注释口径）：attention
+        # 捕获配置保持引擎默认 piecewise（11.3 命令注释口径）：attention
         # 算子默认图外，等待回调在段间 eager 区执行（R74）。
         gpu_memory_utilization=0.55,
         max_model_len=512,
@@ -420,7 +420,7 @@ def test_layer_reading_roundtrip_updates_baseline(monkeypatch):
     out2 = llm.generate(prompt, params)
     assert out2[0].outputs[0].text != ""
 
-    # D122 层号读数回流：worker 在等待回调处记读数，经 get_kv_connector_stats
+    # D135 层号读数回流：worker 在等待回调处记读数，经 get_kv_connector_stats
     # 回流调度进程，调度侧 connector 在既有 stats 汇总消费点更新聚合器读数，
     # 调度侧读数大于零说明回流链路真实发生。
     scheduler_connector = hub.scheduler_connector

@@ -2,7 +2,7 @@
 
 等待回调经 worker 角色 connector 注入驱动：注册期层名表换算层号，等待集合
 取本步 meta 计划，层事件聚合器与块状态表注入替身，时钟手动推进，不 sleep、
-不连网络。等待出口打点字段按 99.1 日志节校验（打点不改变业务行为）。
+不连网络。等待出口打点字段按 11.1 日志节校验（打点不改变业务行为）。
 """
 
 import logging
@@ -210,7 +210,7 @@ def test_wait_exits_when_block_recomputed_or_failed():
 
     def poll() -> None:
         # 提前改判（D100）把未发起块置失败后层事件永不聚合齐，等待集合内
-        # 块进失败态即提前返回（D112、99.1 竞态分支）。
+        # 块进失败态即提前返回（D112、11.1 竞态分支）。
         clock.advance(10)
         if next(steps, None) is not None:
             return
@@ -365,7 +365,7 @@ def test_wait_exit_log_fields(caplog):
     _arm_meta(connector, _plan(deadlines=(1030, 1030)))
     with caplog.at_level(logging.INFO, logger="kvferry_connector.upstream"):
         connector.wait_for_layer_load("layer0")
-    # 等待回调返回打点（99.1 日志节）：请求 id、层号、等待时长毫秒、出口
+    # 等待回调返回打点（11.1 日志节）：请求 id、层号、等待时长毫秒、出口
     # 类型与档位块数，打点不改变业务行为。
     lines = [
         record.getMessage()

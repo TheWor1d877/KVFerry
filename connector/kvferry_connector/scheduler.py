@@ -734,7 +734,7 @@ class Scheduler:
         )
         # D112 撤读收尾清账：撤读事件到达时清空该请求的层事件账本；撤读后
         # 剩余段重算、计算层号重新从 0 推进，清空滞后会让重新 prefill 的
-        # 等待回调等一个永不聚合齐的旧账本（99.1 层号回退分支）。层号读数
+        # 等待回调等一个永不聚合齐的旧账本（11.1 层号回退分支）。层号读数
         # 清零由 connector 侧 on_request_abort 落（D110 零值语义）。
         self._layers.clear_request(request_id)
         self._on_abort(abort_event)

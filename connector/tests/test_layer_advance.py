@@ -508,11 +508,11 @@ def test_layer_advance_log_fields(caplog):
     assert "layer_no=3" in lines[1]
     assert "delta_ms=40" in lines[1]
 
-# ------------------------------------------------------- 层号读数回流（D122）
+# ------------------------------------------------------- 层号读数回流（D135）
 
 
 def test_worker_stats_carries_layer_reading():
-    # D122 worker 角色 get_kv_connector_stats 每步返回层号读数：读数取
+    # D135 worker 角色 get_kv_connector_stats 每步返回层号读数：读数取
     # worker 侧钩子聚合器最近读数，零值（prefill 未推进）同样回流。
     agg = HookAggregator()
     worker = _worker_connector(agg)
@@ -534,7 +534,7 @@ def test_worker_stats_carries_layer_reading():
 
 
 def test_scheduler_updates_reading_from_worker_stats():
-    # D122 调度进程 connector 在引擎既有 stats 汇总消费点
+    # D135 调度进程 connector 在引擎既有 stats 汇总消费点
     # （update_connector_output）读出 worker 回流读数并更新非核心钩子
     # 聚合器的层号读数，每步一次。
     agg = HookAggregator()
@@ -551,7 +551,7 @@ def test_scheduler_updates_reading_from_worker_stats():
 
 
 def test_instruction_baseline_uses_roundtrip_reading(hub):
-    # D122 读数经 stats 通道往返闭环：worker 实例记读数 → worker stats
+    # D135 读数经 stats 通道往返闭环：worker 实例记读数 → worker stats
     # 回流 → 调度实例 update_connector_output 回填聚合器 → 随后指令基线
     # 取更新后的读数（模拟两份实例分居两侧、读数经 stats 往返）。
     worker_agg = HookAggregator()
@@ -586,7 +586,7 @@ def test_instruction_baseline_uses_roundtrip_reading(hub):
 
 
 def test_stats_aggregate_keeps_first_worker_reading():
-    # D122 stats 聚合链先到的读数保留（TP 口径主 worker 值为准），后到的
+    # D135 stats 聚合链先到的读数保留（TP 口径主 worker 值为准），后到的
     # 从 worker 读数不覆盖；decode 步时间键照常累加。
     main = KVFerryConnectorStats(layer_no=4)
     secondary = KVFerryConnectorStats(layer_no=9)
@@ -597,7 +597,7 @@ def test_stats_aggregate_keeps_first_worker_reading():
 
 def test_stats_reset_keeps_layer_reading():
     # 层号读数是 gauge 型读数：reset 只清 decode 步时间计数，层号保留
-    # （D122），reduce 透传层号供日志侧观察。
+    # （D135），reduce 透传层号供日志侧观察。
     stats = KVFerryConnectorStats(0.5, layer_no=3)
     assert not stats.is_empty()
     stats.reset()
@@ -611,8 +611,8 @@ def test_stats_reset_keeps_layer_reading():
 
 
 def test_scheduler_stats_without_hub_stays_none(hub):
-    # 99.0 口径回归：调度器角色未装配 StepStatsHub 时 stats 返回 None，
-    # 引擎按空 stats 跳过聚合；worker 角色层号回流是 D122 新增分支，
+    # 10.1 口径回归：调度器角色未装配 StepStatsHub 时 stats 返回 None，
+    # 引擎按空 stats 跳过聚合；worker 角色层号回流是 D135 新增分支，
     # 不改调度器角色既有语义。
     connector = _make_connector(FakeDecisionCall(response=None), HookAggregator())
     assert connector.get_kv_connector_stats() is None
