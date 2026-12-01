@@ -2,7 +2,10 @@
 
 ## 未发布
 
-- 新增 docs/CLI-CONFIG.md：三组件启动参数与配置文档
-- 新增 docs/RELEASE.md：版本规则、镜像与发布物约定、L2/L3 流水线最终形态
-- 发布流水线：新增 L2 全量验证 main.yml 与 L3 tag 门禁发布 release.yml，L1 CI 支持被复用
-- 发布物：新增 gateway 镜像 Dockerfile、gateway 部署清单与 deploy/kustomization.yaml，三组件二进制经 `-ldflags -X main.version` 注入版本号并在启动日志输出
+## [v0.1.0] - 2026-12-01
+
+- 首个发布版本：存储节点（KVCache 段存储、心跳清单与审计）、决策服务（仲裁、升温、退回与保留）、网关（上游聚合 HTTP 入口）三组件
+- 传输引擎 Python connector：TCP 数据通道、档位控制律、层间流水预取与观测层接线
+- 代价表库装载与标定装置（calibrate）：探针、漂移与开销异常九键配置
+- 发布流水线：L1 快速 CI、L2 全量验证、L3 tag 门禁发布；发布物为三组件 GHCR 镜像与 `@sha256` digest 渲染的 install.yaml
+- 文档：docs/CLI-CONFIG.md 组件启动参数与配置、docs/RELEASE.md 版本规则与发布约定
