@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="640" viewBox="0 0 1400 640" role="img" aria-label="侧枝层间流水架构" font-family="'Noto Sans CJK SC','PingFang SC','Microsoft YaHei','Inter',sans-serif">
+  <defs>
+    <marker id="m334155" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#334155"/></marker>
+    <marker id="m0D9488" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
+    <marker id="m7C3AED" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#7C3AED"/></marker>
+    <style>
+      text{font-synthesis:none;}
+      .tt{font-size:14px;font-weight:700;fill:#0F172A;}
+      .ts{font-size:10px;font-weight:500;fill:#64748B;}
+      .t{font-size:13px;font-weight:700;fill:#0F172A;}
+      .b{font-size:11.5px;font-weight:500;fill:#64748B;}
+      .s{font-size:10.5px;font-weight:500;fill:#64748B;}
+      .lab{font-size:11px;font-weight:600;fill:#334155;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.4px;stroke-linejoin:round;}
+      .lab-t{font-size:11px;font-weight:600;fill:#0D9488;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.4px;stroke-linejoin:round;}
+      .lab-v{font-size:11px;font-weight:600;fill:#7C3AED;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.4px;stroke-linejoin:round;}
+      .nd{font-size:11px;font-weight:600;fill:#0F172A;}
+    </style>
+  </defs>
+
+  <rect width="1400" height="640" fill="#FFFFFF"/>
+
+  <text x="36" y="44" font-size="17" font-weight="700" fill="#0F172A">侧枝层间流水架构</text>
+  <text x="36" y="66" class="ts">一次整段取回拆成按层交付：prefill 第 i 层在算时第 i+1 层的 KV 正在搬，等待接入落在引擎逐层 attention 回调上。</text>
+  <text x="36" y="82" class="ts">层间并发照常受干扰闸门约束；层号读数经 stats 通道回流，层号基线随指令批次刷新；层粒度交付的固定开销按层数放大，机型采纳按固定开销账判定。</text>
+
+  <!-- 分区带 -->
+  <rect x="36" y="100" width="380" height="430" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
+  <rect x="52" y="114" width="4" height="15" rx="2" fill="#4F46E5"/>
+  <text x="66" y="126" class="tt">① 传输调度器侧</text>
+  <text x="66" y="143" class="ts">层序交付 · 提前一层 · 层事件</text>
+
+  <rect x="446" y="100" width="420" height="430" rx="13" fill="#F6F2FE" stroke="#DDD0F5" stroke-width="1.3"/>
+  <rect x="462" y="114" width="4" height="15" rx="2" fill="#7C3AED"/>
+  <text x="476" y="126" class="tt">② vLLM worker 进程</text>
+  <text x="476" y="143" class="ts">逐层等待 · 提前返回 · 同步放行</text>
+
+  <rect x="896" y="100" width="240" height="430" rx="13" fill="#F0FDF9" stroke="#99F6E4" stroke-width="1.3"/>
+  <rect x="912" y="114" width="4" height="15" rx="2" fill="#0D9488"/>
+  <text x="926" y="126" class="tt">③ 层号回流与基线</text>
+  <text x="926" y="143" class="ts">stats 通道 · 撤读清账</text>
+
+  <rect x="1166" y="100" width="200" height="430" rx="13" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.3"/>
+  <rect x="1182" y="114" width="4" height="15" rx="2" fill="#475569"/>
+  <text x="1196" y="126" class="tt">④ 度量与降级</text>
+  <text x="1196" y="143" class="ts">等待分布 · bench · 开关</text>
+
+  <!-- ① 传输调度器侧 -->
+  <rect x="52" y="158" width="348" height="70" rx="9" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="68" y="180" class="t">取回指令</text>
+  <text x="68" y="198" class="b">每块携层序号与层号基线（D108）</text>
+  <text x="68" y="214" class="s">层序交付的入口字段，随批次下发</text>
+
+  <rect x="52" y="244" width="348" height="70" rx="9" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="68" y="266" class="t">出队排序</text>
+  <text x="68" y="284" class="b">块按层号升序交付</text>
+  <text x="68" y="300" class="s">同层内按块期限升序（R76）</text>
+
+  <rect x="52" y="330" width="348" height="86" rx="9" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="68" y="352" class="t">提前一层出队</text>
+  <text x="68" y="370" class="b">层号不超过基线加一的层优先出队（R73）</text>
+  <text x="68" y="386" class="b">层号基线随指令批次刷新（D110）</text>
+  <text x="68" y="402" class="s">其余层照块期限排序，批次之间不更新</text>
+
+  <rect x="52" y="432" width="348" height="86" rx="9" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="68" y="454" class="t">层事件聚合</text>
+  <text x="68" y="472" class="b">层内全部块装配齐才产生层事件（D109）</text>
+  <text x="68" y="488" class="b">层事件经既有回执通道捎带（D64）</text>
+  <text x="68" y="504" class="s">请求级完成与失败回执形态不变</text>
+
+  <!-- ② vLLM worker 进程 -->
+  <rect x="462" y="158" width="388" height="88" rx="9" fill="#FFFFFF" stroke="#DDD0F5" stroke-width="1.2"/>
+  <text x="478" y="180" class="t">逐层等待回调</text>
+  <text x="478" y="198" class="b">wait_for_layer_load：引擎每层 attention 算子</text>
+  <text x="478" y="214" class="b">执行前逐层调用（D111）</text>
+  <text x="478" y="230" class="s">connector 把 layer_name 换算成层号</text>
+
+  <rect x="462" y="262" width="388" height="104" rx="9" fill="#FFFFFF" stroke="#DDD0F5" stroke-width="1.2"/>
+  <text x="478" y="284" class="t">等待主体</text>
+  <text x="478" y="302" class="b">等该层层事件聚合齐后返回</text>
+  <text x="478" y="318" class="b">块进改判或失败态提前返回，层期限到期提前返回（D112）</text>
+  <text x="478" y="334" class="b">等待出口记 exit_type：assembled / failed / deadline（D114）</text>
+  <text x="478" y="350" class="s">等待集合内块进改判后层事件永不聚合，轮询块状态表兜底</text>
+
+  <rect x="462" y="382" width="388" height="64" rx="9" fill="#FFFFFF" stroke="#DDD0F5" stroke-width="1.2"/>
+  <text x="478" y="404" class="t">直返出口</text>
+  <text x="478" y="422" class="b">decode 步回调直接返回（R75）</text>
+  <text x="478" y="438" class="s">层名未知与读数未就绪不进等待，直返不记等待记录</text>
+
+  <rect x="462" y="462" width="388" height="56" rx="9" fill="#FFFFFF" stroke="#DDD0F5" stroke-width="1.2"/>
+  <text x="478" y="484" class="t">同步放行</text>
+  <text x="478" y="502" class="b">命中以同步口径放行（D137），请求立即进入 prefill</text>
+
+  <!-- ③ 层号回流与基线 -->
+  <rect x="912" y="158" width="208" height="88" rx="9" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.2"/>
+  <text x="928" y="180" class="t">层号读数</text>
+  <text x="928" y="198" class="b">prefill 每层推进记最近</text>
+  <text x="928" y="214" class="b">通过的层序号（D110）</text>
+  <text x="928" y="230" class="s">读数在等待回调处产生</text>
+
+  <rect x="912" y="262" width="208" height="104" rx="9" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.2"/>
+  <text x="928" y="284" class="t">stats 回流</text>
+  <text x="928" y="302" class="b">随 get_kv_connector_stats</text>
+  <text x="928" y="318" class="b">每步回流（D135）</text>
+  <text x="928" y="334" class="b">TP 聚合取主 worker 读数</text>
+  <text x="928" y="350" class="s">PP 流水并行不支持</text>
+
+  <rect x="912" y="382" width="208" height="104" rx="9" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.2"/>
+  <text x="928" y="404" class="t">撤读清账</text>
+  <text x="928" y="422" class="b">撤读事件清空层事件账本</text>
+  <text x="928" y="438" class="b">与层号读数清零</text>
+  <text x="928" y="454" class="b">计算层号从 0 重新推进</text>
+  <text x="928" y="470" class="s">清空滞后会等一个旧账本</text>
+
+  <!-- ④ 度量与降级 -->
+  <rect x="1182" y="158" width="168" height="88" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="1198" y="180" class="t">等待记录</text>
+  <text x="1198" y="198" class="b">layer_wait_ms 逐条记录</text>
+  <text x="1198" y="214" class="b">零等待不计（D114）</text>
+  <text x="1198" y="230" class="s">每条含请求 id 与层序号</text>
+
+  <rect x="1182" y="262" width="168" height="104" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="1198" y="284" class="t">bench 聚合</text>
+  <text x="1198" y="302" class="b">按层聚合出分布</text>
+  <text x="1198" y="318" class="b">前几层集中=起步慢</text>
+  <text x="1198" y="334" class="b">全层均匀=带宽不够</text>
+  <text x="1198" y="350" class="s">两种读法在报告分开标注</text>
+
+  <rect x="1182" y="382" width="168" height="104" rx="9" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="1198" y="404" class="t">降级开关</text>
+  <text x="1198" y="422" class="b">layered_prefill_enabled</text>
+  <text x="1198" y="438" class="b">关闭时指令不带层序号</text>
+  <text x="1198" y="454" class="b">传输按整请求交付（D113）</text>
+  <text x="1198" y="470" class="s">等待回调直接返回，回主干</text>
+
+  <!-- 分区间箭头 -->
+  <path d="M404 475 L454 475" stroke="#334155" stroke-width="1.4" fill="none" marker-end="url(#m334155)"/>
+  <text x="406" y="464" class="lab">层事件</text>
+
+  <path d="M846 202 L904 202" stroke="#334155" stroke-width="1.4" fill="none" marker-end="url(#m334155)"/>
+  <text x="848" y="191" class="lab">读数产生</text>
+
+  <path d="M846 490 L1166 490 L1166 258 L1354 258" stroke="#0D9488" stroke-width="1.4" fill="none" marker-end="url(#m0D9488)"/>
+  <text x="860" y="479" class="lab-t">等待记录落 bench</text>
+
+
+  <path d="M1032 158 L1032 120 L430 120 L430 366 L404 366" stroke="#7C3AED" stroke-width="1.4" fill="none" marker-end="url(#m7C3AED)"/>
+  <text x="1038" y="116" class="lab-v">层号基线随指令下发回①</text>
+
+  <!-- 底部数据流带 -->
+  <rect x="36" y="560" width="1330" height="52" rx="11" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <text x="52" y="590" class="nd">指令下发（层序号+基线）</text>
+  <path d="M240 586 L266 586" stroke="#334155" stroke-width="1.3" fill="none" marker-end="url(#m334155)"/>
+  <text x="274" y="590" class="nd">层内逐块装配</text>
+  <path d="M392 586 L418 586" stroke="#334155" stroke-width="1.3" fill="none" marker-end="url(#m334155)"/>
+  <text x="426" y="590" class="nd">层事件聚合齐</text>
+  <path d="M544 586 L570 586" stroke="#334155" stroke-width="1.3" fill="none" marker-end="url(#m334155)"/>
+  <text x="578" y="590" class="nd">等待回调返回</text>
+  <path d="M690 586 L716 586" stroke="#334155" stroke-width="1.3" fill="none" marker-end="url(#m334155)"/>
+  <text x="724" y="590" class="nd">等待时长落盘</text>
+  <path d="M838 586 L864 586" stroke="#334155" stroke-width="1.3" fill="none" marker-end="url(#m334155)"/>
+  <text x="872" y="590" class="nd">bench 按层分布</text>
+  <text x="1010" y="590" class="ts">交付落后改判或失败时请求按撤读口径收尾，前缀保留剩余段重算</text>
+</svg>

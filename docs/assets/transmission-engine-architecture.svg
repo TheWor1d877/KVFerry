@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="950" viewBox="0 0 1560 950" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
+  <title id="title">传输引擎架构</title>
+  <desc id="desc">决策层下发取回指令，传输引擎向存储节点批量查询块地址，经独立 TCP 通道把块收进共享 pinned 中转区，worker 进程再异步拷进 HBM 并捎回装配完成回执；期限由引擎侧计时，超期块按失败集合上报。</desc>
+  <defs>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4F46E5"/></marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#2563EB"/></marker>
+    <style>
+      text{font-synthesis:none;}
+      .zone{font-size:15px;font-weight:700;fill:#0F172A;}
+      .zone-sub{font-size:11.5px;font-weight:500;fill:#64748B;}
+      .card-title{font-size:14px;font-weight:700;fill:#0F172A;}
+      .card-body{font-size:11.5px;font-weight:500;fill:#64748B;}
+      .label{font-size:11.5px;font-weight:600;fill:#334155;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.5px;stroke-linejoin:round;}
+      .main{fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;}
+      .control{fill:none;stroke:#2563EB;stroke-width:.8;stroke-dasharray:6 5;stroke-linecap:round;stroke-linejoin:round;marker-end:url(#arrow-blue);}
+      .data{fill:none;stroke:#0D9488;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;marker-end:url(#arrow-teal);}
+    </style>
+  </defs>
+
+  <rect width="1560" height="950" fill="#FFFFFF"/>
+
+  <g id="zones">
+    <rect x="36" y="36" width="420" height="500" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
+    <rect x="52" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
+    <text x="66" y="62" class="zone">① 引擎副本侧</text>
+    <text x="66" y="80" class="zone-sub">GPU 主机 · 块经中转区装配</text>
+
+    <rect x="480" y="36" width="580" height="500" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.3"/>
+    <rect x="496" y="50" width="4" height="15" rx="2" fill="#0D9488"/>
+    <text x="510" y="62" class="zone">② 传输引擎</text>
+    <text x="510" y="80" class="zone-sub">指令 · 调度 · 撤读</text>
+
+    <rect x="1084" y="36" width="440" height="500" rx="13" fill="#F6F2FE" stroke="#DDD0F5" stroke-width="1.3"/>
+    <rect x="1100" y="50" width="4" height="15" rx="2" fill="#7C3AED"/>
+    <text x="1114" y="62" class="zone">③ 存储节点侧</text>
+    <text x="1114" y="80" class="zone-sub">段文件 · 读缓存 · 批量查询应答</text>
+
+    <rect x="36" y="560" width="1488" height="190" rx="13" fill="#F0F5FE" stroke="#BFDBFE" stroke-width="1.3"/>
+    <rect x="52" y="574" width="4" height="15" rx="2" fill="#2563EB"/>
+    <text x="66" y="586" class="zone">④ 决策与控制</text>
+    <text x="66" y="604" class="zone-sub">指令下发 · 完成事件 · 失败集合</text>
+
+    <rect x="36" y="770" width="1488" height="150" rx="13" fill="#FDF2F8" stroke="#FBCFE8" stroke-width="1.3"/>
+    <rect x="52" y="784" width="4" height="15" rx="2" fill="#DB2777"/>
+    <text x="66" y="796" class="zone">⑤ worker 进程（副本推理进程）</text>
+    <text x="66" y="814" class="zone-sub">HBM 装配执行 · 回执捎带</text>
+  </g>
+
+  <g id="replica">
+    <rect x="60" y="112" width="372" height="110" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="78" y="140" class="card-title">引擎 KV 池</text>
+    <text x="78" y="166" class="card-body">满块按前缀逐出</text>
+    <text x="78" y="188" class="card-body">读回块在 HBM 装配</text>
+    <text x="78" y="210" class="card-body">半块留在引擎内续填</text>
+
+    <rect x="60" y="246" width="372" height="110" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="78" y="274" class="card-title">取回组件（副本进程内）</text>
+    <text x="78" y="300" class="card-body">命中查询调决策</text>
+    <text x="78" y="322" class="card-body">收数据面完成，读装配回执</text>
+    <text x="78" y="344" class="card-body">超期块按失败集合上报</text>
+
+    <rect x="60" y="380" width="372" height="110" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="78" y="408" class="card-title">共享 pinned 中转区</text>
+    <text x="78" y="434" class="card-body">启动时预分配共享内存</text>
+    <text x="78" y="456" class="card-body">recv_into 直收整块</text>
+    <text x="78" y="478" class="card-body">worker 异步拷进 HBM</text>
+  </g>
+
+  <g id="engine-core">
+    <rect x="504" y="112" width="260" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="522" y="140" class="card-title">块状态表</text>
+    <text x="522" y="166" class="card-body">未发起 · 在飞 · 已收</text>
+    <text x="522" y="188" class="card-body">已装配 · 失败</text>
+    <text x="522" y="210" class="card-body">按块 id 记账</text>
+
+    <rect x="504" y="246" width="260" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="522" y="274" class="card-title">期限队列</text>
+    <text x="522" y="300" class="card-body">跨请求按剩余时间</text>
+    <text x="522" y="322" class="card-body">同请求按块序</text>
+    <text x="522" y="344" class="card-body">期限随指令下发</text>
+
+    <rect x="504" y="380" width="260" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="522" y="408" class="card-title">并发额度</text>
+    <text x="522" y="434" class="card-body">按在飞块数计</text>
+    <text x="522" y="456" class="card-body">上限读标定值</text>
+    <text x="522" y="478" class="card-body">令牌桶限速可选</text>
+
+    <rect x="788" y="112" width="248" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="806" y="140" class="card-title">指令与完成事件</text>
+    <text x="806" y="166" class="card-body">块 id 数组 · 来源</text>
+    <text x="806" y="188" class="card-body">块序 · 期限</text>
+    <text x="806" y="210" class="card-body">数据面完成逐块回 id 与时刻</text>
+
+    <rect x="788" y="246" width="248" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="806" y="274" class="card-title">撤读判定</text>
+    <text x="806" y="300" class="card-body">到期取消未完成块</text>
+    <text x="806" y="322" class="card-body">迟到事件按状态丢弃</text>
+    <text x="806" y="344" class="card-body">记完成块集合与字节</text>
+
+    <rect x="788" y="380" width="248" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="806" y="408" class="card-title">路径开关</text>
+    <text x="806" y="434" class="card-body">tcp 与 rdma 切换</text>
+    <text x="806" y="456" class="card-body">代价表按路径列</text>
+    <text x="806" y="478" class="card-body">指令语义不变</text>
+  </g>
+
+  <g id="storage-side">
+    <rect x="1108" y="112" width="392" height="110" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1126" y="140" class="card-title">批量查询应答</text>
+    <text x="1126" y="166" class="card-body">一次带全部块哈希</text>
+    <text x="1126" y="188" class="card-body">逐块回偏移与长度</text>
+    <text x="1126" y="210" class="card-body">未命中与超时按未命中</text>
+
+    <rect x="1108" y="246" width="392" height="110" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1126" y="274" class="card-title">NVMe 段文件</text>
+    <text x="1126" y="300" class="card-body">sendfile 按偏移直发</text>
+    <text x="1126" y="322" class="card-body">发完 fadvise 释放页缓存</text>
+    <text x="1126" y="344" class="card-body">定长段 · 段头自描述</text>
+
+    <rect x="1108" y="380" width="392" height="110" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1126" y="408" class="card-title">节点 DRAM</text>
+    <text x="1126" y="434" class="card-body">LRU 读缓存命中</text>
+    <text x="1126" y="456" class="card-body">MSG_ZEROCOPY 发送</text>
+    <text x="1126" y="478" class="card-body">发送完成回收页引用</text>
+  </g>
+
+  <g id="control-plane">
+    <rect x="60" y="645" width="440" height="85" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="78" y="670" class="card-title">决策层</text>
+    <text x="78" y="694" class="card-body">判定取回，输出指令</text>
+    <text x="78" y="716" class="card-body">块列表 · 来源节点 · 块序 · 期限</text>
+
+    <rect x="540" y="645" width="440" height="85" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="558" y="670" class="card-title">完成事件回传</text>
+    <text x="558" y="694" class="card-body">收数据面完成，读装配回执</text>
+    <text x="558" y="716" class="card-body">超期块并入失败集合</text>
+
+    <rect x="1020" y="645" width="440" height="85" rx="10" fill="#FCFAFF" stroke="#C4B5FD" stroke-width="1.2" stroke-dasharray="6 5"/>
+    <text x="1038" y="670" class="card-title">RDMA 路径</text>
+    <text x="1038" y="694" class="card-body">只换数据通道实现</text>
+    <text x="1038" y="716" class="card-body">指令与完成事件不变</text>
+  </g>
+
+  <g id="worker-side">
+    <rect x="540" y="800" width="440" height="110" rx="10" fill="#FFFFFF" stroke="#DB2777" stroke-width="1.2"/>
+    <text x="558" y="828" class="card-title">装配执行</text>
+    <text x="558" y="854" class="card-body">mmap 中转区并注册 pinned</text>
+    <text x="558" y="876" class="card-body">独立传输 stream 异步拷进 HBM</text>
+    <text x="558" y="898" class="card-body">CUDA event 感知后捎回装配回执</text>
+  </g>
+
+  <g id="flows">
+    <path class="control" d="M 280 645 L 280 545 L 916 545 L 916 222"/>
+    <text x="596" y="538" class="label">指令</text>
+
+    <path class="control" d="M 1036 166 L 1108 166"/>
+    <text x="1052" y="158" class="label">批量查询</text>
+
+    <path class="data" d="M 1108 300 L 1060 300"/>
+    <path class="data" d="M 504 435 L 432 435"/>
+    <text x="1008" y="292" class="label">数据通道</text>
+
+    <path class="control" d="M 1036 300 L 1036 545 L 760 545 L 760 645"/>
+    <text x="1044" y="520" class="label">完成事件</text>
+
+    <path class="control" d="M 246 356 L 246 645"/>
+    <text x="256" y="480" class="label">命中查询</text>
+
+    <path class="control" d="M 540 688 L 500 688"/>
+    <text x="497" y="680" class="label">失败集合</text>
+
+    <path class="data" d="M 340 490 L 340 510 L 516 510 L 516 835 L 540 835"/>
+    <text x="356" y="528" class="label">异步拷贝</text>
+
+    <path class="control" d="M 540 815 L 528 815 L 528 566 L 470 566 L 470 300 L 432 300"/>
+    <text x="380" y="584" class="label">装配回执</text>
+  </g>
+</svg>

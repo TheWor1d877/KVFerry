@@ -1,0 +1,193 @@
+syntax = "proto3";
+
+package kvferry.decision.v1;
+
+import "storage.proto";
+
+option go_package = "github.com/TheWor1d877/KVFerry/decision/api";
+
+// D68：决策动作三值。
+enum DecisionAction {
+  DECISION_ACTION_UNSPECIFIED = 0;
+  DECISION_ACTION_RETRIEVE = 1;        // 取回
+  DECISION_ACTION_RECOMPUTE = 2;       // 重算
+  DECISION_ACTION_NOT_RETRIEVABLE = 3; // 不可取回
+}
+
+// D125：force_action 旁路动作两值，非零即旁路，决策跳过仲裁算术直接输出指定动作。
+enum ForceAction {
+  FORCE_ACTION_UNSPECIFIED = 0;
+  FORCE_ACTION_RETRIEVE = 1;  // 强制取回
+  FORCE_ACTION_RECOMPUTE = 2; // 强制重算
+}
+
+// D85：取回结果成败三值。成功表示该请求取回终态成功；失败表示装配前置失败等
+// 终态失败，completed_ms 为终态时刻。未携带按旧口径只看取回产出标记（D107）。
+enum FetchStatus {
+  FETCH_STATUS_UNSPECIFIED = 0;
+  FETCH_STATUS_SUCCESS = 1;
+  FETCH_STATUS_FAILED = 2;
+}
+
+// D128：取回失败原因细分四值加未指定，只在取回结果成败为失败（D85）时随回填
+// 报文携带，供违约事件归因（D126）；成功路径不携带，成败非失败时携带细分按
+// 非法拒绝（D128）。
+enum FetchFailureKind {
+  FETCH_FAILURE_KIND_UNSPECIFIED = 0;
+  FETCH_FAILURE_KIND_DEADLINE_MISSED = 1;      // 期限错过：期限撤读零产出终态失败
+  FETCH_FAILURE_KIND_BINDING_FAILED = 2;       // 装配前置失败：映射校验不符或登记异常
+  FETCH_FAILURE_KIND_WORKER_REPORT_FAILED = 3; // worker 回执失败：worker 装配或回流失败
+  FETCH_FAILURE_KIND_OTHER = 4;                // 其他：未归类的零产出终态失败
+}
+
+// D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
+// 结构口径（D65），按来源节点拆条随响应携带多条（D56、D103）。
+message WarmupInstruction {
+  string source_node = 1;            // D103、D65：远端块服务节点（D56 source_node 口径）
+  repeated string block_hashes = 2;  // D103：块哈希列表按前缀深度顺序（D56 block_ids 口径）
+  int64 rate_limit_mbps = 3;         // D103、D66：限速值 Mbps，0 表示未携带按链路能力发送
+}
+
+// D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
+message BlockEntry {
+  string block_hash = 1;
+  int64 deadline_ms = 2;
+  string node_id = 3; // D68：来源节点标识
+}
+
+// D68：按来源层分组的块列表，组内块顺序即前缀深度顺序。
+message LayerBlocks {
+  kvferry.storage.v1.BlockLayer layer = 1;
+  repeated BlockEntry blocks = 2;
+}
+
+// D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
+// 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
+// 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
+// 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。层号读数
+// 随请求携带（D110）：最近通过的计算层号经非核心钩子聚合上报（D88），层号从 0 起计数，
+// 0 表示 prefill 未推进（D110）。副本标识用于档位读数取槽（D117），空标识按满额缺省
+// （D116）。
+message DecisionQueryRequest {
+  string trace_id = 1;
+  string request_id = 2;
+  string session = 3;
+  repeated string prefix_hashes = 4; // D67：前缀哈希链，按前缀深度顺序
+  int64 queue_length = 5;            // D67：当前引擎等待队列长度
+  double last_callback_ms = 6;       // D67、D136：上一次决策回调耗时，毫秒小数，首请求为 0
+  int64 last_avg_step_ms = 7;        // D88：近期平均 decode 步时间，毫秒，0 表示无数据
+  int64 last_decode_batch = 8;       // D88：最近一次上报的 decode 批，0 表示无数据
+  int64 last_prefill_tokens = 9;     // D88：最近一次上报的 prefill 段量，0 表示无数据
+  string replica_id = 10;            // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
+  ForceAction force_action = 11;     // D125：旁路动作，非零时跳过仲裁算术直接输出指定动作（D125）
+  bool must_fetch = 12;              // D126：must_fetch 策略随查询携带，承诺违约判定依据（D126）
+  int64 last_layer_no = 13;          // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
+  double last_step_p50_ms = 14;      // D136：近期 decode 步时间 p50，毫秒小数，0 表示无 p50 样本
+}
+
+// D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
+// 每块块期限由 BlockEntry 承载（D68、R54），原因仅在重算时取块期限不足或算术判重算，
+// 取回与不可取回为空。
+message DecisionQueryResponse {
+  DecisionAction action = 1;
+  repeated LayerBlocks layer_blocks = 2; // D68：按来源层分组，块顺序即前缀深度顺序
+  string reason = 3;                     // D68：仅重算时非空
+  repeated WarmupInstruction warmup = 4; // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
+}
+
+// D85、D107、R54、D128：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回
+// 产出标记，时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。取回
+// 结果成败随报文携带（D85），失败时 completed_ms 为终态时刻；未携带按旧口径
+// 只看产出标记（D107）。失败原因细分只在成败为失败时携带（D128）。
+message ReportCompletionRequest {
+  string request_id = 1;
+  int64 completed_ms = 2;
+  int64 ttft_ms = 3;
+  bool fetch_ok = 4; // D107：取回产出标记，装配前置失败与零产出失败取假值
+  FetchStatus fetch_status = 5; // D85：取回结果成败，装配前置失败取失败（D85）
+  FetchFailureKind fetch_failure_kind = 6; // D128：取回失败原因细分，仅成败为失败时携带
+}
+
+// D85：回填响应，决策服务确认接收。
+message ReportCompletionResponse {
+  bool accepted = 1;
+}
+
+// D106、R70：档位上报请求，五字段按 D99，上报时刻取传输引擎单调时钟毫秒。
+message ReportGearRequest {
+  string replica_id = 1; // D99：副本标识
+  int64 gear_blocks = 2; // D99：当前档位块数
+  int64 full_blocks = 3; // D99：满额块数
+  bool changed = 4;      // D99：变更触发标记，真值即变化即报
+  int64 ts_ms = 5;       // D99：上报时刻，传输引擎单调时钟毫秒
+}
+
+// D106：档位上报响应，决策服务确认接收。
+message ReportGearResponse {
+  bool accepted = 1;
+}
+
+// D130：探针偏差上报请求，四字段按 D130，上报时刻取探针进程单调时钟毫秒。
+message ReportProbeDriftRequest {
+  string probe_path = 1;    // D130：传输路径标识，探针按路径比对（D33 路径口径）
+  bool drifted = 2;         // D130：当前窗口读数对表基准的偏差是否越阈（D32、D74）
+  double deviation_pct = 3; // D130：偏差读数绝对值百分比，供打点对账
+  int64 ts_ms = 4;          // D130：上报时刻，探针进程单调时钟毫秒
+}
+
+// D130：探针偏差上报响应，决策服务确认接收。
+message ReportProbeDriftResponse {
+  bool accepted = 1;
+}
+
+// D129：保留动作三值（D76）：留近层跳过驱逐、沉远层触发下沉、丢弃放行驱逐。
+enum RetentionAction {
+  RETENTION_ACTION_UNSPECIFIED = 0;
+  RETENTION_ACTION_KEEP_LOCAL = 1;   // 留近层
+  RETENTION_ACTION_SINK_REMOTE = 2;  // 沉远层
+  RETENTION_ACTION_DROP = 3;         // 丢弃
+}
+
+// D129：保留决策置信档三值（D78）：低档走保守动作块沉远层且不升温，高档限
+// 升温执行，中档走正常保留输出且不升温。
+enum RetentionConfidence {
+  RETENTION_CONFIDENCE_UNSPECIFIED = 0;
+  RETENTION_CONFIDENCE_LOW = 1;
+  RETENTION_CONFIDENCE_MID = 2;
+  RETENTION_CONFIDENCE_HIGH = 3;
+}
+
+// D129：保留查询请求，save 回调侧在 KV 从 HBM 逐出时发起（D76）。携带会话
+// 编号、本次逐出的块哈希清单与近层当前占用比例；近层占用是引擎侧状态，决策
+// 服务无法自知，随请求携带，缺省 0 表示无占用。
+message RetentionQueryRequest {
+  string trace_id = 1;              // 请求级日志关联
+  string session = 2;               // D76：会话编号
+  repeated string block_hashes = 3; // D76：本次逐出的块哈希清单，按前缀深度顺序
+  double near_usage = 4;            // D76：近层当前占用比例 0 到 1，缺省 0
+}
+
+// D129：单块保留处置指令（D76）：动作、置信档与层位；层位沿 D47 口径，留近层
+// 记 local，沉远层记 remote，丢弃输出不落层级记 unspecified。
+message RetentionDirective {
+  string block_hash = 1;
+  RetentionAction action = 2;
+  RetentionConfidence confidence = 3;
+  kvferry.storage.v1.BlockLayer layer = 4;
+}
+
+// D129：保留查询响应，逐块条目与请求块序一致；保留决策调用失败或超时逐块
+// 沉远层（D79）。
+message RetentionQueryResponse {
+  repeated RetentionDirective directives = 1;
+}
+
+// D73、D129、D130：决策查询、取回完成回填、档位上报、保留查询与探针偏差上报，
+// 与存储节点上报同进程同监听并存的服务方法。
+service DecisionQuery {
+  rpc QueryDecision(DecisionQueryRequest) returns (DecisionQueryResponse);
+  rpc ReportCompletion(ReportCompletionRequest) returns (ReportCompletionResponse);
+  rpc ReportGear(ReportGearRequest) returns (ReportGearResponse);
+  rpc ReportProbeDrift(ReportProbeDriftRequest) returns (ReportProbeDriftResponse);
+  rpc QueryRetention(RetentionQueryRequest) returns (RetentionQueryResponse);
+}

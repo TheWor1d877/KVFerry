@@ -1,0 +1,338 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc"
+	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
+
+	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
+	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
+	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/health"
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
+	"github.com/TheWor1d877/KVFerry/decision/internal/record"
+	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
+	"github.com/TheWor1d877/KVFerry/decision/internal/server"
+	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
+	"github.com/TheWor1d877/KVFerry/decision/internal/warmup"
+	"github.com/TheWor1d877/KVFerry/storage/api"
+)
+
+// 升温组配置与判定口径键（D80、D82、D104）：键值经环境变量注入，与决策记录
+// 写入路径键 KVFERRY_DECISION_RECORD_PATH（D93）同风格。形态配置键（D122）
+// 供决策侧形态索引在启动时重建，块字节与每 token 字节数必填。
+const (
+	envWarmupEnabled       = "KVFERRY_DECISION_WARMUP_ENABLED"        // warmup_enabled（D80），false 关闭，缺省 true
+	envWarmupBandwidthMbps = "KVFERRY_DECISION_WARMUP_BANDWIDTH_MBPS" // warmup_bandwidth_mbps（D82），未设置按路径上限 10%
+	envWarmupPathLimitMbps = "KVFERRY_DECISION_PATH_LIMIT_MBPS"       // 当前路径上限 Mbps（D82 折算基准），不可得时不升温（D104）
+	envWarmupBlockBytes    = "KVFERRY_DECISION_WARMUP_BLOCK_BYTES"    // 单块字节（D44 装置口径），非正时整批字节为零
+
+	envDecisionRecordPath         = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
+	envDecisionFallbackEventPath  = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"       // 退回事件表落盘路径（D124），可选
+	envDecisionRetentionEventPath = "KVFERRY_DECISION_RETENTION_EVENT_PATH"      // 驱逐事件表落盘路径（D129、D86），可选
+	envFormKVShape                = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
+	envFormBlockBytes             = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
+	envFormBytesPerToken          = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
+	envFormChunked                = "KVFERRY_DECISION_FORM_CHUNKED"              // 能否分块取回（D122），1 或 true 为支持
+	envFormKVPrecision            = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
+	envFormMigrationUnit          = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
+	envFormAlignmentPad           = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
+)
+
+// 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
+var _ fallback.TableStatusSource = (*costtable.Reloader)(nil)
+
+// version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
+var version = "dev"
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	fs := flag.NewFlagSet("kvferry-decision", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	listen := fs.String("listen", ":9200", "gRPC 监听地址")
+	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
+	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *queryTimeout < 0 {
+		fmt.Fprintln(os.Stderr, "decision_rpc_timeout_ms must not be negative")
+		return 2
+	}
+
+	log := telemetry.New()
+	ix := index.New()
+
+	// 事件应用器（D47）：事件按节点按 seq 单调推进，跳号置 resync 等该节点全量重报。
+	applier := index.NewApplier(ix, log)
+
+	// 决策进程重启后登记全部作废，开重建窗口等各节点逐片重报，窗口关闭前命中一律未命中
+	// （D49、R32）。名单即登记节点集合；名单外节点经心跳 resync 分支 Enqueue 纳入接收集合（D47）。
+	rb := index.StartRebuild(ix, parseNodes(*nodes), log)
+
+	// 失联四态状态机（D51）：判死时长与滞回周期取部署缺省 30 秒（D42 的 down_after_s
+	// 与 heartbeat_interval_s 缺省值），判定来源是 StorageReporter 服务端对流断开的观测。
+	tracker := health.NewTracker(30*time.Second, 30*time.Second, log)
+
+	// costtable 装载（D30、D36）：表库根与声明版本经 KVFERRY_COST_TABLE_* 注入。
+	// 仲裁接线后装载为必填（D123）：装载失败报错退出，缺表无账可算。
+	tables, tableCfg := loadTables(log)
+	if tables == nil {
+		fmt.Fprintln(os.Stderr, "cost table load failed, decision cannot arbitrate without tables")
+		return 1
+	}
+
+	// 表版本运行期重读判据源（D132）：以启动装载结果为初始状态，判据读取点经
+	// 表库签名变化触发重读，装载失败判表版本漂移退回、装载成功恢复；重读结果
+	// 只服务退回判据与记录行表版本（D84），仲裁、升温与开销基准维持启动装载表
+	// （R88）。
+	reloader := costtable.StartReloader(tables, tableCfg.Root, tableCfg.DeclaredVersion, costtable.WithReloadLog(log))
+
+	// 形态索引装配（D53、D122）：经 KVFERRY_DECISION_FORM_* 环境变量在启动时
+	// 重建，块字节与每 token 字节数必填，缺项或非法报错退出（D122）。
+	formCfg, err := loadForm(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	form := index.BuildForm(formCfg)
+
+	// 决策记录写入器（D93）：落盘路径必填，缺失报错退出；记录与三张事件表分开
+	// 写入（D86）。
+	recPath := os.Getenv(envDecisionRecordPath)
+	if recPath == "" {
+		fmt.Fprintln(os.Stderr, "KVFERRY_DECISION_RECORD_PATH is required")
+		return 1
+	}
+	rec, err := record.Open(recPath, record.WithLog(log))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, fmt.Errorf("open decision record: %w", err))
+		return 1
+	}
+
+	// 命中查询（D53、R32）：重建窗口开着一律未命中，失联四态节点跳过（D51）。
+	querier := index.NewQuerier(ix, form, rb.Open, tracker, log)
+
+	// 升温判定装配（R59、D104）：间隔统计经 retention Tracker 注入（D77、D78），
+	// 取回耗时查询经 WarmupCosts 适配代价表远端与本机路径行（D81、D89、D92）。
+	// 组级配置当前装配单组缺省形态（D104）：warmup_enabled 缺省 true，取 false
+	// 整组关闭（D80）；warmup_bandwidth_mbps 显式配置优先（D82），未配置按路径
+	// 上限的 10% 折算，路径上限不可得时不升温（D104）。单块字节按装置口径注入
+	// （D44），非正时整批字节为零不升温。升温事件写入方待装置注入（D86 升温
+	// 事件表、4.1 D13 当轮 warmup.jsonl），未注入时事件只打日志不外发。
+	warmupEnabled := os.Getenv(envWarmupEnabled) != "false"
+	warmupBandwidth := getenvInt64(os.Getenv(envWarmupBandwidthMbps))
+	pathLimit := getenvInt64(os.Getenv(envWarmupPathLimitMbps))
+	blockBytes := getenvInt64(os.Getenv(envWarmupBlockBytes))
+	intervals := retention.NewTracker(time.Now)
+	decider := warmup.NewDecider(warmup.Options{
+		GroupConfigOf: func(string) warmup.GroupConfig {
+			return warmup.GroupConfig{Enabled: warmupEnabled, BandwidthMbps: warmupBandwidth}
+		},
+		StatsOf:       intervals.Stats,
+		Costs:         server.WarmupCosts(tables),
+		PathLimitMbps: func() int64 { return pathLimit },
+		BlockBytes:    blockBytes,
+		Log:           log,
+	})
+
+	// 档位读数槽组（D117）：装配持有槽组，ReportGear 写入与仲裁读取共用同一组
+	// 槽，槽组作为读数源注入仲裁（D116）。步时间缓存（D88）由装配持有，决策
+	// 查询处理写入，开销判据读出（D75、D90）。探针偏差读数槽组（D131）由装配
+	// 持有，ReportProbeDrift 写入与退回判据读取共用同一组槽。
+	gears := server.NewGearSlots()
+	steps := server.NewStepTimeCache()
+	probes := server.NewProbeSlots()
+
+	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，档位读数源注入后按
+	// 请求副本标识取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位
+	// 映射由 ArbiterService 承载（D67、D89、D91）。
+	arb := arbitrate.New(tables, arbitrate.WithGearSource(gears))
+	arbSvc := server.NewArbiterService(querier, formCfg, arb)
+
+	// 退回状态机装配（D74、D123、D132）：表可用性判据经运行期重读判据源注入
+	// （D132）；开销判据经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存
+	// （D88）注入；探针偏差判据的信号源经探针偏差读数槽组注入（D130、D131），
+	// 未收到路径上报时聚合按无偏差处理，判据自然跳过。事件表路径可选注入
+	// （D124），未设置时事件只打点不落盘。
+	fbOpts := []fallback.Option{
+		fallback.WithTables(reloader),
+		fallback.WithOverhead(server.OverheadOf(tables, steps)),
+		fallback.WithProbes(probes),
+		fallback.WithLog(log),
+	}
+	if eventPath := os.Getenv(envDecisionFallbackEventPath); eventPath != "" {
+		fbOpts = append(fbOpts, fallback.WithEvents(fallback.NewFileWriter(eventPath)))
+	}
+	// 开销闸门绝对下限（D75）：整毫秒上报粒度的补偿，经 KVFERRY_OVERHEAD_FLOOR_MS
+	// 覆盖；未设置时零值由 New 落缺省 2.0ms。
+	fbCfg := fallback.Config{}
+	if v, set, err := fallback.LoadOverheadFloorMs(os.Getenv); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	} else if set {
+		fbCfg.OverheadFloorMs = v
+	}
+	fb := fallback.New(fbCfg, fbOpts...)
+
+	// 保留决策装配（D129、D76）：间隔统计复用升温侧同一 Tracker（D77），决策
+	// 查询处理对请求会话累计样本（D76 请求到达即再活跃信号），保留查询按同一组
+	// 样本取分布读数；近层占用由保留查询请求携带（D129）。驱逐事件表路径可选
+	// 注入（D86、D13 当轮 evict.jsonl），未设置时事件只打点不落盘。
+	retDecider := retention.NewDecider(retention.Options{Tracker: intervals})
+	var retEvents retention.Writer
+	if eventPath := os.Getenv(envDecisionRetentionEventPath); eventPath != "" {
+		retEvents = retention.NewFileWriter(eventPath)
+	}
+
+	rep := server.NewReporter(rb,
+		server.WithIndex(ix),
+		server.WithApplier(applier),
+		server.WithHealth(tracker),
+		server.WithLog(log),
+	)
+
+	gsrv := grpc.NewServer()
+	api.RegisterStorageReporterServer(gsrv, rep)
+
+	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。升温判定经
+	// WithWarmup 注入（R59）：动作是取回时判升温，指令随决策响应下发（D68、D103）。
+	// 档位读数槽组经 WithGearSlots 注入（D117），探针偏差读数槽组经 WithProbeSlots
+	// 注入（D131），决策记录经 WithRecorder 注入（D84、D93），退回状态机经
+	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。表
+	// 版本来源经 WithTableStatus 注入运行期重读判据源（D84、D132）。保留
+	// 决策入口经 WithRetention 注入、间隔统计经 WithRetentionTracker 注入供决策
+	// 查询处理累计样本（D129、D77），驱逐事件表写入器经 WithRetentionEvents 注入
+	// （D86）。
+	svc := server.NewDecisionService(
+		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
+		server.WithGearSlots(gears),
+		server.WithProbeSlots(probes),
+		server.WithArbiter(arbSvc),
+		server.WithFallback(fb),
+		server.WithRecorder(rec),
+		server.WithTableStatus(reloader),
+		server.WithStepTimeCache(steps),
+		server.WithWarmup(decider),
+		server.WithRetention(retDecider),
+		server.WithRetentionTracker(intervals),
+		server.WithRetentionEvents(retEvents),
+		server.WithDecisionLog(log),
+	)
+	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
+
+	// 健康端点（D87）：就绪判据挂重建窗口关闭，窗口开着对外报不健康；失联四态
+	// 并存（D51），存在失联节点同样不健康。复用既有 gRPC server 同监听（D73）。
+	hs := health.NewGrpcServer(func() bool {
+		return !rb.Open() && !tracker.Unhealthy()
+	})
+	grpc_health_v1.RegisterHealthServer(gsrv, hs)
+
+	lis, err := net.Listen("tcp", *listen)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, fmt.Errorf("listen %s: %w", *listen, err))
+		return 1
+	}
+	log.Info("decision serving", telemetry.Fields{
+		NodeID:  "decision",
+		Result:  *listen,
+		Version: version,
+	})
+	if err := gsrv.Serve(lis); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+// parseNodes 把逗号分隔的节点名单拆成集合入参，空白段忽略。
+func parseNodes(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for _, n := range strings.Split(s, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// loadTables 装载代价表（D30、D36）：表库定位与 D32 九键经环境变量读入，装载
+// 失败打点返回 nil，调用方按必填口径报错退出（D123）。表库定位与声明版本随结
+// 果返回，供运行期重读判据源使用（D132）。
+func loadTables(log *telemetry.Logger) (*costtable.Tables, costtable.Config) {
+	cfg, err := costtable.LoadConfig(os.Getenv)
+	if err != nil {
+		log.Warn("costtable config unavailable", telemetry.Fields{
+			Reason: err.Error(),
+			Result: "skip",
+		})
+		return nil, costtable.Config{}
+	}
+	tables, err := costtable.Load(cfg.Root, cfg.DeclaredVersion)
+	if err != nil {
+		log.Warn("costtable load failed", telemetry.Fields{
+			Reason: err.Error(),
+			Result: "error",
+		})
+		return nil, cfg
+	}
+	return tables, cfg
+}
+
+// getenvInt64 读整型环境变量：未设置或取值非法返回 0，按未配置口径处理。
+func getenvInt64(v string) int64 {
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// loadForm 从环境变量重建形态配置（D53、D122）：块字节与每 token 字节数为正数
+// 必填，缺项或取值非法返回错误由启动方报错退出；能否分块取回取 1 或 true 为
+// 支持，其余项缺省取空串或零值。
+func loadForm(getenv func(string) string) (index.FormConfig, error) {
+	blockBytes := getenvInt64(getenv(envFormBlockBytes))
+	if blockBytes <= 0 {
+		return index.FormConfig{}, fmt.Errorf("%s must be a positive integer", envFormBlockBytes)
+	}
+	bytesPerToken := getenvInt64(getenv(envFormBytesPerToken))
+	if bytesPerToken <= 0 {
+		return index.FormConfig{}, fmt.Errorf("%s must be a positive integer", envFormBytesPerToken)
+	}
+	chunked := false
+	switch strings.ToLower(strings.TrimSpace(getenv(envFormChunked))) {
+	case "1", "true":
+		chunked = true
+	case "", "0", "false":
+		chunked = false
+	default:
+		return index.FormConfig{}, fmt.Errorf("%s must be 1 or true", envFormChunked)
+	}
+	return index.FormConfig{
+		KVShape:          getenv(envFormKVShape),
+		BytesPerToken:    bytesPerToken,
+		ChunkedRetrieval: chunked,
+		MigrationUnit:    getenvInt64(getenv(envFormMigrationUnit)),
+		Spec: index.Spec{
+			BlockBytes:    blockBytes,
+			KVPrecision:   getenv(envFormKVPrecision),
+			BytesPerToken: bytesPerToken,
+			AlignmentPad:  getenvInt64(getenv(envFormAlignmentPad)),
+		},
+	}, nil
+}

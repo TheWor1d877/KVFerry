@@ -1,0 +1,401 @@
+"""决策查询客户端（D67/D68/D69/R58/D125/D126）。
+
+无状态客户端：迟滞表、退回窗口与决策记录都在决策服务进程内，本模块只做请求
+组装、响应解析与超时降级。上一次回调耗时留在实例内随下一请求携带（D67、D75），
+滞后一拍：请求携带的是上一拍测得的耗时。
+
+decision_pb2 生成：protoc -I storage/api -I decision/api
+--python_out=connector/kvferry_connector storage/api/storage.proto
+decision/api/decision.proto，与 storage_pb2 同口径；生成后把 decision_pb2 的
+storage_pb2 导入行改成包内相对导入（与 lookup.py 同风格）。
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import grpc
+
+from . import decision_pb2, storage_pb2
+
+logger = logging.getLogger(__name__)
+
+# 决策调用超时配置键 decision_rpc_timeout_ms 的缺省值（D69）。
+DEFAULT_DECISION_RPC_TIMEOUT_MS = 100
+
+ACTION_RETRIEVE = "retrieve"
+ACTION_RECOMPUTE = "recompute"
+ACTION_NOT_RETRIEVABLE = "not_retrievable"
+
+_ACTIONS = {
+    decision_pb2.DECISION_ACTION_RETRIEVE: ACTION_RETRIEVE,
+    decision_pb2.DECISION_ACTION_RECOMPUTE: ACTION_RECOMPUTE,
+    decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE: ACTION_NOT_RETRIEVABLE,
+}
+
+# 保留决策三态输出与处置指令对应动作（D129、D76）：留近层跳过驱逐、沉远层
+# 触发下沉、丢弃放行驱逐。
+RETENTION_KEEP_LOCAL = "keep_local"
+RETENTION_SINK_REMOTE = "sink_remote"
+RETENTION_DROP = "drop"
+
+_RETENTION_ACTIONS = {
+    decision_pb2.RETENTION_ACTION_KEEP_LOCAL: RETENTION_KEEP_LOCAL,
+    decision_pb2.RETENTION_ACTION_SINK_REMOTE: RETENTION_SINK_REMOTE,
+    decision_pb2.RETENTION_ACTION_DROP: RETENTION_DROP,
+}
+
+_RETENTION_CONFIDENCE = {
+    decision_pb2.RETENTION_CONFIDENCE_LOW: "low",
+    decision_pb2.RETENTION_CONFIDENCE_MID: "mid",
+    decision_pb2.RETENTION_CONFIDENCE_HIGH: "high",
+}
+
+_RETENTION_LAYERS = {
+    storage_pb2.BLOCK_LAYER_LOCAL: "local",
+    storage_pb2.BLOCK_LAYER_REMOTE: "remote",
+    storage_pb2.BLOCK_LAYER_UNSPECIFIED: "",  # 丢弃输出不落层级（D76）
+}
+
+# force_action 旁路动作（D125）：非零即旁路，决策跳过仲裁算术直接输出指定
+# 动作，非法值由决策服务拒绝（D125），客户端原样透传；零值即不旁路，上游
+# 查询链缺省携带它走真实仲裁。
+FORCE_ACTION_UNSPECIFIED = decision_pb2.FORCE_ACTION_UNSPECIFIED
+FORCE_ACTION_RETRIEVE = decision_pb2.FORCE_ACTION_RETRIEVE
+FORCE_ACTION_RECOMPUTE = decision_pb2.FORCE_ACTION_RECOMPUTE
+
+_LAYERS = {
+    storage_pb2.BLOCK_LAYER_LOCAL: "local",
+    storage_pb2.BLOCK_LAYER_REMOTE: "remote",
+}
+
+
+def _monotonic_ms() -> float:
+    """与传输引擎、决策记录同用一台机器的单调时钟毫秒（R54）；亚毫秒粒度取
+    毫秒小数，供回调耗时不被整毫秒截断（D136）。"""
+    return time.monotonic_ns() / 1e6
+
+
+@dataclass(frozen=True)
+class DecisionBlock:
+    """决策响应的单个取回块：块哈希、块期限与来源节点，期限为绝对时刻（D68、D56、R54）。
+
+    layer_no 是块层序号（D108），决策响应不携带时为 None，层号由构造参数注入。
+    """
+
+    block_hash: str
+    deadline_ms: int
+    node_id: str = ""
+    layer_no: int | None = None
+
+
+@dataclass(frozen=True)
+class DecisionWarmup:
+    """决策响应携带的升温指令（D103、D65）：来源节点、块哈希列表与限速值 Mbps。"""
+
+    source_node: str
+    block_hashes: tuple[str, ...] = ()
+    rate_limit_mbps: int = 0
+
+
+@dataclass(frozen=True)
+class RetentionDirective:
+    """保留响应的单块处置指令（D129、D76）：动作、置信档与层位。
+
+    action 取 keep_local、sink_remote、drop 三值，对应跳过驱逐、触发下沉、
+    放行驱逐；layer 是 D47 层位口径，丢弃输出不落层级（D76）。
+    """
+
+    block_hash: str
+    action: str
+    confidence: str = ""
+    layer: str = ""
+
+
+@dataclass(frozen=True)
+class RetentionOutcome:
+    """保留查询的调用方视图（D129）：逐块条目与请求块序一致。"""
+
+    directives: tuple[RetentionDirective, ...] = ()
+
+
+@dataclass(frozen=True)
+class DecisionOutcome:
+    """决策查询的调用方视图（D68）。
+
+    action 取 retrieve、recompute、not_retrievable 三值；blocks 按前缀深度
+    顺序平铺来源层分组；layers 是块哈希到来源层（local/remote）的对应，供打点；
+    warmup 是升温指令按来源节点拆条的列表，有则携带无则空（D68、R59、D103）。
+    """
+
+    action: str
+    blocks: tuple[DecisionBlock, ...] = ()
+    reason: str = ""
+    layers: tuple[tuple[str, str], ...] = ()
+    warmup: tuple[DecisionWarmup, ...] = ()
+
+
+def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
+    action = _ACTIONS.get(response.action)
+    if action is None:
+        # 未知动作值按重算走引擎原生路径，不让异常响应阻塞请求（R58）。
+        return DecisionOutcome(ACTION_RECOMPUTE, reason="unknown_action")
+    blocks: list[DecisionBlock] = []
+    layers: list[tuple[str, str]] = []
+    for group in response.layer_blocks:
+        layer = _LAYERS.get(group.layer, "unspecified")
+        for entry in group.blocks:
+            blocks.append(DecisionBlock(entry.block_hash, int(entry.deadline_ms), entry.node_id))
+            layers.append((entry.block_hash, layer))
+    if action == ACTION_RETRIEVE and not blocks:
+        return DecisionOutcome(ACTION_RECOMPUTE, reason="empty_block_list")
+    warmup = tuple(
+        DecisionWarmup(i.source_node, tuple(i.block_hashes), int(i.rate_limit_mbps))
+        for i in response.warmup
+    )
+    return DecisionOutcome(action, tuple(blocks), response.reason, tuple(layers), warmup)
+
+
+class DecisionClient:
+    """决策查询客户端，call 可注入，便于测试与替换传输层。
+
+    timeout_ms 取配置键 decision_rpc_timeout_ms，缺省 100（D69）；replica_id
+    是本副本标识（D67），组装时随请求携带（D117），缺省空标识按满额缺省口径
+    （D116）。
+    """
+
+    def __init__(
+        self,
+        call: Callable[
+            [decision_pb2.DecisionQueryRequest, float],
+            decision_pb2.DecisionQueryResponse,
+        ],
+        timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
+        clock: Callable[[], float] | None = None,
+        replica_id: str = "",
+        retention_call: Callable[
+            [decision_pb2.RetentionQueryRequest, float],
+            decision_pb2.RetentionQueryResponse,
+        ]
+        | None = None,
+    ) -> None:
+        self._call = call
+        self._retention_call = retention_call
+        self._timeout = timeout_ms / 1000.0
+        self._clock = clock or _monotonic_ms
+        self._last_callback_ms = 0.0
+        self._replica_id = replica_id
+
+    @property
+    def last_callback_ms(self) -> float:
+        """上一次决策回调耗时，毫秒小数，随下一请求携带（D67、D75、D136）。"""
+        return self._last_callback_ms
+
+    def query(
+        self,
+        *,
+        prefix_hashes: Sequence[str],
+        queue_length: int,
+        request_id: str = "",
+        session: str = "",
+        trace_id: str = "",
+        last_avg_step_ms: int = 0,
+        last_step_p50_ms: float = 0,
+        last_decode_batch: int = 0,
+        last_prefill_tokens: int = 0,
+        force_action: int = decision_pb2.FORCE_ACTION_UNSPECIFIED,
+        must_fetch: bool = False,
+        last_layer_no: int = 0,
+    ) -> DecisionOutcome:
+        """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。
+
+        last_avg_step_ms、last_decode_batch 与 last_prefill_tokens 是钩子
+        聚合三项，随请求携带（D88），零值表示无数据，期限估计退回等待队列
+        长度口径（D88）。last_step_p50_ms 是近期 decode 步时间 p50 毫秒
+        小数（D136），零值表示无 p50 样本，开销判据回落平均口径（D136）。
+        force_action 是旁路动作（D125），非零即旁路，服务侧对非法值拒绝
+        （D125）；must_fetch 是承诺标记（D126），随查询携带进决策记录（D84），
+        取回失败退回重算时按它判违约（D126）。last_layer_no 是钩子聚合的
+        层号读数（D110），层号从 0 起计数，零值表示 prefill 未推进（D110）。
+        """
+        request = decision_pb2.DecisionQueryRequest(
+            trace_id=trace_id,
+            request_id=request_id,
+            session=session,
+            prefix_hashes=list(prefix_hashes),
+            queue_length=int(queue_length),
+            last_callback_ms=self._last_callback_ms,
+            last_avg_step_ms=max(0, int(last_avg_step_ms)),
+            last_step_p50_ms=max(0.0, float(last_step_p50_ms)),
+            last_decode_batch=max(0, int(last_decode_batch)),
+            last_prefill_tokens=max(0, int(last_prefill_tokens)),
+            last_layer_no=max(0, int(last_layer_no)),
+            replica_id=self._replica_id,
+            force_action=int(force_action),
+            must_fetch=bool(must_fetch),
+        )
+        started = self._clock()
+        try:
+            response = self._call(request, self._timeout)
+        except TimeoutError:
+            return self._degrade(trace_id, request_id, started, "timeout", "timeout")
+        except grpc.RpcError as exc:
+            code = exc.code() if hasattr(exc, "code") else None
+            if code is grpc.StatusCode.DEADLINE_EXCEEDED:
+                return self._degrade(trace_id, request_id, started, "timeout", "timeout")
+            if code is grpc.StatusCode.UNAVAILABLE:
+                return self._degrade(
+                    trace_id, request_id, started, "unavailable", "failed"
+                )
+            return self._degrade(trace_id, request_id, started, f"rpc:{code}", "failed")
+        duration_ms = max(0.0, self._clock() - started)
+        self._last_callback_ms = duration_ms
+        outcome = _parse(response)
+        layer_text = ",".join(dict.fromkeys(layer for _, layer in outcome.layers))
+        logger.info(
+            "kvferry decision query trace_id=%s request_id=%s session=%s action=%s "
+            "prefix_depth=%d layer=%s duration_ms=%.3f result=ok",
+            trace_id,
+            request_id,
+            session or "none",
+            outcome.action,
+            len(outcome.blocks),
+            layer_text or "none",
+            duration_ms,
+        )
+        return outcome
+
+    def _degrade(
+        self,
+        trace_id: str,
+        request_id: str,
+        started: float,
+        reason: str,
+        result: str,
+    ) -> DecisionOutcome:
+        # 超时或失败的回调耗时同样计入下一拍请求（D75）。
+        self._last_callback_ms = max(0.0, self._clock() - started)
+        logger.warning(
+            "kvferry decision timeout trace_id=%s request_id=%s reason=%s result=%s",
+            trace_id,
+            request_id,
+            reason,
+            result,
+        )
+        return DecisionOutcome(ACTION_RECOMPUTE, reason=reason)
+
+    def query_retention(
+        self,
+        *,
+        session: str,
+        block_hashes: Sequence[str],
+        near_usage: float = 0.0,
+        trace_id: str = "",
+    ) -> RetentionOutcome:
+        """发起一次保留查询（D129、D76）；超时与不可达按 D79 逐块沉远层返回。
+
+        save 回调侧在 KV 从 HBM 逐出时携带会话编号、逐出块哈希清单与近层当前
+        占用比例（0 到 1，缺省 0）发起，逐块条目与请求块序一致。保留决策调用
+        失败或超时块沉远层（D79），置信档取低档保守动作（D78）；保留查询通道
+        未配置同样按 D79 沉远层，不重试不阻塞驱逐路径。
+        """
+        if not block_hashes:
+            return RetentionOutcome()
+        if self._retention_call is None:
+            logger.warning(
+                "kvferry retention unavailable trace_id=%s session=%s result=no_channel",
+                trace_id,
+                session,
+            )
+            return self._retention_sink(session, block_hashes)
+        request = decision_pb2.RetentionQueryRequest(
+            trace_id=trace_id,
+            session=session,
+            block_hashes=list(block_hashes),
+            near_usage=float(near_usage),
+        )
+        try:
+            response = self._retention_call(request, self._timeout)
+        except TimeoutError:
+            return self._retention_sink(session, block_hashes)
+        except grpc.RpcError as exc:
+            code = exc.code() if hasattr(exc, "code") else None
+            logger.warning(
+                "kvferry retention rpc error trace_id=%s session=%s code=%s result=failed",
+                trace_id,
+                session,
+                code,
+            )
+            return self._retention_sink(session, block_hashes)
+        directives = tuple(
+            RetentionDirective(
+                d.block_hash,
+                _RETENTION_ACTIONS.get(d.action, RETENTION_SINK_REMOTE),
+                _RETENTION_CONFIDENCE.get(d.confidence, "low"),
+                _RETENTION_LAYERS.get(d.layer, "remote"),
+            )
+            for d in response.directives
+        )
+        logger.info(
+            "kvferry retention query trace_id=%s session=%s blocks=%d result=ok",
+            trace_id,
+            session,
+            len(directives),
+        )
+        return RetentionOutcome(directives)
+
+    def _retention_sink(
+        self, session: str, block_hashes: Sequence[str]
+    ) -> RetentionOutcome:
+        # 保留决策调用失败或超时块沉远层（D79）：低档保守动作，不丢弃（D78）。
+        return RetentionOutcome(
+            tuple(
+                RetentionDirective(h, RETENTION_SINK_REMOTE, "low", "remote")
+                for h in block_hashes
+            )
+        )
+
+
+class GrpcDecisionClient(DecisionClient):
+    """基于 gRPC channel 的决策查询客户端，与存储节点上报同进程同监听（D73）。
+
+    replica_id 是本副本标识（D67），随查询请求组装（D117）；取值由组装处从
+    配置或注入传入，缺省空标识按满额缺省口径（D116）。
+    """
+
+    def __init__(
+        self,
+        channel: grpc.Channel,
+        timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
+        replica_id: str = "",
+    ) -> None:
+        self._stub = channel.unary_unary(
+            "/kvferry.decision.v1.DecisionQuery/QueryDecision",
+            request_serializer=decision_pb2.DecisionQueryRequest.SerializeToString,
+            response_deserializer=decision_pb2.DecisionQueryResponse.FromString,
+        )
+        # 保留查询与决策查询同服务同监听（D73、D129），路径各一。
+        self._retention_stub = channel.unary_unary(
+            "/kvferry.decision.v1.DecisionQuery/QueryRetention",
+            request_serializer=decision_pb2.RetentionQueryRequest.SerializeToString,
+            response_deserializer=decision_pb2.RetentionQueryResponse.FromString,
+        )
+        super().__init__(
+            self._grpc_call,
+            timeout_ms,
+            replica_id=replica_id,
+            retention_call=self._grpc_retention_call,
+        )
+
+    def _grpc_call(
+        self, request: decision_pb2.DecisionQueryRequest, timeout: float
+    ) -> decision_pb2.DecisionQueryResponse:
+        return self._stub(request, timeout=timeout)
+
+    def _grpc_retention_call(
+        self, request: decision_pb2.RetentionQueryRequest, timeout: float
+    ) -> decision_pb2.RetentionQueryResponse:
+        return self._retention_stub(request, timeout=timeout)

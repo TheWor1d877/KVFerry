@@ -1,0 +1,75 @@
+# L2 全量验证：push main 后在 L1 之上加网关起服冒烟；同时是 L3 门禁的复用
+# 入口——release.yml 对 tag commit 调用本 workflow 重跑全量验证（docs/RELEASE.md
+# 流水线节、.github/PIPELINE.md 路径 C）。e2e 实体扩容（calibrate 冒烟联通等）
+# 时先更新 .github/PIPELINE.md 再回填本文件。
+name: Main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  smoke:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+      - name: Build gateway
+        working-directory: gateway
+        run: go build -o /tmp/kvferry-gateway ./cmd/gateway
+      - name: Write gateway config
+        run: |
+          cat > /tmp/gateway-config.yaml <<'EOF'
+          listen: 127.0.0.1:9400
+          upstreams:
+            - 127.0.0.1:9401
+          EOF
+      - name: Start fake upstream
+        run: |
+          cat > /tmp/fake_upstream.py <<'EOF'
+          import http.server
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b"ok" if self.path == "/health" else b"upstream-payload"
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def log_message(self, *args):
+                  pass
+
+          http.server.HTTPServer(("127.0.0.1", 9401), Handler).serve_forever()
+          EOF
+          python3 /tmp/fake_upstream.py &
+          sleep 1
+      - name: Start gateway
+        run: |
+          /tmp/kvferry-gateway --config /tmp/gateway-config.yaml &
+          sleep 2
+      - name: Probe gateway health
+        run: |
+          code=$(curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:9400/health)
+          test "$code" = 200
+      - name: Proxy request through gateway
+        run: |
+          body=$(curl -sf http://127.0.0.1:9400/data)
+          test "$body" = upstream-payload

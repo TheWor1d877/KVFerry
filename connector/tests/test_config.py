@@ -1,0 +1,66 @@
+"""传输引擎配置键的默认值与校验（D60）。"""
+
+import pytest
+
+from kvferry_connector.config import ConfigError, TransferConfig, validate_config
+
+
+def test_defaults_match_d60():
+    cfg = TransferConfig()
+    assert cfg.transfer_path == "tcp"
+    assert cfg.inflight_blocks_cap is None
+    assert cfg.rate_limit_mbps == 0
+    assert cfg.lookup_timeout_ms == 500
+    assert cfg.recv_buffer_mib == 64
+    validate_config(cfg)
+
+
+def test_path_validation():
+    validate_config(TransferConfig(transfer_path="rdma"))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(transfer_path="udp"))
+
+
+def test_numeric_validation():
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(inflight_blocks_cap=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rate_limit_mbps=-1))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(lookup_timeout_ms=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(recv_buffer_mib=0))
+
+def test_pinned_fallback_default_true():
+    assert TransferConfig().pinned_fallback is True
+
+
+def test_pinned_fallback_must_be_bool():
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(pinned_fallback="yes"))  # type: ignore[arg-type]
+
+
+def test_rate_window_ms_default_none():
+    cfg = TransferConfig()
+    # None 表示标定产出前不设窗口值，生效值回落构造注入（D100 契约键）。
+    assert cfg.rate_window_ms is None
+    validate_config(cfg)
+
+
+def test_rate_window_ms_validation():
+    validate_config(TransferConfig(rate_window_ms=2000))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rate_window_ms=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rate_window_ms=-1))
+
+
+def test_layered_prefill_default_true():
+    # D113 层间流水降级开关缺省 true。
+    assert TransferConfig().layered_prefill_enabled is True
+
+
+def test_layered_prefill_must_be_bool():
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(layered_prefill_enabled="on"))  # type: ignore[arg-type]
+
