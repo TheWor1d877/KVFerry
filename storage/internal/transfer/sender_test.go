@@ -991,6 +991,139 @@ func TestSendTimeoutReclaimsZeroCopySession(t *testing.T) {
 	waitFor(t, func() bool { return srv.ActiveConns() == 0 })
 	assertConnClosedByServer(t, client)
 }
+// TestSendBlockServesBlockRanges 表驱动覆盖块内范围请求（层段传输按块内
+// 偏移与长度表达）：整块请求回归原路径，首段、中段、尾段与跨两层段的连续
+// 范围按请求范围发送，载荷与帧 CRC 都取范围口径。
+func TestSendBlockServesBlockRanges(t *testing.T) {
+	st, hash, data, off, n := newSegmentFixture(t)
+	const quarter = 1024
+	for _, tc := range []struct {
+		name string
+		rel  int64
+		want int64
+	}{
+		{"full block", 0, n},
+		{"first segment", 0, quarter},
+		{"middle segment", quarter, quarter},
+		{"tail segment", 3 * quarter, n - 3*quarter},
+		{"two segments", quarter, 2 * quarter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snd := NewSender(st, cache.New(0), 1<<20, telemetry.New())
+			serverConn, clientConn := startBlockConn(t)
+			req := Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: off + tc.rel, Length: uint32(tc.want)}
+			if err := snd.sendBlock(serverConn, "conn-range", req); err != nil {
+				t.Fatalf("sendBlock: %v", err)
+			}
+			got := readTransferFrame(t, clientConn, 1<<20)
+			if got.Type != FrameData {
+				t.Fatalf("frame type = %d, want data", got.Type)
+			}
+			if got.SegmentOffset != off+tc.rel || got.Length != uint32(tc.want) {
+				t.Fatalf("frame header = %+v, want offset %d length %d", got, off+tc.rel, tc.want)
+			}
+			want := data[tc.rel : tc.rel+tc.want]
+			if !bytes.Equal(got.Data, want) {
+				t.Fatalf("payload differs from segment range [%d,%d)", tc.rel, tc.rel+tc.want)
+			}
+			if wantCRC := crc32.Checksum(want, crc32cTable); got.CRC32C != wantCRC {
+				t.Fatalf("crc32c = 0x%08x, want 0x%08x", got.CRC32C, wantCRC)
+			}
+		})
+	}
+}
+
+// TestSendBlockRejectsOutOfRange 断言范围校验拒绝越界请求且任何字节都不发：
+// 范围尾部越过块数据区、偏移落在数据起点之前（段头区）、偏移在块数据区外。
+func TestSendBlockRejectsOutOfRange(t *testing.T) {
+	st, hash, _, off, n := newSegmentFixture(t)
+	for _, tc := range []struct {
+		name   string
+		offset int64
+		length uint32
+	}{
+		{"tail out of range", off + n - 8, 16},
+		{"offset before data start", off - 8, 16},
+		{"offset beyond block", off + n, 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snd := NewSender(st, cache.New(0), 1<<20, telemetry.New())
+			serverConn, clientConn := startBlockConn(t)
+			req := Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: tc.offset, Length: tc.length}
+			err := snd.sendBlock(serverConn, "conn-out", req)
+			if !errors.Is(err, ErrBadRequest) {
+				t.Fatalf("sendBlock error = %v, want ErrBadRequest", err)
+			}
+			assertPeerGetsNoBytes(t, clientConn)
+		})
+	}
+}
+
+// TestSendBlockDramServesRangeFromCache 断言 DRAM 命中整块数据时块内范围
+// 请求取子范围普通写：不调 zerocopy、不回退 sendfile，载荷与 CRC 取范围口径。
+func TestSendBlockDramServesRangeFromCache(t *testing.T) {
+	st, hash, data, off, n := newSegmentFixture(t)
+	lru := cache.New(int64(n) * 4)
+	lru.Put(hash, data)
+	snd := NewSender(st, lru, 1<<20, telemetry.New())
+
+	zeroCopyCalls, sendfileCalls := 0, 0
+	snd.sendFileFn = func(conn net.Conn, file *os.File, o, length int64) (int64, error) {
+		sendfileCalls++
+		return readWriteRange(conn, file, o, length)
+	}
+	snd.newZeroCopyFn = func(conn *net.TCPConn, _ *cache.LRU) (zeroCopySession, error) {
+		return &fakeZeroCopy{conn: conn, calls: &zeroCopyCalls}, nil
+	}
+
+	serverConn, clientConn := startBlockConn(t)
+	const rel, want = 1024, 2048
+	req := Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: off + rel, Length: want}
+	if err := snd.sendBlock(serverConn, "conn-dram-range", req); err != nil {
+		t.Fatalf("sendBlock: %v", err)
+	}
+	got := readTransferFrame(t, clientConn, 1<<20)
+	if got.Length != want || !bytes.Equal(got.Data, data[rel:rel+want]) {
+		t.Fatalf("frame length = %d, payload matches = %v", got.Length, bytes.Equal(got.Data, data[rel:rel+want]))
+	}
+	if wantCRC := crc32.Checksum(data[rel:rel+want], crc32cTable); got.CRC32C != wantCRC {
+		t.Fatalf("crc32c = 0x%08x, want 0x%08x", got.CRC32C, wantCRC)
+	}
+	if zeroCopyCalls != 0 {
+		t.Fatalf("zerocopy calls = %d, want 0 for range request", zeroCopyCalls)
+	}
+	if sendfileCalls != 0 {
+		t.Fatalf("sendfile calls = %d, want 0 for DRAM hit", sendfileCalls)
+	}
+}
+
+// TestServerServesRangeRequest 端到端走真实 Server 读循环：层段请求帧带
+// 范围长度经 Decode 到达发送端，数据帧载荷取请求范围，确认帧形态不变。
+func TestServerServesRangeRequest(t *testing.T) {
+	st, hash, data, off, _ := newSegmentFixture(t)
+	snd := NewSender(st, cache.New(0), 1<<20, telemetry.New())
+	_, ln, _ := startTestServer(t, 1<<20, snd)
+	c := dialTestServer(t, ln)
+
+	const rel, want = 1024, 1024
+	req := Frame{Type: FrameRequest, BlockID: hash, SegmentOffset: off + rel, Length: want}
+	if _, err := c.Write(mustEncode(t, req)); err != nil {
+		t.Fatalf("write request frame: %v", err)
+	}
+	got := readTransferFrame(t, c, 1<<20)
+	if got.Type != FrameData || got.SegmentOffset != off+rel || got.Length != want {
+		t.Fatalf("frame header = %+v, want offset %d length %d", got, off+rel, want)
+	}
+	if !bytes.Equal(got.Data, data[rel:rel+want]) {
+		t.Fatalf("payload differs from segment range [%d,%d)", rel, rel+want)
+	}
+
+	// 确认帧仍不带长度，连接继续可用。
+	if _, err := c.Write(mustEncode(t, Frame{Type: FrameAck, Result: ResultOK, BlockID: hash})); err != nil {
+		t.Fatalf("write ack frame: %v", err)
+	}
+}
+
 // TestSenderBatchLogAggregated 断言同一连接连续两块聚合为一条批次日志，连接
 // 断开兜底落日志，字段覆盖 blocks、bytes、duration 与来源节点。
 func TestSenderBatchLogAggregated(t *testing.T) {
