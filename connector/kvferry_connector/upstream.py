@@ -32,11 +32,11 @@ import os
 import threading
 import time
 import weakref
-from pathlib import Path
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol
 
 import grpc
@@ -107,6 +107,26 @@ POLICY_MUST_FETCH = "must_fetch"
 # 返回 None，引擎按空 stats 跳过聚合。
 STEP_STATS_ENABLED_KEY = "step_stats_enabled"
 DEFAULT_STEP_STATS_ENABLED = True
+
+# worker 侧异步拷贝传输 stream 数（D115）：connector 自有配置键，整数缺省 1，
+# 取 0 时按同步拷贝执行（不注入执行器），负数与非整数在解析期报错（配置错误
+# 早失败）。缺省单条 stream 逐块拷贝，多条按块槽位取模分摊。
+WORKER_COPY_STREAMS_KEY = "worker_copy_streams"
+DEFAULT_WORKER_COPY_STREAMS = 1
+
+
+def _worker_copy_streams(extra: dict[str, Any]) -> int:
+    """从 connector extra_config 解析 worker_copy_streams（D115）。"""
+    raw = extra.get(WORKER_COPY_STREAMS_KEY, DEFAULT_WORKER_COPY_STREAMS)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            f"{WORKER_COPY_STREAMS_KEY} 必须为整数，got {raw!r}"
+        )
+    if raw < 0:
+        raise ValueError(
+            f"{WORKER_COPY_STREAMS_KEY} 不能为负（0 表示同步拷贝），got {raw}"
+        )
+    return raw
 
 # 回路口径七键（D97、10.2）：kv_connector_extra_config 解析，值类型按表转换，
 # 缺省按 TransferConfig 默认值；非法组合由 validate_config 在装配期报错。
@@ -611,6 +631,108 @@ class _Region:
         self.base = base
 
 
+class StreamCopyExecutor:
+    """worker 侧传输 stream 异步拷贝执行器（D115、R49）。
+
+    拷贝提交在按块槽位取模选中的传输 stream 上执行，不占用计算 stream；
+    每次提交记 CUDA event，poll 轮询 event 完成后回调装配中心（CPU 侧非阻
+    塞感知完成，R48 槽位记账单点在取回组件的装配回调）。stream 与 event 对
+    象经工厂注入，生产装配用 torch.cuda.Stream/Event，测试注入 fake 驱动
+    回调时序，不依赖 CUDA 设备。
+    """
+
+    def __init__(
+        self,
+        regions_provider: Callable[[], list[Any]],
+        n_streams: int,
+        stream_factory: Callable[[], Any],
+        event_factory: Callable[[], Any],
+    ) -> None:
+        self._regions_provider = regions_provider
+        self._streams = [stream_factory() for _ in range(n_streams)]
+        self._event_factory = event_factory
+        self._inflight: list[tuple[Any, int, Callable[[int, bool], None]]] = []
+        self._submitted = 0
+
+    @property
+    def n_streams(self) -> int:
+        return len(self._streams)
+
+    @property
+    def pending(self) -> int:
+        return len(self._inflight)
+
+    def __call__(
+        self,
+        vllm_block_id: int,
+        data: memoryview | bytes,
+        on_done: Callable[[int, bool], None],
+    ) -> Any:
+        """把一块数据提交进传输 stream，返回在途句柄（无在途追踪需求时 None）。
+
+        提交前同步校验区域布局与载荷长度，不符直接回调失败不占 stream；校验
+        过的块按区域切片在选中 stream 上非阻塞拷贝，随后记 event 入在途表，
+        完成感知统一由 poll 驱动。"""
+        self.poll()
+        regions = self._regions_provider()
+        if not regions:
+            on_done(vllm_block_id, False)
+            return None
+        payload = memoryview(data)
+        span_total = max(region.base + region.tensor.shape[1] for region in regions)
+        if len(payload) != span_total:
+            on_done(vllm_block_id, False)
+            return None
+        stream = self._streams[self._submitted % len(self._streams)]
+        self._submitted += 1
+        with torch.cuda.stream(stream):
+            for region in regions:
+                segment = payload[region.base : region.base + region.tensor.shape[1]]
+                src = torch.frombuffer(bytearray(segment), dtype=torch.int8)
+                region.tensor[vllm_block_id].copy_(src, non_blocking=True)
+        event = self._event_factory()
+        event.record(stream)
+        self._inflight.append((event, vllm_block_id, on_done))
+        return event
+
+    def poll(self) -> None:
+        """轮询在途 event，已完成项回调装配中心（成功口径，R49）。
+
+        event 查询异常按拷贝失败回调，不中断其余在途项。"""
+        remaining: list[tuple[Any, int, Callable[[int, bool], None]]] = []
+        for event, vllm_block_id, on_done in self._inflight:
+            try:
+                done = event.query()
+            except Exception:
+                done = True
+                on_done(vllm_block_id, False)
+                continue
+            if done:
+                on_done(vllm_block_id, True)
+            else:
+                remaining.append((event, vllm_block_id, on_done))
+        self._inflight = remaining
+
+
+def _cuda_streams_available() -> bool:
+    """worker 进程 CUDA stream 可用性（D115 注入前置）：无 CUDA 设备时装配
+    维持同步拷贝并告警，不在无 GPU 环境构造执行器。"""
+    return bool(torch.cuda.is_available())
+
+
+def _make_stream_executor(
+    regions_provider: Callable[[], list[Any]], n_streams: int
+) -> StreamCopyExecutor:
+    """生产装配的执行器工厂（D115）：torch.cuda.Stream 与 Event 工厂注入
+    执行器，测试经 monkeypatch 本函数或 StreamCopyExecutor 驱动 fake 时序。"""
+    return StreamCopyExecutor(
+        regions_provider,
+        n_streams,
+        stream_factory=torch.cuda.Stream,
+        event_factory=torch.cuda.Event,
+    )
+
+
 class AssemblyHub:
     """进程内装配接线点（单例）。
 
@@ -770,6 +892,14 @@ class AssemblyHub:
     def copy_executor(self) -> Callable[..., Any] | None:
         with self._lock:
             return self._copy_executor
+
+    def poll_copy_executor(self) -> None:
+        """驱动异步拷贝执行器的事件轮询（D115）：执行器未注入或无 poll 出口
+        时为空操作，装配路径每 step 调用一次。"""
+        executor = self._copy_executor
+        poll = getattr(executor, "poll", None)
+        if callable(poll):
+            poll()
 
     @property
     def registrar(self) -> Callable[[Binding], None] | None:
@@ -2439,11 +2569,37 @@ class KVFerryConnector(KVConnectorBase_V1):
         """worker 侧 HBM 绑定：把 vLLM 的 KV 张量暴露给装配中心。
 
         登记注册期层名表：kv_caches 键序即层序（D111），等待回调的 layer_name
-        经本表换算层号（D111）。
+        经本表换算层号（D111）。绑定后按 worker_copy_streams（D115）装配异步
+        拷贝执行器：大于 0 且 CUDA 可用时注入传输 stream 执行器，取 0 或
+        CUDA 不可用时维持同步拷贝（write_block 直写），装配口径不静默漂移。
         """
         self._layer_names = tuple(kv_caches.keys())
         self._hub.bind_worker(kv_caches, self._kv_cache_config)
         self._hub.note_worker_connector(self)
+        extra = dict(
+            getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
+        )
+        n_streams = _worker_copy_streams(extra)
+        if n_streams == 0:
+            logger.info(
+                "kvferry upstream worker copy_streams=0 result=sync_assembly"
+            )
+        elif _cuda_streams_available():
+            self._hub.set_copy_executor(
+                _make_stream_executor(
+                    lambda: list(self._hub._regions), n_streams
+                )
+            )
+            logger.info(
+                "kvferry upstream worker copy_streams=%d result=executor_ready",
+                n_streams,
+            )
+        else:
+            logger.warning(
+                "kvferry upstream worker copy_streams=%d result=sync_fallback "
+                "reason=cuda_unavailable",
+                n_streams,
+            )
         logger.info(
             "kvferry upstream worker registered kv_caches=%d regions_ready=%s",
             len(kv_caches or {}),
@@ -2452,12 +2608,16 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     def unregister_kv_caches(self) -> None:
         self._hub.unbind_worker()
+        self._hub.set_copy_executor(None)
 
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
         """按 meta 装配计划，把接收缓冲里的块数据写进 vLLM 块槽位。
 
         每 step 轮询：请求级快照未终态时本 step 不上报，等下一 step（R41）。
+        异步拷贝执行器的事件轮询同点驱动（D115），已完成块在本 step 前回调
+        落定。
         """
+        self._hub.poll_copy_executor()
         fetch = self._fetch_view()
         if fetch is not None:
             tick = getattr(fetch, "tick", None)
