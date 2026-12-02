@@ -2024,6 +2024,57 @@ class KVFerryConnector(KVConnectorBase_V1):
             binding = self._bindings.get(request_id)
         if binding is not None:
             if binding.phase in (BindingPhase.PENDING, BindingPhase.TRANSFERRING):
+                # 记账守卫（D137/D138）：绑定创建后，调度器可能以已推进的本地前缀
+                # 再次查询同一请求（热态共享前缀被其它请求补齐、装配部分失败回滚
+                # 后本地前缀变化等）。若仍按建绑时的旧起点回放 external_tokens，
+                # 外部命中窗口会与当前本地前缀重叠，local + external 重复记账，触发
+                # vLLM 调度器 `num_computed_tokens <= request.num_tokens` 断言
+                # （vllm/v1/core/sched/scheduler.py:1259）。PENDING 阶段尚未映射槽位
+                # 与登记传输，按本次 num_computed_tokens 把命中窗口前移裁剪；推进到
+                # 窗口之外则按已结算返回 0，由本地重算兜底。同一步内重复查询
+                # （num_computed_tokens 不变）仍按原样幂等回放。
+                cur_start_block = max(0, num_computed_tokens // binding.block_size)
+                if (
+                    binding.phase is BindingPhase.PENDING
+                    and cur_start_block > binding.start_block
+                ):
+                    with self._bindings_lock:
+                        binding = self._bindings.get(request_id)
+                        if binding is None or (
+                            binding.phase is not BindingPhase.PENDING
+                        ):
+                            return 0, False
+                        drop = cur_start_block - binding.start_block
+                        if drop >= binding.matched_blocks:
+                            logger.warning(
+                                "kvferry upstream lookup request_id=%s "
+                                "start_block=%d matched_blocks=%d "
+                                "advanced_start_block=%d result=covered_by_local",
+                                request_id,
+                                binding.start_block,
+                                binding.matched_blocks,
+                                cur_start_block,
+                            )
+                            return 0, False
+                        binding.start_block = cur_start_block
+                        binding.matched_blocks -= drop
+                        binding.external_tokens = (
+                            binding.matched_blocks * binding.block_size
+                        )
+                        if binding.block_deadlines:
+                            binding.block_deadlines = binding.block_deadlines[drop:]
+                        if binding.block_nodes:
+                            binding.block_nodes = binding.block_nodes[drop:]
+                        if binding.block_layer_nos:
+                            binding.block_layer_nos = binding.block_layer_nos[drop:]
+                    logger.warning(
+                        "kvferry upstream lookup request_id=%s start_block=%d "
+                        "matched_blocks=%d external_tokens=%d result=realigned",
+                        request_id,
+                        binding.start_block,
+                        binding.matched_blocks,
+                        binding.external_tokens,
+                    )
                 logger.info(
                     "kvferry upstream lookup request_id=%s external_tokens=%d "
                     "phase=%s result=idempotent",
