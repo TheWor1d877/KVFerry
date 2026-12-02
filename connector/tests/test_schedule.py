@@ -142,17 +142,20 @@ def test_abort_snapshot_records_completed_failed_and_prefix():
     assert isinstance(event, AbortEvent)
     assert event.request_id == "r"
     assert event.completed_block_ids == frozenset({"b0"})
+    assert event.failed_block_ids == frozenset({"b1", "b2"})
     assert event.prefix_depth == 1
     assert event.transferred_bytes == 64
     assert table.get("r","b1").state is BlockState.FAILED
     assert table.get("r","b2").state is BlockState.FAILED
 
-    # D59 字段完整，不多不少。
+    # D59 字段完整，不多不少；failed_block_ids 与 D61 同口径，供撤读槽释放
+    # 与失败块同步上报驱动（transfer._handle_abort 按该集合释放槽）。
     assert {f.name for f in fields(AbortEvent)} == {
         "request_id",
         "completed_block_ids",
         "prefix_depth",
         "transferred_bytes",
+        "failed_block_ids",
     }
 
     # 重复撤读幂等，不再产事件。
