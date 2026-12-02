@@ -10,6 +10,9 @@
 | L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate） | ✅ 已实现 |
 | L2 | push 到 main | L1 + 网关起服冒烟（`.github/workflows/main.yml`） | ✅ 已实现，e2e 实体扩容待定 |
 | L3 | push tag `v*` | 对 tag commit 重跑 L2，通过后构建镜像并发布（`.github/workflows/release.yml`） | ✅ 已实现 |
+| DR | push 任意分支 | 重号检查：docs 编号唯一、CHANGELOG 版本标题唯一降序、deploy 镜像 tag 一致（`.github/workflows/check-dr.yml` + `scripts/check_dr.py`，规则见 `docs/RELEASE.md`） | ✅ 已实现 |
+
+DR 独立于三层，不进 `CI / gate` 汇总，不做路径过滤——文档编号与版本号的重号在任何分支都可能引入，每次 push 全量检查。
 
 范围约定：进 CI 的只有 `gateway/`（Go）与 `calibrate/`（Python）。
 `survey/`、`bench/`、`docs/`、`scripts/` 为调研/环境脚本，不进 CI 卡点。

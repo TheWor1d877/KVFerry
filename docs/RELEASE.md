@@ -48,6 +48,18 @@ docker build -f deploy/Dockerfile.storage \
 | L2 | push 到 main | L1 + 全量 e2e/smoke，红则 revert |
 | L3 | push tag `v*` | 对 tag commit 重跑 L2 全量验证，通过后构建并发布 |
 
+## 重号检查（DR）
+
+每次 push 任意分支触发 `.github/workflows/check-dr.yml`，独立于三层流水线，不进 `CI / gate` 汇总；检查实体是 `scripts/check_dr.py`，检查不通过则 workflow 失败。
+
+| 检查 | 规则 |
+|---|---|
+| 文档编号重号 | `docs/` 下 `x.N-*.md` 编号全仓唯一，同号出现第二个文件即失败 |
+| CHANGELOG 版本标题 | `## [vX.Y.Z] - YYYY-MM-DD` 格式合法、版本号不重号、按版本号降序、`## 未发布` 至多一个且排在最前 |
+| 镜像版本一致 | `deploy/kustomization.yaml` 三组件 `newTag` 逐字一致，组件清单镜像 tag 与对应 `newTag` 一致，仓库内清单不出现 `@sha256` digest 引用 |
+
+git tag、镜像 tag、CHANGELOG 标题、二进制注入版本四处的逐字一致由 L3 发布时校验（见「流水线」与 `.github/PIPELINE.md`）；本检查覆盖 push 阶段可静态判定的重号与不一致。
+
 L3 流程：
 
 1. push tag `vX.Y.Z` 触发 `release.yml`。

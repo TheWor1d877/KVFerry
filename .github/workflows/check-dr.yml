@@ -1,0 +1,27 @@
+# DR 重号检查：每次 push 全分支触发（与 L1 无关的独立检查，不进 gate 汇总）。
+# 检查实体 scripts/check_dr.py，规则见 docs/RELEASE.md 重号检查一节。
+name: DR Check
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 重号检查
+        run: python scripts/check_dr.py
