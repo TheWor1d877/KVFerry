@@ -70,6 +70,7 @@ class Assembly:
         on_data_complete: Callable[[BlockCompleteEvent], None] | None = None,
         on_assembly_complete: Callable[[BlockCompleteEvent], None] | None = None,
         defer_slot_release: bool = False,
+        slot_provider: Callable[[str], object | None] | None = None,
     ) -> None:
         self._pool = pool
         self._copy_to_hbm = copy_to_hbm
@@ -77,8 +78,22 @@ class Assembly:
         self._on_data_complete = on_data_complete
         self._on_assembly_complete = on_assembly_complete
         self._defer_slot_release = defer_slot_release
+        # 槽位来源（D63/D64）：调度侧出队时已向池 acquire 预占块槽并记账本，
+        # 接收侧取数据帧时经此回调复用同一槽。不注入时退回池 acquire（测试与
+        # 单段式装置口径）。同块双占会把有效槽数压到一半：出队占一半、接收再
+        # 占一半，块数超过池半量时首批就 slot_unavailable。
+        self._slot_provider = slot_provider
+        # 槽所有权：注入预占槽来源时槽由调度侧账本持有并统一归还，装配中心
+        # 任何路径都不释放（否则与调度侧 _release_block_resources 双释放，
+        # 实测 slot already idle）；未注入时装配中心自取自还。
+        self._owns_slot = slot_provider is None
         # 两段式下已收未装配的块到槽的映射，装配回执按块 id 释放（D64）。
         self._pending_slots: dict[str, object] = {}
+
+    def set_slot_provider(self, provider: Callable[[str], object | None] | None) -> None:
+        """装配中心与调度器装配顺序解耦时后置注入槽来源（D63/D64）。"""
+        self._slot_provider = provider
+        self._owns_slot = provider is None
 
     def receive_data(
         self, sock: socket.socket, request_id: str, source_node: str
@@ -104,7 +119,11 @@ class Assembly:
                 f"frame length {length} exceeds block_bytes {self._pool.block_bytes}"
             )
 
-        slot = self._pool.acquire()
+        slot = (
+            self._slot_provider(block_id)
+            if self._slot_provider is not None
+            else self._pool.acquire()
+        )
         if slot is None:
             # 池满时数据帧已完整到达，读掉数据区丢弃，回 failed 后连接仍可继续；
             # 背压与等待由调度层负责。
@@ -124,7 +143,8 @@ class Assembly:
         got = self._pool.recv_into(slot, sock, length)
         if got != length:
             # 半块：槽里字节不完整，丢弃槽，绝不拷进装配区。
-            self._pool.release(slot)
+            if self._owns_slot:
+                self._pool.release(slot)
             self._send_ack(sock, block_id, RESULT_FAILED)
             self._log(request_id, block_id, source_node, got, "failed", "short")
             return False
@@ -132,7 +152,8 @@ class Assembly:
         payload = slot.view[:length]
         if crc32c(payload) != crc:
             # 帧解码已校验的 CRC 在 recv_into 路径上要重新算一遍，不符即丢弃。
-            self._pool.release(slot)
+            if self._owns_slot:
+                self._pool.release(slot)
             self._send_ack(sock, block_id, RESULT_FAILED)
             self._log(request_id, block_id, source_node, got, "failed", "crc_mismatch")
             return False
@@ -156,7 +177,8 @@ class Assembly:
             return True
 
         self._copy_to_hbm(payload, block_id, offset)
-        self._pool.mark_copied(slot)
+        if self._owns_slot:
+            self._pool.mark_copied(slot)
         self._send_ack(sock, block_id, RESULT_OK)
         event = BlockCompleteEvent(
             block_id=block_id,
@@ -175,7 +197,8 @@ class Assembly:
         slot = self._pending_slots.pop(block_id, None)
         if slot is None:
             return False
-        self._pool.mark_copied(slot)  # type: ignore[arg-type]
+        if self._owns_slot:
+            self._pool.mark_copied(slot)  # type: ignore[arg-type]
         if self._on_assembly_complete is not None:
             self._on_assembly_complete(
                 BlockCompleteEvent(
@@ -195,7 +218,8 @@ class Assembly:
         slot = self._pending_slots.pop(block_id, None)
         if slot is None:
             return False
-        self._pool.release(slot)  # type: ignore[arg-type]
+        if self._owns_slot:
+            self._pool.release(slot)  # type: ignore[arg-type]
         return True
 
     def _send_ack(self, sock: socket.socket, block_id: str, result: int) -> None:

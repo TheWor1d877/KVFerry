@@ -12,6 +12,7 @@ import pytest
 
 import kvferry_connector.buffer as buffer_mod
 import kvferry_connector.upstream as upstream
+from kvferry_connector.assembly import Assembly
 from kvferry_connector.buffer import PinnedPool, SharedPinnedAllocator, SlotState
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.scheduler import RequestDoneEvent
@@ -69,69 +70,68 @@ def test_transfer_engine_builds_shared_region():
 
 
 def test_two_stage_receipt_releases_slot():
-    engine = make_engine()
-    fake = FakeScheduler()
-    try:
-        engine._scheduler = fake
-        engine._registrar = lambda binding: None
-        engine._lookup = SimpleNamespace(
-            lookup=lambda hashes: [
-                SimpleNamespace(found=True, segment_offset=0, block_bytes=BLOCK_BYTES)
-            ]
-        )
-        binding = SimpleNamespace(
-            request_id="req-1",
-            start_block=0,
-            matched_blocks=1,
-            block_hashes=("hash-1",),
-        )
-        engine.register(binding)
-        # 槽占用发生在 receive_data 收帧时（两段式分支，test_assembly 已覆盖
-        # 收帧路径）；此处预置一个已收槽模拟帧接收完成后的账本状态。
-        slot = engine._buffer.acquire()
-        slot.state = SlotState.READY_TO_COPY
-        engine._assembly._pending_slots["hash-1"] = slot
-        free_before = engine._buffer.free_count
+    """两段式回执释放槽（D64）的单元口径：装配中心未注入预占槽来源时自取自还
+    （降级形态与单元装置口径）。引擎形态下槽归调度侧账本、由调度侧统一释放，
+    其释放链见 test_scheduler_releases_reserved_slot。"""
+    pool = PinnedPool(1 << 20, BLOCK_BYTES)
+    slots_seen: list = []
 
-        engine._on_block_received(
-            SimpleNamespace(block_id="hash-1", slot_index=0, nbytes=BLOCK_BYTES)
-        )
-        assert engine.received_offset("hash-1") == 0
-        assert fake.done == [("hash-1", BLOCK_BYTES, False)]
-        assert engine._buffer.free_count == free_before
+    def on_assembled(event):
+        slots_seen.append(event.block_id)
 
-        assert engine.complete_assembly_receipt("req-1", "hash-1") is True
-        assert fake.assembled == [("req-1", "hash-1")]
-        assert engine.received_offset("hash-1") is None
-        assert engine._buffer.free_count == free_before + 1
-        assert engine.complete_assembly_receipt("req-1", "hash-1") is False
-    finally:
-        engine.close()
+    asm = Assembly(
+        pool,
+        lambda view, bid, off: None,
+        lambda event: None,
+        on_data_complete=None,
+        on_assembly_complete=on_assembled,
+        defer_slot_release=True,
+    )
+    slot = pool.acquire()
+    slot.state = SlotState.READY_TO_COPY
+    asm._pending_slots["hash-1"] = slot
+    free_before = pool.free_count
+
+    assert asm.complete_assembly("req-1", "hash-1") is True
+    assert slots_seen == ["hash-1"]
+    assert pool.free_count == free_before + 1
+    assert asm.complete_assembly("req-1", "hash-1") is False
 
 
 def test_failed_terminal_event_releases_slot_without_receipt():
+    """失败或撤读终态下装配中心自取自还槽的单元口径（D64）：块并入失败集合后
+    装配回执不会到来，登记映射里的槽直接丢弃回池。"""
+    pool = PinnedPool(1 << 20, BLOCK_BYTES)
+    asm = Assembly(
+        pool,
+        lambda view, bid, off: None,
+        lambda event: None,
+        defer_slot_release=True,
+    )
+    slot = pool.acquire()
+    slot.state = SlotState.READY_TO_COPY
+    asm._pending_slots["hash-x"] = slot
+    free_before = pool.free_count
+
+    assert asm.discard("req-x", "hash-x") is True
+    assert asm._pending_slots.get("hash-x") is None
+    assert pool.free_count == free_before + 1
+
+
+def test_scheduler_releases_reserved_slot():
+    """引擎形态下槽归调度侧账本（D63/D64 单一所有权）：接收侧复用出队预占的
+    槽不二次取槽也不释放，终态由调度侧 _release_block_resources 统一归还，
+    避免同块双占与双释放。"""
     engine = make_engine()
     try:
-        engine._registrar = lambda binding: None
-        engine._lookup = SimpleNamespace(lookup=lambda hashes: [])
         slot = engine._buffer.acquire()
-        slot.state = SlotState.READY_TO_COPY
-        engine._assembly._pending_slots["hash-x"] = slot
+        engine._scheduler._slots["hash-1"] = slot
+        engine._scheduler._inflight_ids.add("hash-1")
         free_before = engine._buffer.free_count
-        engine._on_block_received(
-            SimpleNamespace(block_id="hash-x", slot_index=1, nbytes=BLOCK_BYTES)
-        )
-        assert engine._assembly._pending_slots.get("hash-x") is not None
-        event = RequestDoneEvent(
-            request_id="req-x",
-            completed_block_ids=frozenset(),
-            failed_block_ids=frozenset({"hash-x"}),
-            prefix_depth=0,
-            transferred_bytes=0,
-        )
-        engine._handle_request_done(event)
-        assert engine._assembly._pending_slots.get("hash-x") is None
-        assert engine.received_offset("hash-x") is None
+
+        engine._scheduler._release_block_resources("hash-1")
+
+        assert engine._scheduler._slots.get("hash-1") is None
         assert engine._buffer.free_count == free_before + 1
     finally:
         engine.close()

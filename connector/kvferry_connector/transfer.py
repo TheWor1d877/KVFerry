@@ -278,6 +278,9 @@ class TransferEngine:
             self._handle_request_done,
             cap=self._buffer.slot_count,
         )
+        # 接收侧复用调度出队预占的槽（D63/D64 槽账本单一来源）：装配中心在
+        # Scheduler 之前构造，此处后置注入。
+        self._assembly.set_slot_provider(self._scheduler.take_inflight_slot)
         self._registrar = SchedulerRegistrar(self._scheduler)
         logger.info(
             "kvferry transfer engine assembled storage_addr=%s transfer_addr=%s "

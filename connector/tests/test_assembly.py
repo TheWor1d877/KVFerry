@@ -274,3 +274,56 @@ def test_defer_slot_release_two_stage_completion():
     finally:
         a.close()
         b.close()
+
+def test_receive_data_reuses_provided_slot_without_pool_acquire():
+    """接收侧复用调度预占槽（D63/D64 槽账本单一来源）：slot_provider 注入时
+    用该槽写入，不再向池二次取槽。同块双占会把有效槽数压到一半，块数超过池
+    半量时首批 slot_unavailable（42 块取回实测根因）。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)  # 单槽：双占下必然失败
+    rec = _Recorder()
+    reserved = pool.acquire()  # 模拟调度出队预占
+    assert pool.free_count == 0
+    asm = Assembly(
+        pool,
+        rec.copy_to_hbm,
+        rec.on_complete,
+        slot_provider=lambda bid: reserved if bid == "blk1" else None,
+    )
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok is True
+        assert rec.copies == [(DATA, "blk1", OFFSET)]
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.type == FRAME_ACK
+        assert ack.result == RESULT_OK
+        # 预占槽归调度侧账本，装配中心拷完不归还（避免与调度侧双释放）。
+        assert pool.free_count == 0
+    finally:
+        a.close()
+        b.close()
+
+
+def test_receive_data_without_reserved_slot_acks_failed_no_acquire():
+    """slot_provider 返回 None（无预占槽，未出队或已撤读）时按失败回执，
+    不回退向池二次取槽：回退会掩盖调度侧账本错位并引入双占。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    rec = _Recorder()
+    asm = Assembly(
+        pool, rec.copy_to_hbm, rec.on_complete, slot_provider=lambda bid: None
+    )
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok is False
+        assert rec.copies == []
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.type == FRAME_ACK
+        assert ack.result == RESULT_FAILED
+        # 未取槽，池空闲不变。
+        assert pool.free_count == 1
+    finally:
+        a.close()
+        b.close()

@@ -925,6 +925,17 @@ class Scheduler:
                 gear_blocks,
             )
 
+    def take_inflight_slot(self, block_id: str):
+        """返回出队时预占的槽供接收侧复用（D63/D64 槽账本单一来源）。
+
+        出队 acquire 的槽登记在块账本，接收侧取数据帧时复用该槽写入，不再向
+        池二次取槽；同块双占会把有效槽数压到一半。返回 None 表示该块无预占槽
+        （未出队或已撤读归还额度），接收侧按失败回执。释放仍由
+        _release_block_resources 统一 pop 并归还池，本方法只读，不转移所有权。
+        """
+        with self._lock:
+            return self._slots.get(block_id)
+
     def _release_block_resources(self, block_id: str) -> None:
         """归还一个块的额度与槽。重复调用安全，槽只释放一次。"""
         with self._lock:
