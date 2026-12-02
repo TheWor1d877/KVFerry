@@ -541,8 +541,9 @@ def test_worker_assembles_blocks_into_kv_caches(hub):
     sending, recving = connector.get_finished(set())
     assert sending == set()
     assert recving == {"r1"}
-    # 每 step 驱动一次传输引擎 tick（R41）。
-    assert fetch.ticks == 1
+    # 每 step 驱动一次传输引擎 tick（R41）：start_load_kv 一次 + get_finished
+    # 一次（调度器每步经 KVOutputAggregator 调用，取回中请求的每步驱动口）。
+    assert fetch.ticks == 2
 
 
 def test_worker_does_not_report_until_all_blocks_terminal(hub):

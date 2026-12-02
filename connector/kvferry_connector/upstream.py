@@ -3466,7 +3466,17 @@ class KVFerryConnector(KVConnectorBase_V1):
         即使含失败块；重复终态计划由 _reported 去重，绝不重复上报。写块通路
         的收尾集合（成功与失败皆收尾，D145）进 finished_sending，调度器按
         回流释放 delay_free 块（D142）。
+
+        本入口由 KVOutputAggregator 每步调用（引擎空转也调），在此驱动传输
+        调度器 tick：取回中请求已过 get_num_new_matched_tokens 查询口，门禁
+        期出队与期限判定改由本口每步驱动（无查询口调用可借的 idle 场景，
+        如单请求取回，若缺驱动则首拍发满槽位后静止，期限判定不执行）。
         """
+        view = self._fetch_view()
+        if view is not None:
+            tick = getattr(view, "tick", None)
+            if callable(tick):
+                tick()
         recving = set(self._finished_recving)
         self._finished_recving.clear()
         for request_id in finished_req_ids or ():
