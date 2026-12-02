@@ -268,6 +268,56 @@ def test_lookup_is_idempotent_per_request(hub):
     assert len(lookup.calls) == 1
 
 
+class _TickRecordingFetch(_DummyFetch):
+    """记录 tick 驱动次数的接收侧视图。"""
+
+    def __init__(self) -> None:
+        self.ticks: list[int] = []
+
+    def tick(self) -> None:
+        self.ticks.append(1)
+
+
+def test_gate_async_query_drives_scheduler_tick(hub):
+    """门禁形态（D137 async 口径）命中请求停在 WAITING_FOR_REMOTE_KVS，
+    不进 prefill 批次，worker 侧 start_load_kv 的每步 tick 驱动不会发生；
+    调度器每步扫描 WAITING 请求必经 get_num_new_matched_tokens，在此驱动
+    传输调度器 tick（出队与期限判定不因门禁停滞，R41）。"""
+    fetch = _TickRecordingFetch()
+    _arm_hub(hub, registrar=lambda binding: None, fetch=fetch)
+    hashes = _hashes(3)
+    keys = [h.hex() for h in hashes]
+    connector, _ = _make_connector(
+        set(keys),
+        kv_cache_config=None,
+        extra={"layered_prefill_enabled": False},
+    )
+    request = _real_request("r1", hashes)
+
+    tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
+
+    assert (tokens, is_async) == (12, True)
+    assert len(fetch.ticks) == 1
+    # 门禁期每步重复查询（幂等回放）同样驱动。
+    connector.get_num_new_matched_tokens(request, 0)
+    assert len(fetch.ticks) == 2
+
+
+def test_gate_query_without_tick_view_noop(hub):
+    """接收侧视图无 tick（主干形态占位视图）时驱动静默跳过，查询口径不变。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    connector, _ = _make_connector(
+        set(keys),
+        kv_cache_config=None,
+        extra={"layered_prefill_enabled": False},
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (8, True)
+
+
 def test_transfer_registration_happens_in_update_state(hub):
     registrations: list[Binding] = []
     _arm_hub(hub, registrar=registrations.append)

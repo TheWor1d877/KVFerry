@@ -2027,9 +2027,17 @@ class KVFerryConnector(KVConnectorBase_V1):
         0 时必须是同步语义 (0, False)，避免调度器等待一个不会到来的完成
         事件。同一请求重复查询按幂等回放原结果，不重复查询、不重复登记。
 
-        真正的传输登记推迟到 update_state_after_alloc：上游回退时清理候选
-        登记，不产孤儿传输。
+        门禁形态（D137 async 口径）命中请求停在 WAITING_FOR_REMOTE_KVS，
+        不进 prefill 批次，worker 侧 start_load_kv 的每步 tick 驱动不会
+        发生；调度器每步扫描 WAITING 请求必经本入口，在此驱动传输调度器
+        tick，出队与期限判定不因门禁停滞（tick 持调度互斥锁，vLLM 调度
+        循环单线程，与 registrar 入队驱动串行，无并发风险）。
         """
+        view = self._fetch_view()
+        if view is not None:
+            tick = getattr(view, "tick", None)
+            if callable(tick):
+                tick()
         request_id = self._request_id(request)
         with self._bindings_lock:
             binding = self._bindings.get(request_id)
