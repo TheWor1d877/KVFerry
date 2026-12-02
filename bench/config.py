@@ -111,6 +111,10 @@ DEFAULT_SEED = 0
 DEFAULT_CELL = "all"
 DEFAULT_MODE = "all"
 DEFAULT_GROUP = "native"
+# warmup 与紧随其后的对照轮之间的清单同步窗（秒）：warmup 尾批写块的
+# manifest 事件还在向决策服务传播，立即开轮会命中未就绪的块，装配
+# load_error 打崩引擎（11.4 M4 冒烟实测，详见 11.3 覆盖缺口）。
+WARMUP_SETTLE_S = 5.0
 
 # 决策误差复核对照驱动（步骤 7）与逐轮产物按 stage 分根：bench 根取 data_root
 # 的父目录，其下 prod 与 smoke 两个产物根目录树同构（runs/recheck/logs/
@@ -144,6 +148,8 @@ GROUPS = (
     "kvferry",
     "overlap",
     "serial",
+    "layered",
+    "no-layered",
 )
 
 GROUP_SPEC: dict[str, dict[str, Any]] = {
@@ -209,6 +215,27 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "offload": None,
         "overlap_mode": "off",
     },
+    # 层间流水与主干两组（11.4 M4、D113）：组配置与 kvferry 组一致，共用同一
+    # 批轨迹与格子；层间流水开关承载在 connector 配置键（D113），bench 按组
+    # 装配注入 layered_prefill_enabled，layered 组开、no-layered 组关（关即
+    # 主干整请求预取，命中回 async 口径）。开关读数经 group_layered_prefill
+    # 读出，无开关语义的组返回 None 不注入键，connector 缺省 true。
+    "layered": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "layered_prefill": "on",
+    },
+    "no-layered": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "layered_prefill": "off",
+    },
 }
 
 # force_action 旁路动作枚举值（D125）：与 decision/api/decision.proto 的
@@ -235,6 +262,9 @@ GROUP_DEPENDENCIES = {
     # 两组依赖与 kvferry 一致（D102）。
     "overlap": ("kvferry-storage", "decision-service", "fetch-engine"),
     "serial": ("kvferry-storage", "decision-service", "fetch-engine"),
+    # 层间流水与主干两组依赖与 kvferry 一致（11.4 M4、D113）。
+    "layered": ("kvferry-storage", "decision-service", "fetch-engine"),
+    "no-layered": ("kvferry-storage", "decision-service", "fetch-engine"),
 }
 
 # 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列。
@@ -245,6 +275,8 @@ STORAGE_GROUPS = (
     "kvferry",
     "overlap",
     "serial",
+    "layered",
+    "no-layered",
 )
 
 SUMMARY_COLUMNS = (
@@ -655,6 +687,22 @@ def group_force_action(group: str) -> int | None:
     if group == "recompute-all":
         return FORCE_ACTION_RECOMPUTE
     return None
+
+
+def group_layered_prefill(group: str) -> bool | None:
+    """层间流水开关读数（D113）：layered 组开、no-layered 组关，开关承载在
+    bench 组配置（GROUP_SPEC 的 layered_prefill），经引擎装配注入 connector
+    配置键 layered_prefill_enabled。其余组无开关语义返回 None，不注入键，
+    connector 按 D113 缺省 true 走层间流水形态。"""
+    spec = GROUP_SPEC.get(group)
+    if spec is None or "layered_prefill" not in spec:
+        return None
+    value = str(spec["layered_prefill"])
+    if value == "on":
+        return True
+    if value == "off":
+        return False
+    raise ValueError(f"组 {group} 的 layered_prefill 取 on/off，got {value!r}")
 
 
 def group_launch_params(group: str) -> dict[str, Any]:

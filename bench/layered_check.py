@@ -1,0 +1,441 @@
+"""层间流水对照驱动（11.4 M4）：两态两组、短/长队列两档与分布读法。
+
+两组（D113 两态）：layered 组开层间流水、no-layered 组关（主干整请求预取，
+命中回 async 口径）。开关承载在 connector 配置键 layered_prefill_enabled
+（D113），bench 按组装配注入（loadgen._kvferry_connector_transfer）；两组组
+配置与 kvferry 组一致（D102 组机制），决策走真实仲裁，共用同格同轨迹，决策
+服务由 bench 按轮启动与停止（D93 装置接线）。
+
+短队列与长队列两档由格的负载档承载（low=短队列、high=长队列），各档分开报
+prefill 等待时间、TTFT 与每层等待分布，主干列同表（D114）。prefill 等待时间
+取逐请求层等待时长总和的分布（D114，connector 等待出口逐条记录、bench 按层
+聚合出分布）；主干组无逐层读数，等待发生在门禁不可逐层观测，等待列记 null，
+对照承载在 TTFT 列。分布读法分类（11.1 对照与分布读法）按档按组标注：
+front_concentrated（前几层集中，交付起步慢）与 uniform（全层均匀，带宽不够）
+两种修法不同，insufficient 样本不足不给读法。
+
+硬终止口径沿 recheck：任一轮判定无效、组间完成数不一致或轨迹指纹不一致即
+终止，不产出报告。层等待读数从引擎日志按轮时间窗解析（layer_metrics，追加
+式日志坑：不带时间窗的统计会把历史轮算进本轮）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import config
+import layer_metrics
+import recheck
+import record
+
+LAYERED_GROUP = "layered"
+NO_LAYERED_GROUP = "no-layered"
+LAYERED_GROUPS = (LAYERED_GROUP, NO_LAYERED_GROUP)
+DEFAULT_LAYERCHECK_MODE = "hot"
+# 短/长队列两档的缺省格：负载档 low=短队列（重叠窗口小）、high=长队列。
+DEFAULT_CELLS = ("p50-lenmid-low", "p50-lenmid-high")
+QUEUE_TIER_BY_LOAD = {"low": "short", "high": "long"}
+
+ENGINE_HOOK = Callable[[config.Cell, str, int], None]
+ROUND_RUNNER = Callable[[config.Cell, str, int], dict[str, Any]]
+
+
+class LayeredCheckError(RuntimeError):
+    """对照终止：轮判定无效、组间不一致或轨迹指纹不一致。"""
+
+
+@dataclass(frozen=True)
+class LayeredPlan:
+    """层间流水对照计划：两态两组共用同档轨迹与引擎装配参数（R3 全族同值）。"""
+
+    tier: str
+    cells: tuple[config.Cell, ...]
+    model_path: Path
+    kv_pool_gib: int
+    replicas: int
+    port: int
+    gateway: str
+    engine_ports: tuple[int, ...]
+    mode: str = DEFAULT_LAYERCHECK_MODE
+    reps: int = config.DEFAULT_REPS
+    max_output_tokens: int = config.DEFAULT_MAX_OUTPUT_TOKENS
+    max_inflight: int = 0
+    request_timeout_s: float = config.DEFAULT_REQUEST_TIMEOUT_S
+
+
+
+def assert_group_counts_equal(
+    counts: dict[str, int], *, cell_id: str, rep: int
+) -> None:
+    """两态组同 rep 的请求完成数一致：同一轨迹同一起点，完成数不一致说明
+    装配或负载异常，对照不成立。"""
+    if len(set(counts.values())) > 1:
+        detail = "、".join(f"{group}={count}" for group, count in sorted(counts.items()))
+        raise LayeredCheckError(
+            f"两态组 rep {rep} 请求完成数不一致（格 {cell_id}）: {detail}"
+        )
+
+
+def assert_trace_reproducible(
+    baseline_sha: str, sha: str, *, group: str, rep: int
+) -> None:
+    """同种子同配置的轨迹逐字节一致（沿 recheck 断言 6 口径）。"""
+    if sha != baseline_sha:
+        raise LayeredCheckError(
+            f"轨迹逐字节不一致: 基准 {baseline_sha or '(空)'}，"
+            f"组 {group} rep {rep} {sha or '(空)'}"
+        )
+
+
+def collect_round_artifacts(
+    run_dir: Path,
+    group: str,
+    rep: int,
+    *,
+    tier: str,
+    mode: str,
+    engine_ports: list[int],
+) -> dict[str, Any]:
+    """从轮产物收集对照读数：逐请求 TTFT（recheck 同口径解析）、层等待记录
+    （引擎日志按轮时间窗解析，layer_metrics 单点）、完成数与轨迹指纹。"""
+    meta = record.read_run_meta(run_dir)
+    ttft = recheck.collect_rep_artifacts(run_dir, group, rep, mode=mode).ttft_ms
+    started_at = str(meta.get("started_at") or "")
+    finished_at = str(meta.get("finished_at") or "")
+    waits: list[dict[str, Any]] = []
+    if started_at and finished_at:
+        from loadgen import ENGINE_LOG_PREFIX
+
+        for port in engine_ports:
+            log_path = config.logs_dir(tier) / f"{ENGINE_LOG_PREFIX}{port}.log"
+            waits.extend(
+                layer_metrics.parse_layer_waits(
+                    log_path,
+                    started_at,
+                    finished_at,
+                    mode=mode,
+                    rep=rep,
+                )
+            )
+    metrics = meta.get("metrics") or {}
+    return {
+        "group": group,
+        "rep": rep,
+        "n_completed": int(metrics.get("n_completed") or 0),
+        "ttft_ms": ttft,
+        "layer_waits": waits,
+        "trace_sha256": str(meta.get("trace_sha256") or ""),
+    }
+
+
+def summarize_group_rounds(
+    rounds: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """组级聚合：跨轮合并逐请求 TTFT 与层等待记录，出 TTFT 分位、prefill
+    等待时间分布、每层分布与读法分类（D114）。主干组（no-layered）无逐层
+    读数，等待与分布列记空，读法 insufficient。"""
+    ttft: list[float] = []
+    waits: list[dict[str, Any]] = []
+    runs: dict[str, Any] = {}
+    for art in rounds:
+        ttft.extend(art["ttft_ms"].values())
+        waits.extend(art["layer_waits"])
+        totals = layer_metrics.per_request_wait_totals(art["layer_waits"])
+        runs[str(art["rep"])] = {
+            "n_completed": art["n_completed"],
+            "ttft_p50_ms": recheck._percentile(list(art["ttft_ms"].values()), 50),
+            "n_wait_records": len(art["layer_waits"]),
+            "prefill_wait_p50_ms": recheck._percentile(list(totals.values()), 50),
+        }
+    buckets = layer_metrics.bucket_layer_waits(waits)
+    totals = layer_metrics.per_request_wait_totals(waits)
+    return {
+        "ttft_p50_ms": recheck._percentile(ttft, 50),
+        "ttft_p99_ms": recheck._percentile(ttft, 99),
+        "prefill_wait_p50_ms": recheck._percentile(list(totals.values()), 50),
+        "prefill_wait_p99_ms": recheck._percentile(list(totals.values()), 99),
+        "layer_distribution": buckets,
+        "distribution_reading": layer_metrics.classify_layer_distribution(buckets),
+        "n_wait_records": len(waits),
+        "runs": runs,
+    }
+
+
+def report_dir(root: Path, plan: LayeredPlan, explicit: Path | None = None) -> Path:
+    """对照报告目录：缺省按 根/layered/档/跑法-UTC时刻 生成；目录已存在拒绝
+    覆盖（与 recheck 报告目录同口径）。两档一份报告（档在报告分节）。"""
+    if explicit is not None:
+        if explicit.exists():
+            raise RuntimeError(f"对照报告目录已存在，拒绝覆盖: {explicit}")
+        return explicit
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    path = root / "layered" / plan.tier / f"{plan.mode}-{stamp}"
+    if path.exists():
+        raise RuntimeError(f"对照报告目录已存在，拒绝覆盖: {path}")
+    return path
+
+
+def write_report(directory: Path, summary: dict[str, Any]) -> None:
+    """落盘对照报告 report.json（两档各节，主干列同表）。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "report.json"
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(summary, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+
+
+def run_layered_check(
+    plan: LayeredPlan,
+    *,
+    engine_hook: ENGINE_HOOK,
+    round_runner: ROUND_RUNNER,
+    root: Path,
+    explicit_report_dir: Path | None = None,
+) -> dict[str, Any]:
+    """编排档 × 两态组 × reps 轮：每轮前钩子重启清态，不一致即终止。
+
+    引擎装配按组两态：rep 1 经 start_engine 按组装配拉起（layered 组带开关
+    on、no-layered 组带 off），rep 2 起经 reset_engine 按当组重建命令（装配
+    错位修复后的语义）；决策服务按轮启动停止（D93）。轮读数就地收集，组间
+    完成数与轨迹指纹逐轮核对。轮判定沿用 recheck 口径：轮产物落 quarantine
+    照样进对照（低压档压力判定在 S 档为常态不过，recheck 同口径），组间完成
+    数一致与轨迹指纹一致兜底对照成立。"""
+    artifacts: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
+    for cell in plan.cells:
+        # 轨迹指纹基线按档重置：两档是不同格，轨迹本就不同，指纹一致只在
+        # 同档内跨组跨轮成立（沿 recheck 断言 6 口径）。
+        baseline_sha: str | None = None
+        cell_arts: dict[str, dict[int, dict[str, Any]]] = {
+            group: {} for group in LAYERED_GROUPS
+        }
+        for rep in range(1, plan.reps + 1):
+            rep_arts: dict[str, dict[str, Any]] = {}
+            for group in LAYERED_GROUPS:
+                engine_hook(cell, group, rep)
+                result = round_runner(cell, group, rep)
+                art = collect_round_artifacts(
+                    Path(result["run_dir"]),
+                    group,
+                    rep,
+                    tier=plan.tier,
+                    mode=plan.mode,
+                    engine_ports=list(plan.engine_ports),
+                )
+                if art["group"] != group or art["rep"] != rep:
+                    raise LayeredCheckError(
+                        f"轮产物标识不符: 请求 {group}-{rep}，"
+                        f"返回 {art['group']}-{art['rep']}"
+                    )
+                if baseline_sha is None:
+                    baseline_sha = art["trace_sha256"]
+                else:
+                    assert_trace_reproducible(
+                        baseline_sha, art["trace_sha256"], group=group, rep=rep
+                    )
+                rep_arts[group] = art
+                cell_arts[group][rep] = art
+            assert_group_counts_equal(
+                {group: art["n_completed"] for group, art in rep_arts.items()},
+                cell_id=cell.cell_id,
+                rep=rep,
+            )
+        artifacts[cell.cell_id] = cell_arts
+    cells_summary: dict[str, Any] = {}
+    for cell in plan.cells:
+        cell_arts = artifacts[cell.cell_id]
+        cells_summary[cell.cell_id] = {
+            "queue_tier": QUEUE_TIER_BY_LOAD.get(cell.load_tier, cell.load_tier),
+            "groups": {
+                group: summarize_group_rounds(
+                    [cell_arts[group][rep] for rep in range(1, plan.reps + 1)]
+                )
+                for group in LAYERED_GROUPS
+            },
+        }
+    summary = {
+        "tier": plan.tier,
+        "mode": plan.mode,
+        "reps": plan.reps,
+        "cells": cells_summary,
+    }
+    directory = report_dir(root, plan, explicit_report_dir)
+    write_report(directory, summary)
+    summary["report_dir"] = str(directory)
+    return summary
+
+
+def make_engine_hook(plan: LayeredPlan) -> ENGINE_HOOK:
+    """真实重启清态钩子：组首 rep 经 start_engine 按组装配拉起（开关两态经
+    装配注入，loadgen._kvferry_connector_transfer 按组读配置），同组后续 rep
+    经 reset_engine 按当组重建命令；决策服务按轮启动（D93），决策记录路径随
+    当轮格与轮目录注入，主流程成功或抛错都停止最后一轮实例。"""
+    import loadgen
+
+    def hook(cell: config.Cell, group: str, rep: int) -> None:
+        if rep == 1:
+            loadgen.start_engine(
+                tier=plan.tier,
+                model_path=plan.model_path,
+                base_port=plan.port,
+                kv_pool_gib=plan.kv_pool_gib,
+                replicas=plan.replicas,
+                group=group,
+            )
+        else:
+            loadgen.reset_engine(plan.tier, group)
+        if group in LAYERED_GROUPS:
+            loadgen.start_decision_for_round(
+                tier=plan.tier,
+                group=group,
+                cell_id=cell.cell_id,
+                mode=plan.mode,
+                rep=rep,
+            )
+
+    return hook
+
+
+def make_round_runner(plan: LayeredPlan) -> ROUND_RUNNER:
+    """真实轮执行：构造 RoundSpec 走既有 run_round 通路，产物就地解析。"""
+    import loadgen
+
+    def runner(cell: config.Cell, group: str, rep: int) -> dict[str, Any]:
+        spec = loadgen.RoundSpec(
+            tier=plan.tier,
+            cell=cell,
+            mode=plan.mode,
+            group=group,
+            rep=rep,
+            kv_pool_gib=plan.kv_pool_gib,
+            replicas=plan.replicas,
+            model_path=plan.model_path,
+            port=plan.port,
+            gateway=plan.gateway,
+            engine_ports=list(plan.engine_ports),
+            group_params=config.group_launch_params(group),
+            max_output_tokens=plan.max_output_tokens,
+            max_inflight=plan.max_inflight,
+            request_timeout_s=plan.request_timeout_s,
+        )
+        if plan.mode == "hot":
+            # hot 轮预热沿 run.py 编排口径：同轨迹先跑一遍把块写进存储，
+            # 正式轮才有命中可取（warmup 不落轮目录，不进对照读数）。
+            loadgen.warmup_round(spec)
+            # warmup 与正式轮之间留清单同步窗：warmup 尾批写块的 manifest
+            # 事件还在向决策服务传播，立即开轮会命中未就绪的块，装配
+            # load_error 打崩引擎（冒烟第六次实测）。recheck 组间有引擎重启
+            # 间隔自然覆盖该窗口，本编排 warmup 与正式轮共用同一引擎，需要
+            # 显式等待。
+            time.sleep(config.WARMUP_SETTLE_S)
+        return loadgen.run_round(spec)
+
+    return runner
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bench/layered_check.py",
+        description=(
+            "层间流水对照驱动（11.4 M4）：两态两组、短/长队列两档与分布读法。"
+        ),
+    )
+    parser.add_argument("--tier", required=True, help="模型档 S / M / L")
+    parser.add_argument(
+        "--cells",
+        nargs="+",
+        default=list(DEFAULT_CELLS),
+        help=(
+            "两档格 ID（空格分隔，缺省短/长队列两档）："
+            "负载档 low 为短队列、high 为长队列"
+        ),
+    )
+    parser.add_argument(
+        "--mode", default=DEFAULT_LAYERCHECK_MODE, help="轮跑法，默认 hot"
+    )
+    parser.add_argument(
+        "--reps", type=int, default=config.DEFAULT_REPS, help="每组每档轮数"
+    )
+    parser.add_argument(
+        "--stage", default=None, help="产物根阶段 smoke / prod，缺省读环境变量"
+    )
+    parser.add_argument(
+        "--report-dir", default=None, help="显式报告目录，缺省按根与 UTC 时刻生成"
+    )
+    parser.add_argument(
+        "--model-path", default=None, help="模型本地路径，缺省按副本登记"
+    )
+    parser.add_argument(
+        "--port", type=int, default=None, help="引擎基准端口，缺省按副本登记"
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    import loadgen
+
+    tier = config.normalize_tier(args.tier)
+    cells = tuple(config.parse_cell(cell_id) for cell_id in args.cells)
+    if len(cells) < 2:
+        raise ValueError(
+            "层间流水对照要求短/长队列两档：--cells 传两个格 ID"
+            "（负载档 low 与 high 各一），如 --cells p50-lenmid-low p50-lenmid-high"
+        )
+    registry = loadgen.load_registry(tier)
+    if registry is None:
+        raise loadgen.EngineError(
+            f"{tier} 档没有副本登记: {config.procs_path(tier)}；先执行 up"
+        )
+    model_path = (
+        Path(args.model_path).expanduser()
+        if args.model_path
+        else Path(registry["model_path"])
+    )
+    # --stage 显式声明时写回环境变量：轮产物目录与日志目录的 stage 均读该
+    # 变量，写回后与报告根（stage_root）同根（recheck main 同口径）。
+    report_root = config.stage_root(args.stage)
+    if args.stage is not None:
+        os.environ[config.ENV_RECHECK_STAGE] = args.stage.strip().lower()
+    plan = LayeredPlan(
+        tier=tier,
+        cells=cells,
+        model_path=model_path,
+        kv_pool_gib=int(registry["kv_pool_gib"]),
+        replicas=int(registry["replicas"]),
+        port=args.port if args.port is not None else int(registry["base_port"]),
+        gateway=config.gateway_endpoint() or "",
+        engine_ports=tuple(int(proc["port"]) for proc in registry["procs"]),
+        mode=args.mode,
+        reps=args.reps,
+    )
+    try:
+        summary = run_layered_check(
+            plan,
+            engine_hook=make_engine_hook(plan),
+            round_runner=make_round_runner(plan),
+            root=report_root,
+            explicit_report_dir=(
+                Path(args.report_dir).expanduser() if args.report_dir else None
+            ),
+        )
+    finally:
+        # D93 装置接线：bench 按轮启动的决策服务实例在主流程成功或抛错后都
+        # 要清理（finally 语义）。
+        loadgen.stop_managed_decision()
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

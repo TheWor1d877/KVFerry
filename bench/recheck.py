@@ -42,7 +42,14 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import config
+import layer_metrics
 import record
+
+# request id 归一函数单点在 layer_metrics（D125 对齐键空间），层等待读数解
+# 析（11.4 M4）与对齐共用同一口径；这里保留原名引用，模块内调用与既有测试
+# 的属性访问不中断。
+_external_request_id = layer_metrics.external_request_id
+_strip_round_prefix = layer_metrics.strip_round_prefix
 
 RECHECK_GROUPS = ("kvferry", "fetch-all", "recompute-all")
 NORMAL_GROUP = "kvferry"
@@ -512,34 +519,9 @@ def run_recheck(
     return summary
 
 
-_CMPL_TAIL_RE = re.compile(r"-\d+-[0-9a-f]{8,}$")
-
 _LOOKUP_LINE_RE = re.compile(
     r"upstream lookup request_id=(\S+) blocks=(\d+) matched=\d+"
 )
-
-
-def _external_request_id(request_id: str) -> str:
-    """把引擎内部请求 id 归一化到负载台 id 空间：vLLM 对带 X-Request-Id 的
-    请求生成 cmpl-<外部id>-<序号>-<哈希> 形式的内部 id（对齐键同空间约定），
-    决策查询携带的是内部 id，对齐前剥去包装；非 cmpl 前缀原样返回。"""
-    if not request_id.startswith("cmpl-"):
-        return request_id
-    return _CMPL_TAIL_RE.sub("", request_id[len("cmpl-"):]).strip()
-
-
-def _strip_round_prefix(request_id: str, mode: str, rep: int) -> str:
-    """剥掉负载台轮内 id 的 {mode}{rep}- 前缀，归一到轨迹请求空间（D125）。
-
-    负载台 id 形态为 {mode}{rep}-{六位序号}（loadgen._request_id），rep 随轮
-    变化，不归一会让同一轨迹请求在三组三 rep 各持一键，对齐全集被放大 reps
-    倍且逐请求必然缺行。精确前缀匹配加纯数字尾校验，非该形态 id 原样返回，
-    不误伤其他命名。"""
-    prefix = f"{mode}{rep}-"
-    if not request_id.startswith(prefix):
-        return request_id
-    stripped = request_id[len(prefix):]
-    return stripped if stripped.isdigit() else request_id
 
 
 def local_hit_request_ids(

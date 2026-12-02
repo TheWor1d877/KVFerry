@@ -23,7 +23,7 @@ python survey/cost/report.py --input survey/results/cost
 
 ## 四张表
 
-| 表 | 测什么 | 换算方式 |
+| 表 | 测试范围 | 换算方式 |
 |---|---|---|
 | 本地拷贝 | 锁页内存到显存的带宽 | GiB/s 与每 GiB 秒数 |
 | NVMe 取回 | 文件读到主机内存再上显存的带宽 | GiB/s 与每 GiB 秒数 |
