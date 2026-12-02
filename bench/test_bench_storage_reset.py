@@ -229,7 +229,7 @@ def test_reset_engine_rebuilds_command_for_current_group(bench, monkeypatch):
     是上一个 start_engine 组的装配时，直接复用会把 force_action 旁路带进当组
     轮次。用例登记 recompute-all 的旁路命令，reset 到 kvferry，断言重启命令
     按当组重建为无 force_action 的 KVFerryConnector 装配并写回登记。"""
-    _patch_engine_io(bench, monkeypatch, events := [])
+    _patch_engine_io(bench, monkeypatch, [])
     monkeypatch.setattr(
         bench.loadgen,
         "load_registry",
