@@ -202,6 +202,7 @@ def run_layered_check(
     round_runner: ROUND_RUNNER,
     root: Path,
     explicit_report_dir: Path | None = None,
+    estimate_section: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """编排档 × 两态组 × reps 轮：每轮前钩子重启清态，不一致即终止。
 
@@ -210,7 +211,8 @@ def run_layered_check(
     错位修复后的语义）；决策服务按轮启动停止（D93）。轮读数就地收集，组间
     完成数与轨迹指纹逐轮核对。轮判定沿用 recheck 口径：轮产物落 quarantine
     照样进对照（低压档压力判定在 S 档为常态不过，recheck 同口径），组间完成
-    数一致与轨迹指纹一致兜底对照成立。"""
+    数一致与轨迹指纹一致兜底对照成立。estimate_section 非空时作为推算节
+    （11.4 M5：固定开销账按标定表值复算，推算值进对照报告）写进报告。"""
     artifacts: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
     for cell in plan.cells:
         # 轨迹指纹基线按档重置：两档是不同格，轨迹本就不同，指纹一致只在
@@ -269,6 +271,10 @@ def run_layered_check(
         "reps": plan.reps,
         "cells": cells_summary,
     }
+    if estimate_section is not None:
+        # 推算节（11.4 M5）：固定开销账按标定表值复算，推算值进对照报告；
+        # 输入缺失时上游给 skipped 口径的节，不静默缺席。
+        summary["estimate"] = estimate_section
     directory = report_dir(root, plan, explicit_report_dir)
     write_report(directory, summary)
     summary["report_dir"] = str(directory)
@@ -428,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
             explicit_report_dir=(
                 Path(args.report_dir).expanduser() if args.report_dir else None
             ),
+            estimate_section=build_estimate_section(plan),
         )
     finally:
         # D93 装置接线：bench 按轮启动的决策服务实例在主流程成功或抛错后都
@@ -435,6 +442,24 @@ def main(argv: list[str] | None = None) -> int:
         loadgen.stop_managed_decision()
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
+
+
+def build_estimate_section(plan: LayeredPlan) -> dict[str, Any]:
+    """构造报告推算节（11.4 M5）：按档读轨迹前缀中位与标定表值算账。
+
+    推算输入缺失（层数未注入、表缺失、轨迹缺失）记 skipped 口径的节，不崩
+    对照、不静默产缺输入的推算值；捕获窄异常类型，KeyboardInterrupt 不吞。"""
+    import layer_estimate
+    import loadgen
+
+    try:
+        requests_by_cell: dict[str, list[dict[str, Any]]] = {}
+        for cell in plan.cells:
+            _, requests = loadgen.load_trace(config.trace_path(plan.tier, cell.cell_id))
+            requests_by_cell[cell.cell_id] = requests
+        return layer_estimate.build_estimate_section(requests_by_cell)
+    except (OSError, ValueError, KeyError) as exc:
+        return {"skipped": f"推算输入缺失: {exc}"}
 
 
 if __name__ == "__main__":
