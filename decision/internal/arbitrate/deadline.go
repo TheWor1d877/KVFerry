@@ -31,15 +31,18 @@ func monotonicMs() int64 {
 }
 
 // computeDeadlineMs 按 D71 算式算块期限毫秒：决策时刻加等待队列长度乘近期平均
-// decode 步时间再乘保守系数，加该请求命中段重算时间，秒域两项合计后一次取整
-// 毫秒（R54 绝对时刻、D68 单调毫秒下发）。步时间缺省零值时用保守缺省
+// decode 步时间再乘保守系数，加该请求命中段传输估计再乘保守系数，秒域两项合计
+// 后一次取整毫秒（R54 绝对时刻、D68 单调毫秒下发）。传输估计取取回账的传输耗时
+// （T1 p25 带宽、路径固定开销、折扣与档位口径，retrieveCost 同源），重算时间不进
+// 期限：取回与重算的经济性比较由决策两笔账加迟滞承担（D72），期限只兜取回通道
+// 故障（挂死、断连、异常慢），不重复经济性比较。步时间缺省零值时用保守缺省
 // （defaultDecodeStepSec）；队列长度为零时等待项自然归零。同请求拆多条指令各
 // 指令取同值（D56），值由调用方共用，每请求只算一次。
-func computeDeadlineMs(nowMs int64, queueLength int, avgDecodeStepSec, recomputeSec float64) int64 {
+func computeDeadlineMs(nowMs int64, queueLength int, avgDecodeStepSec, transmitSec float64) int64 {
 	stepSec := avgDecodeStepSec
 	if stepSec <= 0 {
 		stepSec = defaultDecodeStepSec
 	}
 	waitSec := float64(queueLength) * stepSec * deadlineConservativeFactor
-	return nowMs + int64(math.Round((waitSec+recomputeSec)*1000))
+	return nowMs + int64(math.Round((waitSec+transmitSec*deadlineConservativeFactor)*1000))
 }

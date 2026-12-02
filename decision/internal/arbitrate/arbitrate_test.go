@@ -749,10 +749,11 @@ func TestRetrieveCostAllMissingRowsInfeasible(t *testing.T) {
 }
 
 // TestEnumerateRetrieveTruncatesAtMissingRow 覆盖旁路枚举按截断段产出（D125、
-// D92 部分取回口径）：可行时输出截断段的块列表与两笔耗时，期限的重算项按
-// 截断段计。
+// D92 部分取回口径）：可行时输出截断段的块列表与两笔耗时，期限按截断段的传输账
+// 计（D71 传输项）。
 // 手算：retrieve 0.8101（第 1 块 DRAM，512000000B / 6.4e8 = 0.8 + 1e-4 + 0.01）；
-// recompute = 512000 × 2e-6 × 1.5 = 1.536；期限 = 100000 + round(1.536×1000) = 101536。
+// recompute = 512000 × 2e-6 × 1.5 = 1.536；期限 = 100000 + round(0.8101×1.5×1000)
+// = 101215。
 func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	a := New(newFake())
 	a.nowMs = func() int64 { return 100000 }
@@ -783,8 +784,8 @@ func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	if !almostEq(d.RecomputeSec, 1.536) {
 		t.Errorf("RecomputeSec = %v, want 1.536（按截断段计）", d.RecomputeSec)
 	}
-	if d.DeadlineMs != 101536 {
-		t.Errorf("DeadlineMs = %d, want 101536", d.DeadlineMs)
+	if d.DeadlineMs != 101215 {
+		t.Errorf("DeadlineMs = %d, want 101215", d.DeadlineMs)
 	}
 }
 

@@ -167,7 +167,8 @@ func New(tables Tables, opts ...Option) *Arbiter {
 // 档位折扣比例在仲裁进入时读一次，本次算术全程用同一值（D116、D117）：候选选路
 // 与层汇总两处合成用同一比例，读数之间新上报到达不改变本次账。动作是取回时按
 // D71 算式填块期限：决策时刻加等待队列长度乘近期平均 decode 步时间乘保守系数加
-// 命中段重算时间，重算时间复用本次决策的重算耗时（D71）。
+// 命中段传输估计乘保守系数，传输估计复用本次决策的传输账（D71），重算时间不进
+// 期限，经济性比较由两笔账加迟滞承担（D72）。
 func (a *Arbiter) Decide(in Input) Decision {
 	start := time.Now()
 	if !in.FormChunked {
@@ -202,7 +203,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 	if action == ActionRetrieve {
 		d.Layers = groups
 		// 期限只随取回指令下发（D71、D56）；同请求拆多条指令共用本值（D56）。
-		d.DeadlineMs = computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, recompute)
+		// 期限取传输账（retrieve 同源）兜取回通道故障，重算时间不进期限（D71）。
+		d.DeadlineMs = computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, retrieve)
 	} else {
 		d.Reason = ReasonArithmetic
 	}
@@ -230,7 +232,8 @@ func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
 	return Decision{
 		Action:       ActionRetrieve,
 		Layers:       groups,
-		DeadlineMs:   computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, recompute),
+		// 期限取传输账（totalSec 同源）兜取回通道故障，重算时间不进期限（D71）。
+		DeadlineMs:   computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, totalSec),
 		RetrieveSec:  totalSec,
 		RecomputeSec: recompute,
 		GearBlocks:   gear.GearBlocks,
