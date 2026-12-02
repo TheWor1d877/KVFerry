@@ -46,12 +46,17 @@ class ScheduledBlock:
 
 @dataclass(frozen=True)
 class AbortEvent:
-    """撤读事件（D59），字段供决策记录逐条对账。"""
+    """撤读事件（D59），字段供决策记录逐条对账。
+
+    failed_block_ids 是撤读时置失败的块集合（未装配、在飞与未发起块），
+    与 RequestDoneEvent.failed_block_ids 同口径；默认空保持既有构造兼容，
+    撤读槽释放与失败块同步上报按该集合驱动。"""
 
     request_id: str
     completed_block_ids: frozenset[str]
     prefix_depth: int
     transferred_bytes: int
+    failed_block_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -708,6 +713,7 @@ class Scheduler:
                 completed_block_ids=snapshot.completed_block_ids,
                 prefix_depth=snapshot.prefix_depth,
                 transferred_bytes=track.transferred_bytes,
+                failed_block_ids=snapshot.failed_block_ids,
             )
             done_event = RequestDoneEvent(
                 request_id=request_id,

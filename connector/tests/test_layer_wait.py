@@ -190,13 +190,15 @@ def test_wait_exits_on_layer_deadline():
     )
     _register_layers(connector)
     _arm_meta(connector, _plan(deadlines=(1030, 1030)))
-    # D112 层期限到期提前返回：期限 1030，轮询每轮推进 10ms，第 3 轮越过。
+    # D112 层期限到期提前返回：期限 1030，轮询每轮推进 10ms，第 3 轮越过
+    # 后进期限出口收敛轮询（20 × 10ms = 200ms，撤读时序闭合覆盖 tick 粒
+    # 度），收敛期内无失败态按期限出口返回。
     connector.wait_for_layer_load("layer0")
-    assert clock.now == 1030
+    assert clock.now == 1230
     records = connector.drain_layer_waits()
     assert len(records) == 1
     assert records[0].exit_type == "deadline"
-    assert records[0].wait_ms == 30
+    assert records[0].wait_ms == 230
 
 
 def test_wait_exits_when_block_recomputed_or_failed():
@@ -376,7 +378,8 @@ def test_wait_exit_log_fields(caplog):
     line = lines[0]
     assert "request_id=r1" in line
     assert "layer_no=0" in line
-    assert "wait_ms=30" in line
+    # 到期 30ms（轮询推进）+ 收敛轮询 200ms（撤读时序闭合）= 230ms。
+    assert "wait_ms=230" in line
     assert "exit=deadline" in line
     assert "gear_blocks=4" in line
 

@@ -597,6 +597,13 @@ WAIT_EXIT_DEADLINE = "deadline"
 # 等待轮询间隔：等待回调是 host 侧阻塞，按毫秒粒度轮询层事件快照与块状态。
 LAYER_WAIT_POLL_S = 0.0005
 
+# 期限出口收敛轮数（撤读时序闭合）：期限到期后先轮询固定轮数等待撤读置
+# 失败态，再按期限出口返回。撤读由传输调度器 tick 驱动（生产 tick 粒度约
+# 5ms），期限判定早于 tick 撤读至多一个 tick 粒度；轮数按轮询间隔折算取
+# 20（20 × LAYER_WAIT_POLL_S = 10ms ≥ tick 粒度）覆盖相位差，超时仍按
+# 期限出口返回，不挂死。
+_DEADLINE_CONVERGE_POLLS = 20
+
 
 @dataclass(frozen=True)
 class LayerWaitRecord:
@@ -1469,6 +1476,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._finished_recving: set[str] = set()
         self._failed_reqs: set[str] = set()
         self._failed_blocks: set[int] = set()
+        # D61 撤读失败块已同步上报的请求（撤读时序闭合）：终态计划
+        # _finalize 据此跳过同批槽位的重复收集，重复 invalid_block_ids
+        # 会把重算请求再次截断。
+        self._retract_sync_reported: set[str] = set()
         self._async: dict[str, _AsyncLoad] = {}
         # worker 侧共享中转区接线（D63）：attached 视图与区名，首条带区名
         # 的 meta 触发映射，视图挂进接收视图位供装配路径消费。
@@ -2538,6 +2549,10 @@ class KVFerryConnector(KVConnectorBase_V1):
                 if self._clock() >= deadline
                 else FETCH_FAILURE_KIND_OTHER
             )
+        # 撤读失败块同步收进 worker 上报集合（撤读时序闭合）：先于完成
+        # 上报执行，保证 prefill 步 post_forward 的 get_block_ids_with_
+        # load_errors 能拿到本步失败块。
+        self._sync_retract_failed_blocks(binding, event)
         self._report_completion(
             event.request_id,
             self._clock(),
@@ -2548,6 +2563,48 @@ class KVFerryConnector(KVConnectorBase_V1):
                 else None
             ),
             fetch_failure_kind=failure_kind,
+        )
+
+    def _sync_retract_failed_blocks(
+        self, binding: Binding, event: RequestDoneEvent
+    ) -> None:
+        """撤读失败块同步收进 worker 上报集合（撤读时序缺口方案 A）。
+
+        D61 事件到达时把失败块哈希经 binding.mappings 映射回 vLLM 块槽位，
+        经 worker 角色实例直收进 get_block_ids_with_load_errors 的本步上报
+        集合：等待回调按失败态出口返回后，prefill 步 post_forward 即上报
+        invalid_block_ids 截断重算，不再等 worker 侧终态计划装配推进的晚
+        一步上报——晚一步时 vLLM 只截 num_computed_tokens 不清已产出输出，
+        重算输出混入截断前 token。
+
+        多进程可达性：D61 事件在调度进程回调（传输调度器在调度进程驱动
+        tick 与撤读），worker 角色实例只在 worker 进程登记进装配中心
+        （register_kv_caches → note_worker_connector），装配中心不做 IPC，
+        调度进程内的 hub 拿不到 worker 实例，本入口按不可达静默返回，多
+        进程撤读维持 worker 侧终态计划 _finalize 的既有上报通道不回归。
+        单进程引擎下两侧实例同进程齐备，本入口可达。集合操作在 GIL 下
+        原子，post_forward 的取走清空与跨线程直收并发只可能把新收块顺延
+        一轮上报，不丢失。
+        """
+        worker = self._hub.worker_connector
+        if worker is None or not event.failed_block_ids:
+            return
+        mappings = {m.block_hash: m.vllm_block_id for m in binding.mappings}
+        failed_ids = {
+            mappings[block_hash]
+            for block_hash in event.failed_block_ids
+            if block_hash in mappings
+        }
+        if not failed_ids:
+            return
+        worker.note_retract_failed_blocks(binding.request_id, failed_ids)
+        logger.warning(
+            "kvferry upstream retract request_id=%s failed_blocks=%d "
+            "prefix_depth=%d result=sync_reported wall=%s",
+            binding.request_id,
+            len(failed_ids),
+            event.prefix_depth,
+            time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}",
         )
 
     def on_request_abort(self, event: AbortEvent) -> None:
@@ -3031,6 +3088,13 @@ class KVFerryConnector(KVConnectorBase_V1):
             record.plan, tuple(record.failed), index=record.index
         )
 
+    def note_retract_failed_blocks(self, request_id: str, block_ids: set[int]) -> None:
+        """D61 撤读失败块直收（撤读时序闭合）：同进程 scheduler 实例在
+        D61 回调线程写入本步 post_forward 上报集合，并登记请求标记，终态
+        计划 _finalize 据此跳过同批槽位的重复收集。"""
+        self._failed_blocks.update(block_ids)
+        self._retract_sync_reported.add(request_id)
+
     def _finalize(
         self,
         plan: LoadPlan,
@@ -3052,6 +3116,17 @@ class KVFerryConnector(KVConnectorBase_V1):
             self._finished_recving.add(request_id)
         if failed_hashes:
             self._failed_reqs.add(request_id)
+            if request_id in self._retract_sync_reported:
+                # 撤读失败块已由 D61 回调直收上报（note_retract_failed_blocks）：
+                # 这里不再重复收同批槽位，重复 invalid_block_ids 会把重算请求
+                # 再次截断。
+                logger.info(
+                    "kvferry upstream load request_id=%s blocks=%d "
+                    "result=sync_reported",
+                    request_id,
+                    len(plan.block_hashes),
+                )
+                return
             mapping = (
                 index
                 if index is not None
@@ -3163,8 +3238,26 @@ class KVFerryConnector(KVConnectorBase_V1):
             if self._wait_blocks_failed(waits, layer_no):
                 return WAIT_EXIT_FAILED
             if deadline_ms is not None and self._clock() >= deadline_ms:
+                # 期限出口收敛等待（撤读时序闭合）：期限判定早于 tick 撤读
+                # 至多一个 tick 粒度，先收敛轮询观察失败态，观察到按失败
+                # 出口承接撤读；超时仍按期限出口返回，不挂死。
+                if self._converge_deadline_exit(waits, layer_no, poll):
+                    return WAIT_EXIT_FAILED
                 return WAIT_EXIT_DEADLINE
             poll()
+
+    def _converge_deadline_exit(
+        self, waits: list[LoadPlan], layer_no: int, poll: Callable[[], None]
+    ) -> bool:
+        """期限出口收敛轮询（撤读时序闭合）：期限到期后再轮询固定轮数等待
+        块置失败态。轮数 _DEADLINE_CONVERGE_POLLS 按轮询间隔折算覆盖传输
+        调度器的 tick 粒度，期间观察到失败态返回 True（按失败出口承接撤读），
+        超时返回 False（期限出口，撤读未发生或未观察到）。"""
+        for _ in range(_DEADLINE_CONVERGE_POLLS):
+            poll()
+            if self._wait_blocks_failed(waits, layer_no):
+                return True
+        return False
 
     def _assemble_ready_blocks(
         self, waits: list[LoadPlan], written: set[tuple[str, str]]
@@ -3267,12 +3360,13 @@ class KVFerryConnector(KVConnectorBase_V1):
         gear_blocks = getattr(self._block_states, "gear_blocks", None)
         logger.info(
             "kvferry layer wait request_id=%s layer_no=%d wait_ms=%d "
-            "exit=%s gear_blocks=%d",
+            "exit=%s gear_blocks=%d wall=%s",
             waits[0].request_id if len(waits) == 1 else "none",
             layer_no,
             wait_ms,
             exit_type,
             gear_blocks() if callable(gear_blocks) else 0,
+            time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}",
         )
 
     def drain_layer_waits(self) -> list[LayerWaitRecord]:
@@ -3370,6 +3464,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         for request_id in finished_req_ids or ():
             self._reported.discard(request_id)
             self._failed_reqs.discard(request_id)
+            self._retract_sync_reported.discard(request_id)
         sending = set()
         if self._uploader is not None:
             sending = self._uploader.take_finished()
@@ -3402,8 +3497,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._failed_blocks.clear()
         if errors:
             logger.warning(
-                "kvferry upstream block errors blocks=%d result=load_error",
+                "kvferry upstream block errors blocks=%d result=load_error "
+                "wall=%s",
                 len(errors),
+                time.strftime("%H:%M:%S")
+                + f".{int(time.time() * 1000) % 1000:03d}",
             )
         return errors
 
