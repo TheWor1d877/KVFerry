@@ -1769,6 +1769,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 clock=self._clock,
                 on_abort=self.on_request_abort,
                 on_request_done=self.on_request_done,
+                tick_interval_s=0.005,
             )
         except Exception as exc:
             logger.warning(

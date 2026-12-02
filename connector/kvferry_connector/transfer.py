@@ -53,6 +53,7 @@ class TransferEngine:
         clock: Callable[[], int] | None = None,
         on_abort: Callable[[AbortEvent], None] | None = None,
         on_request_done: Callable[[RequestDoneEvent], None] | None = None,
+        tick_interval_s: float | None = None,
     ) -> None:
         self._storage_addr = storage_addr
         self._transfer_addr = transfer_addr
@@ -83,6 +84,28 @@ class TransferEngine:
         self._scheduler: Scheduler | None = None
         self._registrar: Callable[[Any], None] | None = None
         self._ensure_ready()
+
+        # 周期 tick 驱动（R41 生产口径 5ms）：vLLM 调度进程的 connector 钩子
+        # （get_num_new_matched_tokens 查询口、get_finished）都不是每步必达，
+        # 引擎空转（唯一请求停门禁、无批次执行）时全部不调用，tick 无驱动者则
+        # 出队与期限判定在首拍后静止（传输静止根因，生产路径核实）。线程按
+        # tick_interval_s 周期调 tick，调度器未就绪或 interval 未注入时不起；
+        # 与钩子驱动幂等（tick 持调度互斥锁），close() 停止。测试构造不注入，
+        # 驱动时机由用例自控。
+        self._tick_stop = threading.Event()
+        self._tick_thread: threading.Thread | None = None
+        if tick_interval_s is not None and self._scheduler is not None:
+            self._tick_thread = threading.Thread(
+                target=self._tick_loop,
+                kwargs={"interval_s": tick_interval_s},
+                name="kvferry-tick",
+                daemon=True,
+            )
+            self._tick_thread.start()
+
+    def _tick_loop(self, *, interval_s: float) -> None:
+        while not self._tick_stop.wait(interval_s):
+            self.tick()
 
     # ------------------------------------------------------------- 视图
 
@@ -130,6 +153,10 @@ class TransferEngine:
 
     def close(self) -> None:
         self._closed.set()
+        if self._tick_thread is not None:
+            self._tick_stop.set()
+            self._tick_thread.join(timeout=1.0)
+            self._tick_thread = None
         sock = self._sock
         self._sock = None
         if sock is not None:
