@@ -20,6 +20,11 @@
 | reset_engine 复用登记命令重启引擎             | recheck 编排 rep 在外层、组在内层，rep 2 起登记命令是上一组装配，kvferry 与 fetch-all 跑成 recompute-all 装配（决策行标 bypass、reason 空），三遍组对照失效 | reset_engine 按当组调 build_vllm_command 重建命令，不复用登记命令 |
 | engine 与 decision 日志跨轮追加或多轮同文件   | 按文件 grep 计数把历史轮算进本轮，闭环证据误判         | 统计前按时间戳窗口过滤，先按时段分桶再计数             |
 | /tmp 下装置目录被系统清理                     | 二进制、storage 与 gateway 配置、副本登记全失，复跑直接失败 | 装置重建按装置口径：go build 三二进制，spec 与配置按引擎口径重写，副本登记从上轮 run_meta 取 kv_pool_gib、replicas、base_port |
+| 新增 bench 组只改 config 三处，漏改 loadgen 的 KVFERRY_CONNECTOR_GROUPS 分组元组 | 引擎裸跑：无 KVFerryConnector、无 lookup、无决策查询，轮照常完成且判定可能通过，对照静默失效，数字全作废 | 加组同步四处：config 的 GROUPS、GROUP_SPEC、GROUP_DEPENDENCIES 加 loadgen 的 KVFERRY_CONNECTOR_GROUPS；单测走 _group_transfer_config 分组路径断言装配非 None（直调 _kvferry_connector_transfer 绕过分组判断测不出）；识别特征：轮内引擎日志无 lookup 行、decision.jsonl 空表 |
+| 新对照编排入口给轮加「判定必须有效」断言 | 起跑第一轮即终止：低压档压力判定（队列非空占比阈值）在 S 档是常态不过，M0 起全部轮落 quarantine，误判装置故障 | 轮判定沿 recheck 口径：quarantine 轮照样进对照，组间完成数一致与轨迹指纹一致兜底；新编排动笔前先核对既有编排对轮 valid 的处理 |
+| 外部终止 bench 驱动进程（kill、工具中断），finally 不执行 | 按轮启动的决策服务残留占 :9200，下次起跑显式报端口占用即停；vLLM 同理残留占显存 | 外部终止后重跑前按 pid 清理决策服务与 vLLM 残留（ss/ps 查 pid，禁 pkill -f）；正常结束的残留清理见坑「recheck 结束后 vLLM 残留」 |
+| 只验证过一条放行口径的真实命中就开跑两态对照 | 主干形态（层间流水开关关，命中回 async 门禁）装配失败触发重算回滚时 EngineCore 调度断言崩溃，整轮作废且对照不成立；同步口径（层间流水开）同负载稳定 | 两条放行口径各自经真实命中验证后再开对照（11.4 M4 冒烟实测：同步口径 30/30 稳定，async 口径必现崩溃）；对照编排的组间完成数一致性断言兜住该崩溃，不静默产坏报告 |
+| warmup 与紧随其后的对照轮共用引擎、零间隔开轮 | warmup 尾批写块的决策清单还在传播，立即开轮命中未就绪块装配失败 | warmup 后留清单同步窗（config.WARMUP_SETTLE_S，5 秒）；recheck 组间引擎重启间隔（约 5 分钟）自然覆盖该窗口，共用引擎的编排必须显式等待 |
 ## 最小块存储
 
 | 陷阱                                        | 后果                                                           | 预防                                              |

@@ -217,7 +217,15 @@ def _vllm_entry() -> list[str]:
     return [sys.executable, "-m", "vllm.entrypoints.openai.api_server"]
 
 
-KVFERRY_CONNECTOR_GROUPS = ("fetch-all", "recompute-all", "kvferry")
+KVFERRY_CONNECTOR_GROUPS = (
+    "fetch-all",
+    "recompute-all",
+    "kvferry",
+    # 层间流水与主干两组（11.4 M4、D113）：同样装配 KVFerryConnector，差异
+    # 只在 layered_prefill_enabled 开关键（bench 按组装配注入两态）。
+    "layered",
+    "no-layered",
+)
 
 
 def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
@@ -247,6 +255,13 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
     force_action = config.group_force_action(group)
     if force_action is not None:
         extra["force_action"] = force_action
+    layered_prefill = config.group_layered_prefill(group)
+    if layered_prefill is not None:
+        # 层间流水开关承载在 connector 配置键（D113）：bench 按组装配注入
+        # 两态，layered 组开、no-layered 组关回主干整请求预取。无开关语义的
+        # 组不注入键，connector 缺省 true。
+        extra["layered_prefill_enabled"] = layered_prefill
+
     return {
         "kv_connector": "KVFerryConnector",
         "kv_connector_module_path": "kvferry_connector.upstream",
