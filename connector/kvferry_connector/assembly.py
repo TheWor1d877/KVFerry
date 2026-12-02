@@ -39,11 +39,15 @@ class BlockCompleteEvent:
     """块完成事件（D56）。时刻取传输引擎单调时钟毫秒。
 
     stage 取 data 表示数据面完成，assembled 表示 worker 已把数据拷进 HBM。
+    两段式（D64）下 slot_index 携带数据落进的槽序号、nbytes 携带块字节，
+    供接收端换算槽偏移并推进块状态；单段式两字段为缺省值。
     """
 
     block_id: str
     completed_at_ms: int
     stage: str = "assembled"
+    slot_index: int | None = None
+    nbytes: int = 0
 
 
 class Assembly:
@@ -135,13 +139,17 @@ class Assembly:
 
         if self._defer_slot_release:
             # 两段式：拷贝由 worker 从共享中转区完成；接收端只记已收并保留槽。
-            self._pending_slots[(request_id, block_id)] = slot
+            self._pending_slots[block_id] = slot
             self._send_ack(sock, block_id, RESULT_OK)
             now_ms = time.monotonic_ns() // 1_000_000
             if self._on_data_complete is not None:
                 self._on_data_complete(
                     BlockCompleteEvent(
-                        block_id=block_id, completed_at_ms=now_ms, stage="data"
+                        block_id=block_id,
+                        completed_at_ms=now_ms,
+                        stage="data",
+                        slot_index=slot.index,
+                        nbytes=length,
                     )
                 )
             self._log(request_id, block_id, source_node, length, "completed", "ok")
@@ -161,10 +169,10 @@ class Assembly:
     def complete_assembly(self, request_id: str, block_id: str) -> bool:
         """worker 侧拷贝完成后按请求与块调用：释放槽并发装配完成事件（D64）。
 
-        键取 (request_id, block_id)，同一块 id 属于不同请求时互不覆盖。已并入
-        失败或重复回执的块不在此映射里，返回 False 由调用方按迟到事件忽略。
+        账本键取块 id；已并入失败或重复回执的块不在此映射里，返回 False 由
+        调用方按迟到事件忽略。
         """
-        slot = self._pending_slots.pop((request_id, block_id), None)
+        slot = self._pending_slots.pop(block_id, None)
         if slot is None:
             return False
         self._pool.mark_copied(slot)  # type: ignore[arg-type]
@@ -176,6 +184,18 @@ class Assembly:
                     stage="assembled",
                 )
             )
+        return True
+
+    def discard(self, request_id: str, block_id: str) -> bool:
+        """失败或撤读路径释放已收块占用的槽（D64）。
+
+        块并入失败集合后装配回执不会再到来，槽在登记映射里直接丢弃回池；
+        不在映射里的块返回 False 由调用方按无槽占用忽略。
+        """
+        slot = self._pending_slots.pop(block_id, None)
+        if slot is None:
+            return False
+        self._pool.release(slot)  # type: ignore[arg-type]
         return True
 
     def _send_ack(self, sock: socket.socket, block_id: str, result: int) -> None:

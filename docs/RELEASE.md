@@ -44,9 +44,19 @@ docker build -f deploy/Dockerfile.storage \
 
 | 层 | 触发 | 内容 |
 |---|---|---|
-| L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate），已实现 |
+| L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate + connector 单进程回归），已实现 |
 | L2 | push 到 main | L1 + 全量 e2e/smoke，红则 revert |
 | L3 | push tag `v*` | 对 tag commit 重跑 L2 全量验证，通过后构建并发布 |
+
+## 多进程 e2e 验证（手动）
+
+真实 vLLM 多进程形态的数据面链路验证走手动通道，不进自动门禁：
+
+- 入口：GitHub Actions → `E2E Multi-Process` → Run workflow。
+- Runner：`runner_labels` 填 JSON 数组。默认 `["ubuntu-latest"]`（无 GPU）；有 GPU 的自建 runner 填如 `["self-hosted","gpu"]`。
+- 硬件探测：`nvidia-smi -L` 无卡时输出说明并优雅退出（exit 0，workflow 显示成功），e2e job 自动跳过，不报错。
+- 有卡时执行 `scripts/verify_multiproc_datapath.py`，模型 `Qwen/Qwen2.5-0.5B-Instruct` 由 vLLM 自动下载，验证共享中转区 attach、数据面装配与装配回执回流。
+- 本地一键复跑：`source .venv/bin/activate && python scripts/verify_multiproc_datapath.py`。
 
 ## 重号检查（DR）
 

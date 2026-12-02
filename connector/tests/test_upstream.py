@@ -75,10 +75,15 @@ def _hashes(count: int) -> list[bytes]:
 
 
 def _real_request(request_id: str, hashes: list[bytes]) -> Request:
-    """构造真实 vLLM Request：prompt 与 hash 数量按 BLOCK_SIZE 对齐。"""
+    """构造真实 vLLM Request：prompt 覆盖全部哈希块并带一个尾 token。
+
+    D139 留尾按 (remaining - 1) // block_size 截断，尾块交本地 prefill；
+    prompt 恰好整块对齐时会把命中截短一块（单块命中截成全 miss），真实
+    请求几乎总带非对齐尾部，构造带一个尾 token 保持全命中语义。
+    """
     return Request(
         request_id=request_id,
-        prompt_token_ids=list(range(len(hashes) * BLOCK_SIZE)),
+        prompt_token_ids=list(range(len(hashes) * BLOCK_SIZE + 1)),
         sampling_params=SamplingParams(max_tokens=2),
         pooling_params=None,
         block_hashes=list(hashes),
@@ -1324,8 +1329,15 @@ def test_deadline_abort_waits_at_least_one_transfer_step(hub):
     _arm_hub(hub, lookup=FakeLookup(set(keys)))
     connector.set_registrar(SchedulerRegistrar(sched, source_node="nodeA"))
 
-    request = _real_request("r1", hashes)
-    # 外部命中留尾（vLLM 零计算断言）：12 token 放行前 2 块，尾块本地算。
+    # 该用例验证 D139 留尾本身：12 token（3 块整对齐）放行前 2 块，尾块
+    # 本地算；不走带尾 token 的 _real_request（那样 3 块全命中）。
+    request = Request(
+        request_id="r1",
+        prompt_token_ids=list(range(3 * BLOCK_SIZE)),
+        sampling_params=SamplingParams(max_tokens=2),
+        pooling_params=None,
+        block_hashes=hashes,
+    )
     _hit_and_register(connector, request, [7, 8])
     fetch_keys = keys[:2]
 

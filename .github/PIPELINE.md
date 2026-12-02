@@ -1,29 +1,31 @@
 # 流水线设计（CI / RELEASE）
 
-> 本文档是三层流水线的设计占位与决策记录。L1 已实现（`.github/workflows/ci.yml`），
-> L2 / L3 尚未实现——实现时先按本文档核对设计，有出入先更新本文档再动手。
+> 本文档是三层流水线与手动 e2e 通道的设计占位与决策记录。L1 / L2 / L3 / DR 均已实现；
+> 改动 CI 时先按本文档核对设计，有出入先更新本文档再动手。
 
 ## 总览
 
 | 层 | 触发 | 内容 | 状态 |
 |----|------|------|------|
-| L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate） | ✅ 已实现 |
+| L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate + connector 单进程回归） | ✅ 已实现 |
 | L2 | push 到 main | L1 + 网关起服冒烟（`.github/workflows/main.yml`） | ✅ 已实现，e2e 实体扩容待定 |
 | L3 | push tag `v*` | 对 tag commit 重跑 L2，通过后构建镜像并发布（`.github/workflows/release.yml`） | ✅ 已实现 |
+| E2E-MP | `workflow_dispatch` 手动 | 多进程数据面 e2e（GPU runner 可选，无卡优雅跳过；`.github/workflows/e2e-multiproc.yml`） | ✅ 已实现 |
 | DR | push 任意分支 | 重号检查：docs 编号唯一、CHANGELOG 版本标题唯一降序、deploy 镜像 tag 一致（`.github/workflows/check-dr.yml` + `scripts/check_dr.py`，规则见 `docs/RELEASE.md`） | ✅ 已实现 |
 
 DR 独立于三层，不进 `CI / gate` 汇总，不做路径过滤——文档编号与版本号的重号在任何分支都可能引入，每次 push 全量检查。
 
-范围约定：进 CI 的只有 `gateway/`（Go）与 `calibrate/`（Python）。
+范围约定：进 CI 自动卡点的有 `gateway/`（Go）、`calibrate/`（Python）与 `connector/`（单进程回归，不含 integration）。
 `survey/`、`bench/`、`docs/`、`scripts/` 为调研/环境脚本，不进 CI 卡点。
 
 ## L1 现状（ci.yml）
 
-- changes job（dorny/paths-filter）按路径拆分：`gateway/**` → go job，`calibrate/**` + `ruff.toml` → python job；workflow 自身变更时全部强制跑。
+- changes job（dorny/paths-filter）按路径拆分：`gateway/**` → go job，`calibrate/**` + `ruff.toml` → python job，`connector/**` → connector job；workflow 自身变更时全部强制跑。
 - go job：build + vet + golangci-lint（v2.15.0，standard 默认集，配置在 `gateway/.golangci.yml`）+ `go test -race`。
 - python job：ruff check（默认集 + B/I/UP，配置在根 `ruff.toml`）+ ruff format --check + pytest。
+- connector job：装 torch CPU wheel 与 vllm（版本取自 `scripts/requirements.lock`）后跑 `pytest connector/tests --ignore=connector/tests/integration`，即单进程回归；integration 需引擎与 GPU，且默认 `KVFERRY_RUN_E2E=1` 才真跑，不进自动卡点。
 - `gate` job（`if: always()`）汇总：skip 视为通过，failure/cancelled 视为失败。分支保护唯一 required check。
-- 工具版本钉死：golangci-lint v2.15.0、ruff 0.17.6、pytest 9.2.0、Python 3.12。
+- 工具版本钉死：golangci-lint v2.15.0、ruff 0.17.6、pytest 9.2.0、Python 3.12、torch 2.14.0、vllm 0.34.0。
 
 ## L2 现状（main.yml）
 
@@ -43,6 +45,14 @@ DR 独立于三层，不进 `CI / gate` 汇总，不做路径过滤——文档�
 备选路径：A = main smoke 通过后给 commit 记 status，tag 时校验（省时间，但门禁是事后拒且要维护状态）；B = release 由 workflow_dispatch 触发、CI 检查后自己打 tag（门禁物理不可绕过，但改操作习惯）。
 选 C 的理由：零状态、实现最简、无法作弊；e2e 时长在可接受范围内时重复跑的代价最小。
 演进条件：若 e2e 时长超过约 30 分钟，重跑代价过高，届时评估演进到 A 或 B。
+
+## 手动多进程 e2e 通道（e2e-multiproc.yml）
+
+- 触发：仅 `workflow_dispatch`，不进自动门禁。
+- Runner：`runner_labels` 输入为 JSON 数组，默认 `["ubuntu-latest"]`；有 GPU 的自建 runner 填如 `["self-hosted","gpu"]`。
+- 硬件探测前置：`probe` job 跑 `nvidia-smi -L`，无卡输出说明并以 exit 0 结束（job 绿色）；`e2e` job 以探测输出为 ``if`` 条件，无卡自动跳过，不报错。
+- 有卡实体：装 torch/vllm 后跑 `scripts/verify_multiproc_datapath.py`（HF 模型 id 自动下载），验证共享中转区 attach、数据面装配与装配回执回流。
+- 与 L2/L3 的关系：多进程 e2e 不进 L2/L3 自动门禁，发布闸门仍只依赖 L1/L2 的确定性子集；GPU 资源不可控时手动触发，避免 tag 发布被硬件可用性卡住。
 
 ### 决策记录：分支工作流
 

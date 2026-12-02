@@ -24,6 +24,7 @@ jobs:
     outputs:
       go: ${{ steps.filter.outputs.go == 'true' || steps.filter.outputs.ci == 'true' }}
       python: ${{ steps.filter.outputs.python == 'true' || steps.filter.outputs.ci == 'true' }}
+      connector: ${{ steps.filter.outputs.connector == 'true' || steps.filter.outputs.ci == 'true' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -35,6 +36,8 @@ jobs:
             python:
               - 'calibrate/**'
               - 'ruff.toml'
+            connector:
+              - 'connector/**'
             ci:
               - '.github/workflows/ci.yml'
 
@@ -84,16 +87,39 @@ jobs:
       - name: Test
         run: pytest calibrate -q
 
+  connector:
+    needs: changes
+    if: needs.changes.outputs.connector == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install tools
+        run: pip install pytest==9.2.0 grpcio==1.85.3 protobuf==7.36.2
+      - name: Install engine deps
+        run: |
+          pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install vllm==0.34.0
+        # 版本取自 scripts/requirements.lock。CPU wheel 控体积；connector 单测
+        # 不要求 GPU（CUDA 注册失败按 pinned_fallback 退 pageable）。
+      - name: Single-process regression
+        run: pytest connector/tests -q --ignore=connector/tests/integration
+        # 单进程回归：integration 需要 vLLM 引擎与 GPU，且默认 KVFERRY_RUN_E2E=1
+        # 才真跑；多进程数据面 e2e 走 .github/workflows/e2e-multiproc.yml 手动通道。
+
   gate:
-    needs: [changes, go, python]
+    needs: [changes, go, python, connector]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: 汇总门禁（skip 视为通过，failure/cancelled 视为失败）
         run: |
-          echo "changes=${{ needs.changes.result }} go=${{ needs.go.result }} python=${{ needs.python.result }}"
-          for r in "${{ needs.changes.result }}" "${{ needs.go.result }}" "${{ needs.python.result }}"; do
+          echo "changes=${{ needs.changes.result }} go=${{ needs.go.result }} python=${{ needs.python.result }} connector=${{ needs.connector.result }}"
+          for r in "${{ needs.changes.result }}" "${{ needs.go.result }}" "${{ needs.python.result }}" "${{ needs.connector.result }}"; do
             if [[ "$r" == failure || "$r" == cancelled ]]; then
               echo "GATE_FAIL: $r"
               exit 1

@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 多进程引擎数据面闭环：共享 pinned 中转区两段式装配（收满保留槽、worker 回执驱动释放）、meta 通道携带区名与逐块槽偏移、worker 侧 worker_attach 只读视图与装配回执 stats 回流；D139 留尾占位路径对齐决策路径口径（修复全量命中触发 vLLM 零计算断言）；真实 vLLM 多进程形态端到端验证走通（scripts/verify_multiproc_datapath.py，768KiB 块 TCP 拉取、共享区装配、回执释放槽全链路）
 - KV 写块通路：bench 保存七键装配启用（块字节口径与 storage spec 同源注入）、connector CRC32C 块校验（C 扩展优先，缺扩展回退纯实现）、存储 SinkBlock 端点与 sinkRunner 下沉执行、决策服务 SinkDispatcher 异步下发
 - D115 worker_copy_streams 契约落地：connector 自有配置键（缺省 1，取 0 退同步拷贝）、传输 stream 分摊拷贝执行器（CUDA event 完成轮询回调）、worker 注册期按配置注入
 - 取回闭环装置修复：reset_engine 按当组重建引擎命令（recheck 编排 rep 外层组内层，复用登记命令会把 force_action 旁路带进 rep 2 起的当组轮次）；D92 部分取回截断（retrieveCost 可用口径与 truncateBlocks 两笔账同口径，首块缺行整体不可行）；recheck 豁免只对当轮无决策行请求生效（exempt_by_rep）

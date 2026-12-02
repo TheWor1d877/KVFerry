@@ -20,7 +20,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .assembly import Assembly
-from .buffer import PinnedPool
+from .buffer import PinnedPool, SharedPinnedAllocator
 from .config import TransferConfig
 from .conn import DEFAULT_TIMEOUT_S, connect, send_frame
 from .frame import FRAME_REQUEST, Frame
@@ -69,6 +69,11 @@ class TransferEngine:
         self._recv_thread: threading.Thread | None = None
         self._payloads: dict[str, bytes] = {}
         self._offsets: dict[str, int] = {}
+        # 共享中转区账本（D63）：block_requests 记块哈希到请求 id，received
+        # 记已收块的请求 id 与槽字节偏移，供 meta 下发与装配回执释放槽。
+        self._block_requests: dict[str, str] = {}
+        self._received: dict[str, tuple[str, int]] = {}
+        self._shared_alloc: SharedPinnedAllocator | None = None
         # 取回批次起点：register 成功时登记 request_id 的单调时钟读数，
         # 完成打点取差值后清除。dict 读写受 GIL 保证原子，不引入同步点。
         self._starts: dict[str, int] = {}
@@ -89,6 +94,17 @@ class TransferEngine:
     @property
     def scheduler(self) -> Scheduler | None:
         return self._scheduler
+
+    @property
+    def shared_region_name(self) -> str | None:
+        """共享 pinned 中转区名（D63）；降级形态未建共享区时为 None。"""
+        alloc = self._shared_alloc
+        return alloc.name if alloc is not None else None
+
+    def received_offset(self, block_hash: str) -> int | None:
+        """已收块在共享中转区的槽字节偏移；未收或降级形态返回 None。"""
+        entry = self._received.get(block_hash)
+        return entry[1] if entry is not None else None
 
     def block_bytes(self) -> int:
         return self._block_bytes
@@ -121,6 +137,15 @@ class TransferEngine:
                 sock.close()
             except OSError:
                 pass
+        alloc = self._shared_alloc
+        if alloc is not None:
+            self._shared_alloc = None
+            alloc.close()
+            try:
+                # 销毁共享对象；worker 进程的既有映射随读停止，由各进程退出回收。
+                alloc.unlink()
+            except (FileNotFoundError, ProcessLookupError):
+                pass
 
     # ------------------------------------------------------------- 登记
 
@@ -152,6 +177,7 @@ class TransferEngine:
         with self._lock:
             for block_hash, offset in zip(hashes, offsets, strict=True):
                 self._offsets[block_hash] = offset
+                self._block_requests[block_hash] = binding.request_id
             self._starts[binding.request_id] = time.monotonic_ns()
 
         self._registrar(binding)
@@ -170,19 +196,51 @@ class TransferEngine:
         from .upstream import SchedulerRegistrar
 
         total_bytes = int(self._cfg.recv_buffer_mib) * 1024 * 1024
+        shared_alloc: SharedPinnedAllocator | None = None
         try:
-            self._buffer = PinnedPool(total_bytes, self._block_bytes)
+            shared_alloc = SharedPinnedAllocator(
+                total_bytes, pinned_fallback=self._cfg.pinned_fallback
+            )
+            self._buffer = PinnedPool(
+                total_bytes, self._block_bytes, allocator=shared_alloc.allocate
+            )
         except (RuntimeError, ValueError) as exc:
+            if shared_alloc is not None:
+                shared_alloc.close()
+                shared_alloc.unlink()
+            # 共享区建不起来时退进程内缓冲（R52 同口径的降级面）：接收与
+            # 装配照常，数据面不下沉，多进程命中由装配守卫拒绝。
             logger.warning(
-                "kvferry transfer buffer unassembled reason=%s result=unassembled",
+                "kvferry transfer shared region unassembled reason=%s "
+                "result=fallback_inprocess",
                 exc,
             )
-            return False
-        self._assembly = Assembly(
-            self._buffer,
-            self._copy_to_hbm,
-            self._on_data_complete,
-        )
+            try:
+                self._buffer = PinnedPool(total_bytes, self._block_bytes)
+            except (RuntimeError, ValueError) as pool_exc:
+                logger.warning(
+                    "kvferry transfer buffer unassembled reason=%s result=unassembled",
+                    pool_exc,
+                )
+                return False
+        self._shared_alloc = shared_alloc
+        if shared_alloc is not None:
+            # 共享中转区形态走两段式（D63/D64）：收满只置已收并保留槽，等
+            # worker 从共享区拷走后经装配回执释放槽。
+            self._assembly = Assembly(
+                self._buffer,
+                self._copy_to_hbm,
+                self._on_assembly_single_stage,
+                on_data_complete=self._on_block_received,
+                on_assembly_complete=self._on_block_assembled,
+                defer_slot_release=True,
+            )
+        else:
+            self._assembly = Assembly(
+                self._buffer,
+                self._copy_to_hbm,
+                self._on_assembly_single_stage,
+            )
         self._scheduler = Scheduler(
             self._cfg,
             self._table,
@@ -205,11 +263,11 @@ class TransferEngine:
         return True
 
     def _copy_to_hbm(self, payload: memoryview, block_id: str, _offset: int) -> None:
-        # 单进程引擎没有独立 HBM 装配区，视图侧留一份块字节快照；worker 从
-        # data() 取走后同步写进块槽位。快照在槽回池前完成，避免槽复用改字节。
+        # 降级形态没有共享中转区，视图侧留一份块字节快照；worker 从 data()
+        # 取走后同步写进块槽位。快照在槽回池前完成，避免槽复用改字节。
         self._payloads[block_id] = bytes(payload)
 
-    def _on_data_complete(self, event: Any) -> None:
+    def _on_assembly_single_stage(self, event: Any) -> None:
         payload = self._payloads.get(event.block_id)
         if payload is None:
             return
@@ -217,14 +275,56 @@ class TransferEngine:
         if scheduler is not None:
             scheduler.on_block_done(event.block_id, len(payload))
 
+    def _on_block_received(self, event: Any) -> None:
+        # 两段式数据面完成（D64）：只置已收，槽与额度保留，等装配回执。
+        request_id = self._block_requests.get(event.block_id, "")
+        if event.slot_index is not None and request_id:
+            self._received[event.block_id] = (
+                request_id,
+                event.slot_index * self._block_bytes,
+            )
+        scheduler = self._scheduler
+        if scheduler is not None and event.nbytes:
+            scheduler.on_block_done(event.block_id, event.nbytes, assembled=False)
+
+    def _on_block_assembled(self, event: Any) -> None:
+        # 两段式装配完成：worker 已把槽内数据拷进 HBM，块置已装配并释放槽。
+        self._received.pop(event.block_id, None)
+        scheduler = self._scheduler
+        if scheduler is None:
+            return
+        request_id = self._block_requests.get(event.block_id)
+        if request_id:
+            scheduler.on_block_assembled(request_id, event.block_id)
+
     def _handle_abort(self, event: AbortEvent) -> None:
+        self._discard_failed_slots(event.request_id, event.failed_block_ids)
         if self._on_abort is not None:
             self._on_abort(event)
 
     def _handle_request_done(self, event: RequestDoneEvent) -> None:
+        self._discard_failed_slots(event.request_id, event.failed_block_ids)
         self._log_request_done(event)
         if self._on_request_done is not None:
             self._on_request_done(event)
+
+    def _discard_failed_slots(self, request_id: str, failed_block_ids: Any) -> None:
+        # 两段式下失败块占用的槽由终态事件驱动回池（D64）：撤读与期限把块置
+        # 失败后装配回执不会到来，槽在此释放；不在映射里的块无槽占用。
+        for block_id in failed_block_ids or ():
+            self._received.pop(block_id, None)
+            if self._assembly is not None:
+                self._assembly.discard(request_id, block_id)
+
+    def complete_assembly_receipt(self, request_id: str, block_id: str) -> bool:
+        """worker 侧装配回执入口（D64）：释放槽并推进块状态。
+
+        回执经 stats 通道从 worker 进程回流，scheduler 侧消费点调用本方法。
+        已释放、已失败或迟到的回执返回 False，按迟到事件忽略。
+        """
+        if self._assembly is None:
+            return False
+        return self._assembly.complete_assembly(request_id, block_id)
 
     def _log_request_done(self, event: RequestDoneEvent) -> None:
         """取回批次完成打点（批级聚合）：blocks、bytes、耗时与结果。

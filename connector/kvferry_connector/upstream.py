@@ -52,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.v1.outputs import KVConnectorOutput
 
 from .baseline import StepTimeBaseline, load_static_baseline
+from .buffer import AttachedPinnedRegion, SharedPinnedAllocator
 from .config import ConfigError, TransferConfig, validate_config
 from .conn import StepStatsHub
 from .control import ControlLoop
@@ -446,6 +447,10 @@ class LoadPlan:
     block_layer_nos: tuple[int, ...] = ()
     # D68 逐块期限毫秒，与 block_hashes 对齐，供等待回调判层期限（D112）。
     block_deadlines: tuple[int, ...] = ()
+    # D63 逐块槽字节偏移，与 block_hashes 对齐；-1 表示该块未收进共享中转区
+    # （在途或失败），worker 据此判定块状态并从共享区取数据。空表示调度侧
+    # 未走共享区形态（降级或单进程快照），worker 按既有接收视图路径装配。
+    block_offsets: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -490,6 +495,9 @@ class KVFerryConnectorMetadata(KVConnectorMetadata):
     # 写块通路的保存计划集合（D141）：与装配计划同一条 pickle 通道，下发
     # 即从调度器侧待下发表移除。
     saves: tuple[SavePlan, ...] = ()
+    # D63 共享 pinned 中转区名：worker 进程据此 mmap 同一共享对象只读消费
+    # 块数据。None 表示调度侧未建共享区（降级形态），worker 维持既有路径。
+    shared_region: str | None = None
 
 
 # KVFerryConnectorStats 的层号读数键（D135）：层号从 0 起计数，零值表示
@@ -513,7 +521,14 @@ class KVFerryConnectorStats(KVConnectorStats):
         self,
         step_time_s: float | None = None,
         layer_no: int | None = None,
+        assembly_receipts: tuple[tuple[str, str], ...] = (),
     ) -> None:
+        # D64 装配回执：worker 拷进 HBM 的 (request_id, block_hash) 列表，
+        # 随 stats 通道回流调度进程释放共享区槽；不进 data 字典，聚合链按
+        # 实例属性拼接。
+        self.assembly_receipts: tuple[tuple[str, str], ...] = tuple(
+            assembly_receipts
+        )
         data: dict[str, int | float] = {}
         if step_time_s is not None:
             data["decode_step_time_seconds_sum"] = float(step_time_s)
@@ -549,6 +564,9 @@ class KVFerryConnectorStats(KVConnectorStats):
             merged.data[LAYER_NO_STAT_KEY] = self.data[LAYER_NO_STAT_KEY]
         elif LAYER_NO_STAT_KEY in other.data:
             merged.data[LAYER_NO_STAT_KEY] = other.data[LAYER_NO_STAT_KEY]
+        merged.assembly_receipts = self.assembly_receipts + tuple(
+            getattr(other, "assembly_receipts", ()) or ()
+        )
         return merged
 
     def reduce(self) -> dict[str, int | float]:
@@ -618,6 +636,73 @@ class FetchView(Protocol):
     def state(self, request_id: str, block_hash: str) -> str: ...
 
     def data(self, block_hash: str) -> memoryview | None: ...
+
+
+class SharedRegionFetchView:
+    """worker 侧共享 pinned 中转区只读视图（D63/R48）。
+
+    账本由每步 meta 的装配计划喂入：block_offsets 记已收块的槽字节偏移，
+    failed_hashes 记终态失败集合；state 按「偏移已登记」判 done。data 从
+    附着视图按偏移切片返回只读块字节，拷进 HBM 后记装配回执，回执随 stats
+    通道回流调度进程释放槽并推进块状态（D64）。
+    """
+
+    def __init__(self, region: AttachedPinnedRegion, block_bytes: int) -> None:
+        self._region = region
+        self._block_bytes = block_bytes
+        self._offsets: dict[str, int] = {}
+        self._failed: set[str] = set()
+        self._receipts: list[tuple[str, str]] = []
+        self._receipt_seen: set[tuple[str, str]] = set()
+
+    def block_bytes(self) -> int:
+        return self._block_bytes
+
+    def update_plan(self, plan: LoadPlan) -> None:
+        """喂入本步装配计划：登记已收块偏移与终态失败集合。"""
+        if not plan.block_offsets:
+            return
+        for index, block_hash in enumerate(plan.block_hashes):
+            offset = (
+                plan.block_offsets[index]
+                if index < len(plan.block_offsets)
+                else -1
+            )
+            if offset >= 0:
+                self._offsets[block_hash] = offset
+        self._failed.update(plan.failed_hashes)
+
+    def state(self, request_id: str, block_hash: str) -> str:
+        if block_hash in self._failed:
+            return "failed"
+        if block_hash in self._offsets:
+            return "done"
+        return "pending"
+
+    def data(self, block_hash: str) -> memoryview | None:
+        offset = self._offsets.get(block_hash)
+        if offset is None:
+            return None
+        return self._region.view[offset : offset + self._block_bytes]
+
+    def note_assembled(self, request_id: str, block_hash: str) -> None:
+        """拷进 HBM 后记装配回执（D64），随 stats 通道回流调度进程。"""
+        key = (request_id, block_hash)
+        if key not in self._receipt_seen:
+            self._receipt_seen.add(key)
+            self._receipts.append(key)
+
+    def take_receipts(self) -> tuple[tuple[str, str], ...]:
+        receipts = tuple(self._receipts)
+        self._receipts.clear()
+        return receipts
+
+    def tick(self) -> None:
+        # 期限判定与撤读在调度进程的传输引擎内驱动，worker 侧无动作。
+        pass
+
+    def close(self) -> None:
+        self._region.close()
 
 
 class _Region:
@@ -858,6 +943,12 @@ class AssemblyHub:
         """共享 pinned 中转区是否已就绪（跨进程装配前置，D63）。"""
         with self._lock:
             return self._shared_region_name is not None
+
+    @property
+    def shared_region_name(self) -> str | None:
+        """共享 pinned 中转区名（D63）；未登记时为 None。"""
+        with self._lock:
+            return self._shared_region_name
 
     def note_shared_region(self, name: str) -> None:
         """登记共享 pinned 中转区名，供命中守卫判定装配前置就绪。"""
@@ -1379,6 +1470,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._failed_reqs: set[str] = set()
         self._failed_blocks: set[int] = set()
         self._async: dict[str, _AsyncLoad] = {}
+        # worker 侧共享中转区接线（D63）：attached 视图与区名，首条带区名
+        # 的 meta 触发映射，视图挂进接收视图位供装配路径消费。
+        self._shared_region: str | None = None
+        self._shared_view: SharedRegionFetchView | None = None
 
         if role == KVConnectorRole.SCHEDULER:
             self._hub.note_scheduler_connector(self)
@@ -1687,6 +1782,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         if engine.scheduler is not None:
             # 档位回路延迟解析经装配中心读取真实调度器（D96/D97）。
             self._hub.note_transfer_scheduler(engine.scheduler)
+        region_name = engine.shared_region_name
+        if region_name:
+            # D63 共享中转区登记：命中守卫按 shared_ready 放行跨进程装配，
+            # 区名随每步 meta 下发，worker 进程据此映射同一共享对象。
+            self._hub.note_shared_region(region_name)
         return engine
 
     # ---------------------------------------------------------- scheduler 侧
@@ -1736,7 +1836,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         num_tokens = getattr(request, "num_tokens", None)
         if isinstance(num_tokens, int) and num_tokens > 0:
             remaining = max(0, num_tokens - num_computed_tokens)
-            matched = min(matched, remaining // block_size)
+            # 外部命中留尾（D139）：与决策路径同口径，按 remaining-1 截断，
+            # 尾块交本地 prefill；全量命中会把请求顶进 vLLM 调度的
+            # num_new_tokens>0 断言。
+            matched = min(matched, max(0, (remaining - 1) // block_size))
 
         if matched <= 0:
             logger.info(
@@ -2216,7 +2319,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 侧上传幂等兜底（PutBlock 同哈希覆盖）。
             saves = tuple(self._save_plans.values())
             self._save_plans.clear()
-        return KVFerryConnectorMetadata(loads=tuple(plans), saves=saves)
+        return KVFerryConnectorMetadata(
+            loads=tuple(plans),
+            saves=saves,
+            shared_region=self._hub.shared_region_name,
+        )
 
     def _plan_of(self, binding: Binding) -> LoadPlan:
         mapped = bool(binding.mappings)
@@ -2261,6 +2368,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         elif binding.phase is BindingPhase.DONE:
             event = binding.done_event
             failed = tuple(event.failed_block_ids) if event else ()
+        offsets = self._block_offsets_of(hashes)
         return LoadPlan(
             request_id=binding.request_id,
             block_hashes=hashes,
@@ -2271,6 +2379,22 @@ class KVFerryConnector(KVConnectorBase_V1):
             failed_hashes=failed,
             block_layer_nos=layer_nos,
             block_deadlines=deadlines,
+            block_offsets=offsets,
+        )
+
+    def _block_offsets_of(self, hashes: tuple[str, ...]) -> tuple[int, ...]:
+        """已收块的共享区槽字节偏移（D63）；非共享区形态返回空。
+
+        接收侧视图挂共享中转区引擎时逐块读槽偏移，未收块记 -1；挂单进程
+        快照视图或未接线时不带偏移，worker 维持既有装配路径。
+        """
+        fetch = self._fetch_view()
+        reader = getattr(fetch, "received_offset", None)
+        if not callable(reader):
+            return ()
+        return tuple(
+            int(reader(block_hash)) if reader(block_hash) is not None else -1
+            for block_hash in hashes
         )
 
     def _report_completion(
@@ -2407,7 +2531,13 @@ class KVFerryConnector(KVConnectorBase_V1):
         零值（prefill 未推进，D110）同样回流。
         """
         if self.role is KVConnectorRole.WORKER:
-            return KVFerryConnectorStats(layer_no=self._hooks.last_layer_no())
+            receipts = (
+                self._shared_view.take_receipts() if self._shared_view else ()
+            )
+            return KVFerryConnectorStats(
+                layer_no=self._hooks.last_layer_no(),
+                assembly_receipts=receipts,
+            )
         if self._stats is None:
             return None
         try:
@@ -2418,6 +2548,22 @@ class KVFerryConnector(KVConnectorBase_V1):
         if step_s is None:
             return None
         return KVFerryConnectorStats(step_s)
+
+    def _consume_assembly_receipts(self, stats: KVFerryConnectorStats) -> None:
+        """装配回执消费（D64）：转发接收端释放共享区槽并置已装配。
+
+        回执随 worker stats 经引擎既有通道回流，接收侧视图挂传输引擎时逐条
+        调装配回执入口；重复或迟到回执由接收端按既有口径忽略。无回执或视图
+        未挂传输引擎时不动作。
+        """
+        receipts = getattr(stats, "assembly_receipts", ()) or ()
+        if not receipts:
+            return
+        consumer = getattr(self._hub.fetch, "complete_assembly_receipt", None)
+        if not callable(consumer):
+            return
+        for request_id, block_hash in receipts:
+            consumer(request_id, block_hash)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """消费 worker 回流：把已上报终态的请求在 scheduler 侧落终态。
@@ -2433,6 +2579,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             reading = stats.data.get(LAYER_NO_STAT_KEY)
             if reading is not None:
                 self._hooks.set_layer_no(int(reading))
+            self._consume_assembly_receipts(stats)
         # 写块通路的收尾回流（D142）：收尾请求解除接管标记，重复终局不再
         # 二次接管。
         self._delay_freed.difference_update(
@@ -2609,13 +2756,67 @@ class KVFerryConnector(KVConnectorBase_V1):
     def unregister_kv_caches(self) -> None:
         self._hub.unbind_worker()
         self._hub.set_copy_executor(None)
+        self._close_shared_view()
+
+    def _ensure_shared_view(self, meta: KVFerryConnectorMetadata) -> None:
+        """worker 侧共享中转区接线（D63）：首条带区名的 meta 触发映射。
+
+        映射成功后视图挂进本实例接收视图位，装配路径经 _fetch_view() 统一
+        走共享区；块字节数解析失败或映射失败按降级记 warning，本进程维持
+        无接收视图形态（命中装配由调度侧守卫拒绝）。区名变更按重建处理，
+        兜住引擎重启换区的场景。
+        """
+        region_name = meta.shared_region
+        if region_name is None:
+            return
+        if self._shared_view is not None and self._shared_region == region_name:
+            return
+        self._close_shared_view()
+        block_bytes = self._hub.block_bytes
+        if block_bytes is None:
+            logger.warning(
+                "kvferry worker shared attach skipped name=%s "
+                "reason=block_bytes_unknown result=unattached",
+                region_name,
+            )
+            return
+        try:
+            region = SharedPinnedAllocator.worker_attach(
+                region_name, pinned_fallback=True
+            )
+        except (RuntimeError, ValueError) as exc:
+            logger.warning(
+                "kvferry worker shared attach failed name=%s reason=%s "
+                "result=unattached",
+                region_name,
+                exc,
+            )
+            return
+        self._shared_region = region_name
+        self._shared_view = SharedRegionFetchView(region, block_bytes)
+        self._fetch = self._shared_view
+        logger.info(
+            "kvferry worker shared attach name=%s block_bytes=%d result=ready",
+            region_name,
+            block_bytes,
+        )
+
+    def _close_shared_view(self) -> None:
+        if self._shared_view is None:
+            return
+        if self._fetch is self._shared_view:
+            self._fetch = None
+        self._shared_view.close()
+        self._shared_view = None
+        self._shared_region = None
 
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
         """按 meta 装配计划，把接收缓冲里的块数据写进 vLLM 块槽位。
 
         每 step 轮询：请求级快照未终态时本 step 不上报，等下一 step（R41）。
         异步拷贝执行器的事件轮询同点驱动（D115），已完成块在本 step 前回调
-        落定。
+        落定。带区名的 meta 先触发共享中转区映射（D63），计划偏移喂入视图
+        账本后逐计划装配。
         """
         self._hub.poll_copy_executor()
         fetch = self._fetch_view()
@@ -2629,7 +2830,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         meta = self._get_connector_metadata()
         if not isinstance(meta, KVFerryConnectorMetadata):
             return
+        self._ensure_shared_view(meta)
         for plan in meta.loads:
+            if self._shared_view is not None:
+                self._shared_view.update_plan(plan)
             self._process_plan(plan)
         executor = self._hub.copy_executor
         poll = getattr(executor, "poll", None)
@@ -2644,11 +2848,13 @@ class KVFerryConnector(KVConnectorBase_V1):
         if self._hub.copy_executor is not None:
             self._process_plan_async(plan)
             return
-        if plan.done:
-            # scheduler 侧已知的请求级终态（D61 或装配前置失败），直接上报。
+        fetch = self._fetch_view()
+        if plan.done and not self._plan_has_shared_data(plan, fetch):
+            # scheduler 侧已知的请求级终态（D61 或装配前置失败）且共享区无
+            # 待拷数据，直接上报；两段式下终态计划仍可能挂着共享区块数据，
+            # 先逐块拷进 HBM 再上报（D63/D64）。
             self._finalize(plan, plan.failed_hashes)
             return
-        fetch = self._fetch_view()
         if fetch is None:
             # 装配层未就绪：本 step 不上报，等下一 step 轮询。
             return
@@ -2661,6 +2867,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 data = fetch.data(block_hash)
                 if data is None or not self._hub.write_block(vllm_block_id, data):
                     failed.append(block_hash)
+                else:
+                    self._note_shared_assembled(fetch, request_id, block_hash)
             elif state == "failed":
                 failed.append(block_hash)
             else:
@@ -2668,15 +2876,40 @@ class KVFerryConnector(KVConnectorBase_V1):
                 return
         self._finalize(plan, tuple(failed))
 
+    @staticmethod
+    def _plan_has_shared_data(plan: LoadPlan, fetch: FetchView | None) -> bool:
+        """终态计划是否还挂着共享区数据待拷（D63）。
+
+        共享视图的装配计划携带逐块槽偏移，任一块已收进共享区即视为有待拷
+        数据；非共享区形态（无偏移列或视图无回执出口）返回 False，终态计划
+        维持直报口径。
+        """
+        if fetch is None or not plan.block_offsets:
+            return False
+        return (
+            getattr(fetch, "note_assembled", None) is not None
+            and any(offset >= 0 for offset in plan.block_offsets)
+        )
+
+    @staticmethod
+    def _note_shared_assembled(
+        fetch: FetchView, request_id: str, block_hash: str
+    ) -> None:
+        """写块成功后记装配回执（D64）；仅共享区视图有回执出口。"""
+        note = getattr(fetch, "note_assembled", None)
+        if callable(note):
+            note(request_id, block_hash)
+
     def _process_plan_async(self, plan: LoadPlan) -> None:
         """异步装配分支：逐块提交传输 stream 拷贝，回调到齐后落定请求。"""
         request_id = plan.request_id
-        if plan.done:
-            # 请求级终态先到：丢弃未完成异步记录，避免迟到回调重复落定。
+        fetch = self._fetch_view()
+        if plan.done and not self._plan_has_shared_data(plan, fetch):
+            # 请求级终态先到：丢弃未完成异步记录，避免迟到回调重复落定；
+            # 终态计划仍挂共享区数据时走下方逐块提交，拷齐后再落定（D63）。
             self._async.pop(request_id, None)
             self._finalize(plan, plan.failed_hashes)
             return
-        fetch = self._fetch_view()
         if fetch is None:
             return
         record = self._async.get(request_id)
@@ -2722,13 +2955,16 @@ class KVFerryConnector(KVConnectorBase_V1):
             if record is None:
                 return
             record.remaining -= 1
+            block_hash = next(
+                (h for h, slot in record.index.items() if slot == vllm_block_id),
+                None,
+            )
             if not ok:
-                block_hash = next(
-                    (h for h, slot in record.index.items() if slot == vllm_block_id),
-                    None,
-                )
                 if block_hash is not None:
                     record.failed.append(block_hash)
+            elif block_hash is not None and self._shared_view is not None:
+                # 拷贝成功即记装配回执（D64），随 stats 回流释放共享区槽。
+                self._shared_view.note_assembled(request_id, block_hash)
             self._maybe_finalize_async(request_id)
 
         return _done
