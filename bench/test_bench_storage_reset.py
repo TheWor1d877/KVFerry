@@ -200,6 +200,8 @@ def test_reset_engine_clears_storage_after_restart(bench, monkeypatch):
         "load_registry",
         lambda tier: {
             "tier": tier,
+            "model_path": "/models/qwen3-4b",
+            "kv_pool_gib": 4,
             "procs": [
                 {
                     "port": 8001,
@@ -212,10 +214,57 @@ def test_reset_engine_clears_storage_after_restart(bench, monkeypatch):
     recorder = _ResetRecorder()
     monkeypatch.setattr(bench.loadgen, "reset_storage", recorder)
     monkeypatch.setenv(bench.loadgen.config.ENV_STORAGE_ADMIN_ENDPOINT, ADMIN_ENDPOINT)
+    # 命令按当组装配重建（D143）：fetch-all 组装配 connector 需要业务端点与块字节口径。
+    monkeypatch.setenv(bench.loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
+    monkeypatch.setenv(bench.loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    monkeypatch.setenv(bench.loadgen.config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
 
     bench.loadgen.reset_engine("M", "fetch-all")
     assert events == ["stop", "health"]
     assert recorder.calls == [(ADMIN_ENDPOINT,)]
+
+
+def test_reset_engine_rebuilds_command_for_current_group(bench, monkeypatch):
+    """reset_engine 按当组装配重建命令（rep 外层编排的装配错位修复）：登记命令
+    是上一个 start_engine 组的装配时，直接复用会把 force_action 旁路带进当组
+    轮次。用例登记 recompute-all 的旁路命令，reset 到 kvferry，断言重启命令
+    按当组重建为无 force_action 的 KVFerryConnector 装配并写回登记。"""
+    _patch_engine_io(bench, monkeypatch, events := [])
+    monkeypatch.setattr(
+        bench.loadgen,
+        "load_registry",
+        lambda tier: {
+            "tier": tier,
+            "model_path": "/models/qwen3-4b",
+            "kv_pool_gib": 4,
+            "procs": [
+                {
+                    "port": 8001,
+                    "pid": 4242,
+                    "command": ["vllm", "serve", "m", "--port", "8001", "--kv-transfer-config",
+                                '{"kv_connector":"KVFerryConnector","force_action":1}'],
+                }
+            ],
+        },
+    )
+    saved: dict[str, Any] = {}
+    monkeypatch.setattr(
+        bench.loadgen,
+        "save_registry",
+        lambda tier, registry: saved.update(registry=registry) or Path("/tmp/fake-registry"),
+    )
+    monkeypatch.setattr(bench.loadgen, "reset_storage", lambda endpoint: None)
+    monkeypatch.setenv(bench.loadgen.config.ENV_STORAGE_ADMIN_ENDPOINT, ADMIN_ENDPOINT)
+    monkeypatch.setenv(bench.loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
+    monkeypatch.setenv(bench.loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    monkeypatch.setenv(bench.loadgen.config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
+
+    bench.loadgen.reset_engine("M", "kvferry")
+    command = saved["registry"]["procs"][0]["command"]
+    assert "--port" in command and "8001" in command
+    config_arg = command[command.index("--kv-transfer-config") + 1]
+    assert "KVFerryConnector" in config_arg
+    assert "force_action" not in config_arg
 
 
 # ---- recheck 编排：每组每 rep 复位被调用且在引擎清态之后 ----

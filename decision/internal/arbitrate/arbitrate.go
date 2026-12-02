@@ -175,10 +175,10 @@ func (a *Arbiter) Decide(in Input) Decision {
 	}
 	gear := a.gearOf(in.ReplicaID)
 	a.lastGear.Store(gear)
-	retrieve, groups, ok := a.retrieveCost(in, gearRatio(gear))
-	recompute := a.recomputeCost(in)
+	retrieve, groups, usable, ok := a.retrieveCost(in, gearRatio(gear))
+	recompute := a.recomputeCost(truncateBlocks(in, usable))
 	if !ok {
-		// 登记路径全部缺行：该前缀退回重算，缺行事件由调用方记（D92）；
+		// 全部块缺行：该前缀退回重算，缺行事件由调用方记（D92）；
 		// 取回耗时无表值依据，本结果不进迟滞比较也不写迟滞表（R62）；
 		// 重算无指令，期限不填（D71）；重算账不经档位折扣（R79）。
 		return Decision{
@@ -188,6 +188,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 			LookupOverheadMs: elapsedMs(start),
 		}
 	}
+	// 两笔账同口径（D92 部分取回）：取回与重算都按截断段计，尾部缺行块
+	// 不进比较，剩余段无论如何本地算，不进决策账。
 	action := a.hyst.resolve(prefixKey(in.PrefixHashes), retrieve, recompute, a.tables.HysteresisBand())
 	d := Decision{
 		Action:           action,
@@ -211,19 +213,20 @@ func (a *Arbiter) Decide(in Input) Decision {
 // 旁路强制取回调用，只旁路最终动作选择这一步比较，块枚举、来源节点与逐块期限
 // 计算仍走决策服务既有链路——候选选路与层汇总复用 retrieveCost，期限复用
 // computeDeadlineMs，与正常仲裁路径（Decide）共用同一算式，不另立算式。
-// 形态不支持分块取回（D70）或任一块候选路径缺行（D92）时输出不可取回，可行时
-// 输出取回动作、来源层块列表与块期限。不做迟滞比较，不读不写迟滞表；档位读数
+// 形态不支持分块取回（D70）或全部块候选缺行（D92 既有口径）时输出不可取回；
+// 链中段缺行时按 D92 部分取回口径截断到缺行块之前，输出截断段的取回动作、
+// 来源层块列表与块期限。不做迟滞比较，不读不写迟滞表；档位读数
 // 不写回 LastGear 出口，旁路打点与记录不消费当次读数（D116 槽查询由调用方按需取）。
 func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
 	if !in.FormChunked {
 		return Decision{Action: ActionNotRetrievable}, false
 	}
 	gear := a.gearOf(in.ReplicaID)
-	totalSec, groups, ok := a.retrieveCost(in, gearRatio(gear))
+	totalSec, groups, usable, ok := a.retrieveCost(in, gearRatio(gear))
 	if !ok {
 		return Decision{Action: ActionNotRetrievable}, false
 	}
-	recompute := a.recomputeCost(in)
+	recompute := a.recomputeCost(truncateBlocks(in, usable))
 	return Decision{
 		Action:       ActionRetrieve,
 		Layers:       groups,
@@ -233,6 +236,18 @@ func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
 		GearBlocks:   gear.GearBlocks,
 		FullBlocks:   gear.FullBlocks,
 	}, true
+}
+
+// truncateBlocks 把仲裁输入截到连续可用前缀段（D92 部分取回口径）：取回与重算
+// 两笔账共用同一截断口径，usable 为 retrieveCost 返回的截断段块数，usable 越界
+// 或非正时保持原输入（全量口径）。
+func truncateBlocks(in Input, usable int) Input {
+	if usable <= 0 || usable >= len(in.Blocks) {
+		return in
+	}
+	truncated := in
+	truncated.Blocks = in.Blocks[:usable]
+	return truncated
 }
 
 // gearOf 取请求副本标识对应槽的读数（D117）：读数源未注入或空标识按满额缺省，
@@ -274,8 +289,11 @@ func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs, floorMs float64) bo
 // 同块多份副本按各候选的本层带宽项比耗时取最小者作来源层（D89）。
 // 档位折扣比例乘进取回侧有效带宽合成（R78、D116）：候选选路与层汇总两处用调用方
 // 读入的同一比例，本次算术全程一致。
-// 任一块的全部候选路径缺行时返回 false（D92）。
-func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64, groups []SourceBlocks, ok bool) {
+// 缺行截断（D92 部分取回口径）：某块的全部候选路径缺行或有效带宽被压零时，选路
+// 截断到该块之前——前缀深度顺序保证截断段仍是对齐前缀，尾部不可行块不参与算账
+// 与块列表；usable 是截断后连续可用的块数，groups 只含截断段。首块即缺行时
+// usable=0、ok=false，整体不可行（D92 既有口径）。
+func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64, groups []SourceBlocks, usable int, ok bool) {
 	snap := in.Snapshot
 	discount := a.tables.ForwardDiscount(snap.DecodeBatch, snap.PrefillTokens)
 	keep := 1 - snap.InflightRatio
@@ -311,10 +329,14 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			}
 		}
 		if !found {
-			return 0, nil, false
+			break // 缺行截断（D92 部分取回口径）：该块及其后不再参与选路
 		}
 		picks[i] = best
+		usable = i + 1
 		layerBytes[best.layer] += float64(b.Bytes)
+	}
+	if usable == 0 {
+		return 0, nil, 0, false
 	}
 
 	// 排队延迟与固定开销按指令计，指令按来源节点拆分，每节点各一次。
@@ -341,7 +363,8 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		node  string
 	}
 	grouped := make(map[groupKey][]string)
-	for i, b := range in.Blocks {
+	for i := range usable {
+		b := in.Blocks[i]
 		key := groupKey{layer: picks[i].layer, node: picks[i].node}
 		grouped[key] = append(grouped[key], b.Hash)
 	}
@@ -361,7 +384,7 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			groups = append(groups, SourceBlocks{Layer: path, Node: node, Hashes: grouped[groupKey{layer: path, node: node}]})
 		}
 	}
-	return totalSec, groups, true
+	return totalSec, groups, usable, true
 }
 
 // recomputeCost 按命中段口径算重算耗时：命中段 token 数 × 每 token 时间 × 反向增幅。

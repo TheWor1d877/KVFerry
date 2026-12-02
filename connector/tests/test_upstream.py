@@ -1258,6 +1258,92 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
     assert results.failed_recving == {"r1"}
     assert worker.get_block_ids_with_load_errors() == {7, 8}
 
+
+class FakeDecisionCall:
+    """注入的决策调用桩：回放预设响应，记录请求（对齐 test_decision 桩语义）。"""
+
+    def __init__(self, response=None, error=None) -> None:
+        self.response = response
+        self.error = error
+        self.requests: list = []
+
+    def __call__(self, request, timeout):
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+def test_deadline_abort_waits_at_least_one_transfer_step(hub):
+    """期限重锚后取回批次至少推进一步再撤读（D71 锚点口径回归）。
+
+    现场回归锚点：重锚版 D71 期限是绝对时刻平移，锚点差值只补调度等待，
+    相对预算（等待项加重算项）恒为正；调度器 tick 首轮必须先出队发送，
+    不能在发送前就按期限撤读。按现场形态注入决策逐块期限（期限远大于
+    锚点差值，平移后期限仍在时钟之后），真调度器接登记回调，首轮 tick
+    出队发送，时钟越期后 tick 撤读，块必须真发出去过。
+    """
+    from kvferry_connector.buffer import PinnedPool
+    from kvferry_connector.config import TransferConfig
+    from kvferry_connector.scheduler import Scheduler
+    from kvferry_connector.state import BlockTable
+
+    hashes = _hashes(3)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(1000)
+    # 决策期限 9900：锚点差值 3000 平移后为 12900，相对预算 8900ms，恒为正。
+    response = decision_pb2.DecisionQueryResponse(action=decision_pb2.DECISION_ACTION_RETRIEVE)
+    group = response.layer_blocks.add(layer=storage_pb2.BLOCK_LAYER_LOCAL)
+    for key in keys:
+        entry = group.blocks.add()
+        entry.block_hash = key
+        entry.deadline_ms = 9900
+    report = FakeReport()
+    connector, _ = _make_connector(
+        set(),
+        clock=clock,
+        decision=DecisionClient(FakeDecisionCall(response), clock=FakeClock(1000)),
+        report=report,
+        deadline_ms=500,
+    )
+
+    table = BlockTable()
+    block_bytes = 64
+    pool = PinnedPool(4 * block_bytes, block_bytes)
+    sent: list[str] = []
+    sched = Scheduler(
+        TransferConfig(inflight_blocks_cap=8),
+        table,
+        pool,
+        clock,
+        lambda block: sent.append(block.block_id),
+        lambda abort: None,
+        connector.on_request_done,
+        8,
+    )
+    _arm_hub(hub, lookup=FakeLookup(set(keys)))
+    connector.set_registrar(SchedulerRegistrar(sched, source_node="nodeA"))
+
+    request = _real_request("r1", hashes)
+    # 外部命中留尾（vLLM 零计算断言）：12 token 放行前 2 块，尾块本地算。
+    _hit_and_register(connector, request, [7, 8])
+    fetch_keys = keys[:2]
+
+    # 入队即首轮 tick（SchedulerRegistrar 语义）：期限未到，块必须已出队
+    # 发送，而不是入队即过期直接撤读。
+    assert sent == fetch_keys
+    sched.tick()
+    assert sent == fetch_keys
+
+    clock.advance(9000)
+    sched.tick()
+    binding = connector._bindings["r1"]
+    assert binding.phase is BindingPhase.DONE
+    assert binding.done_event.failed_block_ids == frozenset(fetch_keys)
+    assert report.calls == [
+        ("r1", 10000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_DEADLINE_MISSED)
+    ]
+
 # --------------------------------------------------------------- 路径装配
 
 

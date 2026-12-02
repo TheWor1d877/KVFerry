@@ -72,12 +72,26 @@ def _build_crc32c_table() -> tuple[int, ...]:
 _CRC32C_TABLE = _build_crc32c_table()
 
 
-def crc32c(data: bytes) -> int:
+def _crc32c_pure(data: bytes) -> int:
     """纯 Python 查表实现 CRC32C，不依赖第三方包。"""
     crc = 0xFFFFFFFF
     for b in data:
         crc = (crc >> 8) ^ _CRC32C_TABLE[(crc ^ b) & 0xFF]
     return crc ^ 0xFFFFFFFF
+
+
+try:
+    # C 扩展优先（SSE4.2 硬件加速）：7MB 块校验 <2ms，纯 Python 实现约 570ms
+    # 且持 GIL，会把传输接收线程与引擎调度线程一起拖慢，取回批次在期限内
+    # 无法推进一步。扩展缺失时回退纯 Python，结果同多项式一致。
+    from crc32c import crc32c as _crc32c_ext
+
+    def crc32c(data: bytes) -> int:
+        """CRC32C（Castagnoli）：C 扩展优先，缺失回退纯 Python。"""
+        return _crc32c_ext(data)
+
+except ImportError:
+    crc32c = _crc32c_pure
 
 
 @dataclass

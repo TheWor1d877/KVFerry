@@ -296,9 +296,18 @@ def align_requests(
                 missing[f"{group}-{rep}"] = absent
     decision_missing: dict[str, list[str]] = {}
     exempt = local_hits or set()
+    # 豁免只对当轮无决策行的请求生效：引擎日志跨组跨轮追加，历史轮的本地
+    # 全命中行经 request id 归一化后与本轮同 id，整表照搬会把本轮进过决策
+    # 查询的请求也豁免掉，对照行被清空。D67 语义是「本地全命中不进决策查
+    # 询」，当轮有决策行即进过决策查询，与豁免互斥。
+    exempt_by_rep = {
+        rep: exempt - set(artifacts[(NORMAL_GROUP, rep)].decisions)
+        for rep in range(1, reps + 1)
+    }
+    exempt_final = set.intersection(*exempt_by_rep.values()) if exempt_by_rep else set()
     for rep in range(1, reps + 1):
         absent = sorted(
-            base_ids - set(artifacts[(NORMAL_GROUP, rep)].decisions) - exempt
+            base_ids - set(artifacts[(NORMAL_GROUP, rep)].decisions) - exempt_by_rep[rep]
         )
         if absent:
             decision_missing[f"{NORMAL_GROUP}-{rep}"] = absent
@@ -306,7 +315,7 @@ def align_requests(
 
     edge_median_group = {"retrieve": "fetch-all", "recompute": "recompute-all"}
     rows: list[dict[str, Any]] = []
-    for request_id in sorted(base_ids - exempt):
+    for request_id in sorted(base_ids - exempt_final):
         medians = {
             group: statistics.median(
                 [
@@ -326,6 +335,7 @@ def align_requests(
             [
                 str(artifacts[(NORMAL_GROUP, rep)].decisions[request_id].get("action", ""))
                 for rep in range(1, reps + 1)
+                if request_id in artifacts[(NORMAL_GROUP, rep)].decisions
             ]
         )
         if decision_action is None:

@@ -630,7 +630,16 @@ def reset_engine(tier: str, group: str) -> dict[str, Any]:
         raise EngineError(
             f"{tier} 档没有副本登记: {config.procs_path(tier)}；先执行 up"
         )
-    commands = [list(proc["command"]) for proc in registry["procs"]]
+    # 命令按当组装配重建：recheck 编排 rep 在外层、组在内层，rep 2 起登记命令
+    # 是上一个 start_engine 组的装配，直接复用会把 force_action 旁路带进当组
+    # 轮次（kvferry 决策行标 bypass、三遍组从 rep 2 起跑成同一路径），对照与
+    # 取回闭环语义失效。
+    model_path = Path(registry["model_path"])
+    kv_pool_gib = int(registry["kv_pool_gib"])
+    commands = [
+        build_vllm_command(tier, model_path, int(proc["port"]), kv_pool_gib, group)
+        for proc in registry["procs"]
+    ]
     _stop_pids(registry["procs"])
     env = _engine_env(tier, group)
     procs: list[dict[str, Any]] = []

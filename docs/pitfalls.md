@@ -16,6 +16,10 @@
 | up 拉起的副本注册名与负载台请求的模型名不一致 | 每个请求被副本拒绝，轮内无 TTFT，整轮作废              | up 后核对副本 /v1/models 注册名（4.4「拉起」节）         |
 | 批量清理与启动用同一模式串 pkill/启动         | 模式匹配到自身命令行，杀掉执行中的 shell，新任务未启动 | 清理与启动分开执行，模式串用 `[x]` 字符类避免自匹配      |
 | 会话内启动的长任务随工具调用中断被连带终止    | 跑到一半的轮被杀，留半截轮目录                         | 长任务用 setsid 独立进程组脱离会话，启动后确认进程组存活 |
+| 写块事件回放与决策查询并发在组首 rep 窗口内   | 查询开销超 overhead 阈值进 fallback 态，整轮退回重算，取回闭环冒烟全 recompute，retrieve 与 transfer 读数全零 | 组内自热以回放完成后的窗口为观察口径，统计带时间戳过滤（4.4 决策复核节） |
+| reset_engine 复用登记命令重启引擎             | recheck 编排 rep 在外层、组在内层，rep 2 起登记命令是上一组装配，kvferry 与 fetch-all 跑成 recompute-all 装配（决策行标 bypass、reason 空），三遍组对照失效 | reset_engine 按当组调 build_vllm_command 重建命令，不复用登记命令 |
+| engine 与 decision 日志跨轮追加或多轮同文件   | 按文件 grep 计数把历史轮算进本轮，闭环证据误判         | 统计前按时间戳窗口过滤，先按时段分桶再计数             |
+| /tmp 下装置目录被系统清理                     | 二进制、storage 与 gateway 配置、副本登记全失，复跑直接失败 | 装置重建按装置口径：go build 三二进制，spec 与配置按引擎口径重写，副本登记从上轮 run_meta 取 kv_pool_gib、replicas、base_port |
 ## 最小块存储
 
 | 陷阱                                        | 后果                                                           | 预防                                              |

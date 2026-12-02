@@ -695,3 +695,126 @@ func TestEnumerateRetrieveNotRetrievableCases(t *testing.T) {
 	}
 	hysteresisEmpty(t, a) // 不可行输出同样不进迟滞表（D125）
 }
+
+// TestRetrieveCostTruncatesAtMissingRow 覆盖缺行截断（D92 部分取回口径）：
+// 块候选在链中段缺行时，选路截断到缺行块之前，返回此前连续可用前缀段的账
+// 与块列表；前缀深度顺序保证截断段仍是对齐前缀，尾部缺行块不参与算账。
+// 手算（fake 表）：第 1 块 DRAM 带宽 1e9，eff = 1e9 × 0.8 × 0.8 = 6.4e8；
+// 字节项 6.4e8 块字节 / 6.4e8 = 1s（块字节取 6.4e8），节点固定 1e-4，排队
+// 0.01，totalSec = 1.0101；usable = 1，第 2 块 tcp-remote 缺行不参与。
+func TestRetrieveCostTruncatesAtMissingRow(t *testing.T) {
+	a := New(newFake())
+	in := Input{
+		PrefixHashes: []string{"h1", "h2", "h3"},
+		Blocks: []HitBlock{
+			{Hash: "h1", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Hash: "h2", Bytes: 640000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+			{Hash: "h3", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+		},
+		Snapshot:    baseSnap(),
+		FormChunked: true,
+	}
+	total, groups, usable, ok := a.retrieveCost(in, 1)
+	if !ok {
+		t.Fatalf("ok = false, want 部分可行")
+	}
+	if usable != 1 {
+		t.Errorf("usable = %d, want 1", usable)
+	}
+	want := 0.01 + 1e-4 + 1.0
+	if !almostEq(total, want) {
+		t.Errorf("totalSec = %v, want %v", total, want)
+	}
+	if len(groups) != 1 || groups[0].Node != "node-1" || len(groups[0].Hashes) != 1 || groups[0].Hashes[0] != "h1" {
+		t.Errorf("groups = %+v, want 仅 node-1 的 h1", groups)
+	}
+}
+
+// TestRetrieveCostAllMissingRowsInfeasible 覆盖全缺行口径不变（D92 既有语义）：
+// 首块即缺行时无可用前缀段，ok=false 不产出账。
+func TestRetrieveCostAllMissingRowsInfeasible(t *testing.T) {
+	a := New(newFake())
+	in := Input{
+		PrefixHashes: []string{"h1"},
+		Blocks: []HitBlock{
+			{Hash: "h1", Bytes: 640000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+		},
+		Snapshot:    baseSnap(),
+		FormChunked: true,
+	}
+	total, groups, usable, ok := a.retrieveCost(in, 1)
+	if ok || usable != 0 || groups != nil || total != 0 {
+		t.Errorf("all missing = (%v, %v, %d, %v), want bare infeasible", total, groups, usable, ok)
+	}
+}
+
+// TestEnumerateRetrieveTruncatesAtMissingRow 覆盖旁路枚举按截断段产出（D125、
+// D92 部分取回口径）：可行时输出截断段的块列表与两笔耗时，期限的重算项按
+// 截断段计。
+// 手算：retrieve 0.8101（第 1 块 DRAM，512000000B / 6.4e8 = 0.8 + 1e-4 + 0.01）；
+// recompute = 512000 × 2e-6 × 1.5 = 1.536；期限 = 100000 + round(1.536×1000) = 101536。
+func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
+	a := New(newFake())
+	a.nowMs = func() int64 { return 100000 }
+	in := Input{
+		PrefixHashes: []string{"h1", "h2"},
+		Blocks: []HitBlock{
+			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Hash: "h2", Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+		},
+		Snapshot:      baseSnap(),
+		FormChunked:   true,
+		BytesPerToken: 1000,
+	}
+	d, ok := a.EnumerateRetrieve(in)
+	if !ok || d.Action != ActionRetrieve {
+		t.Fatalf("enumerate = (%+v, %v), want 截断取回", d, ok)
+	}
+	blocks := 0
+	for _, g := range d.Layers {
+		blocks += len(g.Hashes)
+	}
+	if blocks != 1 {
+		t.Errorf("enumerated blocks = %d, want 1", blocks)
+	}
+	if !almostEq(d.RetrieveSec, 0.8101) {
+		t.Errorf("RetrieveSec = %v, want 0.8101", d.RetrieveSec)
+	}
+	if !almostEq(d.RecomputeSec, 1.536) {
+		t.Errorf("RecomputeSec = %v, want 1.536（按截断段计）", d.RecomputeSec)
+	}
+	if d.DeadlineMs != 101536 {
+		t.Errorf("DeadlineMs = %d, want 101536", d.DeadlineMs)
+	}
+}
+
+// TestDecideTruncatesAndBillsUsablePrefix 覆盖正常仲裁的截断口径（D92 部分取
+// 回口径）：取回账与重算账都按截断段计，迟滞比较在同一口径上进行。
+// 手算：retrieve = 0.8101 < recompute = 1.536 → 取回。
+func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
+	a := New(newFake())
+	in := Input{
+		PrefixHashes: []string{"h1", "h2"},
+		Blocks: []HitBlock{
+			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Hash: "h2", Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+		},
+		Snapshot:      baseSnap(),
+		FormChunked:   true,
+		BytesPerToken: 1000,
+	}
+	d := a.Decide(in)
+	if d.Action != ActionRetrieve {
+		t.Fatalf("action = %v, want 取回（截断段取回 0.8101 < 重算 1.536）", d.Action)
+	}
+	if !almostEq(d.RetrieveSec, 0.8101) || !almostEq(d.RecomputeSec, 1.536) {
+		t.Errorf("costs = (%v, %v), want (0.8101, 1.536)", d.RetrieveSec, d.RecomputeSec)
+	}
+	blocks := 0
+	for _, g := range d.Layers {
+		blocks += len(g.Hashes)
+	}
+	if blocks != 1 {
+		t.Errorf("layers blocks = %d, want 1", blocks)
+	}
+}

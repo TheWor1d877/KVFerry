@@ -2,6 +2,10 @@
 
 ## 未发布
 
+- KV 写块通路：bench 保存七键装配启用（块字节口径与 storage spec 同源注入）、connector CRC32C 块校验（C 扩展优先，缺扩展回退纯实现）、存储 SinkBlock 端点与 sinkRunner 下沉执行、决策服务 SinkDispatcher 异步下发
+- 取回闭环装置修复：reset_engine 按当组重建引擎命令（recheck 编排 rep 外层组内层，复用登记命令会把 force_action 旁路带进 rep 2 起的当组轮次）；D92 部分取回截断（retrieveCost 可用口径与 truncateBlocks 两笔账同口径，首块缺行整体不可行）；recheck 豁免只对当轮无决策行请求生效（exempt_by_rep）
+- 冒烟验证：S 档 p50-lenmid-low 热态对照六断言全过，决策 retrieve 且 fetch_ok=true 的端到端取回执行走通（234ms 传 14.7MB，CRC32C 修复后吞吐较历史 partial 现场约 9 倍）
+
 ## [v0.1.0] - 2026-12-01
 
 - 首个发布版本：存储节点（KVCache 段存储、心跳清单与审计）、决策服务（仲裁、升温、退回与保留）、网关（上游聚合 HTTP 入口）三组件

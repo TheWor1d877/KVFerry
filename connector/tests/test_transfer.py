@@ -88,6 +88,25 @@ def test_crc32c_known_vector():
     assert crc32c(b"123456789") == 0xE3069283
 
 
+def test_crc32c_extension_matches_pure_reference():
+    """扩展实现与纯 Python 参考实现逐长度一致（D58 多项式口径不变）。
+
+    生产路径用 C 扩展（SSE4.2 硬件加速，7MB 块校验毫秒级），纯 Python 实现
+    保留作回退与参考基准；两实现同多项式同结果，帧校验行为不随实现切换。
+    """
+    from kvferry_connector.frame import _crc32c_pure
+
+    import os
+
+    for size in (0, 1, 7, 63, 64, 65, 255, 4096, 65536):
+        data = os.urandom(size)
+        assert crc32c(data) == _crc32c_pure(data)
+    # 已知向量与 7MB 块字节量级再各核一次。
+    assert crc32c(b"123456789") == _crc32c_pure(b"123456789")
+    big = bytes(7340032)
+    assert crc32c(big) == _crc32c_pure(big)
+
+
 def test_tampered_data_fails_crc():
     buf = bytearray(encode(Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA)))
     buf[-1] ^= 0xFF
