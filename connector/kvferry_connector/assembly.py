@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .buffer import PinnedPool
+from .buffer import PinnedPool, SlotState
 from .frame import (
     FRAME_ACK,
     FRAME_DATA,
@@ -50,6 +50,22 @@ class BlockCompleteEvent:
     nbytes: int = 0
 
 
+class _SegmentLedger:
+    """单块段账本（D149）：同块各层段复用同一装配槽位，段号记就绪集合。
+
+    slot 是块槽（调度出队预占槽复用或池自取）；received 记已收段号；
+    discarded 置位后（R91 段失败即块失败，块已并入失败集合）后续在飞段
+    读掉丢弃不再记账。
+    """
+
+    __slots__ = ("slot", "received", "discarded")
+
+    def __init__(self, slot: object) -> None:
+        self.slot = slot
+        self.received: set[int] = set()
+        self.discarded = False
+
+
 class Assembly:
     """数据帧接收装配器。
 
@@ -59,6 +75,13 @@ class Assembly:
 
     defer_slot_release 为 True 时进入两段式：收满校验后只发数据面完成并保留槽
     占用，等 worker 侧拷贝完成后调用 complete_assembly 释放槽并发装配完成事件。
+
+    层段形态（num_layers > 1，D149）：请求帧按层段寻址（D146），数据帧载荷是
+    块内单层段字节；同块各段按块内相对偏移写进同一槽位，段账本按（块，段号）
+    记就绪，段收齐才构成块级数据面完成。段号由帧偏移本地推导：注入
+    block_offset_of 时段内相对偏移 = 帧偏移 − 块 lookup 偏移，未注入时帧偏移
+    即块内相对偏移（测试与单进程装置口径）。段失败经 on_segment_failed 上报
+    （R91 段失败即块级失败），失败块的后续在飞段读掉丢弃。
     """
 
     def __init__(
@@ -71,6 +94,10 @@ class Assembly:
         on_assembly_complete: Callable[[BlockCompleteEvent], None] | None = None,
         defer_slot_release: bool = False,
         slot_provider: Callable[[str], object | None] | None = None,
+        num_layers: int = 1,
+        block_offset_of: Callable[[str], int] | None = None,
+        on_segment_failed: Callable[[str, int, str], None] | None = None,
+        on_segment_assembled: Callable[[str, str, int], None] | None = None,
     ) -> None:
         self._pool = pool
         self._copy_to_hbm = copy_to_hbm
@@ -89,6 +116,13 @@ class Assembly:
         self._owns_slot = slot_provider is None
         # 两段式下已收未装配的块到槽的映射，装配回执按块 id 释放（D64）。
         self._pending_slots: dict[str, object] = {}
+        # 层段形态（D149）：段账本只在多层启用，单层走整块既有路径。
+        self._num_layers = max(int(num_layers), 1)
+        self._layer_bytes = pool.block_bytes // self._num_layers
+        self._block_offset_of = block_offset_of
+        self._on_segment_failed = on_segment_failed
+        self._on_segment_assembled = on_segment_assembled
+        self._segments: dict[str, _SegmentLedger] = {}
 
     def set_slot_provider(self, provider: Callable[[str], object | None] | None) -> None:
         """装配中心与调度器装配顺序解耦时后置注入槽来源（D63/D64）。"""
@@ -103,7 +137,7 @@ class Assembly:
         越界长度无法安全丢弃未知大小的数据，关闭连接并抛 FrameTooLargeError；
         无空闲槽时数据帧已完整到达，读掉数据区丢弃后回 failed，连接仍可继续；
         半块与 CRC 不符读满后丢弃并回 failed。失败路径都不调用 copy_to_hbm，
-        也不产生完成事件。
+        也不产生完成事件。层段形态下段收齐才产生块级完成事件。
         """
         head = _recv_exact(sock, FRAME_HEADER_SIZE)
         frame_type, _result, block_id, offset, length, crc = _parse_header(head)
@@ -117,6 +151,11 @@ class Assembly:
             sock.close()
             raise FrameTooLargeError(
                 f"frame length {length} exceeds block_bytes {self._pool.block_bytes}"
+            )
+
+        if self._num_layers > 1:
+            return self._receive_segment(
+                sock, request_id, source_node, block_id, offset, length, crc
             )
 
         slot = (
@@ -188,6 +227,137 @@ class Assembly:
         self._log(request_id, block_id, source_node, length, "completed", "ok")
         return True
 
+    def _receive_segment(
+        self,
+        sock: socket.socket,
+        request_id: str,
+        source_node: str,
+        block_id: str,
+        offset: int,
+        length: int,
+        crc: int,
+    ) -> bool:
+        """层段接收（D149）：段按块内相对偏移写进同块槽位，段收齐才算块完成。"""
+        # 段寻址本地推导（D146/D148）：帧偏移换算块内相对偏移再推段号。
+        rel = offset - self._block_offset_of(block_id) if self._block_offset_of else offset
+        if (
+            length == 0
+            or length > self._layer_bytes
+            or rel < 0
+            or rel % self._layer_bytes != 0
+            or rel + length > self._pool.block_bytes
+        ):
+            if length:
+                _recv_exact(sock, length)
+            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._log(request_id, block_id, source_node, length, "failed", "bad_segment")
+            self._segment_failed(request_id, block_id, rel, "bad_segment")
+            return False
+
+        ledger = self._segments.get(block_id)
+        if ledger is not None and ledger.discarded:
+            # R91 块已失败即时上报，后续在飞段照常到达但不记账不拷贝。
+            if length:
+                _recv_exact(sock, length)
+            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._log(request_id, block_id, source_node, length, "failed", "discarded")
+            return False
+
+        if ledger is None:
+            slot = (
+                self._slot_provider(block_id)
+                if self._slot_provider is not None
+                else self._pool.acquire()
+            )
+            if slot is None:
+                if length:
+                    _recv_exact(sock, length)
+                self._send_ack(sock, block_id, RESULT_FAILED)
+                self._log(
+                    request_id,
+                    block_id,
+                    source_node,
+                    length,
+                    "failed",
+                    "slot_unavailable",
+                )
+                self._segment_failed(request_id, block_id, rel, "slot_unavailable")
+                return False
+            ledger = _SegmentLedger(slot)
+            self._segments[block_id] = ledger
+        slot = ledger.slot
+
+        layer_no = rel // self._layer_bytes
+        got = self._pool.recv_into(slot, sock, length, offset=rel, mark_ready=False)
+        if got != length:
+            # 半段：字节不完整，段失败按块级失败上报（R91），槽随块级清账释放。
+            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._log(request_id, block_id, source_node, got, "failed", "short")
+            self._segment_failed(request_id, block_id, rel, "short")
+            return False
+
+        payload = slot.view[rel : rel + length]
+        if crc32c(payload) != crc:
+            # 段 CRC 不符按块级失败上报（R91），槽随块级清账释放。
+            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._log(request_id, block_id, source_node, got, "failed", "crc_mismatch")
+            self._segment_failed(request_id, block_id, rel, "crc_mismatch")
+            return False
+
+        if layer_no not in ledger.received:
+            ledger.received.add(layer_no)
+            if self._on_segment_assembled is not None:
+                self._on_segment_assembled(request_id, block_id, layer_no)
+
+        if len(ledger.received) < self._num_layers:
+            # 段未收齐：不产生块级完成事件，等待剩余段。
+            self._send_ack(sock, block_id, RESULT_OK)
+            self._log(request_id, block_id, source_node, length, "received", "ok")
+            return True
+
+        # 段收齐构成块级数据面完成（D149）：槽内已是整块字节，走既有两级
+        # 完成事件链，槽生命周期与整块形态一致。
+        self._segments.pop(block_id, None)
+        slot.filled = self._pool.block_bytes
+        slot.state = SlotState.READY_TO_COPY
+        if self._defer_slot_release:
+            self._pending_slots[block_id] = slot
+            self._send_ack(sock, block_id, RESULT_OK)
+            now_ms = time.monotonic_ns() // 1_000_000
+            if self._on_data_complete is not None:
+                self._on_data_complete(
+                    BlockCompleteEvent(
+                        block_id=block_id,
+                        completed_at_ms=now_ms,
+                        stage="data",
+                        slot_index=slot.index,
+                        nbytes=self._pool.block_bytes,
+                    )
+                )
+            self._log(request_id, block_id, source_node, self._pool.block_bytes, "completed", "ok")
+            return True
+
+        self._copy_to_hbm(slot.view[: self._pool.block_bytes], block_id, 0)
+        if self._owns_slot:
+            self._pool.mark_copied(slot)
+        self._send_ack(sock, block_id, RESULT_OK)
+        event = BlockCompleteEvent(
+            block_id=block_id,
+            completed_at_ms=time.monotonic_ns() // 1_000_000,
+        )
+        self._on_complete(event)
+        self._log(request_id, block_id, source_node, self._pool.block_bytes, "completed", "ok")
+        return True
+
+    def _segment_failed(
+        self, request_id: str, block_id: str, rel: int, reason: str
+    ) -> None:
+        """段失败上报（R91 段失败即块级失败）：段号非法时按 -1 记。"""
+        if self._on_segment_failed is None:
+            return
+        layer_no = rel // self._layer_bytes if rel >= 0 else -1
+        self._on_segment_failed(request_id, block_id, layer_no, reason)
+
     def complete_assembly(self, request_id: str, block_id: str) -> bool:
         """worker 侧拷贝完成后按请求与块调用：释放槽并发装配完成事件（D64）。
 
@@ -213,14 +383,29 @@ class Assembly:
         """失败或撤读路径释放已收块占用的槽（D64）。
 
         块并入失败集合后装配回执不会再到来，槽在登记映射里直接丢弃回池；
-        不在映射里的块返回 False 由调用方按无槽占用忽略。
+        不在映射里的块返回 False 由调用方按无槽占用忽略。层段形态下同时
+        清段账本：槽归调度侧账本（slot_provider 形态）时只标记段放弃，后续
+        在飞段读掉丢弃；装配中心自取槽（单段式装置）时释放回池。
         """
         slot = self._pending_slots.pop(block_id, None)
-        if slot is None:
-            return False
-        if self._owns_slot:
-            self._pool.release(slot)  # type: ignore[arg-type]
-        return True
+        released = False
+        if slot is not None:
+            if self._owns_slot:
+                self._pool.release(slot)  # type: ignore[arg-type]
+            released = True
+        ledger = self._segments.pop(block_id, None)
+        if ledger is not None:
+            # 段账本的槽：调度侧形态槽由 _release_block_resources 统一释放，
+            # 装配中心不重复释放；自有槽（acquire 路径）在此回池。
+            if self._owns_slot:
+                self._pool.release(ledger.slot)  # type: ignore[arg-type]
+                released = True
+            else:
+                # 调度侧槽：标记放弃让后续在飞段读掉丢弃（R91 在飞段照常完成）。
+                self._segments[block_id] = ledger
+                ledger.discarded = True
+                ledger.slot = None
+        return released
 
     def _send_ack(self, sock: socket.socket, block_id: str, result: int) -> None:
         sock.sendall(encode(Frame(type=FRAME_ACK, result=result, block_id=block_id)))

@@ -417,10 +417,7 @@ class Binding:
     block_deadlines: tuple[int, ...] = ()
     # 决策输出的逐块来源节点（D68）；空串回退统一来源节点，跨节点拆条以此分组（D56）。
     block_nodes: tuple[str, ...] = ()
-    # D108 逐块层序号；空表示指令不带层序号字段（D113 关闭或请求未携带层号）。
-    block_layer_nos: tuple[int, ...] = ()
-    # D108 指令级层号基线，随指令批次刷新，批次之间不更新。
-    layer_no_baseline: int | None = None
+
     phase: BindingPhase = BindingPhase.PENDING
     mappings: list[BlockMapping] = field(default_factory=list)
     done_event: RequestDoneEvent | None = None
@@ -442,9 +439,9 @@ class LoadPlan:
     block_size: int
     done: bool = False
     failed_hashes: tuple[str, ...] = ()
-    # D108 逐块层序号，与 block_hashes 对齐；空表示主干形态（D113 关闭或
-    # 请求未携带层号），等待回调不等待。
-    block_layer_nos: tuple[int, ...] = ()
+    # 层段数（D148 层数本地推导）：0 表示主干形态（层间流水关闭），正数时
+    # 等待回调按层段等待（D112），每块参与全部层段。
+    num_layers: int = 0
     # D68 逐块期限毫秒，与 block_hashes 对齐，供等待回调判层期限（D112）。
     block_deadlines: tuple[int, ...] = ()
     # D63 逐块槽字节偏移，与 block_hashes 对齐；-1 表示该块未收进共享中转区
@@ -845,7 +842,7 @@ class AssemblyHub:
         # 回落读取，调度器、聚合器与等待回调同实例贯通。
         self._layer_aggregator: LayerAggregator | None = None
         self._block_states: BlockStateView | None = None
-        self._layer_provider: Callable[[Any, int], tuple[int, ...] | None] | None = None
+
         self._scheduler_connector: weakref.ref | None = None
         self._worker_connector: weakref.ref | None = None
         self._copy_executor: Callable[..., Any] | None = None
@@ -862,7 +859,6 @@ class AssemblyHub:
         lookup: LookupProtocol | None = None,
         layer_aggregator: LayerAggregator | None = None,
         block_states: BlockStateView | None = None,
-        layer_provider: Callable[[Any, int], tuple[int, ...] | None] | None = None,
     ) -> None:
         """传输引擎装配方接线（demo 与联调装置使用）。"""
         with self._lock:
@@ -876,8 +872,6 @@ class AssemblyHub:
                 self._layer_aggregator = layer_aggregator
             if block_states is not None:
                 self._block_states = block_states
-            if layer_provider is not None:
-                self._layer_provider = layer_provider
 
     def unbind_transfer(self) -> None:
         with self._lock:
@@ -886,7 +880,6 @@ class AssemblyHub:
             self._lookup = None
             self._layer_aggregator = None
             self._block_states = None
-            self._layer_provider = None
 
     def bind_worker(
         self, kv_caches: dict[str, torch.Tensor], kv_cache_config: Any
@@ -913,7 +906,7 @@ class AssemblyHub:
             self._lookup = None
             self._layer_aggregator = None
             self._block_states = None
-            self._layer_provider = None
+
             self._scheduler_connector = None
             self._worker_connector = None
             self._copy_executor = None
@@ -1027,12 +1020,7 @@ class AssemblyHub:
             return self._block_states
 
     @property
-    def layer_provider(self) -> Callable[[Any, int], tuple[int, ...] | None] | None:
-        """层号注入源读数（D108）：命中指令逐块层号经装配中心回落读取。"""
-        with self._lock:
-            return self._layer_provider
 
-    @property
     def scheduler_connector(self) -> KVFerryConnector | None:
         ref = self._scheduler_connector
         return ref() if ref is not None else None
@@ -1244,15 +1232,7 @@ class SchedulerRegistrar:
         end = binding.start_block + binding.matched_blocks
         deadlines = binding.block_deadlines
         nodes = binding.block_nodes
-        layer_nos = binding.block_layer_nos
-        baseline = binding.layer_no_baseline
         source_node = self._source_node or binding.source_node
-        # D108 层号整批携带：块数对齐才带层序号字段，否则按主干形态发指令（D113）。
-        layered = len(layer_nos) == binding.matched_blocks
-        # D108 基线随指令批次传递；主干形态（基线缺席）不带基线参数（D113）。
-        baseline_kw = (
-            {"layer_no_baseline": baseline} if baseline is not None else {}
-        )
         if not nodes:
             # 未配置决策地址的占位路径：单来源节点一条指令（D56）。
             blocks = []
@@ -1261,13 +1241,8 @@ class SchedulerRegistrar:
                     deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
                 )
                 # 块序即前缀深度顺序，逐块期限随块下发（D56、D68）。
-                if layered:
-                    blocks.append(
-                        (binding.block_hashes[seq], seq, deadline, layer_nos[offset])
-                    )
-                else:
-                    blocks.append((binding.block_hashes[seq], seq, deadline))
-            self._scheduler.enqueue(binding.request_id, blocks, source_node, **baseline_kw)
+                blocks.append((binding.block_hashes[seq], seq, deadline))
+            self._scheduler.enqueue(binding.request_id, blocks, source_node)
             self._scheduler.tick()
             return
         # 决策输出逐块带来源节点（D68）：按节点拆成多条指令，request_id 与各块
@@ -1278,16 +1253,11 @@ class SchedulerRegistrar:
             deadline = (
                 deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
             )
-            if layered:
-                groups.setdefault(node, []).append(
-                    (binding.block_hashes[seq], seq, deadline, layer_nos[offset])
-                )
-            else:
-                groups.setdefault(node, []).append(
-                    (binding.block_hashes[seq], seq, deadline)
-                )
+            groups.setdefault(node, []).append(
+                (binding.block_hashes[seq], seq, deadline)
+            )
         for node, blocks in groups.items():
-            self._scheduler.enqueue(binding.request_id, blocks, node, **baseline_kw)
+            self._scheduler.enqueue(binding.request_id, blocks, node)
         self._scheduler.tick()
 
 
@@ -1329,7 +1299,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         block_size: int | None = None,
         hash_to_id: Callable[[object], str] | None = None,
         stats: StepStatsHub | None = None,
-        layer_provider: Callable[[Any, int], tuple[int, ...] | None] | None = None,
+
         layer_aggregator: LayerAggregator | None = None,
         block_states: BlockStateView | None = None,
         layer_wait_poll: Callable[[], None] | None = None,
@@ -1372,6 +1342,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._block_size = self._resolve_block_size(block_size, extra, vllm_config)
         self._hash_block_size = self._resolve_hash_block_size()
         self._num_groups = self._resolve_num_groups()
+        # D148 层数本地推导（D148 裁决）：配置键 kv_spec_num_layers 显式声明
+        # 优先，未声明时按 kv_cache_tensors 的层名记录累计推导；推导不出或
+        # 块字节与层数非整除时层间流水降级整块交付（D113，层数按 1 处理）。
+        derived = self._derive_num_layers(extra)
+        self._num_layers = derived if derived is not None else 1
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
         # force_action 旁路动作（D125）：强制对照组由 bench 装配层经
         # kv_connector_extra_config 的 force_action 键下发，vLLM 加载路径与显式
@@ -1399,18 +1374,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
         self._queue_length = queue_length_provider or (lambda: 0)
         self._decide = decide or self._default_decide
-        # D108 层号注入源：返回逐块层号或 None（请求未携带层号，D113 回主干）；
-        # 层号基线不在此注入，构造指令时取决策侧最新层号读数（D108、D110）。
-        self._layer_provider = layer_provider
         # D111 等待回调的调度侧读数注入：层事件聚合器（LayerAggregator，
         # D109）与块状态视图（D112 改判与失败出口判定）经构造注入，生产
         # 装配接传输调度器，联调与测试注入替身；未注入时等待回调无等待量
         # 直接返回。轮询间隔注入供测试推进时钟，缺省微秒级 sleep。
-        self._layer_provider = (
-            layer_provider
-            if layer_provider is not None
-            else self._hub.layer_provider
-        )
         # D111 等待回调的调度侧读数注入：构造参数缺省时回落装配中心接线
         # （vLLM 经模块路径构造 connector，无构造注入机会；demo 与联调装置
         # 经 bind_transfer 接线，调度器、聚合器与块状态视图同实例贯通）；
@@ -1540,6 +1507,50 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 测试注入的 kv_cache_config 不带组信息，按单组处理。
             return None
         return len(groups)
+
+    @staticmethod
+    def _resolve_num_layers(extra: dict[str, Any], layout_layers: int | None) -> int | None:
+        """层数本地推导（D148/D148）：显式配置键优先，缓存布局推导兜底。
+
+        kv_spec_num_layers 显式声明直接采用；未声明时用布局推导值。推导不出
+        返回 None；层数与块字节非整除同样返回 None，调用方降级整块交付（D113）。
+        """
+        configured = extra.get("kv_spec_num_layers")
+        if configured is not None:
+            try:
+                num_layers = int(configured)
+            except (TypeError, ValueError):
+                return None
+            if num_layers <= 0:
+                return None
+            return num_layers
+        return layout_layers
+
+    def _derive_num_layers(self, extra: dict[str, Any]) -> int | None:
+        """构造期层数推导（D148）：显式键优先、布局兜底、非整除降级。"""
+        layout_layers = self._derive_num_layers_from_layout()
+        num_layers = self._resolve_num_layers(extra, layout_layers)
+        if num_layers is None:
+            return None
+        if self._hash_block_size <= 0 or self._hash_block_size % num_layers != 0:
+            return None
+        return num_layers
+
+    def _derive_num_layers_from_layout(self) -> int | None:
+        """按 kv_cache_tensors 布局推导层数（D148 兜底路径）。"""
+        kv_cache_config = self._kv_cache_config
+        tensors = getattr(kv_cache_config, "kv_cache_tensors", None)
+        if not tensors:
+            return None
+        total = 0
+        for record in tensors:
+            layers = getattr(record, "layers", None)
+            if not layers:
+                return None
+            total += len(layers)
+        if total <= 0:
+            return None
+        return total
 
     def _declare_piecewise_capture(self, vllm_config: Any) -> None:
         """R74 分段捕获声明：挂载组件在引擎捕获配置声明分段捕获，把等待
@@ -1766,6 +1777,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 lookup=self._lookup,
                 cfg=cfg,
                 block_bytes=block_bytes,
+                num_layers=self._num_layers if self._layered_prefill else 1,
                 clock=self._clock,
                 on_abort=self.on_request_abort,
                 on_request_done=self.on_request_done,
@@ -2085,8 +2097,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                             binding.block_deadlines = binding.block_deadlines[drop:]
                         if binding.block_nodes:
                             binding.block_nodes = binding.block_nodes[drop:]
-                        if binding.block_layer_nos:
-                            binding.block_layer_nos = binding.block_layer_nos[drop:]
+
                     logger.warning(
                         "kvferry upstream lookup request_id=%s start_block=%d "
                         "matched_blocks=%d external_tokens=%d result=realigned",
@@ -2173,25 +2184,6 @@ class KVFerryConnector(KVConnectorBase_V1):
         if plan is None:
             return 0, False
         matched, deadlines, nodes, deadline_ms = plan
-        layer_nos: tuple[int, ...] = ()
-        baseline: int | None = None
-        if self._layered_prefill and self._layer_provider is not None:
-            provided = self._layer_provider(request, matched)
-            if provided is not None:
-                if len(provided) == matched:
-                    layer_nos = provided
-                    # D108 层号基线取下发时刻决策侧最新的计算层号读数（D110），
-                    # 随指令批次刷新，批次之间不更新。
-                    baseline = self._hooks.last_layer_no()
-                else:
-                    # D108 层号须逐块对齐命中块，不符按未携带层号回主干（D113）。
-                    logger.warning(
-                        "kvferry upstream layer plan request_id=%s blocks=%d "
-                        "layer_nos=%d result=layer_mismatch",
-                        request_id,
-                        matched,
-                        len(provided),
-                    )
         external_tokens = matched * block_size
         binding = Binding(
             request_id=request_id,
@@ -2204,8 +2196,6 @@ class KVFerryConnector(KVConnectorBase_V1):
             deadline_anchor_ms=queried_ms,
             block_deadlines=deadlines,
             block_nodes=nodes,
-            block_layer_nos=layer_nos,
-            layer_no_baseline=baseline,
             num_computed_tokens=num_computed_tokens,
             external_tokens=external_tokens,
         )
@@ -2402,15 +2392,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         if mapped:
             hashes = tuple(m.block_hash for m in binding.mappings)
             ids = tuple(m.vllm_block_id for m in binding.mappings)
-            # D108 逐块层号与 D68 逐块期限按映射块序回填：binding 侧序号
-            # 从命中起点起对齐，越界块按主干形态（层号缺席）与指令级统一
-            # 期限（D56）兜底。
-            offsets = (m.block_seq - start for m in binding.mappings)
-            layer_nos = tuple(
-                binding.block_layer_nos[offset]
-                for offset in offsets
-                if 0 <= offset < len(binding.block_layer_nos)
-            )
+            # D68 逐块期限按映射块序回填：binding 侧序号从命中起点起对齐，
+            # 越界块按指令级统一期限（D56）兜底。
             offsets = (m.block_seq - start for m in binding.mappings)
             deadlines = tuple(
                 binding.block_deadlines[offset]
@@ -2425,7 +2408,6 @@ class KVFerryConnector(KVConnectorBase_V1):
                 ]
             )
             ids = ()
-            layer_nos = binding.block_layer_nos
             deadlines = tuple(
                 binding.block_deadlines[index]
                 if index < len(binding.block_deadlines)
@@ -2448,7 +2430,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             block_size=binding.block_size,
             done=binding.phase in (BindingPhase.DONE, BindingPhase.FAILED),
             failed_hashes=failed,
-            block_layer_nos=layer_nos,
+            num_layers=self._num_layers if self._layered_prefill else 0,
             block_deadlines=deadlines,
             block_offsets=offsets,
         )
@@ -3194,12 +3176,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 回调先判请求状态（D112）：终态计划（D61 已到或装配前置失败，
         # 撤读同样落终态）不再等待，请求按既有撤读口径收尾。
         waits = [plan for plan in meta.loads if not plan.done]
-        waits = [
-            plan
-            for plan in waits
-            if plan.block_layer_nos
-            and any(layer == layer_no for layer in plan.block_layer_nos)
-        ]
+        # D148 层数本地推导后每块参与全部层段（D109）：层段数覆盖层号才等待，
+        # num_layers 为 0 的主干形态计划不等待。
+        waits = [plan for plan in waits if plan.num_layers > layer_no]
         if not waits:
             # decode 步直接返回（R75）：decode 步没有 prefill 装配计划，
             # 该请求 KV 在 prefill 结束时已全部 resident（R75、11.1）。
@@ -3236,7 +3215,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         poll = self._layer_wait_poll or (lambda: time.sleep(LAYER_WAIT_POLL_S))
         deadline_ms = self._layer_deadline(waits, layer_no)
-        written: set[tuple[str, str]] = set()
+        written: set[tuple[str, str, int]] = set()
         while True:
             if not self._assemble_ready_blocks(waits, written):
                 return WAIT_EXIT_FAILED
@@ -3269,21 +3248,23 @@ class KVFerryConnector(KVConnectorBase_V1):
         return False
 
     def _assemble_ready_blocks(
-        self, waits: list[LoadPlan], written: set[tuple[str, str]]
+        self, waits: list[LoadPlan], written: set[tuple[str, str, int]]
     ) -> bool:
         """驱动本步计划块的装配写块（D64 装配回执语义）：传输完成（接收
         缓冲就绪）的块就地写进 HBM 块槽位，等待出口的装配齐蕴含数据
         resident。D115 异步拷贝执行器接入后此路径改为提交异步拷贝（R49），
-        当前同步写。写失败（长度不符或数据面异常）返回 False 按失败出口
-        返回，请求级收尾由后续 step 的既有装配路径兜底（同块再次写块失败
-        进 invalid_block_ids 重算通道）。"""
+        当前同步写。写确认按层段展开（D109：每块参与全部层段），段收齐的
+        块整块写完后逐层记 (请求 id, 块哈希, 层号)。写失败（长度不符或数据
+        面异常）返回 False 按失败出口返回，请求级收尾由后续 step 的既有装配
+        路径兜底（同块再次写块失败进 invalid_block_ids 重算通道）。"""
         fetch = self._fetch_view()
         if fetch is None:
             return True
         for plan in waits:
             for index, block_hash in enumerate(plan.block_hashes):
-                key = (plan.request_id, block_hash)
-                if key in written or index >= len(plan.vllm_block_ids):
+                if (plan.request_id, block_hash, 0) in written or index >= len(
+                    plan.vllm_block_ids
+                ):
                     continue
                 if fetch.state(plan.request_id, block_hash) != "done":
                     continue
@@ -3292,29 +3273,36 @@ class KVFerryConnector(KVConnectorBase_V1):
                     plan.vllm_block_ids[index], data
                 ):
                     return False
-                written.add(key)
+                # 写确认按层段展开记账（D109）：主干形态 num_layers=0 也记
+                # 层 0 哨兵，保证跳过判定与记账键一致，重复驱动不重写。
+                for layer_no in range(max(plan.num_layers, 1)):
+                    written.add((plan.request_id, block_hash, layer_no))
         return True
 
     def _layer_blocks_written(
         self,
         waits: list[LoadPlan],
         layer_no: int,
-        written: set[tuple[str, str]],
+        written: set[tuple[str, str, int]],
     ) -> bool:
-        """该层块写块确认判定（D64）：接收侧视图未接线时退层事件口径。"""
+        """该层段写块确认判定（D64）：接收侧视图未接线时退层事件口径。
+
+        层段化后每块参与全部层段（D109），写确认按 (请求 id, 块哈希, 层号)
+        记账；当前同步写路径在块收齐写块时逐层展开记账，段粒度写块随
+        D115/R49 stream 执行器接入后逐段记账。
+        """
         fetch = self._fetch_view()
         if fetch is None:
             return True
         return all(
-            (plan.request_id, plan.block_hashes[index]) in written
+            (plan.request_id, plan.block_hashes[index], layer_no) in written
             for plan in waits
-            for index, layer in enumerate(plan.block_layer_nos)
-            if layer == layer_no and index < len(plan.block_hashes)
+            for index in range(len(plan.block_hashes))
         )
 
     def _layer_ready(self, waits: list[LoadPlan], layer_no: int) -> bool:
         """层事件聚合齐判定（D112）：每个等待项的请求在该层都已产生层事件
-        （D109 层内全部块装配齐才产生层事件）。"""
+        （D109 层内全部命中块的第 l 段装配齐才产生层 l 事件）。"""
         aggregator = self._layer_aggregator
         if aggregator is None:
             return False
@@ -3327,30 +3315,30 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
 
     def _wait_blocks_failed(self, waits: list[LoadPlan], layer_no: int) -> bool:
-        """等待集合内块进失败态判定（D112）：轮询块状态视图。"""
+        """等待集合内块进失败态判定（D112）：轮询块状态视图。
+
+        层段化后段失败按块级失败上报（R91），块失败判定不按层过滤。
+        """
         view = self._block_states
         if view is None:
             return False
         for plan in waits:
-            for index, layer in enumerate(plan.block_layer_nos):
-                if layer != layer_no or index >= len(plan.block_hashes):
-                    continue
-                state = view.state(plan.request_id, plan.block_hashes[index])
+            for block_hash in plan.block_hashes:
+                state = view.state(plan.request_id, block_hash)
                 if state == BlockState.FAILED.value:
                     return True
         return False
 
     @staticmethod
     def _layer_deadline(waits: list[LoadPlan], layer_no: int) -> int | None:
-        """层期限（D112）：等待集合内该层各块期限的最小值（D68 逐块期限）；
-        全部块未设期限时返回 None，不设期限出口。"""
+        """层期限（D112）：等待集合内各块期限的最小值（D68 逐块期限）；
+        全部块未设期限时返回 None，不设期限出口。层段化后块粒度期限即
+        层段期限，不按层过滤。"""
         deadlines = [
             plan.block_deadlines[index]
             for plan in waits
-            for index, layer in enumerate(plan.block_layer_nos)
-            if layer == layer_no
-            and index < len(plan.block_deadlines)
-            and plan.block_deadlines[index] is not None
+            for index in range(min(len(plan.block_hashes), len(plan.block_deadlines)))
+            if plan.block_deadlines[index] is not None
         ]
         return min(deadlines) if deadlines else None
 

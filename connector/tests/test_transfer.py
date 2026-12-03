@@ -2,9 +2,12 @@
 
 import socket
 import struct
+from types import SimpleNamespace
 
 import pytest
 
+import kvferry_connector.transfer as transfer_mod
+from kvferry_connector.config import TransferConfig
 from kvferry_connector.conn import recv_frame, send_frame
 from kvferry_connector.frame import (
     FRAME_ACK,
@@ -18,6 +21,7 @@ from kvferry_connector.frame import (
     BadMagicError,
     CRCMismatchError,
     Frame,
+    FrameError,
     FrameTooLargeError,
     ShortFrameError,
     UnknownFrameTypeError,
@@ -25,9 +29,34 @@ from kvferry_connector.frame import (
     decode_frame,
     encode,
 )
+from kvferry_connector.transfer import TransferEngine
 
 DATA = b"block-bytes"
 MAX_BLOCK_BYTES = 1 << 20
+BLOCK_BYTES = 4096
+
+_engines: list[TransferEngine] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_engines():
+    """用例结束后释放运输引擎（共享中转区 close 并 unlink，不留 /dev/shm 残留）。"""
+    yield
+    while _engines:
+        _engines.pop().close()
+
+
+def _make_engine(num_layers: int = 1) -> TransferEngine:
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr="127.0.0.1:9101",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=BLOCK_BYTES,
+        num_layers=num_layers,
+    )
+    _engines.append(engine)
+    return engine
 
 
 def test_request_frame_header_layout():
@@ -94,9 +123,9 @@ def test_crc32c_extension_matches_pure_reference():
     生产路径用 C 扩展（SSE4.2 硬件加速，7MB 块校验毫秒级），纯 Python 实现
     保留作回退与参考基准；两实现同多项式同结果，帧校验行为不随实现切换。
     """
-    from kvferry_connector.frame import _crc32c_pure
-
     import os
+
+    from kvferry_connector.frame import _crc32c_pure
 
     for size in (0, 1, 7, 63, 64, 65, 255, 4096, 65536):
         data = os.urandom(size)
@@ -226,6 +255,36 @@ def test_recv_disconnect_raises_connection_error():
         a.close()
 
 
+def test_recv_frame_skips_payload_for_request_with_range_length():
+    # 请求帧可声明块内范围长度但不带数据，接收侧按帧类型读载荷（对齐 Go 侧
+    # conn.go readLoop：只有数据帧按 length 读 payload，D146）。
+    a, b = socket.socketpair()
+    a.settimeout(2.0)
+    b.settimeout(2.0)
+    try:
+        send_frame(
+            a,
+            Frame(
+                type=FRAME_REQUEST,
+                block_id="aa",
+                segment_offset=4096,
+                length=262144,
+            ),
+        )
+        got = recv_frame(b, MAX_BLOCK_BYTES)
+        assert got.type == FRAME_REQUEST
+        assert got.segment_offset == 4096
+        assert got.length == 262144
+        # 随后一帧数据帧能正常收到，证明请求帧没有误按 length 读载荷。
+        send_frame(a, Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA))
+        got = recv_frame(b, MAX_BLOCK_BYTES)
+        assert got.type == FRAME_DATA
+        assert got.data == DATA
+    finally:
+        a.close()
+        b.close()
+
+
 def test_recv_disconnect_mid_frame_raises_connection_error():
     a, b = socket.socketpair()
     a.settimeout(2.0)
@@ -236,3 +295,95 @@ def test_recv_disconnect_mid_frame_raises_connection_error():
             recv_frame(a, MAX_BLOCK_BYTES)
     finally:
         a.close()
+
+# ------------------------------------------------------------- 层段寻址
+
+
+def test_request_frame_carries_range_length():
+    # 层段请求帧形态：length 声明块内范围字节数，不带数据，Decode 往返还原；
+    # 与 Go 侧 frame_test.go TestFrameRequestCarriesRangeLength 对齐（D146）。
+    buf = encode(
+        Frame(type=FRAME_REQUEST, block_id="abc123", segment_offset=4096, length=262144)
+    )
+    assert len(buf) == FRAME_HEADER_SIZE
+    assert int.from_bytes(buf[80:84], "big") == 262144
+    got = decode_frame(buf, MAX_BLOCK_BYTES)
+    assert got.type == FRAME_REQUEST
+    assert got.segment_offset == 4096
+    assert got.length == 262144
+    assert got.data == b""
+    assert encode(got) == buf
+
+
+def test_ack_frame_carries_length_rejected():
+    # 确认帧带长度在编码与解码两侧仍拒绝（D58 口径不变）。
+    with pytest.raises(FrameError):
+        encode(Frame(type=FRAME_ACK, block_id="abc123", length=8))
+    buf = bytearray(encode(Frame(type=FRAME_ACK, block_id="abc123")))
+    buf[80:84] = (8).to_bytes(4, "big")
+    with pytest.raises(ShortFrameError):
+        decode_frame(bytes(buf), MAX_BLOCK_BYTES)
+
+
+def _stub_send(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        transfer_mod, "send_frame", lambda sock, frame: sent.append(frame)
+    )
+    return sent
+
+
+def test_send_request_segments_by_layer(monkeypatch):
+    # 块按层序连发层段帧（R73）：第 l 段寻址 = lookup 偏移 + l×层段字节，
+    # 长度取层段字节（D146）。
+    sent = _stub_send(monkeypatch)
+    engine = _make_engine(num_layers=4)
+    engine._offsets["hash-1"] = 8192
+    engine._ensure_connection = lambda: object()
+    engine._send_request(SimpleNamespace(block_id="hash-1"))
+    assert [f.segment_offset for f in sent] == [8192, 9216, 10240, 11264]
+    assert [f.length for f in sent] == [1024] * 4
+    assert all(f.type == FRAME_REQUEST and f.block_id == "hash-1" for f in sent)
+
+
+def test_send_request_single_layer_matches_whole_block(monkeypatch):
+    # 单层（L=1）时偏移即 lookup 偏移、长度即块字节，是整块请求的特例形态，
+    # 存储发送端路径不变（D148）。
+    sent = _stub_send(monkeypatch)
+    engine = _make_engine()
+    engine._offsets["hash-1"] = 8192
+    engine._ensure_connection = lambda: object()
+    engine._send_request(SimpleNamespace(block_id="hash-1"))
+    assert len(sent) == 1
+    assert sent[0].segment_offset == 8192
+    assert sent[0].length == BLOCK_BYTES
+
+
+def test_send_request_indivisible_layers_fallback_whole_block(monkeypatch):
+    # 块字节与层数非整除时层间流水降级整块交付（D113），段循环退化为单帧。
+    sent = _stub_send(monkeypatch)
+    engine = _make_engine(num_layers=3)
+    assert engine._num_layers == 1
+    engine._offsets["hash-1"] = 8192
+    engine._ensure_connection = lambda: object()
+    engine._send_request(SimpleNamespace(block_id="hash-1"))
+    assert len(sent) == 1
+    assert sent[0].segment_offset == 8192
+    assert sent[0].length == BLOCK_BYTES
+
+
+def test_send_request_segment_failure_fails_block(monkeypatch):
+    # 段发送失败按块级失败上报（R91），路径与既有单帧失败口径一致。
+    def boom(sock, frame):
+        raise ConnectionError("broken")
+
+    monkeypatch.setattr(transfer_mod, "send_frame", boom)
+    engine = _make_engine(num_layers=4)
+    engine._offsets["hash-1"] = 0
+    engine._ensure_connection = lambda: object()
+    failed = []
+    engine._scheduler = SimpleNamespace(
+        on_block_failed=lambda bid, reason: failed.append((bid, reason))
+    )
+    engine._send_request(SimpleNamespace(block_id="hash-1"))
+    assert failed == [("hash-1", "send_error:ConnectionError")]

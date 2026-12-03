@@ -1,8 +1,9 @@
-"""逐层等待出口测试（D111/D112/D114、R75）。
+"""逐层等待出口测试（D111/D112/D114、D148/D149、R75）。
 
 等待回调经 worker 角色 connector 注入驱动：注册期层名表换算层号，等待集合
-取本步 meta 计划，层事件聚合器与块状态表注入替身，时钟手动推进，不 sleep、
-不连网络。等待出口打点字段按 11.1 日志节校验（打点不改变业务行为）。
+取本步 meta 计划（层段数覆盖层号才等待，D148），层事件聚合器与块状态表注入
+替身，时钟手动推进，不 sleep、不连网络。层事件由段回执驱动（D149），等待
+出口打点字段按 11.1 日志节校验（打点不改变业务行为）。
 """
 
 import logging
@@ -111,10 +112,12 @@ def _plan(
     request_id: str = "r1",
     hashes: tuple[str, ...] = ("h0", "h1"),
     *,
-    layer_nos: tuple[int, ...] = (0, 0),
+    num_layers: int = 1,
     deadlines: tuple[int, ...] = (1030, 1030),
     done: bool = False,
 ) -> LoadPlan:
+    # D148 计划只带层段数：每块参与全部层段，缺省 1 即单层段形态（仅层 0
+    # 等待）；0 表示主干形态，等待回调直接跳过。
     return LoadPlan(
         request_id=request_id,
         block_hashes=hashes,
@@ -122,7 +125,7 @@ def _plan(
         block_seq_start=0,
         block_size=4,
         done=done,
-        block_layer_nos=layer_nos,
+        num_layers=num_layers,
         block_deadlines=deadlines,
     )
 
@@ -134,7 +137,7 @@ def _arm_meta(connector: KVFerryConnector, *plans: LoadPlan) -> None:
 def _seed_layer_event(
     aggregator: LayerAggregator, request_id: str, layer_no: int
 ) -> None:
-    # 直接登记整层块数并喂齐装配回执，产生层事件（D109）。
+    # 直接登记整层块数并喂齐段回执，产生层事件（D109/D149）。
     aggregator.register(request_id, layer_no, 1)
     aggregator.record(request_id, "assembled", layer_no, 0)
 
@@ -281,10 +284,83 @@ def test_layered_prefill_disabled_skips_wait():
     )
     _register_layers(connector)
     _arm_meta(connector, _plan(deadlines=(900, 900)))
-    # D113 开关关闭时指令不带层序号字段，等待回调直接返回。
+    # D113 开关关闭时下发的计划层段数记 0，等待回调直接返回。
     connector.wait_for_layer_load("layer0")
     assert clock.now == 1000
     assert connector.drain_layer_waits() == []
+
+
+# ------------------------------------------- 段化计划等待（D148/D149）
+
+
+def test_trunk_plan_num_layers_zero_skips_wait():
+    # D148 计划层段数记 0 即主干形态：等待集合按层段数过滤后为空，等待回调
+    # 直接返回，层期限已过也不等待。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(
+        aggregator, HookAggregator(), clock=clock, poll_advance_ms=10
+    )
+    _register_layers(connector)
+    _arm_meta(connector, _plan(deadlines=(900, 900), num_layers=0))
+    connector.wait_for_layer_load("layer0")
+    assert clock.now == 1000
+    assert connector.drain_layer_waits() == []
+
+
+def test_layer_deadline_takes_min_across_blocks():
+    # D112/D68 层期限取等待集合内全部块期限的最小值，不按层过滤：期限较紧
+    # 的块决定层期限出口时刻（两块期限 5000 与 1030，出口按 1030 收敛）。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(
+        aggregator, HookAggregator(), clock=clock, poll_advance_ms=10
+    )
+    _register_layers(connector)
+    _arm_meta(connector, _plan(deadlines=(5000, 1030)))
+    connector.wait_for_layer_load("layer0")
+    assert clock.now == 1230
+    records = connector.drain_layer_waits()
+    assert len(records) == 1
+    assert records[0].exit_type == "deadline"
+    assert records[0].wait_ms == 230
+
+
+def test_layer_event_before_blocks_written_still_waits_for_write(hub):
+    # D149/D64 段回执驱动的层事件先于块收齐产生时等待不返回：装配齐出口仍
+    # 要求该层块已写进 HBM（写块确认按层段记账），块写完才按装配齐出口返回。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
+    payload = bytes((index * 5 + 1) % 251 for index in range(BLOCK_SPAN))
+    fetch = FakeFetch(payload)
+    _register_layers(connector)
+    _bind_hub(hub, fetch)
+    _arm_meta(connector, _plan(num_layers=2))
+    aggregator.register("r1", 0, 2)
+    rounds = iter(range(3))
+
+    def poll() -> None:
+        clock.advance(10)
+        step = next(rounds, None)
+        if step == 0:
+            # 层 0 段回执喂齐先产生层事件，接收缓冲尚未到达。
+            aggregator.record("r1", "h0", 0, clock())
+            aggregator.record("r1", "h1", 0, clock())
+            return
+        # 计划两块参与全部层段：两块接收缓冲同时到达，写块确认逐层记账。
+        fetch.blocks["h0"] = "done"
+        fetch.blocks["h1"] = "done"
+
+    connector._layer_wait_poll = poll
+    connector.wait_for_layer_load("layer0")
+    records = connector.drain_layer_waits()
+    assert len(records) == 1
+    assert records[0].exit_type == "assembled"
+    assert records[0].wait_ms == 20
+    # 块槽位内容与接收缓冲逐字节一致：等待出口返回时数据 resident。
+    assert hub._regions, "HBM 区域未绑定"
+    assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
 
 
 # ------------------------------------------------------- 撤读收尾（D112）
@@ -320,7 +396,7 @@ def test_wait_duration_and_exit_type_recorded():
     connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
     _register_layers(connector)
     _arm_meta(connector, _plan())
-    # 层事件在等待中段聚合齐：轮询推进 10ms 后喂入末块装配回执（D109），
+    # 层事件在等待中段聚合齐：轮询推进 10ms 后喂入末块段回执（D149），
     # 等待回调按装配齐出口返回。
 
     def poll() -> None:

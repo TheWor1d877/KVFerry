@@ -15,7 +15,6 @@ import kvferry_connector.upstream as upstream
 from kvferry_connector.assembly import Assembly
 from kvferry_connector.buffer import PinnedPool, SharedPinnedAllocator, SlotState
 from kvferry_connector.config import TransferConfig
-from kvferry_connector.scheduler import RequestDoneEvent
 from kvferry_connector.transfer import TransferEngine
 from kvferry_connector.upstream import (
     KVFerryConnectorMetadata,

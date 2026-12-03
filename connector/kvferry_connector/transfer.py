@@ -50,6 +50,7 @@ class TransferEngine:
         lookup: Any,
         cfg: TransferConfig,
         block_bytes: int,
+        num_layers: int = 1,
         clock: Callable[[], int] | None = None,
         on_abort: Callable[[AbortEvent], None] | None = None,
         on_request_done: Callable[[RequestDoneEvent], None] | None = None,
@@ -63,6 +64,12 @@ class TransferEngine:
         self._on_abort = on_abort
         self._on_request_done = on_request_done
         self._block_bytes = int(block_bytes)
+        # 层段寻址（D146/D148）：块内按层数等分出层段字节，层数由构造注入，
+        # 层数推导接入前缺省 1；非整除降级整块交付（D113），段循环退化为单帧。
+        self._num_layers = max(int(num_layers), 1)
+        if self._block_bytes <= 0 or self._block_bytes % self._num_layers != 0:
+            self._num_layers = 1
+        self._layer_bytes = self._block_bytes // self._num_layers
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._closed = threading.Event()
@@ -261,12 +268,20 @@ class TransferEngine:
                 on_data_complete=self._on_block_received,
                 on_assembly_complete=self._on_block_assembled,
                 defer_slot_release=True,
+                num_layers=self._num_layers,
+                block_offset_of=self._offsets.get,
+                on_segment_failed=self._on_segment_failed,
+                on_segment_assembled=self._on_segment_assembled,
             )
         else:
             self._assembly = Assembly(
                 self._buffer,
                 self._copy_to_hbm,
                 self._on_assembly_single_stage,
+                num_layers=self._num_layers,
+                block_offset_of=self._offsets.get,
+                on_segment_failed=self._on_segment_failed,
+                on_segment_assembled=self._on_segment_assembled,
             )
         self._scheduler = Scheduler(
             self._cfg,
@@ -277,6 +292,7 @@ class TransferEngine:
             self._handle_abort,
             self._handle_request_done,
             cap=self._buffer.slot_count,
+            num_layers=self._num_layers,
         )
         # 接收侧复用调度出队预占的槽（D63/D64 槽账本单一来源）：装配中心在
         # Scheduler 之前构造，此处后置注入。
@@ -326,6 +342,27 @@ class TransferEngine:
         request_id = self._block_requests.get(event.block_id)
         if request_id:
             scheduler.on_block_assembled(request_id, event.block_id)
+
+    def _on_segment_failed(
+        self, request_id: str, block_id: str, layer_no: int, reason: str
+    ) -> None:
+        # R91 段失败按块级失败即时上报：不再静默等待期限兜底，缩短撤读到
+        # 重算的时延；在飞其余层段由段账本按 discarded 读掉丢弃。
+        self._discard_failed_slots(request_id, (block_id,))
+        scheduler = self._scheduler
+        if scheduler is None:
+            return
+        scheduler.on_block_failed(block_id, f"segment_{layer_no}:{reason}")
+
+    def _on_segment_assembled(
+        self, request_id: str, block_id: str, layer_no: int
+    ) -> None:
+        # D109 段回执喂层聚合：第 l 层全部命中块的第 l 段装配齐才产生层 l
+        # 事件（D149 段账本记账口径）。
+        scheduler = self._scheduler
+        if scheduler is None:
+            return
+        scheduler.on_segment_assembled(request_id, block_id, layer_no)
 
     def _handle_abort(self, event: AbortEvent) -> None:
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
@@ -393,15 +430,20 @@ class TransferEngine:
                     scheduler.on_block_failed(block.block_id, "connect_failed")
                 return
             offset = self._offsets.get(block.block_id, 0)
+            # 块按层序连发层段帧（R73）：第 l 段寻址 = lookup 偏移 + l×层段字节，
+            # 长度取层段字节（D146）。单层（L=1）时偏移即 lookup 偏移、长度即
+            # 块字节，是整块请求的特例形态，存储发送端路径不变（D148）。
             try:
-                send_frame(
-                    sock,
-                    Frame(
-                        type=FRAME_REQUEST,
-                        block_id=block.block_id,
-                        segment_offset=offset,
-                    ),
-                )
+                for layer_no in range(self._num_layers):
+                    send_frame(
+                        sock,
+                        Frame(
+                            type=FRAME_REQUEST,
+                            block_id=block.block_id,
+                            segment_offset=offset + layer_no * self._layer_bytes,
+                            length=self._layer_bytes,
+                        ),
+                    )
             except (ConnectionError, OSError) as exc:
                 self._close_socket()
                 scheduler = self._scheduler

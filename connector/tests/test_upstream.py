@@ -1133,17 +1133,6 @@ def test_get_kv_connector_stats_no_reading_returns_none(hub):
 # --------------------------------------------------------------- 决策挂接（9.3 计划 test_upstream 行）
 
 
-class FakeDecisionCall:
-    """注入的决策调用：回放预设响应，记录请求。"""
-
-    def __init__(self, response=None) -> None:
-        self.response = response
-        self.requests: list = []
-
-    def __call__(self, request, timeout):
-        self.requests.append(request)
-        return self.response
-
 
 def _decision_response(action, groups=()):
     resp = decision_pb2.DecisionQueryResponse(action=action)

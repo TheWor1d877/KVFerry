@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 from .control import ControlLoop
 from .frame import (
+    FRAME_DATA,
     FRAME_HEADER_SIZE,
     Frame,
     FrameTooLargeError,
@@ -80,12 +81,16 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 
 
 def recv_frame(sock: socket.socket, max_block_bytes: int) -> Frame:
-    """读满定长头，按头里的长度读数据区，再整帧解码。断线抛 ConnectionError。"""
+    """读满定长头，按帧类型读数据区，再整帧解码。断线抛 ConnectionError。
+
+    只有数据帧按头长度读载荷（对齐 Go 侧 conn.go readLoop 口径）：请求帧可
+    声明块内范围长度（层段传输，D146）但不带数据，确认帧长度恒为零。
+    """
     head = _recv_exact(sock, FRAME_HEADER_SIZE)
-    _frame_type, _result, _block_id, _offset, length, _crc = _parse_header(head)
+    frame_type, _result, _block_id, _offset, length, _crc = _parse_header(head)
     if length > max_block_bytes:
         raise FrameTooLargeError(f"frame length {length} exceeds max {max_block_bytes}")
-    body = _recv_exact(sock, length) if length else b""
+    body = _recv_exact(sock, length) if frame_type == FRAME_DATA and length else b""
     return decode_frame(head + body, max_block_bytes)
 
 class StepStatsHub:

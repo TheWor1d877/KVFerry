@@ -162,8 +162,10 @@ class DemoEngine:
 
 
 class DemoRegistrar:
-    """命中登记回调：块字节数就绪后惰性建立调度器再登记，逐块层号随指令
-    下发（D108）：层号缺席按主干形态三元组下发。"""
+    """命中登记回调：块字节数就绪后惰性建立调度器再登记。
+
+    层段化后指令不携带逐块层号（D108 作废），统一按 (块哈希, 块序, 期限)
+    三元组下发，段寻址由传输侧本地推导（D146/D148）。"""
 
     def __init__(self, engine: DemoEngine, source_node: str = "nodeA") -> None:
         self.engine = engine
@@ -173,7 +175,6 @@ class DemoRegistrar:
         from kvferry_connector.upstream import _ASSEMBLY_HUB
 
         self.engine.ensure_scheduler(_ASSEMBLY_HUB.block_bytes)
-        layered = binding.block_layer_nos
         blocks = []
         for offset, seq in enumerate(
             range(binding.start_block, binding.start_block + binding.matched_blocks)
@@ -183,12 +184,7 @@ class DemoRegistrar:
                 if offset < len(binding.block_deadlines)
                 else binding.deadline_ms
             )
-            if layered:
-                blocks.append(
-                    (binding.block_hashes[seq], seq, deadline, layered[offset])
-                )
-            else:
-                blocks.append((binding.block_hashes[seq], seq, deadline))
+            blocks.append((binding.block_hashes[seq], seq, deadline))
         self.engine._scheduler.enqueue(binding.request_id, blocks, self.source_node)
         self.engine._scheduler.tick()
 
@@ -321,7 +317,7 @@ def test_deadline_retract_recomputes_and_matches_prefill(monkeypatch):
         lookup=lookup,
         layer_aggregator=LayerAggregator(),
         block_states=engine,
-        layer_provider=lambda request, matched: tuple(range(matched)),
+
     )
 
     llm = _build_llm({"deadline_ms": 300, "layered_prefill_enabled": False})

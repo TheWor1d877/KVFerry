@@ -83,7 +83,8 @@ def _monotonic_ms() -> float:
 class DecisionBlock:
     """决策响应的单个取回块：块哈希、块期限与来源节点，期限为绝对时刻（D68、D56、R54）。
 
-    layer_no 是块层序号（D108），决策响应不携带时为 None，层号由构造参数注入。
+    layer_no 是块层序号的兼容面（D108 作废），决策响应不携带，字段保留
+    由构造参数注入。
     """
 
     block_hash: str
