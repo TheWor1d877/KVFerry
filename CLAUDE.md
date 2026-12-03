@@ -6,9 +6,20 @@
 动手前先思考怎么做，遇到拿不准的决策，或对话、文档、代码中存在明显矛盾时，必须先提问确认，确保完全按用户的方向推进，不主观臆断、不自行补全。不清楚就多问。
 
 ## 项目模块地图
-`docs/`      : 参考文档
-`scripts/`   : 环境与工具脚本
+Go workspace 三组件 + Python connector，全部业务代码在仓库内：
+
+`decision/`  : 决策服务（Go）：仲裁、升温、退回与保留，proto 在 `decision/api`
+`gateway/`   : 网关（Go）：上游聚合 HTTP 入口
+`storage/`   : 存储节点（Go）：KVCache 段存储、心跳清单与审计
+`connector/` : 传输引擎 Python connector：vLLM KVFerryConnector（upstream 引擎适配与命中装配、scheduler 调度、transfer 传输、assembly 段账本、frame 帧编解码等），单测与引擎侧 e2e 在 `connector/tests`
+`bench/`     : bench 装置（Python）：对照编排（layered_check）、层等待解析（layer_metrics）、固定开销推算（layer_estimate）、recheck 装置与报告
+`calibrate/` : 代价表库装载与标定装置：探针、漂移与开销异常，改表统一走 `calibrate/edit_table.py`（先 `--dry-run`）
+`deploy/`    : 部署清单：Helm chart、kustomize 与 install.yaml，镜像版本三处一致（见版本与镜像）
+`docs/`      : 参考文档：模块化设计文档（11.x 层间流水、4.x bench、8.x 传输引擎等），`docs/pitfalls.md` 陷阱清单；11.4/11.5 编号文档已出 git（.gitignore），本地保留
+`issue/`     : issue 素材与选型笔记，不入库（.gitignore），本地保留
+`scripts/`   : 环境与工具脚本（CI 重号检查 check_dr 等）
 `survey/`    : 前期现勘装置（硬件、重叠、代价表）
+`.bugfix/`、`codebase-docs/` : 工作区临时目录，不入库不提交
 
 ## 数据与产物布局
 数据与产物一律实体落仓库外的数据目录，repo内只存脚本与清单。
