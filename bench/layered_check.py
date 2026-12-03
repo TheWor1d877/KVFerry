@@ -1,4 +1,4 @@
-"""层间流水对照驱动（11.4 M4）：两态两组、短/长队列两档与分布读法。
+"""层间流水对照驱动：两态两组、短/长队列两档与分布读法。
 
 两组（D113 两态）：layered 组开层间流水、no-layered 组关（主干整请求预取，
 命中回 async 口径）。开关承载在 connector 配置键 layered_prefill_enabled
@@ -212,7 +212,7 @@ def run_layered_check(
     完成数与轨迹指纹逐轮核对。轮判定沿用 recheck 口径：轮产物落 quarantine
     照样进对照（低压档压力判定在 S 档为常态不过，recheck 同口径），组间完成
     数一致与轨迹指纹一致兜底对照成立。estimate_section 非空时作为推算节
-    （11.4 M5：固定开销账按标定表值复算，推算值进对照报告）写进报告。"""
+    （固定开销账按标定表值复算，推算值进对照报告）写进报告。"""
     artifacts: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
     for cell in plan.cells:
         # 轨迹指纹基线按档重置：两档是不同格，轨迹本就不同，指纹一致只在
@@ -272,7 +272,7 @@ def run_layered_check(
         "cells": cells_summary,
     }
     if estimate_section is not None:
-        # 推算节（11.4 M5）：固定开销账按标定表值复算，推算值进对照报告；
+        # 推算节：固定开销账按标定表值复算，推算值进对照报告；
         # 输入缺失时上游给 skipped 口径的节，不静默缺席。
         summary["estimate"] = estimate_section
     directory = report_dir(root, plan, explicit_report_dir)
@@ -353,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench/layered_check.py",
         description=(
-            "层间流水对照驱动（11.4 M4）：两态两组、短/长队列两档与分布读法。"
+            "层间流水对照驱动：两态两组、短/长队列两档与分布读法。"
         ),
     )
     parser.add_argument("--tier", required=True, help="模型档 S / M / L")
@@ -445,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def build_estimate_section(plan: LayeredPlan) -> dict[str, Any]:
-    """构造报告推算节（11.4 M5）：按档读轨迹前缀中位与标定表值算账。
+    """构造报告推算节：按档读轨迹前缀中位与标定表值算账。
 
     推算输入缺失（层数未注入、表缺失、轨迹缺失）记 skipped 口径的节，不崩
     对照、不静默产缺输入的推算值；捕获窄异常类型，KeyboardInterrupt 不吞。"""

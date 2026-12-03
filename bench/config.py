@@ -114,7 +114,7 @@ DEFAULT_MODE = "all"
 DEFAULT_GROUP = "native"
 # warmup 与紧随其后的对照轮之间的清单同步窗（秒）：warmup 尾批写块的
 # manifest 事件还在向决策服务传播，立即开轮会命中未就绪的块，装配
-# load_error 打崩引擎（11.4 M4 冒烟实测，详见 11.3 覆盖缺口）。
+# load_error 打崩引擎（冒烟实测，详见 11.3 覆盖缺口）。
 WARMUP_SETTLE_S = 5.0
 
 # 决策误差复核对照驱动（步骤 7）与逐轮产物按 stage 分根：bench 根取 data_root
@@ -216,7 +216,7 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "offload": None,
         "overlap_mode": "off",
     },
-    # 层间流水与主干两组（11.4 M4、D113）：组配置与 kvferry 组一致，共用同一
+    # 层间流水与主干两组（D113）：组配置与 kvferry 组一致，共用同一
     # 批轨迹与格子；层间流水开关承载在 connector 配置键（D113），bench 按组
     # 装配注入 layered_prefill_enabled，layered 组开、no-layered 组关（关即
     # 主干整请求预取，命中回 async 口径）。开关读数经 group_layered_prefill
@@ -263,7 +263,7 @@ GROUP_DEPENDENCIES = {
     # 两组依赖与 kvferry 一致（D102）。
     "overlap": ("kvferry-storage", "decision-service", "fetch-engine"),
     "serial": ("kvferry-storage", "decision-service", "fetch-engine"),
-    # 层间流水与主干两组依赖与 kvferry 一致（11.4 M4、D113）。
+    # 层间流水与主干两组依赖与 kvferry 一致（D113）。
     "layered": ("kvferry-storage", "decision-service", "fetch-engine"),
     "no-layered": ("kvferry-storage", "decision-service", "fetch-engine"),
 }

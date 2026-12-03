@@ -221,7 +221,7 @@ KVFERRY_CONNECTOR_GROUPS = (
     "fetch-all",
     "recompute-all",
     "kvferry",
-    # 层间流水与主干两组（11.4 M4、D113）：同样装配 KVFerryConnector，差异
+    # 层间流水与主干两组（D113）：同样装配 KVFerryConnector，差异
     # 只在 layered_prefill_enabled 开关键（bench 按组装配注入两态）。
     "layered",
     "no-layered",

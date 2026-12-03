@@ -1,4 +1,4 @@
-"""层间流水对照的 bench 侧自测（D113、D114，11.4 M4）。
+"""层间流水对照的 bench 侧自测（D113、D114）。
 
 覆盖三块：两组注册与开关读数（组配置与 kvferry 一致，开关承载在 connector
 配置键，bench 按组装配注入两态）、层等待读数解析与分布聚合（日志行解析的
@@ -276,7 +276,7 @@ def test_classify_insufficient(bench):
     assert bench.layer_metrics.classify_layer_distribution({}) == "insufficient"
 
 
-# ------------------------------------------------------- 对照编排（11.4 M4）
+# ------------------------------------------------------- 对照编排
 
 
 def _cell(bench, cell_id):

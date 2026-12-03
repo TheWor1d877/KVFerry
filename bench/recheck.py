@@ -46,7 +46,7 @@ import layer_metrics
 import record
 
 # request id 归一函数单点在 layer_metrics（D125 对齐键空间），层等待读数解
-# 析（11.4 M4）与对齐共用同一口径；这里保留原名引用，模块内调用与既有测试
+# 析与对齐共用同一口径；这里保留原名引用，模块内调用与既有测试
 # 的属性访问不中断。
 _external_request_id = layer_metrics.external_request_id
 _strip_round_prefix = layer_metrics.strip_round_prefix
