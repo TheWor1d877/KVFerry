@@ -3,7 +3,9 @@
 等待回调经 worker 角色 connector 注入驱动：注册期层名表换算层号，等待集合
 取本步 meta 计划（层段数覆盖层号才等待，D148），层事件聚合器与块状态表注入
 替身，时钟手动推进，不 sleep、不连网络。层事件由段回执驱动（D149），等待
-出口打点字段按 11.1 日志节校验（打点不改变业务行为）。
+出口打点字段按 11.1 日志节校验（打点不改变业务行为）。段粒度提前写（D149、
+R49 同步段写）用带段就绪访问口的接收侧替身驱动，覆盖段就绪即写段记账、层
+出口按段提前放行、请求级路径防双写与单层形态整块路径回归。
 """
 
 import logging
@@ -644,3 +646,172 @@ def test_wait_exits_failed_when_write_block_fails(hub):
     assert len(records) == 1
     assert records[0].exit_type == "failed"
     assert records[0].wait_ms == 20
+
+# --------------------------------------------- 段粒度提前写（D149/R49）
+
+
+class FakeSegmentFetch(FakeFetch):
+    """带段粒度访问口的接收侧视图假实现（D149）：块级状态与整块数据沿用
+    FakeFetch，段就绪集合按块注入，段字节从整块载荷按段偏移切片。"""
+
+    def __init__(self, payload: bytes, num_layers: int = 2) -> None:
+        super().__init__(payload)
+        self._segment_bytes = len(payload) // num_layers
+        self.segments: dict[str, set[int]] = {}
+
+    def segment_received(self, block_hash: str, layer_no: int) -> bool:
+        return layer_no in self.segments.get(block_hash, set())
+
+    def segment_data(self, block_hash: str, layer_no: int) -> memoryview | None:
+        if not self.segment_received(block_hash, layer_no):
+            return None
+        lo = layer_no * self._segment_bytes
+        return memoryview(self._payload)[lo : lo + self._segment_bytes]
+
+
+def test_ready_segments_written_and_recorded_before_block_done(hub):
+    # D149 段就绪即写段（R49 同步段写）：块未收齐时先到的段先拷进 HBM 并
+    # 单层记账，不等块内全部段收齐；剩余段与层事件到齐后按装配齐出口返回，
+    # 块槽位按段落位与整块写逐字节一致，写齐的块登记防双写键。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
+    payload = bytes((index * 3 + 11) % 251 for index in range(BLOCK_SPAN))
+    fetch = FakeSegmentFetch(payload)
+    _register_layers(connector)
+    _bind_hub(hub, fetch)
+    _arm_meta(connector, _plan(num_layers=2))
+    aggregator.register("r1", 0, 2)
+    rounds = iter(range(2))
+
+    def poll() -> None:
+        clock.advance(10)
+        step = next(rounds, None)
+        if step == 0:
+            # 块未收齐（接收缓冲 pending），块 h0 的层 0 段先到。
+            fetch.segments["h0"] = {0}
+            return
+        # 剩余段与层 0 段回执到齐。
+        fetch.segments["h0"] = {0, 1}
+        fetch.segments["h1"] = {0, 1}
+        aggregator.record("r1", "h0", 0, clock())
+        aggregator.record("r1", "h1", 0, clock())
+
+    connector._layer_wait_poll = poll
+    connector.wait_for_layer_load("layer0")
+    records = connector.drain_layer_waits()
+    assert len(records) == 1
+    assert records[0].exit_type == "assembled"
+    assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
+    assert ("r1", "h0") in connector._segment_written_blocks
+    assert ("r1", "h1") in connector._segment_written_blocks
+
+
+def test_layer_exit_released_by_ready_segments_without_block_tail(hub):
+    # D112/D149 层出口按段提前放行：层 0 两块的第 0 段写齐且层 0 事件聚合
+    # 齐即返回，不等层 1 段（块尾）收齐；层 1 段槽位保持零字节。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
+    payload = bytes((index + 7) % 251 for index in range(BLOCK_SPAN))
+    fetch = FakeSegmentFetch(payload)
+    _register_layers(connector)
+    _bind_hub(hub, fetch)
+    _arm_meta(connector, _plan(num_layers=2, deadlines=(90000, 90000)))
+    aggregator.register("r1", 0, 2)
+    rounds = iter(range(2))
+
+    def poll() -> None:
+        clock.advance(10)
+        step = next(rounds, None)
+        if step == 0:
+            fetch.segments["h0"] = {0}
+            fetch.segments["h1"] = {0}
+            aggregator.record("r1", "h0", 0, clock())
+            aggregator.record("r1", "h1", 0, clock())
+            return
+        # 层 0 出口未按段放行才会轮到本轮轮询，执行即失败。
+        pytest.fail("layer 0 exit should be released by ready segments")
+
+    connector._layer_wait_poll = poll
+    connector.wait_for_layer_load("layer0")
+    records = connector.drain_layer_waits()
+    assert len(records) == 1
+    assert records[0].exit_type == "assembled"
+    assert records[0].layer_no == 0
+    half = BLOCK_SPAN // 2
+    tensor = hub._regions[0].tensor[7].view(torch.uint8)
+    assert bytes(tensor[:half].tolist()) == payload[:half]
+    assert bytes(tensor[half:].tolist()) == bytes(half)
+
+
+def test_request_level_path_skips_rewrite_for_segment_written_blocks(hub):
+    # D149 防双写：等待侧已按段写齐的块，请求级完成路径不再整块重写；
+    # 装配回执照记、请求按同步放行形态落定，防双写键随请求级终态清理。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
+    payload = bytes((index * 2 + 5) % 251 for index in range(BLOCK_SPAN))
+    fetch = FakeSegmentFetch(payload)
+    _register_layers(connector)
+    _bind_hub(hub, fetch)
+    _arm_meta(connector, _plan(num_layers=2))
+    aggregator.register("r1", 0, 2)
+    fetch.segments["h0"] = {0, 1}
+    fetch.segments["h1"] = {0, 1}
+    aggregator.record("r1", "h0", 0, clock())
+    aggregator.record("r1", "h1", 0, clock())
+    connector.wait_for_layer_load("layer0")
+
+    # 等待侧写齐后换掉接收侧整块数据：请求级路径若整块重写会覆盖槽位。
+    fetch._payload = bytes([0xFF]) * BLOCK_SPAN
+    fetch.blocks["h0"] = "done"
+    fetch.blocks["h1"] = "done"
+    connector.bind_connector_metadata(
+        KVFerryConnectorMetadata(
+            loads=(
+                LoadPlan(
+                    request_id="r1",
+                    block_hashes=("h0", "h1"),
+                    vllm_block_ids=(7, 8),
+                    block_seq_start=0,
+                    block_size=4,
+                    num_layers=2,
+                ),
+            )
+        )
+    )
+    connector.start_load_kv(None)
+
+    assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
+    assert bytes(hub._regions[0].tensor[8].view(torch.uint8).tolist()) == payload
+    # 同步放行形态（D112/D138）不上报 finished_recving。
+    _, recving = connector.get_finished(set())
+    assert recving == set()
+    assert connector._segment_written_blocks == set()
+
+
+def test_single_layer_plan_keeps_whole_block_path(hub):
+    # num_layers<=1 保持整块路径与层 0 哨兵记账（主干形态零回归）：接收侧
+    # 视图具备段粒度访问口时单层计划不走段写分支，整块写落位且不登记防
+    # 双写键，请求级路径维持既有整块重写口径。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
+    payload = bytes((index + 3) % 251 for index in range(BLOCK_SPAN))
+    fetch = FakeSegmentFetch(payload)
+    _register_layers(connector)
+    _bind_hub(hub, fetch)
+    _arm_meta(connector, _plan())
+    aggregator.register("r1", 0, 2)
+    fetch.segments["h0"] = {0}
+    fetch.segments["h1"] = {0, 1}
+    fetch.blocks["h0"] = "done"
+    fetch.blocks["h1"] = "done"
+    aggregator.record("r1", "h0", 0, clock())
+    aggregator.record("r1", "h1", 0, clock())
+    connector.wait_for_layer_load("layer0")
+    # 块与事件预喂齐时等待零时长按装配齐出口返回，零等待不计（D114）。
+    assert connector.drain_layer_waits() == []
+    assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
+    assert connector._segment_written_blocks == set()

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import kvferry_connector.transfer as transfer_mod
+from kvferry_connector.assembly import _SegmentLedger
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.conn import recv_frame, send_frame
 from kvferry_connector.frame import (
@@ -387,3 +388,44 @@ def test_send_request_segment_failure_fails_block(monkeypatch):
     )
     engine._send_request(SimpleNamespace(block_id="hash-1"))
     assert failed == [("hash-1", "send_error:ConnectionError")]
+
+# ------------------------------------------------------- 视图段查询（D149）
+
+
+def test_engine_view_exposes_segment_queries():
+    # D149 视图段粒度访问口委托装配中心段账本：等待侧经 FetchView 段方法
+    # 读段就绪与槽视图切片；段收齐清账后返回未就绪，取数退块级整块字节。
+    engine = _make_engine(num_layers=2)
+    pool = engine._buffer
+    slot = pool.acquire()
+    seg_bytes = BLOCK_BYTES // 2
+    seg0 = bytes([0x31]) * seg_bytes
+    slot.view[:seg_bytes] = seg0
+    ledger = _SegmentLedger(slot)
+    ledger.received.add(0)
+    engine._assembly._segments["blk1"] = ledger
+    try:
+        assert engine.segment_received("blk1", 0) is True
+        assert engine.segment_received("blk1", 1) is False
+        assert bytes(engine.segment_data("blk1", 0)) == seg0
+        assert engine.segment_data("blk1", 1) is None
+        # 段收齐清账（块级数据面完成）：段查询返回未就绪。
+        engine._assembly._segments.pop("blk1")
+        assert engine.segment_received("blk1", 0) is False
+        assert engine.segment_data("blk1", 0) is None
+    finally:
+        pool.release(slot)
+
+
+def test_engine_view_segment_queries_without_assembly():
+    # 装配中心未建（块字节数未知，引擎未初始化）时段查询关闭返回 False/None。
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr="127.0.0.1:9101",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=0,
+    )
+    _engines.append(engine)
+    assert engine.segment_received("blk1", 0) is False
+    assert engine.segment_data("blk1", 0) is None

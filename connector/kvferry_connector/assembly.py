@@ -82,6 +82,10 @@ class Assembly:
     block_offset_of 时段内相对偏移 = 帧偏移 − 块 lookup 偏移，未注入时帧偏移
     即块内相对偏移（测试与单进程装置口径）。段失败经 on_segment_failed 上报
     （R91 段失败即块级失败），失败块的后续在飞段读掉丢弃。
+
+    等待侧段提前写经 segment_received/segment_view 读段账本就绪集合与槽视图
+    切片（D149）：段就绪即写段记账，不等块内全部段收齐；段收齐清账或块失败
+    后段查询关闭，块级取数由调用方经块状态与整块字节兜底。
     """
 
     def __init__(
@@ -357,6 +361,29 @@ class Assembly:
             return
         layer_no = rel // self._layer_bytes if rel >= 0 else -1
         self._on_segment_failed(request_id, block_id, layer_no, reason)
+
+    def segment_received(self, block_id: str, layer_no: int) -> bool:
+        """段就绪查询（D149）：读段账本就绪集合，供等待侧按段提前写。
+
+        段账本不在映射（块未开始收或段收齐已清账）或已并入失败（R91）时
+        返回 False，块级取数由调用方经块状态与整块字节兜底。
+        """
+        ledger = self._segments.get(block_id)
+        if ledger is None or ledger.discarded:
+            return False
+        return layer_no in ledger.received
+
+    def segment_view(self, block_id: str, layer_no: int) -> memoryview | None:
+        """段数据切片（D149）：槽视图按块内相对偏移 × _layer_bytes 切出
+        单层段字节。段未就绪、槽已随块级清账释放或块已失败时返回 None。
+        """
+        ledger = self._segments.get(block_id)
+        if ledger is None or ledger.discarded or ledger.slot is None:
+            return None
+        if layer_no not in ledger.received:
+            return None
+        rel = layer_no * self._layer_bytes
+        return ledger.slot.view[rel : rel + self._layer_bytes]
 
     def complete_assembly(self, request_id: str, block_id: str) -> bool:
         """worker 侧拷贝完成后按请求与块调用：释放槽并发装配完成事件（D64）。

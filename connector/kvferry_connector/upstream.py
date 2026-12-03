@@ -632,7 +632,10 @@ class FetchView(Protocol):
 
     state 取 pending、done、failed；data 只在 done 时返回块字节。可选
     tick()：worker 每 step 驱动一次，供传输引擎做期限判定与撤读（R41，
-    上游只有每 step 轮询的请求级快照）。
+    上游只有每 step 轮询的请求级快照）。可选段粒度访问口（D149）：
+    segment_received(block_hash, layer_no) 查段就绪、segment_data(
+    block_hash, layer_no) 取段字节切片，两者齐备且计划层数大于 1 时等待
+    侧按段提前写，缺席时退整块路径。
     """
 
     def block_bytes(self) -> int: ...
@@ -649,11 +652,16 @@ class SharedRegionFetchView:
     failed_hashes 记终态失败集合；state 按「偏移已登记」判 done。data 从
     附着视图按偏移切片返回只读块字节，拷进 HBM 后记装配回执，回执随 stats
     通道回流调度进程释放槽并推进块状态（D64）。
+
+    段粒度访问口（D149）：段字节数按块字节与层数本地推导（D148），层数随
+    计划喂入；偏移按块级数据面完成登记（段收齐才有偏移），段就绪查询等价
+    块级 done 判定，段数据按块内相对偏移 × 段字节切段。
     """
 
     def __init__(self, region: AttachedPinnedRegion, block_bytes: int) -> None:
         self._region = region
         self._block_bytes = block_bytes
+        self._num_layers = 1
         self._offsets: dict[str, int] = {}
         self._failed: set[str] = set()
         self._receipts: list[tuple[str, str]] = []
@@ -663,7 +671,9 @@ class SharedRegionFetchView:
         return self._block_bytes
 
     def update_plan(self, plan: LoadPlan) -> None:
-        """喂入本步装配计划：登记已收块偏移与终态失败集合。"""
+        """喂入本步装配计划：登记已收块偏移、终态失败集合与层数（D148）。"""
+        if plan.num_layers > 1:
+            self._num_layers = plan.num_layers
         if not plan.block_offsets:
             return
         for index, block_hash in enumerate(plan.block_hashes):
@@ -688,6 +698,20 @@ class SharedRegionFetchView:
         if offset is None:
             return None
         return self._region.view[offset : offset + self._block_bytes]
+
+    def segment_received(self, block_hash: str, layer_no: int) -> bool:
+        """段就绪查询（D149）：偏移按块级数据面完成登记，块级 done 蕴含
+        全部段就绪。"""
+        return block_hash in self._offsets
+
+    def segment_data(self, block_hash: str, layer_no: int) -> memoryview | None:
+        """段数据切片（D149）：槽视图按块内相对偏移 × 段字节切段。"""
+        offset = self._offsets.get(block_hash)
+        if offset is None:
+            return None
+        segment_bytes = self._block_bytes // self._num_layers
+        lo = offset + layer_no * segment_bytes
+        return self._region.view[lo : lo + segment_bytes]
 
     def note_assembled(self, request_id: str, block_hash: str) -> None:
         """拷进 HBM 后记装配回执（D64），随 stats 通道回流调度进程。"""
@@ -1083,6 +1107,43 @@ class AssemblyHub:
             return None
         return executor(vllm_block_id, memoryview(data), on_done)
 
+    def write_segment(self, vllm_block_id: int, offset: int, data: memoryview | bytes) -> bool:
+        """把一个层段字节按块内相对偏移写进 HBM 块槽位（D149）。
+
+        段号 l 的块内相对偏移 = l × 段字节数（块字节整除层数，D148）；区域
+        解析与长度校验口径与 write_block 同一解析链，越界或空段拒绝写入，
+        段区间与各区域区间取交集逐区域落位。异步执行器版（R49 传输 stream
+        提交）后续接入时复用本解析链，等待回调路径当前同步写。
+        """
+        with self._lock:
+            regions = list(self._regions)
+        if not regions:
+            return False
+        payload = memoryview(data)
+        span_total = max(region.base + region.tensor.shape[1] for region in regions)
+        if offset < 0 or not len(payload) or offset + len(payload) > span_total:
+            logger.warning(
+                "assembly write_segment block_id=%d offset=%d bytes=%d want=%d "
+                "result=length_mismatch",
+                vllm_block_id,
+                offset,
+                len(payload),
+                span_total,
+            )
+            return False
+        seg_end = offset + len(payload)
+        for region in regions:
+            lo = max(offset, region.base)
+            hi = min(seg_end, region.base + region.tensor.shape[1])
+            if lo >= hi:
+                # 段区间与本区域无交集，跳过。
+                continue
+            src = torch.frombuffer(
+                bytearray(payload[lo - offset : hi - offset]), dtype=torch.int8
+            )
+            region.tensor[vllm_block_id][lo - region.base : hi - region.base].copy_(src)
+        return True
+
     def read_block(self, vllm_block_id: int) -> bytes | None:
         """读一个 vLLM 块的全部 KV 字节，布局与 write_block 同一解析链。
 
@@ -1448,6 +1509,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 会把重算请求再次截断。
         self._retract_sync_reported: set[str] = set()
         self._async: dict[str, _AsyncLoad] = {}
+        # 等待侧已按段写齐的块（D149 段粒度提前写防双写）：键 (请求 id,
+        # 块哈希)，请求级完成路径据此跳过整块重写，请求级终态落定时清理。
+        self._segment_written_blocks: set[tuple[str, str]] = set()
         # worker 侧共享中转区接线（D63）：attached 视图与区名，首条带区名
         # 的 meta 触发映射，视图挂进接收视图位供装配路径消费。
         self._shared_region: str | None = None
@@ -2963,6 +3027,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         ):
             state = fetch.state(request_id, block_hash)
             if state == "done":
+                if (request_id, block_hash) in self._segment_written_blocks:
+                    # 等待侧已按段写齐该块（D149 段粒度提前写）：不整块重写，
+                    # 装配回执照记（D64），槽释放链路不变。
+                    self._note_shared_assembled(fetch, request_id, block_hash)
+                    continue
                 data = fetch.data(block_hash)
                 if data is None or not self._hub.write_block(vllm_block_id, data):
                     failed.append(block_hash)
@@ -3025,6 +3094,11 @@ class KVFerryConnector(KVConnectorBase_V1):
                 continue
             state = fetch.state(request_id, block_hash)
             if state == "done":
+                if (request_id, block_hash) in self._segment_written_blocks:
+                    # 等待侧已按段写齐该块（D149 段粒度提前写）：跳过异步
+                    # 提交防整块重写，装配回执照记（D64）。
+                    self._note_shared_assembled(fetch, request_id, block_hash)
+                    continue
                 data = fetch.data(block_hash)
                 if data is None:
                     record.submitted.add(vllm_block_id)
@@ -3103,6 +3177,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         request_id = plan.request_id
         self._reported.add(request_id)
+        # 段粒度提前写的防双写记账随请求终态清理（D149）。
+        self._segment_written_blocks = {
+            key for key in self._segment_written_blocks if key[0] != request_id
+        }
         if not self._layered_prefill:
             self._finished_recving.add(request_id)
         if failed_hashes:
@@ -3252,15 +3330,25 @@ class KVFerryConnector(KVConnectorBase_V1):
     ) -> bool:
         """驱动本步计划块的装配写块（D64 装配回执语义）：传输完成（接收
         缓冲就绪）的块就地写进 HBM 块槽位，等待出口的装配齐蕴含数据
-        resident。D115 异步拷贝执行器接入后此路径改为提交异步拷贝（R49），
-        当前同步写。写确认按层段展开（D109：每块参与全部层段），段收齐的
-        块整块写完后逐层记 (请求 id, 块哈希, 层号)。写失败（长度不符或数据
-        面异常）返回 False 按失败出口返回，请求级收尾由后续 step 的既有装配
-        路径兜底（同块再次写块失败进 invalid_block_ids 重算通道）。"""
+        resident。写确认按层段展开（D109：每块参与全部层段）。计划层数
+        大于 1 且接收侧视图具备段粒度访问口时按段提前写（D149/R49 同步段
+        写）：已收齐的层段即拷进 HBM 并单层记 (请求 id, 块哈希, 层号)，不
+        等块内全部段收齐；其余形态整块写完逐层展开记账，主干形态
+        num_layers=1/0 记层 0 哨兵，保证跳过判定与记账键一致，重复驱动不
+        重写。写失败（长度不符或数据面异常）返回 False 按失败出口返回，
+        请求级收尾由后续 step 的既有装配路径兜底（同块再次写块失败进
+        invalid_block_ids 重算通道）。"""
         fetch = self._fetch_view()
         if fetch is None:
             return True
+        segment_access = callable(getattr(fetch, "segment_received", None)) and (
+            callable(getattr(fetch, "segment_data", None))
+        )
         for plan in waits:
+            if segment_access and plan.num_layers > 1:
+                if not self._assemble_ready_segments(fetch, plan, written):
+                    return False
+                continue
             for index, block_hash in enumerate(plan.block_hashes):
                 if (plan.request_id, block_hash, 0) in written or index >= len(
                     plan.vllm_block_ids
@@ -3279,6 +3367,73 @@ class KVFerryConnector(KVConnectorBase_V1):
                     written.add((plan.request_id, block_hash, layer_no))
         return True
 
+    def _assemble_ready_segments(
+        self, fetch: FetchView, plan: LoadPlan, written: set[tuple[str, str, int]]
+    ) -> bool:
+        """单计划段粒度提前写（D149/R49 同步段写）：逐段查就绪、切段拷进
+        HBM 块槽位并单层记账，先到的段先写先确认，等待出口按段提前放行。
+
+        段字节数按块字节与计划层数本地推导（D148），段号 l 的块内相对偏移
+        = l × 段字节数；段数据从装配中心段账本槽视图切片，段未就绪而块已
+        收齐时退整块字节切片。段失败（R91）经块状态表进失败出口，写路径
+        不重复判定。块内全部段写齐时登记防双写键，请求级完成路径据此跳过
+        整块重写（D64 回执照记）。
+        """
+        request_id = plan.request_id
+        span = self._hub.block_bytes
+        if span is None:
+            return False
+        segment_bytes = span // plan.num_layers
+        for index, block_hash in enumerate(plan.block_hashes):
+            if index >= len(plan.vllm_block_ids):
+                continue
+            state = fetch.state(request_id, block_hash)
+            if state == "failed":
+                continue
+            vllm_block_id = plan.vllm_block_ids[index]
+            for layer_no in range(plan.num_layers):
+                if (request_id, block_hash, layer_no) in written:
+                    continue
+                data = self._segment_payload(
+                    fetch, state, block_hash, layer_no, segment_bytes
+                )
+                if data is None:
+                    if state == "done":
+                        # 块已收齐却取不到段字节：数据面异常，与整块路径
+                        # data 缺席同口径按失败出口返回。
+                        return False
+                    continue
+                if not self._hub.write_segment(
+                    vllm_block_id, layer_no * segment_bytes, data
+                ):
+                    return False
+                written.add((request_id, block_hash, layer_no))
+            if all(
+                (request_id, block_hash, layer_no) in written
+                for layer_no in range(plan.num_layers)
+            ):
+                self._segment_written_blocks.add((request_id, block_hash))
+        return True
+
+    @staticmethod
+    def _segment_payload(
+        fetch: FetchView,
+        state: str,
+        block_hash: str,
+        layer_no: int,
+        segment_bytes: int,
+    ) -> memoryview | None:
+        """段字节取数（D149）：段就绪查询优先走段账本槽视图切片，段未就绪
+        而块已收齐时退整块字节切片（单段式快照与共享区视图口径）。"""
+        if fetch.segment_received(block_hash, layer_no):
+            return fetch.segment_data(block_hash, layer_no)
+        if state == "done":
+            whole = fetch.data(block_hash)
+            if whole is not None:
+                lo = layer_no * segment_bytes
+                return whole[lo : lo + segment_bytes]
+        return None
+
     def _layer_blocks_written(
         self,
         waits: list[LoadPlan],
@@ -3288,8 +3443,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         """该层段写块确认判定（D64）：接收侧视图未接线时退层事件口径。
 
         层段化后每块参与全部层段（D109），写确认按 (请求 id, 块哈希, 层号)
-        记账；当前同步写路径在块收齐写块时逐层展开记账，段粒度写块随
-        D115/R49 stream 执行器接入后逐段记账。
+        记账；等待侧段粒度提前写已接入（D149 同步段写），段就绪即逐段
+        记账，层出口按段提前放行，不再等块尾整块写完。
         """
         fetch = self._fetch_view()
         if fetch is None:

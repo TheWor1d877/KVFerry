@@ -327,3 +327,88 @@ def test_receive_data_without_reserved_slot_acks_failed_no_acquire():
     finally:
         a.close()
         b.close()
+
+# ------------------------------------------------------- 段账本只读口（D149）
+
+
+def _segment_frame(rel: int, data: bytes, block_id: str = "blk1") -> Frame:
+    """层段数据帧：帧偏移即块内相对偏移（未注入 block_offset_of 口径）。"""
+    return Frame(
+        type=FRAME_DATA,
+        block_id=block_id,
+        segment_offset=rel,
+        length=len(data),
+        data=data,
+    )
+
+
+def test_segment_view_and_received_expose_ready_segments():
+    # D149 段就绪查询与段数据切片：段就绪后等待侧读槽视图切片，未就绪段
+    # 返回 False/None；段未收齐不产生块级完成事件。
+    pool = PinnedPool(64, 64)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete, num_layers=2)
+    a, b = _pair()
+    try:
+        seg0 = bytes([0x11]) * 32
+        a.sendall(encode(_segment_frame(0, seg0)))
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.segment_received("blk1", 0) is True
+        assert asm.segment_received("blk1", 1) is False
+        assert bytes(asm.segment_view("blk1", 0)) == seg0
+        assert asm.segment_view("blk1", 1) is None
+        assert rec.events == []
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.result == RESULT_OK
+    finally:
+        a.close()
+        b.close()
+
+
+def test_segment_view_blocked_after_block_discard():
+    # R91 段失败按块级失败处理：discard 清段账本（调度侧槽形态标记放弃）
+    # 后段就绪与切片关闭，等待侧经块状态表进失败出口。
+    pool = PinnedPool(64, 64)
+    rec = _Recorder()
+    reserved = pool.acquire()
+    asm = Assembly(
+        pool,
+        rec.copy_to_hbm,
+        rec.on_complete,
+        num_layers=2,
+        slot_provider=lambda bid: reserved,
+    )
+    a, b = _pair()
+    try:
+        seg0 = bytes([0x22]) * 32
+        a.sendall(encode(_segment_frame(0, seg0)))
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.segment_received("blk1", 0) is True
+        assert asm.discard("r1", "blk1") is False
+        assert asm.segment_received("blk1", 0) is False
+        assert asm.segment_view("blk1", 0) is None
+    finally:
+        a.close()
+        b.close()
+
+
+def test_segment_queries_closed_after_block_completed():
+    # 段收齐清账（块级数据面完成）：段查询返回未就绪，等待侧取数退块级
+    # 状态与整块字节兜底；槽内整块字节经 copy_to_hbm 落位。
+    pool = PinnedPool(64, 64)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete, num_layers=2)
+    a, b = _pair()
+    try:
+        seg0 = bytes([0x11]) * 32
+        seg1 = bytes([0x22]) * 32
+        a.sendall(encode(_segment_frame(0, seg0)) + encode(_segment_frame(32, seg1)))
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.segment_received("blk1", 0) is False
+        assert asm.segment_view("blk1", 0) is None
+        assert rec.copies == [(seg0 + seg1, "blk1", 0)]
+        assert len(rec.events) == 1
+    finally:
+        a.close()
+        b.close()

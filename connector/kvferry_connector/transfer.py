@@ -136,6 +136,22 @@ class TransferEngine:
         entry = self._received.get(block_hash)
         return entry[1] if entry is not None else None
 
+    def segment_received(self, block_hash: str, layer_no: int) -> bool:
+        """段就绪查询（D149）：读装配中心段账本就绪集合，供等待侧按段
+        提前写；装配中心未建时返回 False。"""
+        assembly = getattr(self, "_assembly", None)
+        if assembly is None:
+            return False
+        return assembly.segment_received(block_hash, layer_no)
+
+    def segment_data(self, block_hash: str, layer_no: int) -> memoryview | None:
+        """段数据切片（D149）：装配槽视图按块内相对偏移 × 层段字节切段；
+        段收齐清账后返回 None，取数由等待侧经块级整块字节兜底。"""
+        assembly = getattr(self, "_assembly", None)
+        if assembly is None:
+            return None
+        return assembly.segment_view(block_hash, layer_no)
+
     def block_bytes(self) -> int:
         return self._block_bytes
 
