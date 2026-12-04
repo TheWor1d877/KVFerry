@@ -5,6 +5,14 @@
 
 ## 未发布
 
+- 存储节点事件环形缓冲容量上调并新增配置键（D171，issue #6）：容量 4096 小于 bench 单轮事件量约 1.5 万条，重报收齐清除 resync 后缓冲随即再溢出，resync 反复置位使索引长期失真；新增 `event_buffer_capacity` 配置键，缺省 65536（正式跑最大单轮事件量乘两轮叠加与安全系数 2 后取 2 的幂），常驻内存增量约 14 MB，单轮事件量不再触发覆盖置 resync
+- 决策服务事件流回放改批量合并（D168、R105，issue-5）：接收与应用分两个执行体，传输通道内立即可用的事件攒成一批，一批一次锁提交与一次确认，批内按到达序逐条应用与逐条应用同结果；补万条事件回放吞吐与等价性单测，重建窗口不再被事件补传逐条粒度拖延至覆盖整轮
+- 存储节点新增 Prometheus 指标端点与指标族（D153-D159）：`-metrics-listen` 独立 HTTP 监听挂 /metrics，`kferry_storage_` 前缀五指标——读回分层计数（result 标签）、写入计数、驱逐计数（reason 标签）、占用段数 gauge、事件缓冲 lag gauge；补事件缓冲覆盖 warn 打点（仅未确认事件被覆盖时打）
+- 决策服务新增 Prometheus 指标端点与指标族（D160-D167）：`-admin-listen` 的 HTTP 服务改 ServeMux 挂 /metrics（/healthz 判据不变，同开关），`kferry_decision_` 前缀五指标——决策查询计数（action 标签）与耗时分布、在飞裁决数、退回状态与进入计数（reason 标签）；补四个上报入口入参拒收 warn 打点；被动聚合样本登记接线经 `KVFERRY_DECISION_PASSIVE_ENABLED` 开启，缺省关闭
+- connector 重叠观测接线（D101、R71）：`overlap_metrics_enabled` 开启后按请求记录三时刻（请求到达、取回发起、装配完成放行，同取传输引擎单调时钟毫秒），齐备行经 overlap_rows 供 bench 解析，缺省关闭零开销直通
+- 网关补健康集为空的全摘不可用 warn 打点（request_id、reason=unavailable）
+- D91 修订：决策本机登记块的账目路径从 nvme-direct 行改到 tcp-loopback 行——本机块取回实际走存储节点本机 tcp 数据通道（connector 统一帧协议，无介质直读旁路），按 nvme-direct 行 0.65 GiB/s 估账使取回账恒大于重算账、在线决策全程判重算；响应层位逆映射同步补 tcp-loopback 键，nvme-direct 行保留给将来的介质直读路径
+- calibrate 回环标定修复（R21）：_measure_tcp_loopback sink 收满一轮即关连接致第二轮 sendall BrokenPipe，改逐轮收满回确认；tcp-loopback 梯子定 (8, 256, 1024, 4096)（64/128 MiB 档稳定慢形态约 2.1 GiB/s，与稳态断开且不在真实取回工作点）；残差与相邻档线性检查豁免最小档、残差容许值改 max(批内极差, 档耗时 10%)
 - 层段化 connector 侧落地（D146-D152）：帧寻址带块内范围与发送端范围校验、段账本按（块哈希，层序号）记账与段丢弃、层事件按段聚合、层数本地推导（显式声明优先、布局兜底、非整除降级）、出队统一 (绝对期限, 块序)、等待侧段粒度记账；修复层账本跨节点拆条分批 enqueue 的对齐缺陷
 - worker 段粒度提前写 HBM（R49 接入段粒度）：已收齐层段提前拷进 HBM 并逐段记写确认，层等待出口按段提前放行；请求级完成路径防双写，主干整块路径零改动
 - 传输槽所有权单一化（D63/D64）：出队预占槽与接收侧装配同池双占导致大块取回必挂 slot_unavailable 且双释放崩溃；接收侧经 slot_provider 复用预占槽，槽释放统一归调度侧

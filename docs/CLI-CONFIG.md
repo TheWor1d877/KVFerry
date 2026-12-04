@@ -15,7 +15,7 @@ KVFerry 有三个服务端组件，没有独立客户端 CLI。每个组件读�
 ## kvferry-storage
 
 ```
-kvferry-storage --config PATH --spec-file PATH [--admin-listen ADDR]
+kvferry-storage --config PATH --spec-file PATH [--admin-listen ADDR] [--metrics-listen ADDR]
 ```
 
 | flag | 默认值 | 说明 |
@@ -23,6 +23,7 @@ kvferry-storage --config PATH --spec-file PATH [--admin-listen ADDR]
 | `--config` | 无，必填 | YAML 配置文件路径，缺失打印 `--config is required` 退 1 |
 | `--spec-file` | 无，必填 | 引擎 KVCacheSpec JSON 文件路径 |
 | `--admin-listen` | 空，不启用 | 管理端点监听地址，bench 装置清态复位用（`POST /admin/reset`），部署不配置 |
+| `--metrics-listen` | 空，不启用 | 指标端点监听地址，独立 HTTP 监听挂 /metrics，Prometheus 文本格式（D154） |
 
 必填配置键五个，缺一个或多个时一次性列出全部缺失键名：`node_id`、`decision_endpoint`、`data_dir`、`capacity_bytes`、`engine_endpoint`。`capacity_bytes` 必须大于 0。
 
@@ -75,7 +76,7 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 ## kvferry-decision
 
 ```
-kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N]
+kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-admin-listen ADDR]
 ```
 
 | flag | 默认值 | 说明 |
@@ -83,6 +84,7 @@ kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N]
 | `-listen` | `:9200` | gRPC 监听地址，健康检查同端口 |
 | `-nodes` | 空 | 存储节点编号名单，逗号分隔，作为重启后重建窗口的登记节点集合；须与各机 ConfigMap 的 `node_id` 一致 |
 | `-decision_rpc_timeout_ms` | `100` | 决策查询处理时限毫秒数，负值退 2 |
+| `-admin-listen` | 空，不启用 | HTTP 管理端点监听地址，挂 /healthz 与 /metrics（D87、D161），同开关，空为都不暴露 |
 
 ### 环境变量
 
@@ -105,6 +107,7 @@ kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N]
 | `KVFERRY_DECISION_WARMUP_BLOCK_BYTES` | 未设置 | 升温单块字节，非正时整批字节为零不升温 |
 | `KVFERRY_DECISION_FALLBACK_EVENT_PATH` | 空 | 退回事件表落盘路径，不设置时事件只打日志 |
 | `KVFERRY_DECISION_RETENTION_EVENT_PATH` | 空 | 驱逐事件表落盘路径，不设置时事件只打点 |
+| `KVFERRY_DECISION_PASSIVE_ENABLED` | 未设置 | 取 `1` 或 `true` 开启被动样本登记，决策查询完成按会话登记间隔样本（D167） |
 
 健康判据：重建窗口关闭且无失联节点；窗口开着或存在失联节点时 grpc.health.v1 报不健康。
 

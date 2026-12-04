@@ -19,22 +19,75 @@ bench 不暴露抓取端点：装置产出是数据目录里的轮次统计与�
 calibrate 不暴露指标端点：漂移与重标的观测走 D35 事件流，越阈窗口数、重标耗时与降级窗口时长从 expire、recalibrate、degrade 三类事件统计得出；表值与偏差的明细随版本目录的表文件与 manifest 落盘，对账按版本号与 calibrated_at 关联。接入 Prometheus 时在本节按通用约定补指标族清单与标签，候选为越阈窗口计数、重标耗时 gauge 与生效表版本信息。
 ## 存储节点
 
-存储节点与决策服务当前不暴露 /metrics 端点：命中率分层统计从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节），失联跳过由决策侧命中查询跳过失联节点产生。接入 Prometheus 时按通用约定补指标族，五类命中落在读回计数指标的 result 标签上，标签取值与含义：
+存储节点经启动参数 `--metrics-listen` 启用指标端点（D154）：取空不启用；启用时起独立 HTTP 监听挂 /metrics，Prometheus 文本格式，不复用 admin 端点。决策服务指标端点见下文决策服务节。指标基建（D153）：指标名统一 `kferry_storage_` 前缀，全部指标默认带 module=storage 标签。指标族与标签：
+
+| 指标名                         | 类型    | 标签    | 含义                                    |
+|--------------------------------|---------|---------|-----------------------------------------|
+| `kferry_storage_get_total`     | counter | result  | 读回请求计数，result 取值见下表         |
+| `kferry_storage_put_total`     | counter | result  | 写入计数，result 区分完成与拒收         |
+| `kferry_storage_evict_total`   | counter | reason  | 驱逐计数，reason 记水位、pin 配额、抽读 |
+| `kferry_storage_used_segments` | gauge   | node_id | 占用段数，容量水位按段总数换算          |
+| `kferry_storage_event_lag`     | gauge   | node_id | 事件缓冲中未确认的 seq 数               |
+
+读回计数 result 取值与含义：
 
 | result 取值       | 含义         |
 |-------------------|--------------|
 | `hit_nvme`        | 本机盘读     |
 | `hit_cache`       | 读缓存       |
 | `hit_remote`      | 远端命中     |
-| `skip_unreachable`| 失联跳过     |
-| `miss`            | 未命中       |
+| `failed`          | 读回失败，reason 为块不存在或段复用的计数即未命中 |
 
-候选指标族（命名按 `kferry_<模块>_<指标名>` 通用约定）：
+写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch，下沉回收不计入（D157）。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。
 
-| 指标名                         | 类型    | 标签    | 含义                                    |
-|--------------------------------|---------|---------|-----------------------------------------|
-| `kferry_storage_get_total`     | counter | result  | 读回请求计数，result 五类取值见上表     |
-| `kferry_storage_put_total`     | counter | result  | 写入计数，result 区分完成与拒收         |
-| `kferry_storage_evict_total`   | counter | reason  | 驱逐计数，reason 记水位、pin 配额、抽读 |
-| `kferry_storage_used_segments` | gauge   | node_id | 占用段数，容量水位按段总数换算          |
-| `kferry_storage_event_lag`     | gauge   | node_id | 事件缓冲中未确认的 seq 数               |
+## 决策服务
+
+决策服务经 `-admin-listen` 的 HTTP 管理端点暴露 /metrics（D161）：Prometheus 文本格式，与 /healthz 同端口同 ServeMux 同开关，`-admin-listen` 为空时指标与健康端点都不暴露。指标基建（D160）挂 decision/internal/telemetry：指标名统一 `kferry_decision_` 前缀，全部指标默认带 module=decision 标签，业务侧构造即登记。指标族与标签：
+
+| 指标名                                   | 类型      | 标签   | 含义                                                |
+|------------------------------------------|-----------|--------|-----------------------------------------------------|
+| `kferry_decision_query_total`            | counter   | action | 决策查询计数（D162），action 取值见下表             |
+| `kferry_decision_query_duration_seconds` | histogram | 无     | 决策查询耗时分布（D163），供开销判定对账（D75、D90） |
+| `kferry_decision_inflight_queries`       | gauge     | 无     | 在飞裁决数（D164），裁决 goroutine 进出场各增减      |
+| `kferry_decision_fallback_state`         | gauge     | 无     | 退回状态机当前状态（D165），0 正常 1 退回            |
+| `kferry_decision_fallback_enter_total`   | counter   | reason | 退回进入计数（D166），reason 取值见下表             |
+
+决策查询计数 action 取值与含义：
+
+| action 取值       | 含义                                                         |
+|-------------------|--------------------------------------------------------------|
+| `retrieve`        | 动作取回                                                     |
+| `recompute`       | 动作重算，含退回覆盖为重算（D74）与强制重算旁路（D125）       |
+| `not_retrievable` | 形态或索引判不可取回（D70）                                   |
+| `timeout`         | 决策查询超时，按重算处理以 timeout 标签记（D69）             |
+
+退回进入计数 reason 取值（D74 触发原因）：
+
+| reason 取值     | 含义                       |
+|-----------------|----------------------------|
+| `table_version` | 代价表缺失或过期           |
+| `probe_drift`   | 主动探针偏差连续窗口越阈   |
+| `overhead`      | 决策开销超标               |
+
+指标采集只读不写业务状态：计数挂既有打点分支，耗时直方图挂处理耗时计算点，在飞 gauge 经裁决 goroutine 进出场增减、退回状态 gauge 经采集器读状态机 State() 读数；注册器未注入时指标不登记，业务行为不变（D160）。被动聚合样本登记（D167）不产指标：登记与窗口聚合的观测走决策侧日志（docs/logging.md 决策服务侧表被动聚合窗口行）。
+
+## 取回组件
+
+connector 当前不暴露 /metrics 端点：档位回路的观测走 get_kv_connector_stats 统计通道（vLLM 引擎既有 stats 接口，调度器侧每步返回 decode 步时间读数喂回路窗口，读数取相邻两次调用的时钟差，单位秒，与反向子表基线行同口径，首步与时钟未推进的步无读数；worker 侧返回层号读数与装配回执集合），失败与状态迁移的观测走日志。每层等待时长按层序号逐条记录（D114，指标名 `layer_wait_ms`，单位毫秒），worker 侧落记录并在等待回调返回时打点，等待时长为零的层不计；bench 装置按轮时间窗解析后按层聚合出分布，层间流水对照的两组分开报。接入 Prometheus 时在本节按通用约定补指标族与标签，候选为取回请求计数（result 标签取 ok、partial、failed）、撤读计数、改判计数、在飞块数 gauge 与中转区槽占用 gauge。
+
+重叠执行的观测口径（D101、R71）：每请求记录三个时刻，请求到达取引擎请求入口时刻，取回发起取该请求首批块出队时刻，装配完成放行取请求级终态时刻，三点都取传输引擎单调时钟毫秒。三取点接线在 connector 调度进程侧（upstream.py）：请求到达挂命中查询入口，取回发起挂传输调度出队首发回调，装配完成放行挂 D61 终态回调；采集经 kv_connector_extra_config 的 overlap_metrics_enabled 开关装配，缺省关闭，关闭时不采集、不产三时刻行。占比计算组件在 connector 侧单点实现（metrics.py），重叠窗口取取回发起至装配完成放行，窗口内其他请求计算步推进的累计时长为重叠时长，占比为重叠时长除以窗口时长；分子由引擎逐步落盘的步时间（steps.jsonl，与钩子 step 上报同构，D88）按窗口切分求和而来。
+
+占比逐请求落盘进 overlap.jsonl，行字段：
+
+| 字段 | 含义 |
+|------|------|
+| request_id | 请求 id |
+| mode | 组模式，overlap 或 serial |
+| staging | 中转区口径，pinned 或 pageable |
+| arrived_ms | 请求到达时刻 |
+| fetch_start_ms | 取回发起时刻 |
+| released_ms | 装配完成放行时刻 |
+| window_ms | 重叠窗口时长 |
+| overlap_ms | 窗口内重叠时长，bench 标注后回写 |
+
+轮级按窗口时长加权聚合成轮值（总重叠时长除以总窗口时长）进 bench 报告。分报口径（D102）：pinned 主口径轮值进 overlap_ratio，pageable 降级窗口单独聚合进 overlap_ratio_pageable，各自出占比与首 token 时间，降级窗口不混进主口径。串行组口径：mode 为 serial 的行占比恒为零，串行组窗口内没有计算步，作占比口径的对照点。

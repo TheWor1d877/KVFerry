@@ -4,23 +4,25 @@
 
 ## 通用约定
 
-每条日志带 component 字段区分组件，取值 gateway、bench、storage、decision、connector，新增组件先在这里登记取值再落日志。请求正文、响应正文与 token 内容一律不落日志。组件进程把日志输出到 stdout 的 JSON 行，日志组件接入时按 stdout JSON 行对接，不写文件、不改 rotation。
+每条日志带 component 字段区分组件，取值 gateway、bench、storage、decision、connector、cost，新增组件先在这里登记取值再落日志。请求正文、响应正文与 token 内容一律不落日志，块字节不落日志、只记块哈希。组件进程把日志输出到 stdout 的 JSON 行，日志组件接入时按 stdout JSON 行对接，不写文件、不改 rotation。
 
 ## 网关
 
-log/slog 的 JSONHandler 输出到 stdout，五处打点：
+log/slog 的 JSONHandler 输出到 stdout，七处打点：
 
 | 打点     | 级别  | 字段                                      |
 |----------|-------|-------------------------------------------|
-| 启动     | info  | listen、upstreams                         |
+| 启动     | info  | listen、upstreams、version                |
 | 摘除     | warn  | node、failures                            |
 | 恢复     | info  | node                                      |
 | 改路     | info  | request_id、session、from、to、elapsed_ms |
+| 全摘不可用 | warn  | request_id、reason                        |
 | 请求失败 | error | request_id、error                         |
+| 停止     | error | error                                     |
 
-`request_id` 在请求未带 `X-Request-Id` 时为空串；`from` 与 `to` 是副本地址；`failures` 是触发摘除时的连续失败次数。
+`request_id` 在请求未带 `X-Request-Id` 时为空串；`from` 与 `to` 是副本地址；`failures` 是触发摘除时的连续失败次数；`version` 由构建期注入，缺省 dev；`listen` 与 `upstreams` 记启动配置值；`session` 是会话标识，无会话为空串；`error` 记读体或传输错误原文；`reason` 固定取 unavailable，记健康集为空的全摘不可用响应。
 
-改路日志在 transport 层打，请求失败日志在主流程打，两处都带 request_id，演练记录对账时按 request_id 关联。
+改路日志在 transport 层打，请求失败日志在主流程打，两处都带 request_id，演练记录对账时按 request_id 关联；摘除与恢复日志在探针回调返回后、锁外打。
 
 ## 实验装置
 
@@ -28,13 +30,18 @@ log/slog 的 JSONHandler 输出到 stdout，五处打点：
 
 ## 代价表
 
-事件日志按 D35 输出：stdout JSON 行，component 固定取 cost，无级别字段，按 event 字段区分 expire、recalibrate、degrade 三类。打点三处：探针进程判定路径行过期时打 expire 与 degrade start；重标执行器打 recalibrate start 与 end，end 带 result（success 或 fail）；被动统计聚合器判定长度档过期时打 expire 与 degrade start。degrade end 在重标成功落盘后随 recalibrate end 打，重标失败时降级窗口保持开启、不补 degrade end。公共字段 ts_ms、source、table、target；expire 另带 expected、observed、deviation_pct，分别记表值、实测值与偏差百分比。事件不含请求正文、token 内容与租户信息，路径名与长度档为非敏感字段，无需脱敏。标定命令的进度与失败原因写 stderr，不进事件流；日志组件按 stdout JSON 行对接事件流。
+事件日志按 D35 输出：stdout JSON 行，component 固定取 cost，无级别字段，按 event 字段区分 expire、recalibrate、degrade 三类。打点三处：探针进程判定路径行过期时打 expire 与 degrade start；重标执行器打 recalibrate start 与 end，end 带 result（success 或 fail）；被动统计聚合器判定长度档过期时打 expire 与 degrade start。degrade end 在重标成功落盘后随 recalibrate end 打，重标失败时降级窗口保持开启、不补 degrade end。公共字段 ts_ms、source、table、target；recalibrate 与 degrade 另带 phase（start 或 end）；expire 另带 expected、observed、deviation_pct，分别记表值、实测值与偏差百分比（取绝对值）。事件不含请求正文、token 内容与租户信息，路径名与长度档为非敏感字段，无需脱敏。
+
+事件输出集中在 calibrate/events.py，打点不改变任何业务状态；探针与被动聚合器所在进程内其余输出一律走 stderr，事件流保持纯 JSON 行。标定命令的进度与失败原因写 stderr，不进事件流；探针偏差上报走决策服务一元方法（D130、D131），不进事件流，上报失败记 warning 走 stderr，决策侧受理打点见存储节点节决策侧表。日志组件按 stdout JSON 行对接事件流。
+
 ## 存储节点
 
 存储节点（component=storage）与决策服务（component=decision）都是 stdout JSON 行。块字节与 prompt 内容不落日志，只记块哈希；请求级打点带 trace_id，过程级打点省略。节点侧打点位置与字段：
 
 | 打点             | 级别      | 字段                                                                          |
 |------------------|-----------|-------------------------------------------------------------------------------|
+| 进程启动         | info      | node_id、result、version                                                      |
+| 管理端点监听     | info/warn | node_id、result、reason                                                       |
 | 启动口径校验     | info      | node_id、spec、segments、duration_ms、result                                  |
 | 口径变更         | warn      | node_id、spec、duration_ms、reason、result                                    |
 | 清空重建完成     | info      | node_id、spec、segments、duration_ms、result                                  |
@@ -45,22 +52,146 @@ log/slog 的 JSONHandler 输出到 stdout，五处打点：
 | 读回失败         | warn      | trace_id、node_id、block_hash、reason、result、layer、duration_ms             |
 | 段校验失败       | error     | node_id、block_hash、segment_seq、reason、result                              |
 | 驱逐             | info      | node_id、block_hash、segment_seq、reason、watermark_pct、result               |
-| 下沉             | info      | node_id、block_hash、target、duration_ms、result、layer                       |
+| 下沉             | info/warn | node_id、block_hash、target、bytes、duration_ms、reason、result、layer        |
+| 下沉受理         | info      | trace_id、node_id、block_hash、duration_ms、result                            |
+| 心跳             | info/warn | node_id、shard_index、reason、result                                          |
+| pin 变更         | info/warn | node_id、block_hash、reason、result                                           |
+| 环重建           | info      | node_count、result                                                            |
+| seq 高水位落盘   | warn      | node_id、reason、result                                                       |
+| 清单快照落盘     | warn      | node_id、reason、result                                                       |
+| resync 状态变更  | info      | node_id、seq、reason、result                                                  |
 | 事件流连接与断开 | info/warn | node_id、seq、retry、reason、result                                           |
+| 缓冲覆盖         | warn      | node_id、seq、count、result                                                   |
 | 对账             | info/warn | node_id、block_hash、segment_seq、reason、result                              |
+| 复位             | info/warn | node_id、entries、reason、result                                              |
 
-`spec` 是口径四项的紧凑描述（block_bytes、precision、bytes_per_token、alignment_pad），启动四处打点必带；`result` 区分读回五类去向（hit_nvme、hit_cache、hit_remote、failed 与对账结果），命中率分层统计从这里聚合。同一请求的完成与拒收打点经 trace_id 关联。
+`spec` 是口径四项的紧凑描述（block_bytes、precision、bytes_per_token、alignment_pad），启动四处打点必带；`result` 区分读回五类去向（hit_nvme、hit_cache、hit_remote、failed 与对账结果），命中率分层统计从这里聚合；pin 配额回收并入 pin 变更打点，事件流首次补传完成前跳过的心跳并入心跳打点（reason 记等待补传）。同一请求的完成与拒收打点经 trace_id 关联。缓冲覆盖打点只在被覆盖事件未确认时打（覆盖已确认事件不产生续传缺口），seq 记被覆盖事件序号，单次覆盖一条即区间起止，count 记覆盖条数。
 
 决策服务侧打点位置与字段：
 
-| 打点             | 级别      | 字段                                                         |
-|------------------|-----------|--------------------------------------------------------------|
-| 重建开始         | info      | node_id、nodes、shards、result                               |
-| 分片接收         | info      | trace_id、node_id、shard_index、entries、duration_ms、result |
-| 重建完成         | info      | node_id、nodes、shards、entries、duration_ms、result         |
-| 重报完成         | info      | trace_id、node_id、shards、entries、duration_ms、result      |
-| 重建窗口内未命中 | info      | trace_id、node_id、duration_ms、result                       |
-| 节点连接与断开   | info/warn | node_id、state_from、state_to、duration_ms、result           |
-| 判死与复活       | warn/info | node_id、state_from、state_to、duration_ms、result           |
+| 打点               | 级别      | 字段                                                                             |
+|--------------------|-----------|----------------------------------------------------------------------------------|
+| 服务启动           | info      | node_id、result（监听地址）、version                                             |
+| 重建开始           | info      | node_id、nodes、shards、result                                                   |
+| 分片接收           | info      | trace_id、node_id、shard_index、entries、duration_ms、result                     |
+| 重建完成           | info      | node_id、nodes、shards、entries、duration_ms、result                             |
+| 重报完成           | info      | trace_id、node_id、shards、entries、duration_ms、result                          |
+| 重建窗口内未命中   | info      | trace_id、node_id、duration_ms、result                                           |
+| 决策查询与超时     | info/warn | trace_id、request_id、session、action、entries、gear_blocks、full_blocks、reason、duration_ms、result |
+| 完成上报           | info      | request_id、duration_ms、result                                                  |
+| 完成上报拒收       | warn      | request_id、reason、result                                                       |
+| 节点连接与断开     | info/warn | node_id、state_from、state_to、duration_ms、result                               |
+| 判死与复活         | warn/info | node_id、state_from、state_to、duration_ms、result                               |
+| 下沉派发           | info/warn | node_id、session、entries、duration_ms、reason、result                           |
+| 保留查询           | info      | trace_id、session、entries、duration_ms、result                                  |
+| 保留查询拒收       | warn      | session、reason、result                                                          |
+| 保留决策打点       | info      | session、reason、result（reason 记动作取值）                                     |
+| 档位上报           | info      | replica_id、gear_blocks、full_blocks、gear_changed、gear_ts_ms、duration_ms、result |
+| 档位上报拒收       | warn      | replica_id、reason、result                                                       |
+| 探针偏差上报       | info      | probe_path、drifted、deviation_pct、probe_ts_ms、duration_ms、result             |
+| 探针偏差上报拒收   | warn      | probe_path、reason、result                                                       |
+| 退回进入与恢复     | warn/info | reason、state_from、state_to、duration_ms、result                                |
+| 被动聚合窗口       | info      | entries、duration_ms、result                                                     |
+| 升温派发与中止     | info/warn | session、entries、duration_ms、wasted_bytes、reason、result                      |
+| 代价表装载与重载   | warn      | reason、result                                                                   |
+| 决策记录写入       | warn      | request_id、result                                                               |
+| 违约事件           | warn      | session、request_id、reason、result                                              |
+| 事件批量应用       | info      | node_id、entries、seq、duration_ms、result                                       |
 
-重建完成打点记本次重建窗口的节点数、分片数与条目数；单节点重报完成另打重报完成打点，记该节点的分片数与条目数，两类打点不复用累计值。失联四态迁移经 state_from 与 state_to 记状态前后值，duration_ms 记当前状态持续时长。
+重建完成打点记本次重建窗口的节点数、分片数与条目数；单节点重报完成另打重报完成打点，记该节点的分片数与条目数，两类打点不复用累计值。失联四态迁移经 state_from 与 state_to 记状态前后值，duration_ms 记当前状态持续时长。决策查询打点在正常仲裁路径带当次算账档位读数 gear_blocks 与 full_blocks，旁路与占位裁决不带，超时按重算处理以超时打点代记；退回进入打点不带 duration_ms，恢复打点带窗口时长；升温派发打点带搬运估计耗时，中止打点带浪费字节与落空原因；下沉派发失败记 warn 不阻塞响应；决策记录写失败与回填请求 id 未命中打点不回错；违约事件写入器未注入时事件只打点不落盘，保留决策打点的 reason 记动作取值。完成上报、档位上报、探针偏差上报与保留查询四个入口的入参非法拒绝分支（InvalidArgument）各打一条拒收打点（D129、D130 拒绝口径），result 固定 rejected，reason 记拒绝原因；被动聚合窗口打点在关窗时输出（D167），entries 记窗口样本数，duration_ms 记窗口样本间隔均值毫秒，聚合器未装载时不打。事件批量应用打点只在多事件批输出，单事件批不打（D168），entries 记批条数，seq 记批应用后的确认位。
+
+存储节点与决策服务共用的结构化字段：
+
+| 字段                | 含义                                       |
+|---------------------|--------------------------------------------|
+| trace_id            | 关联同一次链路，请求级打点必带，过程级打点可空 |
+| node_id             | 标识节点，决策进程固定取 decision          |
+| block_hash          | 标识块                                     |
+| segment_seq         | 定位段                                     |
+| layer               | 区分层位或发送介质                         |
+| reason              | 记触发原因或错误文本                       |
+| seq                 | 记事件序号                                 |
+| bytes               | 记块字节数                                 |
+| duration_ms         | 记阶段耗时                                 |
+| result              | 记结果分类                                 |
+| retry               | 记事件流重试次数                           |
+| watermark_pct       | 记水位百分比                               |
+| spec                | 记口径四项紧凑描述                         |
+| target              | 记远端目标节点                             |
+| version             | 记二进制版本                               |
+| request_id          | 记推理请求标识                             |
+| source_node         | 记块来源存储节点                           |
+| state_from、state_to | 记状态迁移前后值                          |
+| rate_wait_ms        | 记令牌桶等待耗时                           |
+| path                | 记传输路径（tcp 或 rdma）                  |
+| frame_type          | 记数据通道帧类型                           |
+| conn_id             | 记数据通道连接标识                         |
+| hit、miss           | 记批量查询命中与未命中块数                 |
+| count               | 记事件缓冲覆盖条数                         |
+| blocks              | 记批级聚合块数                             |
+| node_count          | 记环成员节点数                             |
+| segments            | 记段总数                                   |
+| shards、entries     | 记清单分片数与条目数                       |
+| shard_index         | 记清单分片序号                             |
+| session             | 记会话标识                                 |
+| action              | 记决策动作                                 |
+
+pin 清单只记块哈希与到期时刻。
+
+## 传输引擎
+
+传输引擎打点覆盖发送端与接收端两侧：发送端落在存储节点进程，component 取 storage，沿用存储节点节字段表；接收端落在取回组件进程，component 取 connector。两侧都是 stdout JSON 行，块字节与 prompt 内容留在日志之外，日志只记块 id 与来源节点，日志不改变业务行为。
+
+发送端打点位置与字段：
+
+| 打点                                 | 级别      | 字段                                                          |
+|--------------------------------------|-----------|---------------------------------------------------------------|
+| 数据面监听（就绪与停止）             | info/warn | result（监听地址）、path、reason                              |
+| 传输路径选择（选中、非法、不可用）   | info/warn | path、reason、result                                          |
+| 数据面发送（send start 与 send done）| info      | trace_id、conn_id、block_id、segment_seq、frame_type、state_from、state_to、bytes、duration_ms、rate_wait_ms、layer、result |
+| 发送失败                             | warn      | trace_id、conn_id、block_id、segment_seq、frame_type、state_from、state_to、bytes、duration_ms、rate_wait_ms、result |
+| 批次发送完成                         | info      | node_id、conn_id、blocks、bytes、duration_ms、result          |
+| 结束确认接收                         | info      | trace_id、conn_id、block_id、frame_type、result               |
+| 帧接收与处理失败                     | info/warn | conn_id、frame_type、block_id、bytes、reason、result          |
+| 数据连接断开（正常关闭与失败）       | info/warn | conn_id、reason、result                                       |
+| 发送降级回退（zerocopy 不可用回写、DRAM 长度不符回 sendfile、fadvise 失败） | warn      | conn_id、block_id、reason、result                             |
+| 批量查询返回                         | info      | trace_id、node_id、hit、miss、duration_ms、result             |
+
+send done 的 layer 字段记发送介质（sendfile 或 zerocopy）；批次按连接聚合，相邻块完成间隔超过 100 毫秒拆批；发送失败与写期限到期同打点位置，reason 记错误文本。
+
+接收端打点位置与字段：
+
+| 打点                                     | 级别      | 字段                                                          |
+|------------------------------------------|-----------|---------------------------------------------------------------|
+| 传输引擎装配（就绪、缓冲与共享区不可用） | info/warn | storage_addr、transfer_addr、block_bytes、slots、reason、result |
+| 取回指令登记                             | info      | request_id、blocks、source_node、earliest_deadline_ms         |
+| 命中查询                                 | info      | request_id、blocks、matched、external_tokens、prefix_depth、deadline_ms、result |
+| 批量查询超时                             | warn      | blocks                                                        |
+| 决策查询与超时                           | info/warn | trace_id、request_id、session、action、prefix_depth、layer、reason、duration_ms、result |
+| 块发起                                   | debug     | block_id、request_id、source_node、state_from、state_to、inflight |
+| 数据面完成                               | info      | block_id、request_id、state_from、state_to、bytes             |
+| 装配回执接收                             | info      | block_id、request_id、state_from、state_to、bytes             |
+| 迟到完成丢弃                             | info      | block_id、request_id                                          |
+| 块失败                                   | warn      | block_id、request_id、state_to、result                        |
+| 撤读                                     | warn      | request_id、reason、completed、failed、prefix_depth、bytes    |
+| 取回请求完成                             | info      | request_id、blocks、bytes、duration_ms、result                |
+| 改判                                     | warn      | request_id、flipped、remaining、est_finish_ms、deadline_ms、rate_bytes_per_ms |
+| 数据通道连接与断开                       | info/warn | path、addr、reason、result                                    |
+| 保存计划登记                             | info      | request_id、blocks、result                                    |
+| 传输登记失败                             | warn      | request_id、blocks、prefix_depth、error、result               |
+| 块上传结果                               | info/warn | request_id、block_id、bytes、duration_ms、result              |
+| 保存读块与任务失败                       | warn      | request_id、block_id、error、result                           |
+| 上传收尾                                 | info      | request_id、ok、failed、duration_ms                           |
+| 保留查询与逐块指令                       | info/warn | trace_id、session、blocks、block_hash、action、confidence、layer、code、result |
+| 完成上报失败                             | warn      | request_id、reason、result                                    |
+| 档位回路与档位上报                       | info/debug/warn | zone、direction、gear_blocks、full_blocks、increase_pct、threshold、consecutive、since_change_ms、changed、reason |
+| 档位基线装载                             | warn      | target、row、decode_batch、error、result                      |
+| 基线测量异常                             | warn      | expected、observed、ratio、consecutive、result                |
+| 层事件聚合                               | debug     | request_id、layer_no、block_count、assembled_ms、gear_blocks |
+| 等待回调返回                             | info      | request_id、layer_no、wait_ms、exit、gear_blocks、wall        |
+| 层号读数更新                             | debug     | request_id、layer_no、delta_ms                                |
+| stats 采集失败                           | warn      | error、result                                                 |
+
+取回请求完成的 result 区分 ok、partial、failed 三态，在装配回执前按数据面成败记录；批量查询超时与未命中块在块状态表记为同一个失败态，超时打点单独记录；保存计划登记的 result 记 save_registered 或 cleanup；档位回路打点含越阈（降档区与恢复区，带 threshold 与 consecutive 字段）与调档三条位置，档位上报失败记 warn；基线测量异常打点对齐代价表事件字段，expected 记静态基线、observed 记窗口均值，result 记 measurement_anomaly。connector 侧特有字段：`session` 记会话标识、`action` 记决策或保留动作、`matched` 与 `external_tokens` 记命中块数与外部 token 数、`prefix_depth` 记连续前缀深度、`inflight` 记额度占用、`completed`、`failed` 与 `flipped` 记撤读与改判的块数、`est_finish_ms` 与 `deadline_ms` 记改判估计完成时刻与期限、`rate_bytes_per_ms` 记改判速率读数、`ok` 与 `failed` 记上传收尾的成功与失败块数、`layer_no` 记层序号、`block_count` 记层块数、`assembled_ms` 记层内末段装配完成时刻、`wait_ms` 记层等待时长毫秒、`delta_ms` 记距上层推进时长毫秒、`exit` 记等待出口类型（assembled、failed、deadline）、`wall` 记墙上时钟读数、`gear_blocks` 记档位块数。其余字段含义沿用存储节点节字段表。
+
+层间流水三处打点：层事件聚合打点在取回组件进程的传输调度器内产生，等待回调返回与层号读数更新打点在 worker 进程的引擎回调内产生。等待回调返回打点的 request_id 单请求记请求 id，多请求合并记 none，回调入参不含完整请求对象；层号读数更新的 request_id 恒记 none，层推进为引擎全局事件无请求归属。层号读数随步经 get_kv_connector_stats 通道回流调度进程，回流通道的口径见指标文档取回组件节（D135）。
