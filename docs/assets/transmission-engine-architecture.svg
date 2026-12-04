@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1560" height="950" viewBox="0 0 1560 950" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
   <title id="title">传输引擎架构</title>
-  <desc id="desc">决策层下发取回指令，传输引擎向存储节点批量查询块地址。TCP 路径经独立通道把块收进共享 pinned 中转区；RDMA 路径按地址与 rkey 发起 RDMA READ，直落显存或主机中转，存储节点暂存块按读完成回执释放。worker 进程再异步拷进 HBM 并捎回装配完成回执；期限由引擎侧计时，超期块按失败集合上报。</desc>
+  <desc id="desc">决策层下发取回指令，传输引擎向存储节点批量查询块地址。TCP 路径经独立通道把块收进共享 pinned 中转区；RDMA 路径按地址与 rkey 发起 RDMA READ，落直落显存或主机中转，存储节点暂存块按读完成回执释放。worker 进程再异步拷进 HBM 并捎回装配完成回执；期限由引擎侧计时，超期块按失败集合上报。</desc>
   <defs>
     <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4F46E5"/></marker>
     <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
@@ -24,22 +24,22 @@
     <rect x="36" y="36" width="420" height="500" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
     <rect x="52" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
     <text x="66" y="62" class="zone">① 引擎副本侧</text>
-    <text x="66" y="80" class="zone-sub">GPU 主机 · 块经中转区装配</text>
+    <text x="66" y="80" class="zone-sub">GPU 主机 · 块经中转区或显存池装配</text>
 
     <rect x="480" y="36" width="580" height="500" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.3"/>
     <rect x="496" y="50" width="4" height="15" rx="2" fill="#0D9488"/>
     <text x="510" y="62" class="zone">② 传输引擎</text>
-    <text x="510" y="80" class="zone-sub">指令 · 调度 · 撤读</text>
+    <text x="510" y="80" class="zone-sub">指令 · 调度 · 撤读 · 数据通道</text>
 
     <rect x="1084" y="36" width="440" height="500" rx="13" fill="#F6F2FE" stroke="#DDD0F5" stroke-width="1.3"/>
     <rect x="1100" y="50" width="4" height="15" rx="2" fill="#7C3AED"/>
     <text x="1114" y="62" class="zone">③ 存储节点侧</text>
-    <text x="1114" y="80" class="zone-sub">段文件 · 读缓存 · 批量查询应答</text>
+    <text x="1114" y="80" class="zone-sub">段文件 · 读缓存 · 暂存注册区</text>
 
     <rect x="36" y="560" width="1488" height="190" rx="13" fill="#F0F5FE" stroke="#BFDBFE" stroke-width="1.3"/>
     <rect x="52" y="574" width="4" height="15" rx="2" fill="#2563EB"/>
     <text x="66" y="586" class="zone">④ 决策与控制</text>
-    <text x="66" y="604" class="zone-sub">指令下发 · 完成事件 · 失败集合</text>
+    <text x="66" y="604" class="zone-sub">指令下发 · 地址交换 · 完成事件 · 失败集合</text>
 
     <rect x="36" y="770" width="1488" height="150" rx="13" fill="#FDF2F8" stroke="#FBCFE8" stroke-width="1.3"/>
     <rect x="52" y="784" width="4" height="15" rx="2" fill="#DB2777"/>
@@ -61,9 +61,9 @@
     <text x="78" y="344" class="card-body">超期块按失败集合上报</text>
 
     <rect x="60" y="380" width="372" height="110" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
-    <text x="78" y="408" class="card-title">共享 pinned 中转区</text>
-    <text x="78" y="434" class="card-body">启动时预分配共享内存</text>
-    <text x="78" y="456" class="card-body">recv_into 直收整块</text>
+    <text x="78" y="408" class="card-title">接收落点</text>
+    <text x="78" y="434" class="card-body">主机中转：共享 pinned 中转区</text>
+    <text x="78" y="456" class="card-body">直落显存：预注册显存中转池</text>
     <text x="78" y="478" class="card-body">worker 异步拷进 HBM</text>
   </g>
 
@@ -83,7 +83,7 @@
     <rect x="504" y="380" width="260" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
     <text x="522" y="408" class="card-title">并发额度</text>
     <text x="522" y="434" class="card-body">按在飞块数计</text>
-    <text x="522" y="456" class="card-body">上限读标定值</text>
+    <text x="522" y="456" class="card-body">与落点空闲槽取小</text>
     <text x="522" y="478" class="card-body">令牌桶限速可选</text>
 
     <rect x="788" y="112" width="248" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
@@ -95,32 +95,32 @@
     <rect x="788" y="246" width="248" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
     <text x="806" y="274" class="card-title">撤读判定</text>
     <text x="806" y="300" class="card-body">到期取消未完成块</text>
-    <text x="806" y="322" class="card-body">迟到事件按状态丢弃</text>
+    <text x="806" y="322" class="card-body">RDMA 按段逐 QP 撤</text>
     <text x="806" y="344" class="card-body">记完成块集合与字节</text>
 
     <rect x="788" y="380" width="248" height="110" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
-    <text x="806" y="408" class="card-title">路径开关</text>
-    <text x="806" y="434" class="card-body">tcp 与 rdma 切换</text>
-    <text x="806" y="456" class="card-body">代价表按路径列</text>
-    <text x="806" y="478" class="card-body">指令语义不变</text>
+    <text x="806" y="408" class="card-title">数据通道</text>
+    <text x="806" y="434" class="card-body">TCP：sendfile / zerocopy</text>
+    <text x="806" y="456" class="card-body">RDMA：RDMA READ</text>
+    <text x="806" y="478" class="card-body">代价表按路径行取</text>
   </g>
 
   <g id="storage-side">
     <rect x="1108" y="112" width="392" height="110" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
     <text x="1126" y="140" class="card-title">批量查询应答</text>
     <text x="1126" y="166" class="card-body">一次带全部块哈希</text>
-    <text x="1126" y="188" class="card-body">逐块回偏移与长度</text>
-    <text x="1126" y="210" class="card-body">RDMA 路径回地址与 rkey</text>
+    <text x="1126" y="188" class="card-body">TCP 回偏移与长度</text>
+    <text x="1126" y="210" class="card-body">RDMA 回地址与 rkey</text>
 
     <rect x="1108" y="246" width="392" height="110" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
     <text x="1126" y="274" class="card-title">NVMe 段文件</text>
     <text x="1126" y="300" class="card-body">sendfile 按偏移直发</text>
     <text x="1126" y="322" class="card-body">发完 fadvise 释放页缓存</text>
-    <text x="1126" y="344" class="card-body">RDMA 路径先暂存进 DRAM 再回地址</text>
+    <text x="1126" y="344" class="card-body">定长段 · 段头自描述</text>
 
     <rect x="1108" y="380" width="392" height="110" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
     <text x="1126" y="408" class="card-title">节点 DRAM</text>
-    <text x="1126" y="434" class="card-body">LRU 读缓存 · sendfile / zerocopy 发送</text>
+    <text x="1126" y="434" class="card-body">LRU 读缓存 · zerocopy 发送</text>
     <text x="1126" y="456" class="card-body">RDMA 暂存注册区 · 暂存不可驱逐</text>
     <text x="1126" y="478" class="card-body">暂存按回执 / 撤读 / 超期回收</text>
   </g>
@@ -138,8 +138,8 @@
 
     <rect x="1020" y="645" width="440" height="85" rx="10" fill="#FCFAFF" stroke="#C4B5FD" stroke-width="1.2" stroke-dasharray="6 5"/>
     <text x="1038" y="670" class="card-title">RDMA 路径</text>
-    <text x="1038" y="694" class="card-body">RC QP · MR 一次注册 · RDMA READ</text>
-    <text x="1038" y="716" class="card-body">条带化 · 直落显存 / 主机中转</text>
+    <text x="1038" y="694" class="card-body">RDMA READ · rkey 交换</text>
+    <text x="1038" y="716" class="card-body">直落显存 · 主机中转</text>
   </g>
 
   <g id="worker-side">
@@ -159,10 +159,7 @@
 
     <path class="data" d="M 1108 300 L 1060 300"/>
     <path class="data" d="M 504 435 L 432 435"/>
-    <text x="1008" y="292" class="label">数据通道</text>
-
-    <path class="data" d="M 1108 460 L 1060 460"/>
-    <text x="1000" y="452" class="label">RDMA READ</text>
+    <text x="1008" y="292" class="label">数据通道 TCP / RDMA READ</text>
 
     <path class="control" d="M 1036 300 L 1036 545 L 760 545 L 760 645"/>
     <text x="1044" y="520" class="label">完成事件</text>
