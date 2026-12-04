@@ -200,6 +200,47 @@ def _make_connector(
 # --------------------------------------------------------------- 命中守卫
 
 
+def test_step_interval_only_counts_consecutive_decode_steps(hub):
+    """步时间只取连续纯 decode 步（D180）：prefill 步或混批步不喂窗，跨越
+    prefill 步后的第一个 decode 步也不出读数，避免把 prefill 计算时间算成
+    decode 变慢。"""
+    clock = FakeClock(1000)
+    connector, _ = _make_connector(
+        set(), clock=clock, extra={"step_stats_enabled": False}
+    )
+    reporter = connector._hook_reporter
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() is None  # 首拍无前值
+    clock.advance(10)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() == pytest.approx(0.01)
+
+    clock.advance(100)
+    reporter.on_step(decode_batch=0, prefill_tokens=512)
+    assert connector._step_interval_s() is None  # 本拍是 prefill 步
+    clock.advance(10)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() is None  # 上一拍不是 decode
+    clock.advance(10)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() == pytest.approx(0.01)
+
+
+def test_queue_length_defaults_to_scheduler_pending_blocks(hub):
+    """期限等待项的队列长度取调度器待发块数（D180）：传输未装配返回 0，
+    登记调度器后随待发块数变化；档位回路的在飞块数走同一延迟解析。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    assert connector._queue_length() == 0
+    scheduler = SimpleNamespace(
+        pending_block_count=lambda: 7,
+        inflight_block_count=lambda: 3,
+        full_cap=lambda: 73,
+    )
+    hub.note_transfer_scheduler(scheduler)
+    assert connector._queue_length() == 7
+    assert upstream._DeferredGearScheduler(hub).inflight_blocks() == 3
+
+
 def test_guard_blocks_hit_without_registrar(hub):
     request = _real_request("r1", _hashes(2))
     connector, _ = _make_connector(set(), kv_cache_config=None)
@@ -1043,15 +1084,18 @@ def test_production_assembly_wires_step_stats_hub(hub):
 
     vLLM 加载路径只传 vllm_config/role/kv_cache_config 三个位置参数：调度
     进程侧构造期按缺省开关注册 StepStatsHub，stats 参数保持 None；引擎每步
-    调钩子，首步无前值返回 None，之后每步返回相邻调用的时钟差（秒口径）。
+    先经 build_connector_meta 上报本步批组成，再调钩子取步时间，首步无前值
+    返回 None，之后连续两个纯 decode 步的时钟差按秒口径返回（D180）。
     """
     _arm_hub(hub)
     clock = FakeClock()
     connector, _ = _make_connector(set(), clock=clock)
 
     assert connector._stats is not None
+    connector._hook_reporter.on_step(decode_batch=4, prefill_tokens=0)
     assert connector.get_kv_connector_stats() is None
     clock.advance(20)
+    connector._hook_reporter.on_step(decode_batch=4, prefill_tokens=0)
     st = connector.get_kv_connector_stats()
     assert st.data == {"decode_step_time_seconds_sum": 0.02, "decode_step_count": 1}
 
@@ -1089,16 +1133,22 @@ def test_production_stats_window_matches_stats_call_frequency(hub):
         set(), clock=clock, extra={"control_window_steps": 3}
     )
     loop = connector._stats._loop
+    reporter = connector._hook_reporter
 
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     assert connector.get_kv_connector_stats() is None  # 首步无前值不喂窗
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 窗第 1 步
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 窗第 2 步
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 窗第 3 步：凑满判定一次
     assert loop._baseline.estimate_s == pytest.approx(0.02)
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 新窗第 1 步
     assert loop._steps == [0.02]
 

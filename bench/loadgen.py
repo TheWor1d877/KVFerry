@@ -118,6 +118,8 @@ class RoundSpec:
     max_output_tokens: int = config.DEFAULT_MAX_OUTPUT_TOKENS
     max_inflight: int = 0
     request_timeout_s: float = config.DEFAULT_REQUEST_TIMEOUT_S
+    # 切片轨迹覆盖（临时冒烟开关）：非空时替代按格推导的轨迹文件。
+    trace_file: Path | None = None
 
 
 def _iso(timestamp: float | None = None) -> str:
@@ -266,6 +268,11 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
     # 时在飞额度被槽位压住，有效传输速率远低于标定带宽，期限内传不完触发
     # flip-ahead 改判；512 MiB 给出约 72 槽，槽位数与并发上限解耦。
     extra["recv_buffer_mib"] = 512
+    if config.pin_full_gear():
+        # 档位钉满额（临时冒烟开关）：步进与最低档同取 1.0，回路只能停在
+        # 满额，先验取回并发是否足够。
+        extra["concurrency_step_frac"] = 1.0
+        extra["concurrency_min_frac"] = 1.0
 
     return {
         "kv_connector": "KVFerryConnector",
@@ -555,6 +562,8 @@ def start_engine(
     kv_pool_gib: int,
     replicas: int,
     group: str,
+    *,
+    clear_storage: bool = True,
 ) -> dict[str, Any]:
     gateway = check_gateway(config.gateway_endpoint())
     if load_registry(tier) is not None:
@@ -601,7 +610,8 @@ def start_engine(
         except FileNotFoundError:
             pass
         raise
-    _clear_storage(group)
+    if clear_storage:
+        _clear_storage(group)
     return registry
 
 
@@ -644,7 +654,9 @@ def _clear_storage(group: str) -> None:
     reset_storage(endpoint)
 
 
-def reset_engine(tier: str, group: str) -> dict[str, Any]:
+def reset_engine(
+    tier: str, group: str, *, clear_storage: bool = True
+) -> dict[str, Any]:
     registry = load_registry(tier)
     if registry is None:
         raise EngineError(
@@ -686,7 +698,8 @@ def reset_engine(tier: str, group: str) -> dict[str, Any]:
     except Exception:
         _stop_pids(procs)
         raise
-    _clear_storage(group)
+    if clear_storage:
+        _clear_storage(group)
     return registry
 
 
@@ -1244,7 +1257,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     gateway = check_gateway(spec.gateway)
     wait_gateway_ready(spec.gateway)
     _probe_component_endpoints(spec.group)
-    trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
+    trace_file = spec.trace_file or config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:
         raise EngineError(
@@ -1365,7 +1378,7 @@ def warmup_round(spec: RoundSpec) -> int:
     check_gateway(spec.gateway)
     wait_gateway_ready(spec.gateway)
     _probe_component_endpoints(spec.group)
-    trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
+    trace_file = spec.trace_file or config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:
         raise EngineError(

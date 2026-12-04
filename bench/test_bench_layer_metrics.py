@@ -283,7 +283,7 @@ def _cell(bench, cell_id):
     return bench.config.parse_cell(cell_id)
 
 
-def _plan(bench, tmp_path, cells):
+def _plan(bench, tmp_path, cells, **overrides):
     return bench.layered.LayeredPlan(
         tier="S",
         cells=cells,
@@ -295,6 +295,7 @@ def _plan(bench, tmp_path, cells):
         engine_ports=(8000,),
         mode="hot",
         reps=1,
+        **overrides,
     )
 
 
@@ -402,6 +403,32 @@ def test_run_layered_check_report(bench, tmp_path, monkeypatch):
         assert no_layered["layer_distribution"] == {}
         assert no_layered["distribution_reading"] == "insufficient"
         assert no_layered["prefill_wait_p50_ms"] is None
+
+
+def test_run_layered_check_single_group_single_cell(bench, tmp_path, monkeypatch):
+    # 冒烟切片口径：单格单组也成立，报告只含被跑的组，不补未被跑的组。
+    monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path / "data"))
+    _write_engine_log(bench, tmp_path, [(0, 0, 200)])
+    plan = _plan(
+        bench,
+        tmp_path,
+        (_cell(bench, "p50-lenmid-high"),),
+        groups=("layered",),
+    )
+    calls: list[tuple[str, int]] = []
+
+    def hook(cell, group, rep):
+        calls.append((group, rep))
+
+    summary = bench.layered.run_layered_check(
+        plan,
+        engine_hook=hook,
+        round_runner=_fake_runner(bench, tmp_path, n_completed=3),
+        root=tmp_path / "bench-root",
+    )
+    assert calls == [("layered", 1)]
+    assert set(summary["cells"]) == {"p50-lenmid-high"}
+    assert set(summary["cells"]["p50-lenmid-high"]["groups"]) == {"layered"}
 
 
 def test_run_layered_check_terminates_on_count_mismatch(bench, tmp_path, monkeypatch):

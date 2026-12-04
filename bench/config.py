@@ -32,6 +32,7 @@ ENV_PUT_KV_CONCURRENCY = "KVFERRY_PUT_KV_CONCURRENCY"
 ENV_PUT_KV_TIMEOUT_MS = "KVFERRY_PUT_KV_TIMEOUT_MS"
 ENV_COST_TABLE_VERSION = "KVFERRY_COST_TABLE_VERSION"
 ENV_COST_TABLE_ROOT = "KVFERRY_COST_TABLE_ROOT"
+ENV_PIN_FULL_GEAR = "KVFERRY_PIN_FULL_GEAR"
 ENV_DECISION_BIN = "KVFERRY_DECISION_BIN"
 ENV_DECISION_RECORD_PATH = "KVFERRY_DECISION_RECORD_PATH"
 ENV_DECISION_FALLBACK_EVENT_PATH = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"
@@ -608,6 +609,13 @@ def _bool_env(name: str, default: bool) -> bool:
     if raw in ("0", "false"):
         return False
     raise ValueError(f"{name} 取布尔（1/true 或 0/false），got {raw!r}")
+
+
+def pin_full_gear() -> bool:
+    """档位钉满额（临时冒烟开关，跑完恢复）：注入 step=min=1.0 让控制回路
+    无法降档，用于先把「档位输入不可信」与「取回并发不足」两件事分开确认。
+    未设该变量时返回 False，connector 走标定与回路默认口径。"""
+    return _bool_env(ENV_PIN_FULL_GEAR, False)
 
 
 def put_kv_extra_config() -> dict[str, Any]:

@@ -101,7 +101,7 @@ type Snapshot struct {
 	DecodeBatch      int     // decode 批
 	PrefillTokens    int     // 每步 prefill 段量
 	InflightBlocks   int     // 本次决策拟发的在飞块数
-	QueueLength      int     // 当前引擎等待队列长度（D67），来源：决策查询请求携带项，取回组件读引擎等待队列填入
+	QueueLength      int     // 当前引擎等待队列长度（D67），来源：决策查询请求携带项；生产装配由 connector 取调度器待发块数代理填入（D180）
 	AvgDecodeStepSec float64 // 近期平均 decode 步时间，秒；来源：决策查询请求携带的钩子聚合值（D88 聚合随查询携带），钩子关闭或无数据时零值按保守缺省计（D71、D88）
 }
 

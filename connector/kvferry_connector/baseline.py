@@ -89,21 +89,29 @@ def load_static_baseline(
         # 表目录缺失、文件不可读、版本不一致与结构异常同归表不可用（D92 缺行
         # 口径）：退 None 不抛，只记缺行日志。
         logger.warning(
-            "kvferry baseline load target=t3_reverse result=table_missing error=%s",
+            "kvferry baseline load target=t3_reverse root=%s version=%s "
+            "result=table_missing error=%s",
+            root,
+            declared,
             exc,
         )
         return None
     if row is None:
         logger.warning(
-            "kvferry baseline load target=t3_reverse row=%d result=row_missing",
+            "kvferry baseline load target=t3_reverse root=%s version=%s row=%d "
+            "result=row_missing",
+            root,
+            declared,
             BASELINE_ROW_BLOCKS,
         )
         return None
     value = row.get(decode_batch)
     if value is None or value <= 0:
         logger.warning(
-            "kvferry baseline load target=t3_reverse decode_batch=%d "
-            "result=cell_missing",
+            "kvferry baseline load target=t3_reverse root=%s version=%s "
+            "decode_batch=%d result=cell_missing",
+            root,
+            declared,
             decode_batch,
         )
         return None

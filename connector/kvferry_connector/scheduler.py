@@ -825,6 +825,32 @@ class Scheduler:
         with self._lock:
             return self._full_cap
 
+    def inflight_block_count(self) -> int:
+        """在飞块数读数（D98、D180）：占用额度与接收槽、尚未释放的块数。
+
+        在飞集合同时覆盖已出队与已收未装配两种非终态（D179），两者都占着
+        额度与槽，档位回路的基线融进判定按它取负载口径；调度器未就绪时由
+        调用方按 0 处理。
+        """
+        with self._lock:
+            return len(self._inflight_ids)
+
+    def pending_block_count(self) -> int:
+        """待发块数读数（D180）：已登记、尚未出队的块数。
+
+        生产装配下引擎等待队列长度没有直接来源（vLLM 的 connector 回调不
+        携带该读数），取本调度器待发块数作期限等待项的队列长度代理：块已
+        登记但拿不到额度或槽，就在等前面请求的搬运完成，等待时长与队列长度
+        同向。堆里含已出队、已失败等过期项，按块表当前状态只数 NOT_SENT。
+        """
+        with self._lock:
+            count = 0
+            for entry in self._pending:
+                record = self._table.get(entry[-2], entry[-1])
+                if record is not None and record.state is BlockState.NOT_SENT:
+                    count += 1
+            return count
+
     def inflight_bytes_per_ms(self) -> int:
         """在途取回的窗口聚合搬运速率读数，字节/毫秒（D100 窗口实测口径）。
 

@@ -27,7 +27,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,11 @@ class LayeredPlan:
     max_output_tokens: int = config.DEFAULT_MAX_OUTPUT_TOKENS
     max_inflight: int = 0
     request_timeout_s: float = config.DEFAULT_REQUEST_TIMEOUT_S
+    # 临时冒烟开关（跑完恢复）：groups 允许只跑一态组；trace_overrides 按格
+    # 指向切片轨迹文件；share_warmup 让第二组跳过预热并共用第一组写入存储的块。
+    groups: tuple[str, ...] = LAYERED_GROUPS
+    trace_overrides: dict[str, Path] = field(default_factory=dict)
+    share_warmup: bool = False
 
 
 
@@ -219,11 +224,11 @@ def run_layered_check(
         # 同档内跨组跨轮成立（沿 recheck 断言 6 口径）。
         baseline_sha: str | None = None
         cell_arts: dict[str, dict[int, dict[str, Any]]] = {
-            group: {} for group in LAYERED_GROUPS
+            group: {} for group in plan.groups
         }
         for rep in range(1, plan.reps + 1):
             rep_arts: dict[str, dict[str, Any]] = {}
-            for group in LAYERED_GROUPS:
+            for group in plan.groups:
                 engine_hook(cell, group, rep)
                 result = round_runner(cell, group, rep)
                 art = collect_round_artifacts(
@@ -262,7 +267,7 @@ def run_layered_check(
                 group: summarize_group_rounds(
                     [cell_arts[group][rep] for rep in range(1, plan.reps + 1)]
                 )
-                for group in LAYERED_GROUPS
+                for group in plan.groups
             },
         }
     summary = {
@@ -288,7 +293,11 @@ def make_engine_hook(plan: LayeredPlan) -> ENGINE_HOOK:
     当轮格与轮目录注入，主流程成功或抛错都停止最后一轮实例。"""
     import loadgen
 
+    first_group = plan.groups[0]
+    # 共用预热时非首组不清存储：第二组继承第一组预热与正式轮写入的块。
+
     def hook(cell: config.Cell, group: str, rep: int) -> None:
+        keep_storage = plan.share_warmup and group != first_group
         if rep == 1:
             loadgen.start_engine(
                 tier=plan.tier,
@@ -297,9 +306,10 @@ def make_engine_hook(plan: LayeredPlan) -> ENGINE_HOOK:
                 kv_pool_gib=plan.kv_pool_gib,
                 replicas=plan.replicas,
                 group=group,
+                clear_storage=not keep_storage,
             )
         else:
-            loadgen.reset_engine(plan.tier, group)
+            loadgen.reset_engine(plan.tier, group, clear_storage=not keep_storage)
         if group in LAYERED_GROUPS:
             loadgen.start_decision_for_round(
                 tier=plan.tier,
@@ -333,16 +343,21 @@ def make_round_runner(plan: LayeredPlan) -> ROUND_RUNNER:
             max_output_tokens=plan.max_output_tokens,
             max_inflight=plan.max_inflight,
             request_timeout_s=plan.request_timeout_s,
+            trace_file=plan.trace_overrides.get(cell.cell_id),
         )
+        first_group = plan.groups[0]
         if plan.mode == "hot":
-            # hot 轮预热沿 run.py 编排口径：同轨迹先跑一遍把块写进存储，
-            # 正式轮才有命中可取（warmup 不落轮目录，不进对照读数）。
-            loadgen.warmup_round(spec)
+            # 共用预热：非首组跳过预热，直接吃第一组写入存储的块（首组轮次
+            # 结束时存储里已有这些块）。
+            if not (plan.share_warmup and group != first_group):
+                # hot 轮预热沿 run.py 编排口径：同轨迹先跑一遍把块写进存储，
+                # 正式轮才有命中可取（warmup 不落轮目录，不进对照读数）。
+                loadgen.warmup_round(spec)
             # warmup 与正式轮之间留清单同步窗：warmup 尾批写块的 manifest
             # 事件还在向决策服务传播，立即开轮会命中未就绪的块，装配
             # load_error 打崩引擎（冒烟第六次实测）。recheck 组间有引擎重启
             # 间隔自然覆盖该窗口，本编排 warmup 与正式轮共用同一引擎，需要
-            # 显式等待。
+            # 显式等待。共用预热时第二组也留该窗，覆盖第一组尾批的传播余量。
             time.sleep(config.WARMUP_SETTLE_S)
         return loadgen.run_round(spec)
 
@@ -365,6 +380,24 @@ def build_parser() -> argparse.ArgumentParser:
             "两档格 ID（空格分隔，缺省短/长队列两档）："
             "负载档 low 为短队列、high 为长队列"
         ),
+    )
+    parser.add_argument(
+        "--groups",
+        nargs="+",
+        default=list(LAYERED_GROUPS),
+        help="两态组（缺省两组全跑），可只传 layered 或 no-layered",
+    )
+    parser.add_argument(
+        "--trace",
+        action="append",
+        default=[],
+        metavar="CELL_ID=PATH",
+        help="按格覆盖轨迹文件（可重复），用于切片轨迹冒烟",
+    )
+    parser.add_argument(
+        "--share-warmup",
+        action="store_true",
+        help="第二组跳过预热并共用第一组写入存储的块（临时冒烟开关）",
     )
     parser.add_argument(
         "--mode", default=DEFAULT_LAYERCHECK_MODE, help="轮跑法，默认 hot"
@@ -393,11 +426,21 @@ def main(argv: list[str] | None = None) -> int:
 
     tier = config.normalize_tier(args.tier)
     cells = tuple(config.parse_cell(cell_id) for cell_id in args.cells)
-    if len(cells) < 2:
+    groups = tuple(args.groups)
+    if len(set(groups)) != len(groups):
+        raise ValueError(f"--groups 有重复组: {args.groups}")
+    unknown = [group for group in groups if group not in LAYERED_GROUPS]
+    if unknown:
         raise ValueError(
-            "层间流水对照要求短/长队列两档：--cells 传两个格 ID"
-            "（负载档 low 与 high 各一），如 --cells p50-lenmid-low p50-lenmid-high"
+            f"未知组: {', '.join(unknown)}（取值 {'/'.join(LAYERED_GROUPS)}）"
         )
+    trace_overrides: dict[str, Path] = {}
+    for item in args.trace:
+        cell_id, sep, raw_path = item.partition("=")
+        if not sep or not cell_id.strip() or not raw_path.strip():
+            raise ValueError(f"--trace 须为 CELL_ID=PATH，got {item!r}")
+        cell = config.parse_cell(cell_id)
+        trace_overrides[cell.cell_id] = Path(raw_path).expanduser()
     registry = loadgen.load_registry(tier)
     if registry is None:
         raise loadgen.EngineError(
@@ -424,6 +467,9 @@ def main(argv: list[str] | None = None) -> int:
         engine_ports=tuple(int(proc["port"]) for proc in registry["procs"]),
         mode=args.mode,
         reps=args.reps,
+        groups=groups,
+        trace_overrides=trace_overrides,
+        share_warmup=args.share_warmup,
     )
     try:
         summary = run_layered_check(
@@ -455,7 +501,10 @@ def build_estimate_section(plan: LayeredPlan) -> dict[str, Any]:
     try:
         requests_by_cell: dict[str, list[dict[str, Any]]] = {}
         for cell in plan.cells:
-            _, requests = loadgen.load_trace(config.trace_path(plan.tier, cell.cell_id))
+            trace_file = plan.trace_overrides.get(
+                cell.cell_id
+            ) or config.trace_path(plan.tier, cell.cell_id)
+            _, requests = loadgen.load_trace(trace_file)
             requests_by_cell[cell.cell_id] = requests
         return layer_estimate.build_estimate_section(requests_by_cell)
     except (OSError, ValueError, KeyError) as exc:

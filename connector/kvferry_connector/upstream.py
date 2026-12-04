@@ -1319,6 +1319,16 @@ class _DeferredGearScheduler:
         scheduler = self._hub.transfer_scheduler
         return scheduler.full_cap() if scheduler is not None else 0
 
+    def inflight_blocks(self) -> int:
+        """在飞块数读数（D98、D180）：调度器未登记时按 0 处理。
+
+        档位回路的基线融进判定只在在飞为零时融进窗口均值，读数缺失会把
+        所有窗口都当成无负载，基线跟随负载的口径失效；本方法把调度器的
+        在飞块数经延迟解析接到回路。
+        """
+        scheduler = self._hub.transfer_scheduler
+        return scheduler.inflight_block_count() if scheduler is not None else 0
+
 
 class SchedulerRegistrar:
     """把外部命中块登记进调度器，作为 connector 的登记回调。
@@ -1420,6 +1430,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         # （step_stats_enabled，缺省启用）在构造期生产装配，worker 角色实例
         # 不装配，get_kv_connector_stats 返回 None。
         self._stats_call_ms: int | None = None
+        # 上一拍是否为纯 decode 步（D180）：步时间只取连续两个 decode 步的间隔，
+        # prefill 步或混批步会拉长墙钟差，不能当作 decode 步时间喂档位回路。
+        self._stats_call_decode = False
         if stats is not None:
             self._stats = stats
         elif role == KVConnectorRole.SCHEDULER and _step_stats_enabled(extra):
@@ -1483,7 +1496,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._hook_reporter = HookReporter(
             sink=self._hooks.feed, enabled=report_enabled(extra), clock=self._clock
         )
-        self._queue_length = queue_length_provider or (lambda: 0)
+        # 期限等待项的队列长度（D67、D180）：显式注入优先；生产装配取本进程
+        # 调度器的待发块数代理——connector 回调不携带引擎等待队列读数。
+        self._queue_length = queue_length_provider or self._scheduler_queue_length
         self._decide = decide or self._default_decide
         # D111 等待回调的调度侧读数注入：层事件聚合器（LayerAggregator，
         # D109）与块状态视图（D112 改判与失败出口判定）经构造注入，生产
@@ -1784,17 +1799,27 @@ class KVFerryConnector(KVConnectorBase_V1):
         （D92、R68），可观测旁路不挡引擎加载；回路口径七键按 extra_config
         解析（D97）；档位回路对调度器的依赖经装配中心延迟解析
         （_DeferredGearScheduler），调度器登记前窗口判定按档位不动降级。
-        在飞块数读数装配方暂缺，按无负载窗口口径（0）处理，与 10.3 注入
-        装置一致。
+        在飞块数经同一延迟解析接调度器读数（D180）：缺读数时基线把所有窗口
+        当无负载，自估会跟随任意窗口漂移。
         """
         cfg = _build_control_config(extra)
         static_s = self._load_baseline_static_s()
+        gear_scheduler = _DeferredGearScheduler(self._hub)
         loop = ControlLoop(
-            _DeferredGearScheduler(self._hub),
+            gear_scheduler,
             StepTimeBaseline(static_s, cfg.decode_recover_pct),
             cfg,
-            inflight_provider=lambda: 0,
+            inflight_provider=gear_scheduler.inflight_blocks,
         )
+        if static_s is None:
+            # 0 行缺行或表不可用时静态初值缺席（D94/D98）：启动期显式告警，
+            # 退纯自估不是静默降级，运维需能看到基线锚点缺失。
+            logger.warning(
+                "kvferry stats hub baseline unavailable root=%s version=%s "
+                "result=self_estimate_only",
+                os.environ.get("KVFERRY_COST_TABLE_ROOT", ""),
+                os.environ.get("KVFERRY_COST_TABLE_VERSION", "unknown"),
+            )
         logger.info(
             "kvferry stats hub assembled window_steps=%d debounce=%d baseline=%s "
             "result=ready",
@@ -1823,17 +1848,26 @@ class KVFerryConnector(KVConnectorBase_V1):
             return None
 
     def _step_interval_s(self) -> float | None:
-        """引擎 decode 计时的 connector 侧读数：相邻两次 stats 钩子的时钟差。
+        """引擎 decode 计时的 connector 侧读数：相邻两个纯 decode 步的时钟差。
 
         vLLM 调度循环每步恰好调用一次 get_kv_connector_stats（stats 汇总点，
         在 connector 状态更新之后），步间隔与引擎 step 推进同频同相；首步无
         前值返回 None，时钟未推进的非正间隔同样返回 None——0 不是实测读数，
         本步不喂窗不上报，引擎按空 stats 跳过聚合。
+
+        步时间只取 decode 步（D180）：钩子聚合按每步上报的批构成记「本步是否
+        纯 decode」，prefill 段量非零即该步含 prefill，墙钟差里混着 prefill 计算
+        时间，喂进档位回路会把负载抬升误判成 decode 变慢。要求本拍与上一拍都
+        是纯 decode（decode_batch 非 0 且 prefill_tokens 为 0），中间夹了任何
+        非 decode 步就重开基准，不跨步累加。
         """
         now = self._clock()
         last = self._stats_call_ms
+        decode_step = self._hooks.step_is_decode()
+        was_decode = self._stats_call_decode
         self._stats_call_ms = now
-        if last is None:
+        self._stats_call_decode = decode_step
+        if last is None or not (decode_step and was_decode):
             return None
         interval_s = (now - last) / 1000.0
         return interval_s if interval_s > 0 else None
@@ -2182,6 +2216,20 @@ class KVFerryConnector(KVConnectorBase_V1):
         if not callable(reader):
             return 0
         return reader()
+
+    def _scheduler_queue_length(self) -> int:
+        """期限等待项的队列长度代理（D180）：本进程调度器的待发块数。
+
+        引擎等待队列长度在 connector 回调里不可读（D67 语义的来源在取回
+        组件）；生产装配取调度器「已登记未出队」的块数作代理。块拿不到额度
+        或槽时在排队等前面请求的搬运完成，等待时长与该数同向，正好补上期限
+        等待项在批量取回下恒为零的缺口。调度器未登记（传输未装配或命中守卫
+        拒绝命中）返回 0，期限退回只含传输项。
+        """
+        scheduler = self._hub.transfer_scheduler
+        if scheduler is None:
+            return 0
+        return scheduler.pending_block_count()
 
     def _note_no_block(self, request_id: str) -> bool:
         """登记 no_block 查询并返回是否该请求首次；集合有界防内存泄漏。

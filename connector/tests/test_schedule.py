@@ -89,6 +89,31 @@ def test_inflight_bytes_per_ms_reads_rate_window():
     assert sched.inflight_bytes_per_ms() == 1
 
 
+def test_block_count_readings_track_pending_and_inflight():
+    """在飞块数与待发块数读数（D180）：已出队与已收未装配都算在飞（D179），
+    已登记未出队算待发，装配回执后从在飞集合释放；待发按块表状态过滤堆里
+    的过期项，不把已出队或已失败的块算进队列长度代理。"""
+    sched, table, buffer, sent, aborts, dones, clock = _make(cap=2, slots=3)
+    sched.enqueue("r", [("b0", 5000), ("b1", 5000), ("b2", 5000)], "nodeA")
+    assert sched.pending_block_count() == 3
+    assert sched.inflight_block_count() == 0
+
+    sched.tick()
+    assert sched.inflight_block_count() == 2
+    assert sched.pending_block_count() == 1
+
+    # 已收未装配仍占额度与槽（D179），堆里 b0 的项已过期但按块表状态不计入待发
+    sched.on_block_done("b0", 64, assembled=False)
+    assert sched.inflight_block_count() == 2
+    assert sched.pending_block_count() == 1
+
+    sched.on_block_assembled("r", "b0")
+    assert sched.inflight_block_count() == 1
+    sched.tick()
+    assert sched.inflight_block_count() == 2
+    assert sched.pending_block_count() == 0
+
+
 def test_remaining_time_orders_by_deadline_not_enqueue_time():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=1, slots=4)
     # 早下发但期限宽松的 a 先入队，晚下发但即将到期的 b 后入队。

@@ -211,12 +211,22 @@ class HookAggregator:
         self._steps: deque[int] = deque(maxlen=window)
         self._batch = 0
         self._prefill = 0
+        self._step_decode = False
         self._layer_no = 0
 
     def feed(self, report: HookReport) -> None:
         """接收一条上报（D88）：步时间进滑窗，批组成与 prefill 段量取最近，
-        层号取最近携带值（D110）。"""
+        层号取最近携带值（D110）。
+
+        step 上报每步一条，另记本步是否为纯 decode（D180）：批组成与
+        prefill 段量的对外读数只保留最近非零值，不能用来判定本步含不含
+        prefill，故在这里按本步实值单独记一个布尔。
+        """
         with self._lock:
+            if report.kind == HOOK_KIND_STEP:
+                self._step_decode = (
+                    report.decode_batch > 0 and report.prefill_tokens == 0
+                )
             if report.kind == HOOK_KIND_STEP and report.step_ms > 0:
                 self._steps.append(report.step_ms)
             if report.decode_batch > 0:
@@ -225,6 +235,13 @@ class HookAggregator:
                 self._prefill = report.prefill_tokens
             if report.layer_no is not None:
                 self._layer_no = report.layer_no
+
+    def step_is_decode(self) -> bool:
+        """最近一次 step 上报是否为纯 decode 步（D180）：无 step 上报返回
+        false。步时间只在连续两个纯 decode 步之间取，避免把 prefill 计算
+        时间算成 decode 变慢。"""
+        with self._lock:
+            return self._step_decode
 
     def avg_step_ms(self) -> int:
         """近期平均 decode 步时间，毫秒；无样本返回 0（D88）。"""
