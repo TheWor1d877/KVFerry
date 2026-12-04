@@ -164,7 +164,7 @@ class DemoEngine:
 class DemoRegistrar:
     """命中登记回调：块字节数就绪后惰性建立调度器再登记。
 
-    层段化后指令不携带逐块层号（D108 作废），统一按 (块哈希, 块序, 期限)
+    层段化后指令不携带逐块层号（指令层序字段已作废），统一按 (块哈希, 块序, 期限)
     三元组下发，段寻址由传输侧本地推导（D146/D148）。"""
 
     def __init__(self, engine: DemoEngine, source_node: str = "nodeA") -> None:

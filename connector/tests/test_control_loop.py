@@ -166,12 +166,12 @@ def test_floor_gear_stops_downshift(caplog):
     sched, loop = _make_loop()
     with caplog.at_level("INFO"):
         for _ in range(12):
-            _feed_window(loop, 0.020)  # 第 3、6、9、12 窗降到最低档
-        assert sched.gear() == (1, 0.125)
+            _feed_window(loop, 0.020)  # 第 3、6、9 窗降到最低档（D178 四分之一）
+        assert sched.gear() == (2, 0.25)
         _feed_window(loop, 0.020)  # 到底后再越阈：档位不变，change 不增
-    assert _count(caplog.messages, "gear change direction=down") == 4
+    assert _count(caplog.messages, "gear change direction=down") == 3
     assert _count(caplog.messages, "gear threshold zone=down") == 13
-    assert sched.gear() == (1, 0.125)
+    assert sched.gear() == (2, 0.25)
 
 
 def test_no_verdict_before_baseline_established(caplog):

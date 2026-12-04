@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -1655,5 +1656,50 @@ func TestQueryDecisionAccumulatesRetentionSamples(t *testing.T) {
 		d.GetAction() != api.RetentionAction_RETENTION_ACTION_KEEP_LOCAL ||
 		d.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
 		t.Errorf("directive = %v, want high confidence keep local", d)
+	}
+}
+// TestQueryDecisionRecordHitsAndCosts 覆盖决策记录行的命中与账值口径（D67、D84）：
+// hit_depth 记进账的命中块数（登记哈希与请求链的交集，未登记哈希不进账，D89），
+// 两笔账取当次仲裁随响应返回的值，不经全局最近值，并发决策下记录行不串号。
+// 手算：2 块 × 64 字节，retrieve = 2e-4 + 128 ÷ 4e8；recompute = 16 token ×
+// 1e-3 × 1.5。
+func TestQueryDecisionRecordHitsAndCosts(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ab := newArbiterServiceWith(t, ix)
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	client, _ := startDecision(t, WithArbiter(ab), WithRecorder(rec))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		RequestId:    "req-hit",
+		PrefixHashes: []string{"hash-a", "hash-miss", "hash-b"},
+	})
+	if err != nil {
+		t.Fatalf("query decision: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	got, ok := rec.Lookup("req-hit")
+	if !ok {
+		t.Fatalf("record req-hit missing")
+	}
+	if got.HitDepth != 2 {
+		t.Errorf("hit_depth = %d, want 2（命中块数，不是请求全长 3）", got.HitDepth)
+	}
+	wantRetrieve := 2e-4 + 128.0/4e8
+	if math.Abs(got.RetrieveSec-wantRetrieve) > 1e-12 {
+		t.Errorf("record retrieve = %v, want %v", got.RetrieveSec, wantRetrieve)
+	}
+	wantRecompute := 2.0 * 8 * 1e-3 * 1.5
+	if math.Abs(got.RecomputeSec-wantRecompute) > 1e-12 {
+		t.Errorf("record recompute = %v, want %v", got.RecomputeSec, wantRecompute)
 	}
 }

@@ -73,6 +73,22 @@ def _abort_scenario():
     return sched, table, buffer, sent, aborts, dones, clock
 
 
+def test_inflight_bytes_per_ms_reads_rate_window():
+    """在途速率出口读速率窗口实测聚合值（D100）：窗口无样本返回 0（无数据
+    口径），样本齐后返回窗口速率的整数值（字节/毫秒），随决策查询上报（D88
+    快照随查询携带）。速率窗口记录全部请求的聚合搬运速率。"""
+    sched, table, buffer, sent, aborts, dones, clock = _make()
+    assert sched.inflight_bytes_per_ms() == 0
+
+    sched.enqueue("r", [("b0", 5000), ("b1", 5000)], "nodeA")
+    sched.tick()
+    sched.on_block_done("b0", 64)
+    clock.advance(100)
+    sched.on_block_done("b1", 64)
+    # 窗口速率 = 128 字节 / 100 毫秒 = 1.28，整数字节/毫秒取 1。
+    assert sched.inflight_bytes_per_ms() == 1
+
+
 def test_remaining_time_orders_by_deadline_not_enqueue_time():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=1, slots=4)
     # 早下发但期限宽松的 a 先入队，晚下发但即将到期的 b 后入队。
@@ -288,4 +304,47 @@ def test_inflight_deadline_expiry_aborts_even_with_empty_pending_queue():
     clock.advance(500)
     sched.tick()
     assert table.get("r","b0").state is BlockState.FAILED
+    assert len(aborts) == 1
+
+
+def test_received_unassembled_blocks_leave_on_deadline_without_receipt():
+    """生产形态回归：部分块已收未装配且装配回执不再到来，期限到点必须收尾。
+
+    对应 no-layered（D113 async 门禁）冻结现场：数据面把若干块置为 RECEIVED
+    后，worker 侧装配回执因请求停在 WAITING_FOR_REMOTE_KVS 而不再推进，此时
+    请求只能靠期限撤读产请求级终态。若期限扫描漏掉 RECEIVED，请求会永久停在
+    取回中，deferred 不释放。
+    """
+    sched, table, buffer, sent, aborts, dones, clock = _make(cap=8, slots=8)
+    sched.enqueue(
+        "r",
+        [("b0", 0, 1000), ("b1", 1, 1000), ("b2", 2, 1000),
+         ("b3", 3, 1000), ("b4", 4, 1000)],
+        "nodeA",
+    )
+    sched.tick()
+    assert [b.block_id for b in sent] == ["b0", "b1", "b2", "b3", "b4"]
+
+    # 五块数据全部到达，但只有前两块完成装配回执；其余三块停在已收未装配。
+    for block_id in ("b0", "b1", "b2", "b3", "b4"):
+        sched.on_block_done(block_id, 64, assembled=False)
+    sched.on_block_assembled("r", "b0")
+    sched.on_block_assembled("r", "b1")
+    assert table.get("r", "b2").state is BlockState.RECEIVED
+    assert sched.request_done("r") is False
+    assert dones == []
+
+    # 无后续回执，期限到点：必须撤读收尾，不能永久停在取回中。
+    clock.advance(1000)
+    sched.tick()
+    assert len(aborts) == 1
+    assert aborts[0].request_id == "r"
+    assert len(dones) == 1
+    assert dones[0].completed_block_ids == frozenset({"b0", "b1"})
+    assert dones[0].failed_block_ids == frozenset({"b2", "b3", "b4"})
+    assert sched.request_done("r") is True
+    # 额度与槽全额归还，重复 tick 不重复产事件。
+    assert buffer.available() == 8
+    sched.tick()
+    assert len(dones) == 1
     assert len(aborts) == 1

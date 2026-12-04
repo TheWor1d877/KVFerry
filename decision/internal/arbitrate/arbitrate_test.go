@@ -753,7 +753,7 @@ func TestRetrieveCostAllMissingRowsInfeasible(t *testing.T) {
 // 计（D71 传输项）。
 // 手算：retrieve 0.8101（第 1 块 DRAM，512000000B / 6.4e8 = 0.8 + 1e-4 + 0.01）；
 // recompute = 512000 × 2e-6 × 1.5 = 1.536；期限 = 100000 + round(0.8101×1.5×1000)
-// = 101215。
+// = 101315。
 func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	a := New(newFake())
 	a.nowMs = func() int64 { return 100000 }
@@ -784,8 +784,8 @@ func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	if !almostEq(d.RecomputeSec, 1.536) {
 		t.Errorf("RecomputeSec = %v, want 1.536（按截断段计）", d.RecomputeSec)
 	}
-	if d.DeadlineMs != 101215 {
-		t.Errorf("DeadlineMs = %d, want 101215", d.DeadlineMs)
+	if d.DeadlineMs != 101315 {
+		t.Errorf("DeadlineMs = %d, want 101315", d.DeadlineMs)
 	}
 }
 
@@ -817,5 +817,157 @@ func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 	}
 	if blocks != 1 {
 		t.Errorf("layers blocks = %d, want 1", blocks)
+	}
+}
+// TestDecideInflightRateShrinksEffectiveBandwidth 覆盖请求携带的窗口聚合速率
+// 换算成在途占用比例进取回账（D88 快照随查询携带、D173 keep 项）：
+// 表行带宽 1e9 字节/秒，上报 200000 字节/毫秒即 2e8 字节/秒，比例 0.2，
+// keep = 0.8，有效带宽 = 1e9 × 0.8 × 0.8 = 6.4e8。
+// 手算（快照在途占用零值）：零值账 = 0.01 + 1e-4 + 640000000 ÷ 8e8 = 0.8101，
+// 上报账 = 0.01 + 1e-4 + 640000000 ÷ 6.4e8 = 1.0101，账随 keep 效应变大；
+// 固定决策时刻下期限随传输项变长（D71）：101315 → 101615。零值时与快照
+// 原值口径完全一致。
+func TestDecideInflightRateShrinksEffectiveBandwidth(t *testing.T) {
+	in := func(hash string) Input {
+		return Input{
+			PrefixHashes:  []string{hash},
+			Blocks:        []HitBlock{{Hash: hash, Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+			Snapshot:      Snapshot{QueueDelaySec: 0.01},
+			FormChunked:   true,
+			BytesPerToken: 1000,
+		}
+	}
+	zero := New(newFake())
+	zero.nowMs = func() int64 { return 100000 }
+	d0 := zero.Decide(in("h-zero"))
+	if d0.Action != ActionRetrieve || !almostEq(d0.RetrieveSec, 0.01+1e-4+640000000.0/8e8) {
+		t.Fatalf("zero action/retrieve = %v/%v, want 取回 0.8101", d0.Action, d0.RetrieveSec)
+	}
+	if d0.DeadlineMs != 101315 {
+		t.Errorf("zero deadline = %d, want 101315", d0.DeadlineMs)
+	}
+	rate := New(newFake())
+	rate.nowMs = func() int64 { return 100000 }
+	inRate := in("h-rate")
+	inRate.InflightBytesPerMs = 200000 // 200000 × 1000 = 2e8 字节/秒 ÷ 1e9 = 0.2
+	d1 := rate.Decide(inRate)
+	if d1.Action != ActionRetrieve || !almostEq(d1.RetrieveSec, 0.01+1e-4+640000000.0/6.4e8) {
+		t.Fatalf("rate action/retrieve = %v/%v, want 取回 1.0101", d1.Action, d1.RetrieveSec)
+	}
+	if d1.DeadlineMs != 101615 {
+		t.Errorf("rate deadline = %d, want 101615", d1.DeadlineMs)
+	}
+}
+
+// TestDecideInflightQueueNoEstimateFallback 覆盖队列估兜底已删的口径（R108）：
+// 窗口无数据、快照无既有值时竞争项取零，队列长度不再压取回账——表带宽是共享
+// 实测口径，bulk 并发场景不按 queue/(queue+1) 摊分。queue=4、请求字段 0 时
+// keep=1，取回 = 0.01 + 1e-4 + 640000000 ÷ 8e8 = 0.8101，取回账小于重算账
+// （640000 × 2e-6 × 1.5 = 1.92），输出取回——修复前同场景被估为 ratio=0.8
+// 压成 4.0101 结构性判重算。
+func TestDecideInflightQueueNoEstimateFallback(t *testing.T) {
+	a := New(newFake())
+	a.nowMs = func() int64 { return 100000 }
+	in := Input{
+		PrefixHashes:       []string{"h"},
+		Blocks:             []HitBlock{{Hash: "h", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		Snapshot:           Snapshot{QueueDelaySec: 0.01, QueueLength: 4},
+		FormChunked:        true,
+		BytesPerToken:      1000,
+		InflightBytesPerMs: 0,
+	}
+	d := a.Decide(in)
+	if !almostEq(d.RetrieveSec, 0.01+1e-4+640000000.0/8e8) {
+		t.Fatalf("retrieve = %v, want 0.8101（队列估已删，keep=1）", d.RetrieveSec)
+	}
+	if d.Action != ActionRetrieve {
+		t.Fatalf("action = %v, want 取回（queue 非空不再压 retrieve 账）", d.Action)
+	}
+}
+
+// TestDecideInflightRatioClampedToCap 覆盖在途占用比例的显式竞争上限（D173、
+// R109）：上报速率远超表行带宽时比例钳到 0.9，keep 保有 0.1 下限，取回账有限
+// 且手算对齐，不再出现 1−ratio 下溢到 1e-16 把账放大十几个数量级的灾难（实测
+// max retrieve_sec=1.76e15 秒）。手算：2000000 字节/毫秒 = 2e9 字节/秒 ÷ 1e9
+// = 2 ≥ 0.9 → 钳 0.9，取回 = 0.01 + 1e-4 + 640000000 ÷ (1e9×0.8×0.1) = 8.0101。
+func TestDecideInflightRatioClampedToCap(t *testing.T) {
+	a := New(newFake())
+	a.nowMs = func() int64 { return 100000 }
+	in := Input{
+		PrefixHashes:       []string{"h"},
+		Blocks:             []HitBlock{{Hash: "h", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		Snapshot:           Snapshot{QueueDelaySec: 0.01},
+		FormChunked:        true,
+		BytesPerToken:      1000,
+		InflightBytesPerMs: 2000000,
+	}
+	d := a.Decide(in)
+	if !almostEq(d.RetrieveSec, 0.01+1e-4+640000000.0/8e7) {
+		t.Fatalf("retrieve = %v, want 8.0101（钳位 keep=0.1 口径）", d.RetrieveSec)
+	}
+	if d.RetrieveSec > 1e6 {
+		t.Errorf("retrieve = %v, want finite cost without 1e-16 keep blowup", d.RetrieveSec)
+	}
+	// 重算账 = 640000 × 2e-6 × 1.5 = 1.92，钳位后取回账仍大于重算账判重算（D72）。
+	if d.Action != ActionRecompute {
+		t.Errorf("action = %v, want 重算（钳位后取回账 8.0101 > 重算账 1.92）", d.Action)
+	}
+}
+
+// TestDecideInflightRateZeroKeepsSnapshotRatio 覆盖请求字段零值不覆盖快照的
+// 既有在途占用比例（零值语义 = 无数据保持现状口径，D88 快照随查询携带）：
+// 快照在途占用 0.2、请求字段 0 时账与直接填快照的既有口径一致（keep = 0.8），
+// 取回 = 0.01 + 1e-4 + 640000000 ÷ 6.4e8 = 1.0101。
+func TestDecideInflightRateZeroKeepsSnapshotRatio(t *testing.T) {
+	in := Input{
+		PrefixHashes:  []string{"h"},
+		Blocks:        []HitBlock{{Hash: "h", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		Snapshot:      Snapshot{QueueDelaySec: 0.01, InflightRatio: 0.2},
+		FormChunked:   true,
+		BytesPerToken: 1000,
+	}
+	a := New(newFake())
+	d := a.Decide(in)
+	if d.Action != ActionRetrieve || !almostEq(d.RetrieveSec, 0.01+1e-4+640000000.0/6.4e8) {
+		t.Fatalf("action/retrieve = %v/%v, want 取回 keep=0.8 口径 1.0101", d.Action, d.RetrieveSec)
+	}
+}
+
+// TestEnumerateRetrieveAppliesInflightRate 覆盖旁路枚举与正常仲裁的换算口径
+// 一致（D125）：同输入上报速率后枚举的传输账与期限按 keep 折算（D88 快照随
+// 查询携带、D173 keep 项）。手算（h2 tcp-remote 缺行截断，取 h1 单块）：零值 =
+// 0.01 + 1e-4 + 512000000 ÷ 8e8 = 0.6501，期限 = 100000 + round(0.6501×1.5×1000)
+// = 101075；上报 200000 字节/毫秒（分母取首个有表行 dram 行带宽 1e9）后
+// keep = 0.8，账 = 0.8101，期限 = 101315。
+func TestEnumerateRetrieveAppliesInflightRate(t *testing.T) {
+	in := func() Input {
+		return Input{
+			PrefixHashes: []string{"h1", "h2"},
+			Blocks: []HitBlock{
+				{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+				{Hash: "h2", Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+			},
+			Snapshot:      Snapshot{QueueDelaySec: 0.01},
+			FormChunked:   true,
+			BytesPerToken: 1000,
+		}
+	}
+	a := New(newFake())
+	a.nowMs = func() int64 { return 100000 }
+	d0, ok := a.EnumerateRetrieve(in())
+	if !ok || d0.Action != ActionRetrieve || !almostEq(d0.RetrieveSec, 0.01+1e-4+512000000.0/8e8) {
+		t.Fatalf("zero enum = (%+v, %v), want 取回 0.6501", d0, ok)
+	}
+	if d0.DeadlineMs != 101075 {
+		t.Errorf("zero deadline = %d, want 101075", d0.DeadlineMs)
+	}
+	inRate := in()
+	inRate.InflightBytesPerMs = 200000
+	d1, ok := a.EnumerateRetrieve(inRate)
+	if !ok || d1.Action != ActionRetrieve || !almostEq(d1.RetrieveSec, 0.01+1e-4+512000000.0/6.4e8) {
+		t.Fatalf("rate enum = (%+v, %v), want 取回 0.8101", d1, ok)
+	}
+	if d1.DeadlineMs != 101315 {
+		t.Errorf("rate deadline = %d, want 101315", d1.DeadlineMs)
 	}
 }

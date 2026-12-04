@@ -83,7 +83,7 @@ def _monotonic_ms() -> float:
 class DecisionBlock:
     """决策响应的单个取回块：块哈希、块期限与来源节点，期限为绝对时刻（D68、D56、R54）。
 
-    layer_no 是块层序号的兼容面（D108 作废），决策响应不携带，字段保留
+    layer_no 是块层序号的兼容面（指令层序字段已作废），决策响应不携带，字段保留
     由构造参数注入。
     """
 
@@ -210,6 +210,7 @@ class DecisionClient:
         force_action: int = decision_pb2.FORCE_ACTION_UNSPECIFIED,
         must_fetch: bool = False,
         last_layer_no: int = 0,
+        inflight_bytes_per_ms: int = 0,
     ) -> DecisionOutcome:
         """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。
 
@@ -221,6 +222,9 @@ class DecisionClient:
         （D125）；must_fetch 是承诺标记（D126），随查询携带进决策记录（D84），
         取回失败退回重算时按它判违约（D126）。last_layer_no 是钩子聚合的
         层号读数（D110），层号从 0 起计数，零值表示 prefill 未推进（D110）。
+        inflight_bytes_per_ms 是在途取回的窗口聚合搬运速率，字节/毫秒（D100
+        窗口实测口径），随请求携带（D88 快照随查询携带）；零值表示无数据或
+        无在途传输，决策侧保持现状口径。
         """
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
@@ -234,6 +238,7 @@ class DecisionClient:
             last_decode_batch=max(0, int(last_decode_batch)),
             last_prefill_tokens=max(0, int(last_prefill_tokens)),
             last_layer_no=max(0, int(last_layer_no)),
+            inflight_bytes_per_ms=max(0, int(inflight_bytes_per_ms)),
             replica_id=self._replica_id,
             force_action=int(force_action),
             must_fetch=bool(must_fetch),

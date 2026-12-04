@@ -1,6 +1,6 @@
 """出队排序与层号读数上报测试（D152/D110/D135/D149）。
 
-出队统一按 (期限, 块序) 排序（D152，D108 层号基线作废后块粒度指令不带层号）；
+出队统一按 (期限, 块序) 排序（D152，指令层序字段作废后块粒度指令不带层号）；
 层号读数经非核心钩子聚合随决策查询上报（D110）；层事件聚合改段回执驱动
 （D149），块级装配回执不再喂层聚合。时钟、决策调用、回执与装配链路全部
 注入，不 sleep、不连网络。
@@ -234,7 +234,7 @@ def _worker_connector(hooks: HookAggregator):
 def test_blocks_dequeue_by_deadline_order():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=3, slots=3)
     # D152 出队排序统一 (期限, 块序)：期限紧的块先出。块粒度指令不带层号
-    # （D108 作废），无层号桶与期限混排之分。
+    # 指令层序字段已作废，无层号桶与期限混排之分。
     sched.enqueue("r", [("l0", 0, 9000), ("l3", 1, 1000), ("l4", 2, 900)], "nodeA")
     sched.tick()
     assert [b.block_id for b in sent] == ["l4", "l3", "l0"]
@@ -260,7 +260,7 @@ def test_blocks_mix_across_batches_by_deadline():
     sched.tick()
     assert [b.block_id for b in sent] == ["a"]
     # 跨批次期限统一排序：后到批次期限更紧的块先于先到批次出队，无层号桶
-    # 与基线刷新重排（D108 作废）。
+    # 与基线刷新重排（指令层序字段已作废）。
     sched.enqueue("r", [("c", 2, 3000)], "nodeA")
     sched.on_block_done("a", 64)
     sched.tick()
@@ -381,7 +381,7 @@ def test_binding_roundtrip_through_registrar(hub):
     connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
     # 命中登记往返：Binding 经 SchedulerRegistrar 落成调度器入队，块序沿用
     # 完整请求块序（D56），逐块期限随决策输出下发（D68）。块粒度指令不带
-    # 层号（D108 作废）。命中块数按请求满块数截断（请求 8 tokens = 2 满块）。
+    # 层号（指令层序字段已作废）。命中块数按请求满块数截断（请求 8 tokens = 2 满块）。
     assert [b.block_seq for b in sent] == [0, 1]
     assert [b.block_id for b in sent] == [h.hex() for h in hashes[:2]]
     assert [b.deadline_ms for b in sent] == [5000, 5001]

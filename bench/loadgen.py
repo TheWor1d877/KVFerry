@@ -262,6 +262,11 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
         # 组不注入键，connector 缺省 true。
         extra["layered_prefill_enabled"] = layered_prefill
 
+    # 接收中转区容量（D63）：缺省 64 MiB 对 7 MiB 块只有 9 槽，多请求并发取回
+    # 时在飞额度被槽位压住，有效传输速率远低于标定带宽，期限内传不完触发
+    # flip-ahead 改判；512 MiB 给出约 72 槽，槽位数与并发上限解耦。
+    extra["recv_buffer_mib"] = 512
+
     return {
         "kv_connector": "KVFerryConnector",
         "kv_connector_module_path": "kvferry_connector.upstream",

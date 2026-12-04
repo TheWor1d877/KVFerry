@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 )
 
 func writeConfig(t *testing.T, content string) string {
@@ -76,6 +78,34 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.RateLimitMbps != 0 {
 		t.Errorf("rate_limit_mbps = %d, want 0 (disabled)", cfg.RateLimitMbps)
+	}
+	if cfg.EventBufferCapacity != DefaultEventBufferCapacity {
+		t.Errorf("event_buffer_capacity = %d, want %d", cfg.EventBufferCapacity, DefaultEventBufferCapacity)
+	}
+	if DefaultEventBufferCapacity != event.DefaultCapacity {
+		t.Errorf("DefaultEventBufferCapacity = %d, want %d to match event.DefaultCapacity (D171)", DefaultEventBufferCapacity, event.DefaultCapacity)
+	}
+}
+
+// TestEventBufferCapacityExplicitAndInvalid 覆盖事件环形缓冲容量键（D171）：
+// 显式取值生效，0 与负值非法拒绝，不静默兜底。
+func TestEventBufferCapacityExplicitAndInvalid(t *testing.T) {
+	content := fullRequired + "\nevent_buffer_capacity: 32768\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.EventBufferCapacity != 32768 {
+		t.Errorf("event_buffer_capacity = %d, want 32768", cfg.EventBufferCapacity)
+	}
+	for _, value := range []string{"0", "-1"} {
+		bad := fullRequired + "\nevent_buffer_capacity: " + value + "\n"
+		_, err = Load(writeConfig(t, bad))
+		if err == nil {
+			t.Errorf("event_buffer_capacity %s should be rejected", value)
+		} else if !strings.Contains(err.Error(), "event_buffer_capacity") {
+			t.Errorf("error %q should mention event_buffer_capacity", err.Error())
+		}
 	}
 }
 

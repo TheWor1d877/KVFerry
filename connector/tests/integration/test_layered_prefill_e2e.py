@@ -9,8 +9,8 @@ KVFerryConnector，验证四件事：
 - 每层等待分布落盘：等待读数按层序号逐条成记录，多层数条可聚合（读数
   供 bench 侧消费）；
 - 层号读数回流闭环：worker 读数经 get_kv_connector_stats 回流调度
-  进程（D135），读数只供 connector 本地出队排序与降级判定，不作指
-  令基线（D108 作废）；
+  进程（D135），读数随决策查询捎带、决策服务不消费，不作指
+  令基线（指令层序字段已作废）；
 - pinned 退化下层间交付照常：共享中转区注册失败退 pageable（D60、R52）
   口径下，层间交付与输出语义不变。
 
@@ -54,7 +54,7 @@ def _cuda_ready() -> bool:
 class DemoEngine:
     """传输引擎副本：调度器 + 哈希寻址数据面，带层号与撤读转发。
 
-    与 test_hit_path_local 的差异：enqueue 按命中块层号下发（D108），调度
+    与 test_hit_path_local 的差异：enqueue 按命中块层号下发（指令层序字段已作废），调度
     器构造注入装配中心的层事件聚合器（D109 同实例贯通），撤读事件转发给
     connector 的 on_request_abort（D112 撤读收尾清账）。
     """
@@ -163,7 +163,7 @@ class DemoEngine:
 
 class DemoRegistrar:
     """命中登记回调：块字节数就绪后惰性建立调度器再登记，逐块层号
-    随指令下发，binding 记录供断言。层段化后指令不携带逐块层号（D108 作废），
+    随指令下发，binding 记录供断言。层段化后指令不携带逐块层号（指令层序字段已作废），
     统一按 (块哈希, 块序, 期限) 三元组下发，段寻址由传输侧本地推导
     （D146/D148）。"""
 
@@ -355,7 +355,7 @@ def test_layered_wait_effective_and_distributed(monkeypatch):
     _arm_blocks(lookup, engine, hub)
     out2 = llm.generate(prompt, params)
 
-    # 命中确实发生；层段化后指令不携带层号（D108 作废），登记的 binding
+    # 命中确实发生；层段化后指令不携带层号（指令层序字段已作废），登记的 binding
     # 供块序与期限断言，段寻址由传输侧本地推导（D146/D148）。
     assert lookup.hit_prefixes and max(lookup.hit_prefixes) > 0
     assert engine.bindings, "命中请求未登记"
@@ -417,8 +417,8 @@ def test_layer_reading_roundtrip_updates_baseline(monkeypatch):
 
     # D135 层号读数回流：worker 在等待回调处记读数，经 get_kv_connector_stats
     # 回流调度进程，调度侧 connector 在既有 stats 汇总消费点更新聚合器读数，
-    # 调度侧读数大于零说明回流链路真实发生。层段化后读数只供 connector 本地
-    # 出队排序与降级判定，不再作指令基线（D108 作废）。
+    # 调度侧读数大于零说明回流链路真实发生。层段化后读数随决策查询捎带、
+    # 决策服务不消费，不再作指令基线（指令层序字段已作废）。
     scheduler_connector = hub.scheduler_connector
     reading = scheduler_connector._hooks.last_layer_no()
     assert reading > 0, "worker 层号读数未回流调度进程"

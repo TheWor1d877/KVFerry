@@ -65,6 +65,11 @@ func New(cfg config.Config, table *sticky.Table, probes *probe.Manager, events *
 
 		healthy := probes.Healthy()
 		if len(healthy) == 0 {
+			slog.Warn("gateway unavailable",
+				"component", "gateway",
+				"request_id", r.Header.Get("X-Request-Id"),
+				"reason", "unavailable",
+			)
 			writeUnavailable(w)
 			return
 		}

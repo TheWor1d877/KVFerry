@@ -108,16 +108,20 @@ def test_check_fit_bandwidth_gap_violation():
     samples = _linear_samples("dram", overrides={64: 0.12})
     fit = fetchbench.fit_bandwidth(samples)
     violations = fetchbench.check_fit(samples, fit, None)
-    assert any("相邻档 8-64" in item for item in violations)
+    # 最小档是直测参考不进拟合，也不进相邻档线性检查（D31）：异常档 64 的
+    # 相邻对 64-256 必须仍被查出。
     assert any("相邻档 64-256" in item for item in violations)
+    assert not any("相邻档 8-" in item for item in violations)
 
 
 def test_check_fit_residual_violation():
-    samples = _linear_samples("dram", overrides={4096: _linear(4096) + 0.001})
+    # 残差容许值取 max(批内极差, 档耗时中位数 10%)（D31）：异常放中间档
+    # 1024（+0.5s，约 33%）——高杠杆端点会被拟合直线追随、自身残差小，
+    # 中间档残差才能越过容许带。
+    samples = _linear_samples("dram", overrides={1024: _linear(1024) + 0.5})
     fit = fetchbench.fit_bandwidth(samples)
     violations = fetchbench.check_fit(samples, fit, None)
-    assert any("4096" in item and "残差" in item for item in violations)
-    assert not any("相邻档" in item for item in violations)
+    assert any("1024" in item and "残差" in item for item in violations)
 
 
 def test_check_fit_nominal_bandwidth_violation():
@@ -142,7 +146,7 @@ def test_check_fit_intercept_violation():
     assert "截距" in violations[0]
 
 
-_REFINE_TABLE = {
+_MIN_NOISE_TABLE = {
     ("nvme-staged", 8): (0.019008, 0.021008, 0.023008, 0.025008, 0.027008),
     ("nvme-staged", 64): (0.0705, 0.0715, 0.0725, 0.0735, 0.0745),
     ("nvme-staged", 256): (0.258, 0.259, 0.26, 0.261, 0.262),
@@ -150,29 +154,31 @@ _REFINE_TABLE = {
 }
 
 
-def test_build_t1_refine_round_success(monkeypatch):
-    fake, calls = _make_fake(_REFINE_TABLE)
+def test_build_t1_min_block_noise_no_refine(monkeypatch):
+    # 最小档是直测参考不进拟合也不进线性检查（D31）：最小档噪声不触发加密，
+    # 直接用非最小档拟合落表。
+    fake, calls = _make_fake(_MIN_NOISE_TABLE)
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     t1 = fetchbench.build_t1(None)
-    assert [b for p, b in calls if p == "nvme-staged"] == [8, 64, 256, 32]
+    assert [b for p, b in calls if p == "nvme-staged"] == [8, 64, 256]
     fit = t1["nvme-staged"]
     assert isinstance(fit, tables.PathFit)
     assert fit.min_block_mib == 8
     assert fit.min_block_s_median == pytest.approx(0.023008, abs=1e-9)
-    assert fit.bandwidth_gib_s_median == pytest.approx(1.008, rel=0.02)
+    assert fit.bandwidth_gib_s_median == pytest.approx(1.0, rel=0.02)
 
 
 def test_build_t1_refine_rounds_exhausted(monkeypatch):
+    # 非最小档单点异常：相邻档与残差持续违规，加密两轮仍不过即 raise（D31）。
     fake, calls = _make_fake(
-        {
-            ("nvme-staged", 8): (0.196, 0.198, 0.2, 0.202, 0.204),
-            ("nvme-staged", 16): (0.0176, 0.0178, 0.018, 0.0182, 0.0184),
-        }
+        {("dram", 256): (0.3174, 0.3187, 0.32, 0.3213, 0.3226)}
     )
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     with pytest.raises(RuntimeError, match="三重检查"):
         fetchbench.build_t1(None)
-    assert [b for p, b in calls if p == "nvme-staged"] == [8, 64, 256, 32, 16]
+    dram_calls = [b for p, b in calls if p == "dram"]
+    assert dram_calls[:5] == [8, 64, 256, 1024, 4096]
+    assert 128 in dram_calls
 
 
 def test_build_t1_all_paths_and_min_block_direct(monkeypatch):
@@ -192,10 +198,10 @@ def test_build_t1_all_paths_and_min_block_direct(monkeypatch):
 
 
 def test_remeasure_path_single_path(monkeypatch):
-    fake, calls = _make_fake(_REFINE_TABLE)
+    fake, calls = _make_fake(_MIN_NOISE_TABLE)
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     fit = fetchbench.remeasure_path("nvme-staged", None)
-    assert [b for p, b in calls if p == "nvme-staged"] == [8, 64, 256, 32]
+    assert [b for p, b in calls if p == "nvme-staged"] == [8, 64, 256]
     assert fit.min_block_s_median == pytest.approx(0.023008, abs=1e-9)
     with pytest.raises(RuntimeError, match="未知传输路径"):
         fetchbench.remeasure_path("fc-direct", None)

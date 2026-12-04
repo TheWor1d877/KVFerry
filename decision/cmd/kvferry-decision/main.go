@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
@@ -20,6 +21,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
+	"github.com/TheWor1d877/KVFerry/decision/internal/passive"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
@@ -47,6 +49,8 @@ const (
 	envFormKVPrecision            = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
 	envFormMigrationUnit          = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
 	envFormAlignmentPad           = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
+
+	envDecisionPassiveEnabled = "KVFERRY_DECISION_PASSIVE_ENABLED" // 被动聚合样本登记开关（D167），1 或 true 开启，缺省关闭
 )
 
 // 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
@@ -188,7 +192,35 @@ func run(args []string) int {
 	} else if set {
 		fbCfg.OverheadFloorMs = v
 	}
+	// 指标注册器（D160）：决策查询计数、耗时分布与在飞裁决 gauge 经服务侧
+	// WithMetrics 登记（D162、D163、D164），退回进入计数与状态 gauge 经退回
+	// 状态机侧登记（D165、D166），/metrics 端点输出注册器读数（D161）。
+	metrics := telemetry.NewMetrics()
+	fbOpts = append(fbOpts, fallback.WithMetrics(metrics))
 	fb := fallback.New(fbCfg, fbOpts...)
+	// 退回状态 gauge（D165）：采集器每次抓取读状态机 State()，0 正常 1 退回，
+	// 采集只读不写业务状态。
+	metrics.NewGaugeFunc("fallback_state",
+		"退回状态机当前状态（D74）：0 正常 1 退回", func() float64 {
+			if fb.State() == fallback.StateFallback {
+				return 1
+			}
+			return 0
+		})
+
+	// 被动聚合样本登记装配（D34、D167）：聚合器嵌决策进程，经环境变量开关按
+	// 配置装载，开启时构造内置窗口聚合器（窗口纪律参数取 D32 六键中的窗口三
+	// 项，与表库配置同源）；缺省关闭不装载，决策查询处理不登记样本，现有行为
+	// 不变。T2 漂移判定与重标定链路归装置侧聚合器（装置侧待接），装置侧实现
+	// 经 WithPassive 注入替换。
+	var passiveAgg passive.Aggregator
+	if passiveEnabled(os.Getenv(envDecisionPassiveEnabled)) {
+		passiveAgg = passive.NewWindowAggregator(passive.WindowConfig{
+			SampleMin:    tableCfg.DriftSampleMin,
+			WindowMinSec: tableCfg.DriftWindowMinSec,
+			WindowMaxSec: tableCfg.DriftWindowMaxSec,
+		}, log)
+	}
 
 	// 保留决策装配（D129、D76）：间隔统计复用升温侧同一 Tracker（D77），决策
 	// 查询处理对请求会话累计样本（D76 请求到达即再活跃信号），保留查询按同一组
@@ -234,7 +266,9 @@ func run(args []string) int {
 	// 决策入口经 WithRetention 注入、间隔统计经 WithRetentionTracker 注入供决策
 	// 查询处理累计样本（D129、D77），驱逐事件表写入器经 WithRetentionEvents 注入
 	// （D86）。sink_remote 指令下发模块经 WithSinkDispatcher 注入（D76），未配置
-	// 下发地址时注入 nil，服务侧未注入即不下发。
+	// 下发地址时注入 nil，服务侧未注入即不下发。指标注册器经 WithMetrics 注入
+	// （D160、D162、D163、D164），被动聚合样本登记入口经 WithPassive 注入
+	// （D167），配置关闭时注入 nil，服务侧未注入即不登记样本。
 	svc := server.NewDecisionService(
 		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
 		server.WithGearSlots(gears),
@@ -250,6 +284,8 @@ func run(args []string) int {
 		server.WithRetentionEvents(retEvents),
 		server.WithSinkDispatcher(sinkDisp),
 		server.WithDecisionLog(log),
+		server.WithMetrics(metrics),
+		server.WithPassive(passiveAgg),
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
 
@@ -269,8 +305,14 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, fmt.Errorf("listen admin %s: %w", *adminListen, err))
 			return 1
 		}
+		// 管理端点（D161）：-admin-listen 的 HTTP 服务挂 ServeMux，/healthz
+		// 判据不变（D87），/metrics 输出决策服务指标注册器读数（D160），指标
+		// 与健康端点同开关，-admin-listen 为空时两者都不暴露。
+		adminMux := http.NewServeMux()
+		adminMux.Handle("/healthz", healthzHandler(ready))
+		adminMux.Handle("/metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
 		adminSrv := &http.Server{
-			Handler:           http.HandlerFunc(healthzHandler(ready)),
+			Handler:           adminMux,
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() { _ = adminSrv.Serve(adminLis) }()
@@ -375,6 +417,17 @@ func getenvInt64(v string) int64 {
 		return 0
 	}
 	return n
+}
+
+// passiveEnabled 读被动聚合样本登记开关（D167）：取 1 或 true 开启，其余取值
+// 缺省关闭，关闭时聚合器不装载、决策查询处理不登记样本。
+func passiveEnabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true":
+		return true
+	default:
+		return false
+	}
 }
 
 // loadForm 从环境变量重建形态配置（D53、D122）：块字节与每 token 字节数为正数

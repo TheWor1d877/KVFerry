@@ -26,7 +26,7 @@ func fixedClock(a *Arbiter) {
 // 单调毫秒下发（D71、R54、D68）。
 // 手算：传输账 = 768000000/(1e9×0.8×0.8) + 0.01 + 1e-4 = 1.2101；
 // 等待项 = 4 × 0.05 × 1.5 = 0.3；
-// 期限 = 100000 + round((0.3 + 1.2101 × 1.5) × 1000) = 102115。
+// 期限 = 100000 + round((0.3 + 1.2101 × 1.5) × 1000) + 100（D177 尾部宽限）= 102215。
 func TestDeadlineFormulaHandCalculation(t *testing.T) {
 	a := New(newFake())
 	fixedClock(a)
@@ -43,15 +43,15 @@ func TestDeadlineFormulaHandCalculation(t *testing.T) {
 	if d.Action != ActionRetrieve {
 		t.Fatalf("action = %v, want 取回", d.Action)
 	}
-	if d.DeadlineMs != 102115 {
-		t.Errorf("deadline = %d, want 102115", d.DeadlineMs)
+	if d.DeadlineMs != 102215 {
+		t.Errorf("deadline = %d, want 102215", d.DeadlineMs)
 	}
 }
 
 // TestDeadlineTransmitTermReusesRetrieveCost 覆盖期限第二项复用包内 retrieveCost
 // 传输账：期限与同一决策输出的 RetrieveSec 同源一致（D71）。
 // 手算：传输账 = 1.2101（同上）；等待项 = 2 × 0.04 × 1.5 = 0.12；
-// 期限 = 100000 + round((0.12 + 1.2101 × 1.5) × 1000) = 101935。
+// 期限 = 100000 + round((0.12 + 1.2101 × 1.5) × 1000) + 100（D177）= 102035。
 func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
 	a := New(newFake())
 	fixedClock(a)
@@ -68,12 +68,12 @@ func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
 	if d.Action != ActionRetrieve {
 		t.Fatalf("action = %v, want 取回", d.Action)
 	}
-	want := 100000 + int64(math.Round((0.12+d.RetrieveSec*1.5)*1000))
+	want := 100000 + int64(math.Round((0.12+d.RetrieveSec*1.5)*1000)) + deadlineTailGraceMs
 	if d.DeadlineMs != want {
 		t.Errorf("deadline = %d, want %d (retrieve %.4f)", d.DeadlineMs, want, d.RetrieveSec)
 	}
-	if d.DeadlineMs != 101935 {
-		t.Errorf("deadline = %d, want 101935", d.DeadlineMs)
+	if d.DeadlineMs != 102035 {
+		t.Errorf("deadline = %d, want 102035", d.DeadlineMs)
 	}
 }
 
@@ -82,7 +82,7 @@ func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
 // 只产出一个期限值供各指令共用；固定时钟下同输入两次决策期限同值。
 // 手算：传输账 = 640000/(1e9×0.64) + 320000/(1e8×0.64) + 0.01×2 + 1e-4 + 5e-3
 // = 0.001 + 0.005 + 0.02 + 0.0051 = 0.0311；等待项 = 2 × 0.04 × 1.5 = 0.12；
-// 期限 = 100000 + round((0.12 + 0.0311 × 1.5) × 1000) = 100167。
+// 期限 = 100000 + round((0.12 + 0.0311 × 1.5) × 1000) + 100（D177）= 100267。
 func TestDeadlineSameValueAcrossInstructionSplits(t *testing.T) {
 	f := newFake()
 	f.t1[PathTCPRemote] = pathRow{bw: 1e8, fixed: 5e-3}
@@ -106,8 +106,8 @@ func TestDeadlineSameValueAcrossInstructionSplits(t *testing.T) {
 	if len(d.Layers) != 2 {
 		t.Fatalf("layers = %+v, want two groups（拆两条指令）", d.Layers)
 	}
-	if d.DeadlineMs != 100167 {
-		t.Errorf("deadline = %d, want 100167", d.DeadlineMs)
+	if d.DeadlineMs != 100267 {
+		t.Errorf("deadline = %d, want 100267", d.DeadlineMs)
 	}
 	if again := a.Decide(in); again.DeadlineMs != d.DeadlineMs {
 		t.Errorf("deadline again = %d, want same %d", again.DeadlineMs, d.DeadlineMs)
@@ -149,10 +149,10 @@ func TestDeadlineMissingStepUsesConservativeDefault(t *testing.T) {
 // TestDeadlineZeroQueueKeepsTransmitOnly 覆盖空队列时等待项归零：期限只覆盖命中段
 // 传输估计（乘保守系数），步时间缺省不参与（D71 乘法口径）。
 // 手算：computeDeadlineMs(100000, 0, 0, 2.304) = 100000 + round(2.304 × 1.5 × 1000)
-// = 103456。
+// + 100（D177）= 103556。
 func TestDeadlineZeroQueueKeepsTransmitOnly(t *testing.T) {
-	if got := computeDeadlineMs(100000, 0, 0, 2.304); got != 103456 {
-		t.Errorf("deadline = %d, want 103456", got)
+	if got := computeDeadlineMs(100000, 0, 0, 2.304); got != 103556 {
+		t.Errorf("deadline = %d, want 103556", got)
 	}
 }
 

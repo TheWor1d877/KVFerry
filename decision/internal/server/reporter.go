@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -123,8 +124,18 @@ func (r *Reporter) ReportManifest(ctx context.Context, req *api.ReportManifestRe
 	return &api.ReportManifestResponse{Accepted: true}, nil
 }
 
-// StreamEvents 接收节点事件流（D41、D47）：事件交应用器按 seq 推进，逐条回确认序号；
-// 流绑定首条事件的节点，连接建立与断开驱动失联状态机（D51）。
+// eventBatchQueue 是事件接收与应用之间的通道缓冲条数（D168）：容量与存储侧事件
+// 环形缓冲缺省容量同量级，补传批次整批入队不阻塞接收侧。
+const eventBatchQueue = 4096
+
+// eventBatchLimit 是单批应用的事件上限（D168）：一批一次锁提交与一次确认，
+// 上限只防单批占内存过大。
+const eventBatchLimit = 8192
+
+// StreamEvents 接收节点事件流（D41、D47、D168）：接收与应用分两个执行体，接收
+// 侧逐条收事件入队，应用侧把传输通道内立即可用的事件攒成一批，一批一次锁提交
+// 与一次确认；批内按到达序逐条走单条应用规则，与逐条应用同结果（D168）。流绑定
+// 首条事件的节点，连接建立与断开驱动失联状态机（D51）。
 func (r *Reporter) StreamEvents(stream api.StorageReporter_StreamEventsServer) error {
 	var node string
 	defer func() {
@@ -132,41 +143,76 @@ func (r *Reporter) StreamEvents(stream api.StorageReporter_StreamEventsServer) e
 			r.health.Disconnected(node)
 		}
 	}()
-	for {
-		ev, err := stream.Recv()
-		if err != nil {
+
+	events := make(chan *api.StorageEvent, eventBatchQueue)
+	recvErr := make(chan error, 1)
+	go func() {
+		for {
+			ev, err := stream.Recv()
+			if err != nil {
+				recvErr <- err
+				close(events)
+				return
+			}
+			if node == "" {
+				node = ev.GetNodeId()
+				if node == "" {
+					recvErr <- status.Error(codes.InvalidArgument, "node_id is required")
+					close(events)
+					return
+				}
+				if r.health != nil {
+					r.health.Reconnected(node)
+				}
+			}
+			if ev.GetNodeId() != node {
+				continue
+			}
+			select {
+			case events <- ev:
+			case <-stream.Context().Done():
+				return
+			}
+		}
+	}()
+
+	if r.applier == nil {
+		// 未注入应用器：只消费事件流绑定节点与驱动失联状态机，不应用不确认。
+		for range events {
+		}
+		return <-recvErr
+	}
+
+	for ev := range events {
+		batch := []*api.StorageEvent{ev}
+	drain:
+		for len(batch) < eventBatchLimit {
+			select {
+			case more, ok := <-events:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, more)
+			default:
+				break drain
+			}
+		}
+		start := time.Now()
+		r.applier.ApplyBatch(batch)
+		if r.log != nil && len(batch) > 1 {
+			r.log.Info("events applied", telemetry.Fields{
+				NodeID:     node,
+				Entries:    int64(len(batch)),
+				DurationMs: time.Since(start).Milliseconds(),
+				Result:     "batch_applied",
+			})
+		}
+		ack := &api.EventAck{LastConfirmedSeq: r.applier.Applied(node)}
+		if err := stream.Send(ack); err != nil {
 			return err
 		}
-		if node == "" {
-			node = ev.GetNodeId()
-			if node == "" {
-				return status.Error(codes.InvalidArgument, "node_id is required")
-			}
-			if r.health != nil {
-				r.health.Reconnected(node)
-			}
-		}
-		if ev.GetNodeId() != node {
-			continue
-		}
-		if r.applier != nil {
-			r.applier.Apply(ev)
-			if r.log != nil && (ev.GetKind() == "register" || ev.GetKind() == "evict") {
-				r.log.Info("debug event applied", telemetry.Fields{
-					NodeID:     ev.GetNodeId(),
-					Entries:    ev.GetSeq(),
-					TraceID:    ev.GetBlockHash(),
-					Result:     ev.GetKind(),
-					Reason:     fmt.Sprintf("resync=%v evflag=%v", ev.GetResync(), ev.GetResync()),
-					DurationMs: r.applier.Applied(ev.GetNodeId()),
-				})
-			}
-			ack := &api.EventAck{LastConfirmedSeq: r.applier.Applied(node)}
-			if err := stream.Send(ack); err != nil {
-				return err
-			}
-		}
 	}
+	return <-recvErr
 }
 
 // Heartbeat 接收心跳清单片（D41、D48）：补登清单有而登记无的条目，该节点全部片收齐后

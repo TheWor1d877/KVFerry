@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 class ScheduledBlock:
     """期限队列里的块。deadline_ms 是绝对单调时钟毫秒，None 表示不设期限。
 
-    层段化后块粒度调度不持层号（D108 作废），块内层段由传输寻址本地推导。
+    层段化后块粒度调度不持层号（指令层序字段已作废），块内层段由传输寻址本地推导。
     """
 
     block_id: str
@@ -182,7 +182,7 @@ class Scheduler:
         (block_id, block_seq, deadline_ms)。二元组的下标即块序，对应 D56 的
         block_ids 数组顺序；同一请求各块期限取同值，块分布在多个来源节点时按
         来源节点拆成多条指令，各条指令 request_id 不变（D56）。层段化后块粒度
-        指令不带层号（D108 作废），段寻址在传输侧本地推导（D146）。
+        指令不带层号（指令层序字段已作废），段寻址在传输侧本地推导（D146）。
         """
         specs = [
             self._coerce_block(request_id, source_node, item, index)
@@ -316,7 +316,7 @@ class Scheduler:
         # D152 出队排序统一退化 (deadline, block_seq)：绝对期限是同一单调时钟
         # 下的值，堆顶就是剩余时间最短的块；None 视为永不到期。层段化后块内
         # 层段按层序连发（R73），跨块出队按块期限排序（R76），不再设层号桶与
-        # 指令级层号基线（D108 作废）。块序作次级键，保证同请求同期限时前缀
+        # 指令级层号基线机制已作废。块序作次级键，保证同请求同期限时前缀
         # 深度小的先出。
         deadline = math.inf if deadline_ms is None else float(deadline_ms)
         return (deadline, block_seq, request_id, block_id)
@@ -352,8 +352,14 @@ class Scheduler:
     def _next_action(self) -> tuple[str, str] | None:
         with self._lock:
             now = self._clock()
-            # 在飞块的期限也要盯：它已拿到额度，但仍可能到期撤读。
-            inflight = self._peek_locked(self._inflight_heap, BlockState.INFLIGHT)
+            # 在飞块的期限也要盯：它已拿到额度，但仍可能到期撤读。已收未
+            # 装配块同样占着额度与槽，且装配回执可能永不到来（worker 不再为
+            # WAITING_FOR_REMOTE_KVS 请求推进装配，见 D113 async 门禁），
+            # 必须一并纳入期限扫描，否则请求永远等不到请求级终态。
+            inflight = self._peek_locked(
+                self._inflight_heap,
+                (BlockState.INFLIGHT, BlockState.RECEIVED),
+            )
             if inflight is not None and self._expired(inflight[1], now):
                 return ("abort", inflight[1].request_id)
 
@@ -418,14 +424,19 @@ class Scheduler:
         return ("sent", record.block_id)
 
     def _peek_locked(
-        self, heap: list[_HeapEntry], allowed: BlockState
+        self, heap: list[_HeapEntry], allowed: BlockState | tuple[BlockState, ...]
     ) -> tuple[_HeapEntry, BlockRecord] | None:
-        """弹掉已终态或已不在该状态的过期堆项，返回仍有效的堆顶。"""
+        """弹掉已终态或已不在允许状态的过期堆项，返回仍有效的堆顶。
+
+        在飞堆同时承载 INFLIGHT 与 RECEIVED 两种非终态，期限扫描需一并
+        放行（见 _next_action），其余调用点传单状态保持原语义。
+        """
+        allowed_states = (allowed,) if isinstance(allowed, BlockState) else allowed
         while heap:
             entry = heap[0]
             # 堆键以 (请求 id, 块 id) 结尾，负索引反查块表。
             record = self._table.get(entry[-2], entry[-1])
-            if record is None or record.state is not allowed:
+            if record is None or record.state not in allowed_states:
                 heapq.heappop(heap)
                 continue
             return entry, record
@@ -742,7 +753,7 @@ class Scheduler:
                     done_event = self._build_done_locked(track)
                     track.state = RequestState.ENDED
                     track.done_emitted = True
-            # 提前改判打点（D100）：每次改判一条 warn，字段对齐 10.1 打点表。
+            # 提前改判打点（D100）：每次改判一条 warn，字段即下方日志行字段。
             logger.warning(
                 "transfer flip-ahead request_id=%s flipped=%d remaining=%d "
                 "est_finish_ms=%d deadline_ms=%d rate_bytes_per_ms=%.6f",
@@ -775,6 +786,10 @@ class Scheduler:
         """层事件聚合器读数（D109）：快照与回调注册供等待回调消费（D111）。"""
         return self._layers
 
+    @property
+    def block_table(self) -> BlockTable:
+        """块表读数（D112）：等待回调块状态视图的生产数据源。"""
+        return self._table
 
     # ------------------------------------------------------------------ 档位
 
@@ -809,6 +824,19 @@ class Scheduler:
         """满额块数读数：档位与上报消息的满额字段直读此值（D99）。"""
         with self._lock:
             return self._full_cap
+
+    def inflight_bytes_per_ms(self) -> int:
+        """在途取回的窗口聚合搬运速率读数，字节/毫秒（D100 窗口实测口径）。
+
+        速率窗口记录全部请求的聚合搬运速率，即「在途占用」分母口径，不做按
+        请求拆分；读数随决策查询上报（D88 快照随查询携带），决策侧按表行稳态
+        带宽换算成在途占用比例进取回账（D62 eff 口径）。窗口样本不足或速率
+        未知返回 0，表示无数据，决策侧保持现状口径。
+        """
+        rate = self._rate.rate_bytes_per_ms(self._clock())
+        if rate is None:
+            return 0
+        return int(rate)
 
     # ------------------------------------------------------------------ 内部
 

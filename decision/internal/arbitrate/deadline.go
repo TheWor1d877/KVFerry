@@ -11,6 +11,13 @@ import (
 // 期限在偏松方向取保守值，宁可晚撤读也不过早撤读。
 const deadlineConservativeFactor = 1.5
 
+// deadlineTailGraceMs 是 D177 的传输尾部宽限：按保守系数估完传输项后，再给
+// 最后一批在途块留 100 毫秒落地窗口。2026-12-04 第五跑实测 flip-ahead 时只剩
+// 最后一批 9 块在飞，估计完成时刻比期限晚 2~23 毫秒，9 块按实测约 1 GB/s 需约
+// 63 毫秒；没有这段宽限，整层等待按失败出口回退。仅传输项为正（有取回块）时
+// 生效，队列等待项不放大。
+const deadlineTailGraceMs = 100
+
 // defaultDecodeStepSec 是近期平均 decode 步时间无数据时的保守缺省，秒（D71）。
 // 步时间来源是决策查询请求携带的钩子聚合值（D88 聚合随查询携带）；钩子关闭
 // 或无数据时零值进算式，期限估计只用等待队列长度口径（D88）。零值不代表步
@@ -44,5 +51,9 @@ func computeDeadlineMs(nowMs int64, queueLength int, avgDecodeStepSec, transmitS
 		stepSec = defaultDecodeStepSec
 	}
 	waitSec := float64(queueLength) * stepSec * deadlineConservativeFactor
-	return nowMs + int64(math.Round((waitSec+transmitSec*deadlineConservativeFactor)*1000))
+	deadlineMs := nowMs + int64(math.Round((waitSec+transmitSec*deadlineConservativeFactor)*1000))
+	if transmitSec > 0 {
+		deadlineMs += deadlineTailGraceMs
+	}
+	return deadlineMs
 }

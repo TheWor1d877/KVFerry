@@ -8,6 +8,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DefaultEventBufferCapacity 是事件环形缓冲容量的缺省值（D171）：与
+// event.DefaultCapacity 同值，取值口径为正式跑最大单轮事件量乘安全系数。
+const DefaultEventBufferCapacity = 65536
+
 // Config 是存储节点运行配置，字段口径见 D42。
 type Config struct {
 	NodeID              string
@@ -29,6 +33,9 @@ type Config struct {
 	AuditIntervalS      int
 	AuditSamplePct      int
 	AuditMaxMbps        int
+	// EventBufferCapacity 是事件环形缓冲容量（D171），条数口径；取值按正式跑
+	// 最大单轮事件量乘安全系数，缺省 DefaultEventBufferCapacity。
+	EventBufferCapacity int
 	// TransferPath 是数据通道路径，取 tcp 或 rdma（D60）。RDMA 当前为空实现，
 	// 开关只影响选择结果，不改 TCP 行为。
 	TransferPath string
@@ -60,6 +67,7 @@ type fileConfig struct {
 	AuditIntervalS      *int     `yaml:"audit_interval_s"`
 	AuditSamplePct      *int     `yaml:"audit_sample_pct"`
 	AuditMaxMbps        *int     `yaml:"audit_max_mbps"`
+	EventBufferCapacity *int     `yaml:"event_buffer_capacity"`
 	// 空串表示未配置，缺省值由 defaults 补 tcp；与其余字符串键的用法一致。
 	TransferPath string `yaml:"transfer_path"`
 	// 空串表示未配置，缺省值由 defaults 补 :9101；数据通道监听与 gRPC 分开。
@@ -83,6 +91,7 @@ func defaults() Config {
 		AuditIntervalS:      3600,
 		AuditSamplePct:      1,
 		AuditMaxMbps:        128,
+		EventBufferCapacity: DefaultEventBufferCapacity,
 		TransferPath:        "tcp",
 		// 数据通道缺省监听与 gRPC 的 :9100 相邻，双实例各自改端口不冲突。
 		TransferListen: ":9101",
@@ -161,6 +170,9 @@ func Load(path string) (Config, error) {
 	if fc.AuditMaxMbps != nil {
 		cfg.AuditMaxMbps = *fc.AuditMaxMbps
 	}
+	if fc.EventBufferCapacity != nil {
+		cfg.EventBufferCapacity = *fc.EventBufferCapacity
+	}
 	if fc.TransferPath != "" {
 		cfg.TransferPath = fc.TransferPath
 	}
@@ -203,6 +215,12 @@ func Load(path string) (Config, error) {
 	// 限速取非负整数，0 表示关闭；负值无意义，拒绝而不是按 0 处理（D60）。
 	if cfg.RateLimitMbps < 0 {
 		return Config{}, fmt.Errorf("rate_limit_mbps must be non-negative, got %d", cfg.RateLimitMbps)
+	}
+
+	// 事件环形缓冲容量必须为正整数（D171）：0 与负值无意义，显式配置非法值
+	// 拒绝，不静默兜底。
+	if cfg.EventBufferCapacity <= 0 {
+		return Config{}, fmt.Errorf("event_buffer_capacity must be positive, got %d", cfg.EventBufferCapacity)
 	}
 
 	return cfg, nil

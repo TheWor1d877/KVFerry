@@ -13,7 +13,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rstorage.proto\x12\x12kvferry.storage.v1\"c\n\x06KVSpec\x12\x13\n\x0b\x62lock_bytes\x18\x01 \x01(\x03\x12\x14\n\x0ckv_precision\x18\x02 \x01(\t\x12\x17\n\x0f\x62ytes_per_token\x18\x03 \x01(\x03\x12\x15\n\ralignment_pad\x18\x04 \x01(\x03\"\x94\x01\n\x0fPutBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\x12(\n\x04spec\x18\x03 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\x12\x12\n\nblock_data\x18\x04 \x01(\x0c\x12\x0b\n\x03pin\x18\x05 \x01(\x08\x12\x11\n\tpin_ttl_s\x18\x06 \x01(\x03\"=\n\x10PutBlockResponse\x12\x13\n\x0bsegment_seq\x18\x01 \x01(\x03\x12\x14\n\x0cis_new_write\x18\x02 \x01(\x08\"O\n\x0fGetBlockRequest\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12(\n\x04spec\x18\x02 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\"Z\n\x10GetBlockResponse\x12\x12\n\nblock_data\x18\x01 \x01(\x0c\x12\x17\n\x0f\x66ile_descriptor\x18\x02 \x01(\x05\x12\x19\n\x11registered_memory\x18\x03 \x01(\x03\"t\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12-\n\x05layer\x18\x02 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12\x0e\n\x06offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\"+\n\x13LookupBlocksRequest\x12\x14\n\x0c\x62lock_hashes\x18\x01 \x03(\t\"]\n\x0bLookupEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\r\n\x05\x66ound\x18\x02 \x01(\x08\x12\x16\n\x0esegment_offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\"H\n\x14LookupBlocksResponse\x12\x30\n\x07\x65ntries\x18\x01 \x03(\x0b\x32\x1f.kvferry.storage.v1.LookupEntry*X\n\nBlockLayer\x12\x1b\n\x17\x42LOCK_LAYER_UNSPECIFIED\x10\x00\x12\x15\n\x11\x42LOCK_LAYER_LOCAL\x10\x01\x12\x16\n\x12\x42LOCK_LAYER_REMOTE\x10\x02\x32\x9d\x02\n\nBlockStore\x12U\n\x08PutBlock\x12#.kvferry.storage.v1.PutBlockRequest\x1a$.kvferry.storage.v1.PutBlockResponse\x12U\n\x08GetBlock\x12#.kvferry.storage.v1.GetBlockRequest\x1a$.kvferry.storage.v1.GetBlockResponse\x12\x61\n\x0cLookupBlocks\x12\'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponseB,Z*github.com/TheWor1d877/KVFerry/storage/apib\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rstorage.proto\x12\x12kvferry.storage.v1\"c\n\x06KVSpec\x12\x13\n\x0b\x62lock_bytes\x18\x01 \x01(\x03\x12\x14\n\x0ckv_precision\x18\x02 \x01(\t\x12\x17\n\x0f\x62ytes_per_token\x18\x03 \x01(\x03\x12\x15\n\ralignment_pad\x18\x04 \x01(\x03\"\x94\x01\n\x0fPutBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\x12(\n\x04spec\x18\x03 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\x12\x12\n\nblock_data\x18\x04 \x01(\x0c\x12\x0b\n\x03pin\x18\x05 \x01(\x08\x12\x11\n\tpin_ttl_s\x18\x06 \x01(\x03\"=\n\x10PutBlockResponse\x12\x13\n\x0bsegment_seq\x18\x01 \x01(\x03\x12\x14\n\x0cis_new_write\x18\x02 \x01(\x08\"O\n\x0fGetBlockRequest\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12(\n\x04spec\x18\x02 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\"Z\n\x10GetBlockResponse\x12\x12\n\nblock_data\x18\x01 \x01(\x0c\x12\x17\n\x0f\x66ile_descriptor\x18\x02 \x01(\x05\x12\x19\n\x11registered_memory\x18\x03 \x01(\x03\"t\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12-\n\x05layer\x18\x02 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12\x0e\n\x06offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\"+\n\x13LookupBlocksRequest\x12\x14\n\x0c\x62lock_hashes\x18\x01 \x03(\t\"]\n\x0bLookupEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\r\n\x05\x66ound\x18\x02 \x01(\x08\x12\x16\n\x0esegment_offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\"H\n\x14LookupBlocksResponse\x12\x30\n\x07\x65ntries\x18\x01 \x03(\x0b\x32\x1f.kvferry.storage.v1.LookupEntry\"7\n\x10SinkBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\"\x13\n\x11SinkBlockResponse*X\n\nBlockLayer\x12\x1b\n\x17\x42LOCK_LAYER_UNSPECIFIED\x10\x00\x12\x15\n\x11\x42LOCK_LAYER_LOCAL\x10\x01\x12\x16\n\x12\x42LOCK_LAYER_REMOTE\x10\x02\x32\xf7\x02\n\nBlockStore\x12U\n\x08PutBlock\x12#.kvferry.storage.v1.PutBlockRequest\x1a$.kvferry.storage.v1.PutBlockResponse\x12U\n\x08GetBlock\x12#.kvferry.storage.v1.GetBlockRequest\x1a$.kvferry.storage.v1.GetBlockResponse\x12\x61\n\x0cLookupBlocks\x12\'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponse\x12X\n\tSinkBlock\x12$.kvferry.storage.v1.SinkBlockRequest\x1a%.kvferry.storage.v1.SinkBlockResponseB,Z*github.com/TheWor1d877/KVFerry/storage/apib\x06proto3')
 
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'storage_pb2', globals())
@@ -21,8 +21,8 @@ if _descriptor._USE_C_DESCRIPTORS == False:
 
   DESCRIPTOR._options = None
   DESCRIPTOR._serialized_options = b'Z*github.com/TheWor1d877/KVFerry/storage/api'
-  _BLOCKLAYER._serialized_start=857
-  _BLOCKLAYER._serialized_end=945
+  _BLOCKLAYER._serialized_start=935
+  _BLOCKLAYER._serialized_end=1023
   _KVSPEC._serialized_start=37
   _KVSPEC._serialized_end=136
   _PUTBLOCKREQUEST._serialized_start=139
@@ -41,6 +41,10 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _LOOKUPENTRY._serialized_end=781
   _LOOKUPBLOCKSRESPONSE._serialized_start=783
   _LOOKUPBLOCKSRESPONSE._serialized_end=855
-  _BLOCKSTORE._serialized_start=948
-  _BLOCKSTORE._serialized_end=1233
+  _SINKBLOCKREQUEST._serialized_start=857
+  _SINKBLOCKREQUEST._serialized_end=912
+  _SINKBLOCKRESPONSE._serialized_start=914
+  _SINKBLOCKRESPONSE._serialized_end=933
+  _BLOCKSTORE._serialized_start=1026
+  _BLOCKSTORE._serialized_end=1401
 # @@protoc_insertion_point(module_scope)

@@ -44,10 +44,11 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("kvferry-storage", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var configPath, specPath, adminListen string
+	var configPath, specPath, adminListen, metricsListen string
 	fs.StringVar(&configPath, "config", "", "YAML 配置文件路径")
 	fs.StringVar(&specPath, "spec-file", "", "引擎 KVCacheSpec JSON 文件路径")
 	fs.StringVar(&adminListen, "admin-listen", "", "管理端点监听地址（空 = 不启用；bench 装置的存储层复位经此端点）")
+	fs.StringVar(&metricsListen, "metrics-listen", "", "指标端点监听地址（空 = 不启用；Prometheus 抓取 /metrics）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -81,11 +82,16 @@ func run(args []string) int {
 		return 1
 	}
 
-	// 事件环形缓冲（D47）：五类事件共用一套节点内 seq，emit 回调接入缓冲，
-	// seq 高水位随段清单快照同频落盘。
-	buf := event.NewBuffer(cfg.NodeID, event.DefaultCapacity, cfg.DataDir, log)
+	// 事件环形缓冲（D47、D171）：五类事件共用一套节点内 seq，emit 回调接入缓冲，
+	// seq 高水位随段清单快照同频落盘；容量经 event_buffer_capacity 配置注入（D42）。
+	buf := event.NewBuffer(cfg.NodeID, cfg.EventBufferCapacity, cfg.DataDir, log)
 	defer buf.Close()
 	emit := segment.EmitFunc(buf.Consume)
+
+	// Prometheus 指标（D153）：counter 在业务打点分支递增，两个 gauge 的读数来源
+	// 在段层与缓冲装配后注入，端点经 -metrics-listen 启用（D154）。
+	metrics := telemetry.NewStorageMetrics(cfg.NodeID)
+	metrics.SetEventLagSource(buf)
 
 	// KVCacheSpec 读取失败时进程不得进入服务状态，不启动 gRPC（D44）。
 	nodeSpec, err := readEngineSpec(specPath)
@@ -144,12 +150,14 @@ func run(args []string) int {
 		Log:          log,
 		Pins:         pins,
 		WatermarkPct: cfg.NVMEWatermarkPct,
+		Metrics:      metrics,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer store.Close()
+	metrics.SetSegmentsSource(store)
 
 	// 清单条目与容量水位从段头与段总数取，供清单上报与心跳共用（D48）。
 	scanEntries := func() ([]manifest.Entry, float64, error) {
@@ -196,6 +204,7 @@ func run(args []string) int {
 		IntervalS:    cfg.AuditIntervalS,
 		SamplePct:    cfg.AuditSamplePct,
 		MaxBytesPerS: int64(cfg.AuditMaxMbps) * 1000 * 1000 / 8,
+		Metrics:      metrics,
 	})
 	auditCtx, cancelAudit := context.WithCancel(context.Background())
 	defer cancelAudit()
@@ -324,6 +333,28 @@ func run(args []string) int {
 		})
 	}
 
+	// 指标端点装配（D154）：-metrics-listen 非空时起独立 HTTP 服务挂 /metrics，
+	// 缺省不启用；不复用 -admin-listen，管理端点定位是 bench 装置清态编排。
+	if metricsListen != "" {
+		metricsLis, err := net.Listen("tcp", metricsListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("listen metrics %s: %w", metricsListen, err))
+			return 1
+		}
+		go func() {
+			if err := http.Serve(metricsLis, metrics.Handler()); err != nil {
+				log.Warn("metrics serve stopped", telemetry.Fields{
+					Result: "failed",
+					Reason: err.Error(),
+				})
+			}
+		}()
+		log.Info("metrics endpoint serving", telemetry.Fields{
+			NodeID: cfg.NodeID,
+			Result: metricsListen,
+		})
+	}
+
 	var ready atomic.Bool
 	ready.Store(true)
 
@@ -339,6 +370,7 @@ func run(args []string) int {
 		Pins:            pins,
 		Remote:          remoteClient,
 		Sink:            sink.Sink,
+		Metrics:         metrics,
 		Log:             log,
 	}))
 	// 标准健康检查（grpc.health.v1，TODO B 类条目一）：与业务 gRPC 同端口，

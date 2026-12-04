@@ -60,6 +60,14 @@ def _make_engine(num_layers: int = 1) -> TransferEngine:
     return engine
 
 
+def test_engine_inflight_bytes_per_ms_transfers_scheduler_window():
+    """在途速率出口透传调度器速率窗口读数（D100 窗口实测）：调度器就绪、窗口
+    无样本时返回 0（无数据口径），随决策查询上报（D88 快照随查询携带）。"""
+    engine = _make_engine()
+    assert engine.scheduler is not None
+    assert engine.inflight_bytes_per_ms() == 0
+
+
 def test_request_frame_header_layout():
     buf = encode(Frame(type=FRAME_REQUEST, block_id="abc123", segment_offset=4096))
     assert len(buf) == FRAME_HEADER_SIZE

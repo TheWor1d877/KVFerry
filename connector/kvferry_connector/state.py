@@ -60,7 +60,7 @@ _DONE = frozenset({BlockState.ASSEMBLED})
 class BlockRecord:
     """单块状态记录。deadline_ms 为绝对单调时钟毫秒，缺省表示未设期限。
 
-    层段化后块粒度调度不持层号（D108 作废），块内层段由传输寻址本地推导
+    层段化后块粒度调度不持层号（指令层序字段已作废），块内层段由传输寻址本地推导
     （D146/D148）。
     """
 

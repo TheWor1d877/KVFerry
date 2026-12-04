@@ -67,7 +67,9 @@ message LayerBlocks {
 // 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。层号读数
 // 随请求携带（D110）：最近通过的计算层号经非核心钩子聚合上报（D88），层号从 0 起计数，
 // 0 表示 prefill 未推进（D110）。副本标识用于档位读数取槽（D117），空标识按满额缺省
-// （D116）。
+// （D116）。在途取回的窗口聚合搬运速率随请求携带（D88 快照随查询携带、D100 窗口实测
+// 口径）：速率窗口记录全部请求的聚合搬运速率，0 表示无数据或无在途传输，决策侧按
+// 表行稳态带宽换算成在途占用比例进取回账（D173）。
 message DecisionQueryRequest {
   string trace_id = 1;
   string request_id = 2;
@@ -83,6 +85,7 @@ message DecisionQueryRequest {
   bool must_fetch = 12;              // D126：must_fetch 策略随查询携带，承诺违约判定依据（D126）
   int64 last_layer_no = 13;          // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
   double last_step_p50_ms = 14;      // D136：近期 decode 步时间 p50，毫秒小数，0 表示无 p50 样本
+  int64 inflight_bytes_per_ms = 15;  // 在途取回的窗口聚合搬运速率，字节/毫秒；0 表示无数据或无在途传输
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
@@ -93,6 +96,9 @@ message DecisionQueryResponse {
   repeated LayerBlocks layer_blocks = 2; // D68：按来源层分组，块顺序即前缀深度顺序
   string reason = 3;                     // D68：仅重算时非空
   repeated WarmupInstruction warmup = 4; // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
+  int64 hit_depth = 5;                   // D67：命中块数，登记哈希与请求前缀链的交集块数，进账口径（D89 未登记哈希不进账）
+  double retrieve_sec = 6;               // D84：本次仲裁的取回估计耗时，随响应携带供决策记录
+  double recompute_sec = 7;              // D84：本次仲裁的重算估计耗时，随响应携带供决策记录
 }
 
 // D85、D107、R54、D128：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回

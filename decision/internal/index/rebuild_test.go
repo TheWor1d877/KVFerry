@@ -2,7 +2,9 @@ package index
 
 import (
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 )
@@ -171,6 +173,39 @@ func TestRebuildWindowLookupMiss(t *testing.T) {
 	}
 	if _, ok := q.Hit("hash-a", baseSpec()); !ok {
 		t.Error("hit after window closed, want hit")
+	}
+}
+
+// TestRebuildThroughputTenThousandEntries 覆盖万条重报逐片接收秒级关窗（D49、D170）：
+// 万条清单条目按片乱序到达，窗口在秒级量级内关闭，登记条目数与重报条目数一致。
+func TestRebuildThroughputTenThousandEntries(t *testing.T) {
+	ix := New()
+	rb := StartRebuild(ix, []string{"node-1"})
+	const total = 10000
+	const perShard = 4096
+	shardOf := func(idx int64) map[string]Record {
+		records := make(map[string]Record, perShard)
+		for i := idx*perShard + 1; i <= (idx+1)*perShard && i <= total; i++ {
+			records[fmt.Sprintf("hash-%d", i)] = Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71 + int64(i), Length: 64}
+		}
+		return records
+	}
+	start := time.Now()
+	// 片 2、片 0 乱序先到，片 1 最后收齐触发整体替换与关窗（D49）。
+	for _, idx := range []int64{2, 0, 1} {
+		if err := rb.Shard("node-1", idx, 3, shardOf(idx)); err != nil {
+			t.Fatalf("shard %d: %v", idx, err)
+		}
+	}
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("10000-entry rereport window took %v, want under 1s", elapsed)
+	}
+	if rb.Open() {
+		t.Fatal("window must close after the only node completes")
+	}
+	if got := ix.Count("node-1"); got != total {
+		t.Fatalf("count = %d, want %d", got, total)
 	}
 }
 

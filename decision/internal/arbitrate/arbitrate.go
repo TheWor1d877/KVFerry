@@ -15,10 +15,11 @@ type Path string
 
 // T1 来源路径行键（D27、D91）。
 const (
-	PathDRAM       Path = "dram"
-	PathNVMeDirect Path = "nvme-direct"
-	PathNVMeStaged Path = "nvme-staged"
-	PathTCPRemote  Path = "tcp-remote"
+	PathDRAM        Path = "dram"
+	PathNVMeDirect  Path = "nvme-direct"
+	PathNVMeStaged  Path = "nvme-staged"
+	PathTCPLoopback Path = "tcp-loopback"
+	PathTCPRemote   Path = "tcp-remote"
 )
 
 // Action 是决策动作（D68）：取回、重算、不可取回三值。
@@ -45,6 +46,12 @@ func (a Action) String() string {
 
 // 算术输出重算时的原因值（D68）：原因只在重算时有值。
 const ReasonArithmetic = "算术判重算"
+
+// inflightRatioCap 是在途占用比例的显式竞争上限（D173、R109）：比例统一钳到
+// [0, 0.9]，keep 项保有 0.1 下限，杜绝 1−ratio 数值下溢把取回账放大十几个数量级
+// 的灾难（实测曾钳到 Nextafter(1,0) 使 keep≈1e-16、账达 1e15 秒量级）；竞争幅度
+// 的经济性裁决交给两笔账比较与迟滞（D72）。
+const inflightRatioCap = 0.9
 
 // Tables 是算术所需的表值入口：由代价表装载链注入实现，查询统一 25% 分位数口径（R16）。
 // 表版本校验与装载在装载链内完成，本接口只消费装载后的表值。
@@ -114,13 +121,17 @@ type HitBlock struct {
 // Input 是一次决策算术的输入（D67）：前缀哈希链既定迟滞键也定块顺序，
 // 命中块由调用方定位后传入，能否分块取回取自形态索引（D70）。副本标识随请求
 // 携带（D67），仲裁按它取对应槽的档位读数（D117），空标识按满额缺省（D116）。
+// InflightBytesPerMs 是在途取回的窗口聚合搬运速率（字节/毫秒，D100 窗口实测
+// 口径），随决策查询请求携带（D88 快照随查询携带）；零值表示无数据或无在途
+// 传输，换算不生效保持现状口径（D173 的 keep 项取快照原值）。
 type Input struct {
-	PrefixHashes  []string
-	Blocks        []HitBlock
-	Snapshot      Snapshot
-	FormChunked   bool
-	BytesPerToken int64
-	ReplicaID     string
+	PrefixHashes       []string
+	Blocks             []HitBlock
+	Snapshot           Snapshot
+	FormChunked        bool
+	BytesPerToken      int64
+	ReplicaID          string
+	InflightBytesPerMs int64
 }
 
 // SourceBlocks 是来源层块列表的一个分组（D68）：按来源层路径与来源节点分组，
@@ -168,7 +179,8 @@ func New(tables Tables, opts ...Option) *Arbiter {
 // 与层汇总两处合成用同一比例，读数之间新上报到达不改变本次账。动作是取回时按
 // D71 算式填块期限：决策时刻加等待队列长度乘近期平均 decode 步时间乘保守系数加
 // 命中段传输估计乘保守系数，传输估计复用本次决策的传输账（D71），重算时间不进
-// 期限，经济性比较由两笔账加迟滞承担（D72）。
+// 期限，经济性比较由两笔账加迟滞承担（D72）。在途占用比例由请求携带的窗口聚合
+// 速率换算填进快照（D88 快照随查询携带），经取回账的 keep 项生效（D173）。
 func (a *Arbiter) Decide(in Input) Decision {
 	start := time.Now()
 	if !in.FormChunked {
@@ -176,6 +188,7 @@ func (a *Arbiter) Decide(in Input) Decision {
 	}
 	gear := a.gearOf(in.ReplicaID)
 	a.lastGear.Store(gear)
+	in.Snapshot.InflightRatio = a.inflightRatio(in, in.Snapshot.InflightRatio)
 	retrieve, groups, usable, ok := a.retrieveCost(in, gearRatio(gear))
 	recompute := a.recomputeCost(truncateBlocks(in, usable))
 	if !ok {
@@ -224,6 +237,8 @@ func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
 		return Decision{Action: ActionNotRetrievable}, false
 	}
 	gear := a.gearOf(in.ReplicaID)
+	// 在途占用比例换算与正常仲裁同口径（D88 快照随查询携带、D173 keep 项）。
+	in.Snapshot.InflightRatio = a.inflightRatio(in, in.Snapshot.InflightRatio)
 	totalSec, groups, usable, ok := a.retrieveCost(in, gearRatio(gear))
 	if !ok {
 		return Decision{Action: ActionNotRetrievable}, false
@@ -269,6 +284,42 @@ func gearRatio(g GearReading) float64 {
 		return 1
 	}
 	return float64(g.GearBlocks) / float64(g.FullBlocks)
+}
+
+// inflightRatio 把请求携带的窗口聚合速率换算成在途占用比例（D88 快照随查询
+// 携带）：口径是窗口聚合搬运速率 ÷ 块候选主导路径行的稳态带宽，单位换算
+// bytes_per_ms×1000 = 字节/秒。分母取块候选里首个有表行的 Replicas[0].Layer
+// 路径行带宽（T1 p25，字节/秒）。请求字段为零值（无数据或无在途传输，D100
+// 窗口无样本）时按快照已显式携带的在途占用比例兜底（装配适配填值不被覆盖），
+// 两路都无数据时竞争项取零——表带宽本身已是共享实测口径，不按队列长度摊分，
+// bulk 并发场景不再经队列估压取回账（D173，结构性判重算的兜底分支已删，R108）。
+// 换算结果统一钳到 [0, inflightRatioCap]：上限内侧保证 keep 项不被压零或压到
+// 数值下溢（D92 候选不可用与账目放大都不发生）。
+func (a *Arbiter) inflightRatio(in Input, fallback float64) float64 {
+	ratio := 0.0
+	if in.InflightBytesPerMs > 0 {
+		for _, b := range in.Blocks {
+			if len(b.Replicas) == 0 {
+				continue
+			}
+			bw, _, ok := a.tables.FetchPath(b.Replicas[0].Layer)
+			if !ok || bw <= 0 {
+				continue
+			}
+			ratio = float64(in.InflightBytesPerMs) * 1000 / bw
+			break
+		}
+	}
+	if ratio <= 0 && fallback > 0 {
+		ratio = fallback
+	}
+	if ratio <= 0 {
+		return 0
+	}
+	if ratio >= inflightRatioCap {
+		return inflightRatioCap
+	}
+	return ratio
 }
 
 // LastGear 返回最近一次算账用的档位读数（D116）：供装配侧打点与对账取当次

@@ -1259,6 +1259,59 @@ def test_query_request_replica_id_defaults_empty():
     assert call.requests[0].replica_id == ""
 
 
+def test_upstream_decision_carries_inflight_bytes_per_ms(hub):
+    """_decision_plan 把传输引擎速率窗口的实测聚合速率随查询携带（D88、D100）：
+    接收视图提供 inflight_bytes_per_ms 出口时直填；无出口（降级形态）按零值
+    保持现状口径。速率窗口记录全部请求的聚合搬运速率，即「在途占用」分母
+    口径，不做按请求拆分。"""
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 200000
+
+    keys = [h.hex() for h in _hashes(4)]
+    call = FakeDecisionCall(
+        _response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    _arm_hub(hub)
+    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    hub.bind_transfer(fetch=_RateFetch())
+    request = _real_request("r1", _hashes(4))
+
+    connector.get_num_new_matched_tokens(request, 0)
+
+    assert call.requests[0].inflight_bytes_per_ms == 200000
+
+    call_no_rate = FakeDecisionCall(
+        _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
+    )
+    connector = _make_connector(
+        decision=DecisionClient(call_no_rate), lookup=FakeLookup(set())
+    )
+    hub.bind_transfer(fetch=_DummyFetch())
+    request = _real_request("r2", _hashes(4))
+
+    connector.get_num_new_matched_tokens(request, 0)
+
+    assert call_no_rate.requests[0].inflight_bytes_per_ms == 0
+
+
+def test_query_request_carries_inflight_bytes_per_ms():
+    """在途取回的窗口聚合速率随请求组装（D88 快照随查询携带）：显式值直填，
+    缺省零值表示无数据或无在途传输，决策侧保持现状口径。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    client = DecisionClient(call)
+
+    client.query(prefix_hashes=["h1"], queue_length=1)
+    assert call.requests[0].inflight_bytes_per_ms == 0
+
+    client.query(prefix_hashes=["h1"], queue_length=1, inflight_bytes_per_ms=200000)
+    assert call.requests[1].inflight_bytes_per_ms == 200000
+
+
 def test_grpc_decision_client_carries_replica_id():
     """gRPC 客户端构造注入的副本标识随请求组装（D67、D117）。"""
     channel = _RecordingChannel()

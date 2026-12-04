@@ -54,6 +54,7 @@ class TransferEngine:
         clock: Callable[[], int] | None = None,
         on_abort: Callable[[AbortEvent], None] | None = None,
         on_request_done: Callable[[RequestDoneEvent], None] | None = None,
+        on_fetch_start: Callable[[str], None] | None = None,
         tick_interval_s: float | None = None,
     ) -> None:
         self._storage_addr = storage_addr
@@ -63,6 +64,9 @@ class TransferEngine:
         self._clock = clock or _monotonic_ms
         self._on_abort = on_abort
         self._on_request_done = on_request_done
+        # 出队首发回调（D101 取回发起取点）：调度器出队 send_request 触点
+        # 逐块转发，未注入时为 None，下发路径零开销直通。
+        self._on_fetch_start = on_fetch_start
         self._block_bytes = int(block_bytes)
         # 层段寻址（D146/D148）：块内按层数等分出层段字节，层数由构造注入，
         # 层数推导接入前缺省 1；非整除降级整块交付（D113），段循环退化为单帧。
@@ -124,6 +128,15 @@ class TransferEngine:
     @property
     def scheduler(self) -> Scheduler | None:
         return self._scheduler
+
+    def inflight_bytes_per_ms(self) -> int:
+        """在途取回的窗口聚合搬运速率，字节/毫秒（D100 窗口实测口径）：透传
+        调度器速率窗口读数，随决策查询上报（D88 快照随查询携带）。调度器未
+        就绪返回 0，表示无数据，决策侧保持现状口径。"""
+        scheduler = self._scheduler
+        if scheduler is None:
+            return 0
+        return scheduler.inflight_bytes_per_ms()
 
     @property
     def shared_region_name(self) -> str | None:
@@ -438,6 +451,10 @@ class TransferEngine:
         )
 
     def _send_request(self, block: Any) -> None:
+        if self._on_fetch_start is not None:
+            # 出队首发回调（D101 取回发起取点）：逐块触发，首发块判重在
+            # 回调侧；发送失败不影响取点（出队即发起，R71）。
+            self._on_fetch_start(block.request_id)
         with self._send_lock:
             sock = self._ensure_connection()
             if sock is None:

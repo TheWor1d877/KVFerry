@@ -1,6 +1,6 @@
-"""层段交付测试（D108/D109/D113/D148/D149、R76/R91）。
+"""层段交付测试（D109/D113/D148/D149、R76/R91）。
 
-层段化后指令不再携带逐块层号与层号基线（D108 作废），块粒度调度按
+层段化后指令不再携带逐块层号与层号基线（指令层序字段已作废），块粒度调度按
 (期限, 块序) 统一出队（D152）；层事件按段回执聚合（D149），每块参与全部
 层段，第 l 层全部块的第 l 段齐才产生层 l 事件；开关两态经 connector 命中
 链路验证 LoadPlan.num_layers 形态。时钟与回调全部注入，不 sleep、不连网络。
@@ -89,7 +89,7 @@ def _binding(
     deadlines: tuple[int, ...] = (),
     nodes: tuple[str, ...] = (),
 ) -> Binding:
-    """构造一条命中登记指令（D108 作废后指令不带层序号字段与基线）。"""
+    """构造一条命中登记指令（指令层序字段已作废）。"""
     matched = len(hashes)
     return Binding(
         request_id=request_id,
@@ -217,11 +217,11 @@ def _hit_and_plan(connector, hashes: list[bytes]):
     return connector.build_connector_meta(None)
 
 
-# --------------------------------------------- 指令层序字段作废（D108）
+# --------------------------------------------- 指令层序字段作废
 
 
 def test_decision_block_carries_layer_no_field():
-    # D108 决策块携带层序号字段，响应不携带时为 None，层号由构造参数注入。
+    # 指令层序字段作废前决策块携带层序号字段，响应不携带时为 None，层号由构造参数注入。
     assert DecisionBlock(block_hash="h", deadline_ms=1000).layer_no is None
     assert DecisionBlock(block_hash="h", deadline_ms=1000, layer_no=2).layer_no == 2
 
@@ -232,7 +232,7 @@ def test_binding_registration_enqueues_blocks_and_layer_ledgers():
     )
     SchedulerRegistrar(sched)(_binding(hashes=("h0", "h1", "h2", "h3")))
     sched.tick()
-    # D108 作废：指令不再携带逐块层号与基线，登记链路按 (期限, 块序) 出队；
+    # 指令层序字段已作废：指令不再携带逐块层号与基线，登记链路按 (期限, 块序) 出队；
     # D149 每层登记层块数即请求块数，第 l 层全部块的第 l 段齐才产生层 l 事件。
     assert [b.block_id for b in sent] == ["h0", "h1", "h2", "h3"]
     for block_id in ("h0", "h1", "h2"):
@@ -261,7 +261,7 @@ def test_layer_ledgers_accumulate_across_command_batches():
 
 def test_enqueue_rejects_layer_no_quad_spec():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=2, slots=2)
-    # D108 作废：块 spec 只支持 (block_id, deadline_ms)、(block_id, block_seq,
+    # 指令层序字段已作废：块 spec 只支持 (block_id, deadline_ms)、(block_id, block_seq,
     # deadline_ms) 与 ScheduledBlock，四元组层号形态被拒绝。
     with pytest.raises(TypeError):
         sched.enqueue("r", [("b0", 0, 5000, 0)], "nodeA")
@@ -272,7 +272,7 @@ def test_enqueue_rejects_layer_no_quad_spec():
 
 def test_dispatch_orders_by_deadline():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=4, slots=4)
-    # D152 出队排序统一 (期限, 块序)：层号桶已删（D108 作废），跨块按期限
+    # D152 出队排序统一 (期限, 块序)：层号桶已删（指令层序字段已作废），跨块按期限
     # 升序（R76）。
     sched.enqueue(
         "r",
@@ -315,7 +315,7 @@ def test_blocks_without_layer_no_keep_trunk_order():
 
 def test_binding_registration_keeps_trunk_order():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=4, slots=4)
-    # D108 作废：指令层序字段整体移除，登记链路统一按 (期限, 块序) 出队。
+    # 指令层序字段已作废：指令层序字段整体移除，登记链路统一按 (期限, 块序) 出队。
     SchedulerRegistrar(sched)(
         _binding(hashes=("h0", "h1", "h2"), deadlines=(9000, 4000, 4000))
     )

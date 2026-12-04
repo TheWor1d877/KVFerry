@@ -43,7 +43,10 @@ class TransferConfig:
     control_window_steps: int = 20
     control_debounce_windows: int = 3
     concurrency_step_frac: float = 0.25
-    concurrency_min_frac: float = 0.125
+    # D178：最低档位比例由八分之一上调到四分之一。第五跑实测 flip-ahead 时
+    # 档位已降到最低档（满额 73 块取 9 块），最后一批 9 块差几毫秒被改判；
+    # 上调后最低档为满额四分之一，最低在途块数翻倍。
+    concurrency_min_frac: float = 0.25
     gear_report_heartbeat_ms: int = 1000
     # 搬运速率滑动窗口时长（D100）：None 表示尚未标定，生效值回落构造注入，
     # 注入缺省为 scheduler 模块常量；取整数时表示显式指定窗口时长。

@@ -252,7 +252,9 @@ def test_kvferry_transfer_extra_carries_save_keys(loadgen, monkeypatch):
         "kv_spec_alignment_pad",
         "put_kv_concurrency",
         "put_kv_timeout_ms",
+        "recv_buffer_mib",
     }
+    assert extra["recv_buffer_mib"] == 512
     assert extra["kv_spec_block_bytes"] == 2359296
     assert extra["kv_spec_bytes_per_token"] == 147456
 

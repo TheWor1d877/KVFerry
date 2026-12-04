@@ -3,7 +3,7 @@
 时钟与发送回调注入，不 sleep、不连网络；decode 步时间按倍数抬高模拟干扰
 （10.3 注入装置口径）。基线初值测试用 calibrate.tables 的写出接口构造表目录
 （D26/D29/D94），档位场景覆盖 setter 生效、并发保护、只约束后续出队、步进
-四分之一与最低八分之一（D96、D97）。
+四分之一步进与最低四分之一（D96、D97、D178）。
 """
 
 import math
@@ -70,7 +70,7 @@ def test_d97_config_defaults():
     assert cfg.control_window_steps == 20
     assert cfg.control_debounce_windows == 3
     assert cfg.concurrency_step_frac == 0.25
-    assert cfg.concurrency_min_frac == 0.125
+    assert cfg.concurrency_min_frac == 0.25
     assert cfg.gear_report_heartbeat_ms == 1000
     validate_config(cfg)
 
@@ -138,17 +138,15 @@ def test_set_gear_steps_quarter():
     assert sched.set_gear_frac(1.5) == (8, 1.0)
 
 
-def test_set_gear_floor_at_eighth_and_ceiling_at_full():
+def test_set_gear_floor_at_quarter_and_ceiling_at_full():
     sched, table, buffer, sent, clock = _make(cap=8, slots=8)
     assert sched.set_gear_frac(0.0) == (6, 0.75)
     assert sched.set_gear_frac(0.0) == (4, 0.5)
     assert sched.set_gear_frac(0.0) == (2, 0.25)
-    assert sched.set_gear_frac(0.0) == (1, 0.125)
-    # 最低档到底后不再降（D96：最低降到满额八分之一）。
-    assert sched.set_gear_frac(0.0) == (1, 0.125)
-    assert sched.set_gear_frac(10.0) == (3, 0.375)
-    assert sched.set_gear_frac(10.0) == (5, 0.625)
-    assert sched.set_gear_frac(10.0) == (7, 0.875)
+    # 最低档到底后不再降（D178：最低降到满额四分之一）。
+    assert sched.set_gear_frac(0.0) == (2, 0.25)
+    assert sched.set_gear_frac(10.0) == (4, 0.5)
+    assert sched.set_gear_frac(10.0) == (6, 0.75)
     assert sched.set_gear_frac(10.0) == (8, 1.0)
 
 

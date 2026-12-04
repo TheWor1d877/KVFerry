@@ -523,25 +523,28 @@ func (x *LayerBlocks) GetBlocks() []*BlockEntry {
 // 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。层号读数
 // 随请求携带（D110）：最近通过的计算层号经非核心钩子聚合上报（D88），层号从 0 起计数，
 // 0 表示 prefill 未推进（D110）。副本标识用于档位读数取槽（D117），空标识按满额缺省
-// （D116）。
+// （D116）。在途取回的窗口聚合搬运速率随请求携带（D88 快照随查询携带、D100 窗口实测
+// 口径）：速率窗口记录全部请求的聚合搬运速率，0 表示无数据或无在途传输，决策侧按
+// 表行稳态带宽换算成在途占用比例进取回账（D173）。
 type DecisionQueryRequest struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	TraceId           string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
-	RequestId         string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Session           string                 `protobuf:"bytes,3,opt,name=session,proto3" json:"session,omitempty"`
-	PrefixHashes      []string               `protobuf:"bytes,4,rep,name=prefix_hashes,json=prefixHashes,proto3" json:"prefix_hashes,omitempty"`                                     // D67：前缀哈希链，按前缀深度顺序
-	QueueLength       int64                  `protobuf:"varint,5,opt,name=queue_length,json=queueLength,proto3" json:"queue_length,omitempty"`                                       // D67：当前引擎等待队列长度
-	LastCallbackMs    float64                `protobuf:"fixed64,6,opt,name=last_callback_ms,json=lastCallbackMs,proto3" json:"last_callback_ms,omitempty"`                           // D67、D136：上一次决策回调耗时，毫秒小数，首请求为 0
-	LastAvgStepMs     int64                  `protobuf:"varint,7,opt,name=last_avg_step_ms,json=lastAvgStepMs,proto3" json:"last_avg_step_ms,omitempty"`                             // D88：近期平均 decode 步时间，毫秒，0 表示无数据
-	LastDecodeBatch   int64                  `protobuf:"varint,8,opt,name=last_decode_batch,json=lastDecodeBatch,proto3" json:"last_decode_batch,omitempty"`                         // D88：最近一次上报的 decode 批，0 表示无数据
-	LastPrefillTokens int64                  `protobuf:"varint,9,opt,name=last_prefill_tokens,json=lastPrefillTokens,proto3" json:"last_prefill_tokens,omitempty"`                   // D88：最近一次上报的 prefill 段量，0 表示无数据
-	ReplicaId         string                 `protobuf:"bytes,10,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`                                             // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
-	ForceAction       ForceAction            `protobuf:"varint,11,opt,name=force_action,json=forceAction,proto3,enum=kvferry.decision.v1.ForceAction" json:"force_action,omitempty"` // D125：旁路动作，非零时跳过仲裁算术直接输出指定动作（D125）
-	MustFetch         bool                   `protobuf:"varint,12,opt,name=must_fetch,json=mustFetch,proto3" json:"must_fetch,omitempty"`                                            // D126：must_fetch 策略随查询携带，承诺违约判定依据（D126）
-	LastLayerNo       int64                  `protobuf:"varint,13,opt,name=last_layer_no,json=lastLayerNo,proto3" json:"last_layer_no,omitempty"`                                    // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
-	LastStepP50Ms     float64                `protobuf:"fixed64,14,opt,name=last_step_p50_ms,json=lastStepP50Ms,proto3" json:"last_step_p50_ms,omitempty"`                           // D136：近期 decode 步时间 p50，毫秒小数，0 表示无 p50 样本
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	TraceId            string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	RequestId          string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Session            string                 `protobuf:"bytes,3,opt,name=session,proto3" json:"session,omitempty"`
+	PrefixHashes       []string               `protobuf:"bytes,4,rep,name=prefix_hashes,json=prefixHashes,proto3" json:"prefix_hashes,omitempty"`                                     // D67：前缀哈希链，按前缀深度顺序
+	QueueLength        int64                  `protobuf:"varint,5,opt,name=queue_length,json=queueLength,proto3" json:"queue_length,omitempty"`                                       // D67：当前引擎等待队列长度
+	LastCallbackMs     float64                `protobuf:"fixed64,6,opt,name=last_callback_ms,json=lastCallbackMs,proto3" json:"last_callback_ms,omitempty"`                           // D67、D136：上一次决策回调耗时，毫秒小数，首请求为 0
+	LastAvgStepMs      int64                  `protobuf:"varint,7,opt,name=last_avg_step_ms,json=lastAvgStepMs,proto3" json:"last_avg_step_ms,omitempty"`                             // D88：近期平均 decode 步时间，毫秒，0 表示无数据
+	LastDecodeBatch    int64                  `protobuf:"varint,8,opt,name=last_decode_batch,json=lastDecodeBatch,proto3" json:"last_decode_batch,omitempty"`                         // D88：最近一次上报的 decode 批，0 表示无数据
+	LastPrefillTokens  int64                  `protobuf:"varint,9,opt,name=last_prefill_tokens,json=lastPrefillTokens,proto3" json:"last_prefill_tokens,omitempty"`                   // D88：最近一次上报的 prefill 段量，0 表示无数据
+	ReplicaId          string                 `protobuf:"bytes,10,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`                                             // D67、D117：副本标识，档位读数按它取槽，空标识按满额缺省（D116）
+	ForceAction        ForceAction            `protobuf:"varint,11,opt,name=force_action,json=forceAction,proto3,enum=kvferry.decision.v1.ForceAction" json:"force_action,omitempty"` // D125：旁路动作，非零时跳过仲裁算术直接输出指定动作（D125）
+	MustFetch          bool                   `protobuf:"varint,12,opt,name=must_fetch,json=mustFetch,proto3" json:"must_fetch,omitempty"`                                            // D126：must_fetch 策略随查询携带，承诺违约判定依据（D126）
+	LastLayerNo        int64                  `protobuf:"varint,13,opt,name=last_layer_no,json=lastLayerNo,proto3" json:"last_layer_no,omitempty"`                                    // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
+	LastStepP50Ms      float64                `protobuf:"fixed64,14,opt,name=last_step_p50_ms,json=lastStepP50Ms,proto3" json:"last_step_p50_ms,omitempty"`                           // D136：近期 decode 步时间 p50，毫秒小数，0 表示无 p50 样本
+	InflightBytesPerMs int64                  `protobuf:"varint,15,opt,name=inflight_bytes_per_ms,json=inflightBytesPerMs,proto3" json:"inflight_bytes_per_ms,omitempty"`             // 在途取回的窗口聚合搬运速率，字节/毫秒；0 表示无数据或无在途传输
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *DecisionQueryRequest) Reset() {
@@ -672,15 +675,25 @@ func (x *DecisionQueryRequest) GetLastStepP50Ms() float64 {
 	return 0
 }
 
+func (x *DecisionQueryRequest) GetInflightBytesPerMs() int64 {
+	if x != nil {
+		return x.InflightBytesPerMs
+	}
+	return 0
+}
+
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
 // 每块块期限由 BlockEntry 承载（D68、R54），原因仅在重算时取块期限不足或算术判重算，
 // 取回与不可取回为空。
 type DecisionQueryResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Action        DecisionAction         `protobuf:"varint,1,opt,name=action,proto3,enum=kvferry.decision.v1.DecisionAction" json:"action,omitempty"`
-	LayerBlocks   []*LayerBlocks         `protobuf:"bytes,2,rep,name=layer_blocks,json=layerBlocks,proto3" json:"layer_blocks,omitempty"` // D68：按来源层分组，块顺序即前缀深度顺序
-	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`                              // D68：仅重算时非空
-	Warmup        []*WarmupInstruction   `protobuf:"bytes,4,rep,name=warmup,proto3" json:"warmup,omitempty"`                              // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
+	LayerBlocks   []*LayerBlocks         `protobuf:"bytes,2,rep,name=layer_blocks,json=layerBlocks,proto3" json:"layer_blocks,omitempty"`      // D68：按来源层分组，块顺序即前缀深度顺序
+	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`                                   // D68：仅重算时非空
+	Warmup        []*WarmupInstruction   `protobuf:"bytes,4,rep,name=warmup,proto3" json:"warmup,omitempty"`                                   // D68、R59、D103：升温指令按来源节点拆条，有则携带，无则空
+	HitDepth      int64                  `protobuf:"varint,5,opt,name=hit_depth,json=hitDepth,proto3" json:"hit_depth,omitempty"`              // D67：命中块数，登记哈希与请求前缀链的交集块数，进账口径（D89 未登记哈希不进账）
+	RetrieveSec   float64                `protobuf:"fixed64,6,opt,name=retrieve_sec,json=retrieveSec,proto3" json:"retrieve_sec,omitempty"`    // D84：本次仲裁的取回估计耗时，随响应携带供决策记录
+	RecomputeSec  float64                `protobuf:"fixed64,7,opt,name=recompute_sec,json=recomputeSec,proto3" json:"recompute_sec,omitempty"` // D84：本次仲裁的重算估计耗时，随响应携带供决策记录
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -741,6 +754,27 @@ func (x *DecisionQueryResponse) GetWarmup() []*WarmupInstruction {
 		return x.Warmup
 	}
 	return nil
+}
+
+func (x *DecisionQueryResponse) GetHitDepth() int64 {
+	if x != nil {
+		return x.HitDepth
+	}
+	return 0
+}
+
+func (x *DecisionQueryResponse) GetRetrieveSec() float64 {
+	if x != nil {
+		return x.RetrieveSec
+	}
+	return 0
+}
+
+func (x *DecisionQueryResponse) GetRecomputeSec() float64 {
+	if x != nil {
+		return x.RecomputeSec
+	}
+	return 0
 }
 
 // D85、D107、R54、D128：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回
@@ -1318,7 +1352,7 @@ const file_decision_proto_rawDesc = "" +
 	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
-	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xb1\x04\n" +
+	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xe4\x04\n" +
 	"\x14DecisionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
@@ -1337,12 +1371,16 @@ const file_decision_proto_rawDesc = "" +
 	"\n" +
 	"must_fetch\x18\f \x01(\bR\tmustFetch\x12\"\n" +
 	"\rlast_layer_no\x18\r \x01(\x03R\vlastLayerNo\x12'\n" +
-	"\x10last_step_p50_ms\x18\x0e \x01(\x01R\rlastStepP50Ms\"\xf1\x01\n" +
+	"\x10last_step_p50_ms\x18\x0e \x01(\x01R\rlastStepP50Ms\x121\n" +
+	"\x15inflight_bytes_per_ms\x18\x0f \x01(\x03R\x12inflightBytesPerMs\"\xd6\x02\n" +
 	"\x15DecisionQueryResponse\x12;\n" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12>\n" +
-	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\"\xa9\x02\n" +
+	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\x12\x1b\n" +
+	"\thit_depth\x18\x05 \x01(\x03R\bhitDepth\x12!\n" +
+	"\fretrieve_sec\x18\x06 \x01(\x01R\vretrieveSec\x12#\n" +
+	"\rrecompute_sec\x18\a \x01(\x01R\frecomputeSec\"\xa9\x02\n" +
 	"\x17ReportCompletionRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +
