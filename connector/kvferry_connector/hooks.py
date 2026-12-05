@@ -218,7 +218,7 @@ class HookAggregator:
         """接收一条上报（D88）：步时间进滑窗，批组成与 prefill 段量取最近，
         层号取最近携带值（D110）。
 
-        step 上报每步一条，另记本步是否为纯 decode（D180）：批组成与
+        step 上报每步一条，另记本步是否为纯 decode（D212）：批组成与
         prefill 段量的对外读数只保留最近非零值，不能用来判定本步含不含
         prefill，故在这里按本步实值单独记一个布尔。
         """
@@ -237,7 +237,7 @@ class HookAggregator:
                 self._layer_no = report.layer_no
 
     def step_is_decode(self) -> bool:
-        """最近一次 step 上报是否为纯 decode 步（D180）：无 step 上报返回
+        """最近一次 step 上报是否为纯 decode 步（D212）：无 step 上报返回
         false。步时间只在连续两个纯 decode 步之间取，避免把 prefill 计算
         时间算成 decode 变慢。"""
         with self._lock:

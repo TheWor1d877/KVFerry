@@ -83,7 +83,7 @@ class TransferEngine:
         self._layer_bytes = self._block_bytes // self._num_layers
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
-        # 待发队列与每请求层游标（M3/R117）：_send_request 只登记批次，
+        # 待发队列与每请求层游标（M3/R130）：_send_request 只登记批次，
         # 调度步末尾 flush_sends 按层轮转发送，同一 tick 内多请求按层交错。
         self._pending_lock = threading.Lock()
         self._pending_sends: dict[str, list[Any]] = {}
@@ -552,7 +552,7 @@ class TransferEngine:
         )
 
     def _send_request(self, batch: Sequence[Any]) -> None:
-        """登记一批待发块（M3/R117）：发送推迟到调度步末尾的 flush_sends。"""
+        """登记一批待发块（M3/R130）：发送推迟到调度步末尾的 flush_sends。"""
         if self._on_fetch_start is not None:
             # 出队首发回调（D101 取回发起取点）：逐块触发，首发块判重在
             # 回调侧；发送失败不影响取点（出队即发起，R71）。
@@ -568,7 +568,7 @@ class TransferEngine:
                 self._pending_sends.setdefault(request_id, []).append(block)
 
     def flush_sends(self) -> None:
-        """按层轮转发送全部待发批次（M3/R117）。
+        """按层轮转发送全部待发批次（M3/R130）。
 
         同一 tick 内多个请求的批次按层交错：先发全部请求的 layer 0，再发
         全部请求的 layer 1，直到各自的层游标推进到全部层；每层按批内块序

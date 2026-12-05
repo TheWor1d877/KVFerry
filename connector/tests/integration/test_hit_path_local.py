@@ -119,7 +119,7 @@ class DemoEngine:
             timer.cancel()
 
     def _send(self, batch) -> None:
-        # 发送回调按批交付（R116）：逐块记账并按延迟排完成。
+        # 发送回调按批交付（R129）：逐块记账并按延迟排完成。
         for block in batch:
             self.sent.append(block.block_id)
             if self.send_delay_s <= 0:

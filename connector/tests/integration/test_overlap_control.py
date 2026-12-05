@@ -85,7 +85,7 @@ def _assemble(
     metrics = OverlapMetrics(mode=MODE_OVERLAP, clock=clock)
 
     def send(batch) -> None:
-        # 发送回调按批交付（R116）：逐块记账并保留首批取回发起取点。
+        # 发送回调按批交付（R129）：逐块记账并保留首批取回发起取点。
         for block in batch:
             sent.append(block)
             # 取回发起取点（R71）：该请求首批块出队时刻（D101 接线口径）。

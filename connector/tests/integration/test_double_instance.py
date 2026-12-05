@@ -213,7 +213,7 @@ class Pipeline:
         )
 
     def _send_request(self, batch) -> None:
-        # 发送回调按批交付（R116）：测试桩逐块发整块请求帧。
+        # 发送回调按批交付（R129）：测试桩逐块发整块请求帧。
         for block in batch:
             send_frame(
                 self.sock,

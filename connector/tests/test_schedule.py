@@ -44,7 +44,7 @@ def _make(
     sent: list[ScheduledBlock] = []
     aborts: list[AbortEvent] = []
     dones: list[RequestDoneEvent] = []
-    # 发送回调按批交付（R116）：缺省实现把批内块展开进 sent，保持既有断言是
+    # 发送回调按批交付（R129）：缺省实现把批内块展开进 sent，保持既有断言是
     # 一个扁平的已发块列表。
     sender = send_request or (lambda batch: sent.extend(batch))
     sched = Scheduler(
@@ -78,7 +78,7 @@ def _abort_scenario():
 
 
 def test_tick_flush_hook_runs_once_per_step():
-    """调度步末发送钩子（M3/R117）：tick 的所有出口在 finally 调用一次，
+    """调度步末发送钩子（M3/R130）：tick 的所有出口在 finally 调用一次，
     空队列也调用（无待发时由钩子实现零开销返回）。"""
     sent: list[ScheduledBlock] = []
     flushed: list[int] = []
@@ -114,7 +114,7 @@ def test_inflight_bytes_per_ms_reads_rate_window():
 
 
 def test_block_count_readings_track_pending_and_inflight():
-    """在飞块数与待发块数读数（D180）：已出队与已收未装配都算在飞（D179），
+    """在飞块数与待发块数读数（D212）：已出队与已收未装配都算在飞（D179），
     已登记未出队算待发，装配回执后从在飞集合释放；待发按块表状态过滤堆里
     的过期项，不把已出队或已失败的块算进队列长度代理。"""
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=2, slots=3)
@@ -400,7 +400,7 @@ def test_received_unassembled_blocks_leave_on_deadline_without_receipt():
 
 
 def test_tick_batches_same_request_and_flushes_before_abort():
-    """tick 按请求攒批（R116）：同请求连续块只调一次发送回调，不同请求分开
+    """tick 按请求攒批（R129）：同请求连续块只调一次发送回调，不同请求分开
     flush，遇到撤读动作先把已攒批 flush 再撤读，批内块不会停在未发出态。"""
     clock = FakeClock()
 

@@ -69,9 +69,9 @@
 | hot 轮 bulk 请求同时发车，期限按 D71 独占标定带宽估而传输按共享速率跑 | 单请求期限预算（retrieve×1.5）在 15 请求并发下只分到 1/N 带宽，期限余量 30-160ms 不够实际传输，flip-ahead 按实测共享速率全部改判重算（est_finish 超 deadline 1-303ms），取回零 ok；观测易错点：引擎 lookup 行 deadline_ms 是决策给的绝对期限，与决策 trigger_ms 差值恰为 ret×1.5，不是「期限只剩 1ms」 | 期限与实测速率错配属 D71 口径与并发竞争的交互问题（待 owner 裁决：期限算式加竞争项/放大系数，或接受 bulk 场景取回退重算）；缓解方向另有接收槽瓶颈：bench 引擎 extra 注入 recv_buffer_mib=512（缺省 64MiB 对 7MiB 块仅 9 槽，槽位压住在飞额度使有效速率远低于标定带宽）；排查取回失败先区分「期限不够被撤读/改判」与「通道故障」                                                                                                                |
 | 层账本登记按当批块数覆写而非按请求总块数累加                         | 跨节点拆条把同一请求按来源节点拆成多条指令分批 enqueue，层账本块数取当批值则先到批先满：层事件提前产生或永不聚合，层等待读数失真，层事件与真实装配进度脱钩                                                     | register 按层累加不覆写（LayerAggregator.register 块数 +=），对齐目标为请求总块数；改账本对齐口径时先枚举指令拆分形态（单指令、跨节点拆条、同批多段）                                                                                                                                               |
 | 外部探针只等 done 事件不发装配回执（D64 两段式）                     | 共享区形态块收齐停在 RECEIVED，等 worker 装配回执才置 ASSEMBLED 产 done；不回执则请求永不终态，探针误判「装置挂死」，期限放开也没用 | 探针模拟 worker：轮询引擎账本（_received），块收齐即调 complete_assembly_receipt；回执释放槽复用，共享区比对必须在回执前快照，全量比对改走 GetBlock 双通道 |
-| 期限等待项与档位回路的在飞块数在生产装配落零值 | 期限只剩 1.2 秒尾部宽限加传输项，504MB 级取回必然超期撤读，层等待全部 failed、零 assembled；基线融进判定恒按无负载，自估随任意窗口漂移 | 核对 connector 构造的 queue_length provider 与 ControlLoop 的 inflight provider 都接了真实读数（D180）；期限实测约 1.2 秒加传输项时先查这两项 |
-| 用钩子聚合的 prefill 段量判定本步是否纯 decode | 聚合器只保留最近非零值，首个 prefill 之后 `prefill_tokens()==0` 永不成立，步时间零样本、档位回路不动作 | 纯 decode 判定用每步 step 上报另记的布尔（HookAggregator.step_is_decode，D180），不读最近非零缓存 |
-| 旧表版本 t3_reverse 无 0 行 | 静态基线每轮 row_missing，退纯自估并锚在启动首窗，档位变化无静态锚定 | 启动日志查 `result=row_missing` 与表版本；换含 0 行的新表，或按 D180 的显式告警确认降级状态 |
+| 期限等待项与档位回路的在飞块数在生产装配落零值 | 期限只剩 1.2 秒尾部宽限加传输项，504MB 级取回必然超期撤读，层等待全部 failed、零 assembled；基线融进判定恒按无负载，自估随任意窗口漂移 | 核对 connector 构造的 queue_length provider 与 ControlLoop 的 inflight provider 都接了真实读数（D212）；期限实测约 1.2 秒加传输项时先查这两项 |
+| 用钩子聚合的 prefill 段量判定本步是否纯 decode | 聚合器只保留最近非零值，首个 prefill 之后 `prefill_tokens()==0` 永不成立，步时间零样本、档位回路不动作 | 纯 decode 判定用每步 step 上报另记的布尔（HookAggregator.step_is_decode，D212），不读最近非零缓存 |
+| 旧表版本 t3_reverse 无 0 行 | 静态基线每轮 row_missing，退纯自估并锚在启动首窗，档位变化无静态锚定 | 启动日志查 `result=row_missing` 与表版本；换含 0 行的新表，或按 D212 的显式告警确认降级状态 |
 | 表内 T1 带宽按整机 bulk 实测、端到端取回走单连接串行 | 表内本机回环 p25 0.835GiB/s，端到端 504MB 取回实测约 87–126MB/s，期限按表值算必然偏短 | 期限偏短时先核端到端吞吐与表带宽的倍数差；改传输通路（多连接或流水线）单独裁决，不只调宽限 |
 
 ## 层间流水

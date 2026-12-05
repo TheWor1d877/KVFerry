@@ -423,7 +423,7 @@ def test_send_request_segment_failure_fails_block(monkeypatch):
 
 
 def test_send_request_orders_layers_across_batch(monkeypatch):
-    """批内层优先（R116）：先发全部块的 layer 0 段，再发 layer 1 段，不按
+    """批内层优先（R129）：先发全部块的 layer 0 段，再发 layer 1 段，不按
     块序把单块各层连发。"""
     sent = []
     monkeypatch.setattr(
@@ -451,7 +451,7 @@ def test_send_request_orders_layers_across_batch(monkeypatch):
 def test_flush_sends_interleaves_requests_by_layer(monkeypatch):
     """同一 tick 两个请求各一批（各 2 块、2 层）：按层轮转发送，顺序为
     A0,B0,A1,B1（请求粒度），不再把一个请求的全部层发完才轮到另一个
-    （M3/R117 层游标跨批）。"""
+    （M3/R130 层游标跨批）。"""
     sent = []
     monkeypatch.setattr(
         transfer_mod,

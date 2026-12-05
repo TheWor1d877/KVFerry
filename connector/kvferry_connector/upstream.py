@@ -111,7 +111,7 @@ _NO_BLOCK_TRACE_LIMIT = 8192
 # 调度步不再查询决策服务（D67 命中查询只在该请求首次进入查询口时发生）。
 _DECISION_SETTLED_LIMIT = 8192
 
-# 准入预留账上限（D180、P15）：决策已放行未完成的请求占住传输能力，准入按请求
+# 准入预留账上限（D212、P15）：决策已放行未完成的请求占住传输能力，准入按请求
 # 预留块数；预留覆盖到完成、失败或撤读，登记只刷新块数与期限、不释放，上限防
 # 长会话内存泄漏。
 _ADMISSION_RESERVED_LIMIT = 8192
@@ -127,7 +127,7 @@ _ADMISSION_RATE_FLOOR_BYTES_PER_MS = 15 * 1024 * 1024 // 1000
 # 一成，避免实测聚合速率瞬时超过表值 p25 时 1−ratio 归零或为负，把准入
 # 除数压到零。
 _ADMISSION_OCCUPANCY_RATIO_CAP = 0.9
-# 期限重锚后的绝对预算上限（D182）：登记时以查询锚点取出相对预算再重锚到
+# 期限重锚后的绝对预算上限（D214）：登记时以查询锚点取出相对预算再重锚到
 # 登记时刻，重锚会拉长总等待；上限约束单次取回的预算，超出按失败处理，
 # 避免把期限推到分钟级。
 _MAX_DEADLINE_BUDGET_MS = 30_000
@@ -494,7 +494,7 @@ class Binding:
     deadline_ms: int
     num_computed_tokens: int
     external_tokens: int
-    # 期限锚点（D182）：决策查询发起时刻的自钟读数（毫秒）。传输登记推迟到
+    # 期限锚点（D214）：决策查询发起时刻的自钟读数（毫秒）。传输登记推迟到
     # update_state_after_alloc，登记时以锚点取出相对预算再重锚到登记时刻，
     # 决策与登记之间的调度等待不进取回预算。
     deadline_anchor_ms: int = 0
@@ -1407,7 +1407,7 @@ class _DeferredGearScheduler:
         return scheduler.full_cap() if scheduler is not None else 0
 
     def inflight_blocks(self) -> int:
-        """在飞块数读数（D98、D180）：调度器未登记时按 0 处理。
+        """在飞块数读数（D98、D212）：调度器未登记时按 0 处理。
 
         档位回路的基线融进判定只在在飞为零时融进窗口均值，读数缺失会把
         所有窗口都当成无负载，基线跟随负载的口径失效；本方法把调度器的
@@ -1517,7 +1517,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         # （step_stats_enabled，缺省启用）在构造期生产装配，worker 角色实例
         # 不装配，get_kv_connector_stats 返回 None。
         self._stats_call_ms: int | None = None
-        # 上一拍是否为纯 decode 步（D180）：步时间只取连续两个 decode 步的间隔，
+        # 上一拍是否为纯 decode 步（D212）：步时间只取连续两个 decode 步的间隔，
         # prefill 步或混批步会拉长墙钟差，不能当作 decode 步时间喂档位回路。
         self._stats_call_decode = False
         if stats is not None:
@@ -1558,7 +1558,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 块字节与层数非整除时层间流水降级整块交付（D113，层数按 1 处理）。
         derived = self._derive_num_layers(extra)
         self._num_layers = derived if derived is not None else 1
-        # 单块字节本地留存（D180 准入排队校验）：调度进程内的装配中心没有
+        # 单块字节本地留存（D212 准入排队校验）：调度进程内的装配中心没有
         # worker 侧绑定，hub.block_bytes 在多进程形态恒为空；块字节按配置键
         # 或缓存布局在构造期推导，供准入折算队列排空时间。
         self._block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
@@ -1591,7 +1591,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._hook_reporter = HookReporter(
             sink=self._hooks.feed, enabled=report_enabled(extra), clock=self._clock
         )
-        # 期限等待项的队列长度（D67、D180）：显式注入优先；生产装配取本进程
+        # 期限等待项的队列长度（D67、D212）：显式注入优先；生产装配取本进程
         # 调度器的待发块数代理——connector 回调不携带引擎等待队列读数。
         self._queue_length = queue_length_provider or self._scheduler_queue_length
         self._decide = decide or self._default_decide
@@ -1664,7 +1664,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 已给出不可取回结论的请求：chunked prefill 每步都会进查询口，同请求
         # 重复查询只会重复得到同一结论，登记后直接按重算放行。
         self._decision_settled: OrderedDict[str, None] = OrderedDict()
-        # 准入预留账（D180、P15）：request_id → (预留块数, 刷新时刻, 块期限)。
+        # 准入预留账（D212、P15）：request_id → (预留块数, 刷新时刻, 块期限)。
         # 预留覆盖放行到完成、失败或撤读的整个生命周期，其他请求的准入核算
         # 按它扣减能力占用；传输登记只刷新块数与期限，不释放。块期限用于把
         # 预留块折算成速率份额（P15）。
@@ -1907,7 +1907,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         （D92、R68），可观测旁路不挡引擎加载；回路口径七键按 extra_config
         解析（D97）；档位回路对调度器的依赖经装配中心延迟解析
         （_DeferredGearScheduler），调度器登记前窗口判定按档位不动降级。
-        在飞块数经同一延迟解析接调度器读数（D180）：缺读数时基线把所有窗口
+        在飞块数经同一延迟解析接调度器读数（D212）：缺读数时基线把所有窗口
         当无负载，自估会跟随任意窗口漂移。
         """
         cfg = _build_control_config(extra)
@@ -1972,7 +1972,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         前值返回 None，时钟未推进的非正间隔同样返回 None——0 不是实测读数，
         本步不喂窗不上报，引擎按空 stats 跳过聚合。
 
-        步时间只取 decode 步（D180）：钩子聚合按每步上报的批构成记「本步是否
+        步时间只取 decode 步（D212）：钩子聚合按每步上报的批构成记「本步是否
         纯 decode」，prefill 段量非零即该步含 prefill，墙钟差里混着 prefill 计算
         时间，喂进档位回路会把负载抬升误判成 decode 变慢。要求本拍与上一拍都
         是纯 decode（decode_batch 非 0 且 prefill_tokens 为 0），中间夹了任何
@@ -2276,7 +2276,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             return None
         deadlines = tuple(b.deadline_ms for b in blocks)
         nodes = tuple(b.node_id for b in blocks)
-        # 准入排队校验（D100 速率窗口、D183 队列口径）：决策按表行稳态带宽
+        # 准入排队校验（D100 速率窗口、D215 队列口径）：决策按表行稳态带宽
         # 估的取回成本不含并发积压，批量请求同时放行时后到请求排在已有块流
         # 之后，期限到点仍收不齐。用调度器积压块数、其他请求的已放行未登记
         # 预留与本请求块字节折算排空时间，超过期限即改走重算，避免层间等待
@@ -2330,7 +2330,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 rate_source=self._admission_rate_source(),
                 reason=None,
             )
-        # 放行即预留：加上本请求块数，覆盖到请求完成、失败或撤读（D180）。
+        # 放行即预留：加上本请求块数，覆盖到请求完成、失败或撤读（D212）。
         # 传输登记只刷新块数与期限，不释放；否则预留只在 PENDING 的几毫秒内
         # 存在，后续请求的准入核算读不到任何在途请求（P15）。
         self._note_admission_grant(request_id, len(blocks), min(deadlines))
@@ -2547,7 +2547,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         return "floor"
 
     def _scheduler_queue_length(self) -> int:
-        """期限等待项的队列长度代理（D180）：调度器积压块数。
+        """期限等待项的队列长度代理（D212）：调度器积压块数。
 
         引擎等待队列长度在 connector 回调里不可读（D67 语义的来源在取回
         组件）；生产装配取调度器「已登记未出队」的待发块数加「已出队未装配」
@@ -2562,7 +2562,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         return scheduler.pending_block_count() + scheduler.inflight_block_count()
 
     def _reserved_blocks(self) -> int:
-        """已放行未完成请求占用的预留块数（D180、P15）。
+        """已放行未完成请求占用的预留块数（D212、P15）。
 
         这部分块随请求进度进入调度器队列前 `_scheduler_queue_length` 读
         不到；它们的资源需求由 `_reserved_rate_demand` 压准入分母（P15），
@@ -2574,7 +2574,7 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _note_admission_grant(
         self, request_id: str, blocks: int, deadline_ms: int
     ) -> None:
-        """登记放行预留的块数与块期限（D180、P15）。
+        """登记放行预留的块数与块期限（D212、P15）。
 
         预留从决策放行持续到请求完成、失败或撤读，覆盖整个请求生命周期。
         传输登记时再次调用刷新实际登记块数与重锚后的期限，不释放；只有
@@ -2587,7 +2587,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             reserved.popitem(last=False)
 
     def _release_admission_grant(self, request_id: str) -> None:
-        """释放准入预留（D180、P15）。
+        """释放准入预留（D212、P15）。
 
         只在请求确实不再取回时调用：撤读、映射失败、期限预算非法、abort、
         请求结束与终态回报。传输登记不释放，登记只刷新块数与期限；预留
@@ -2888,7 +2888,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 先落映射与占位状态再放锁：登记回调可能同步触发 D61 回调
             # （期限立即到期时撤读链路会回到 on_request_done），回调需要
             # 重新拿本锁，不能在锁内调用。
-            # 期限重锚到登记时刻（D182）：决策期限锚在决策查询时刻，查询与
+            # 期限重锚到登记时刻（D214）：决策期限锚在决策查询时刻，查询与
             # 传输登记之间隔着引擎调度与槽位等待，等待期内传输与重算都未
             # 开始。先以锚点取出相对预算，再以登记时刻重锚，期限只覆盖传输
             # 与重算，不被调度等待吃掉；绝对预算超上限时按失败处理（见
@@ -3281,7 +3281,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         if self._layer_aggregator is not None:
             self._layer_aggregator.clear_request(event.request_id)
-        # abort 路径同样释放准入预留（D180）：撤读后该请求不再发起传输，
+        # abort 路径同样释放准入预留（D212）：撤读后该请求不再发起传输，
         # 账上残留会永久压低其他请求的准入。
         self._release_admission_grant(event.request_id)
         self._hooks.set_layer_no(0)
@@ -3418,7 +3418,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 请求结束即清除重算登记（D67）：登记只约束本请求的后续调度步，跨请求
         # 复用同一请求号时不得沿用上一请求的结论。
         self._decision_settled.pop(request_id, None)
-        # 准入预留与收尾同口径释放（D180）：槽位未分配的放行不经登记，请求
+        # 准入预留与收尾同口径释放（D212）：槽位未分配的放行不经登记，请求
         # 结束时不得把预留块留在账上。
         self._release_admission_grant(request_id)
         accepted = self._register_save_plan(request_id, request, block_ids)

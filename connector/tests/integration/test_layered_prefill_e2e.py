@@ -115,7 +115,7 @@ class DemoEngine:
         )
 
     def _send(self, batch) -> None:
-        # 发送回调按批交付（R116）：逐块记账并排完成定时器。
+        # 发送回调按批交付（R129）：逐块记账并排完成定时器。
         import threading
 
         for block in batch:

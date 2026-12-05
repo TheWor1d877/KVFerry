@@ -202,7 +202,7 @@ def _make_connector(
 
 
 def test_step_interval_only_counts_consecutive_decode_steps(hub):
-    """步时间只取连续纯 decode 步（D180）：prefill 步或混批步不喂窗，跨越
+    """步时间只取连续纯 decode 步（D212）：prefill 步或混批步不喂窗，跨越
     prefill 步后的第一个 decode 步也不出读数，避免把 prefill 计算时间算成
     decode 变慢。"""
     clock = FakeClock(1000)
@@ -274,7 +274,7 @@ def test_inflight_bytes_falls_back_to_transfer_engine(hub):
 
 
 def test_queue_length_defaults_to_scheduler_backlog_blocks(hub):
-    """期限等待项的队列长度取调度器积压块数（待发块数加在飞块数，D180）：
+    """期限等待项的队列长度取调度器积压块数（待发块数加在飞块数，D212）：
     传输未装配返回 0，登记调度器后随积压块数变化；档位回路的在飞块数走
     同一延迟解析。"""
     connector, _ = _make_connector(set(), kv_cache_config=None)
@@ -1133,7 +1133,7 @@ def test_production_assembly_wires_step_stats_hub(hub):
     vLLM 加载路径只传 vllm_config/role/kv_cache_config 三个位置参数：调度
     进程侧构造期按缺省开关注册 StepStatsHub，stats 参数保持 None；引擎每步
     先经 build_connector_meta 上报本步批组成，再调钩子取步时间，首步无前值
-    返回 None，之后连续两个纯 decode 步的时钟差按秒口径返回（D180）。
+    返回 None，之后连续两个纯 decode 步的时钟差按秒口径返回（D212）。
     """
     _arm_hub(hub)
     clock = FakeClock()
@@ -1383,7 +1383,7 @@ def test_admission_uses_configured_block_bytes_without_worker_binding(hub):
     """多进程形态：调度进程装配中心无 worker 绑定，块字节按配置键取。
 
     引擎侧 extra_config 携带 block_bytes 时准入校验仍能折算排空时间，
-    不因 hub.block_bytes 为空而放行超期取回（D180）。
+    不因 hub.block_bytes 为空而放行超期取回（D212）。
     """
 
     class _RateFetch(_DummyFetch):
@@ -1419,7 +1419,7 @@ def test_admission_uses_configured_block_bytes_without_worker_binding(hub):
 
 
 def test_admission_counts_sibling_reservation_in_rate_demand(hub):
-    """准入速率分母计入同一步已放行未登记的兄弟请求（D180、P15）。
+    """准入速率分母计入同一步已放行未登记的兄弟请求（D212、P15）。
 
     表值能力 10 B/ms、块字节 64、期限剩 500ms：首个 40 块请求折需 6 B/ms，
     按 10 B/ms 放行；其块尚未登记时第二个 40 块请求的可用能力只剩 4 B/ms，
@@ -1457,7 +1457,7 @@ def test_admission_counts_sibling_reservation_in_rate_demand(hub):
 
 
 def test_registration_reanchors_deadline_to_register_time(hub):
-    """登记时刻按查询锚点取出预算后重锚（D182）。
+    """登记时刻按查询锚点取出预算后重锚（D214）。
 
     查询时刻 1000、期限 5000（预算 4000）；登记时刻 7000，期限重锚为
     11000（now+4000），查询到登记的 6 秒调度等待不消耗取回预算。
@@ -1490,7 +1490,7 @@ def test_registration_reanchors_deadline_to_register_time(hub):
 
 
 def test_registration_rejects_budget_above_cap(hub):
-    """重锚预算超过绝对上限时不放行（D182）：释放预留、保留失败登记。"""
+    """重锚预算超过绝对上限时不放行（D214）：释放预留、保留失败登记。"""
     clock = FakeClock(1000)
     registered = []
     _arm_hub(hub, registrar=registered.append)
@@ -1528,7 +1528,7 @@ def test_registration_rejects_budget_above_cap(hub):
 
 
 def test_admission_reading_excludes_enqueue_interval(hub):
-    """准入读数只按积压块与窗口速率折算，不含放行到登记间隔（D183）。
+    """准入读数只按积压块与窗口速率折算，不含放行到登记间隔（D215）。
 
     首请求登记前时钟推进 5 秒；第二个请求的 est_ms 仍只是本请求块字节
     折算值 80ms，不叠加调度等待，EWMA 状态字段也不存在。
@@ -1589,7 +1589,7 @@ def test_admission_reading_excludes_enqueue_interval(hub):
 
 
 def test_admission_rejects_expired_deadline_without_rate_sample(hub):
-    """期限已过期时无条件拒绝，不受速率窗口缺样本影响（D180）。
+    """期限已过期时无条件拒绝，不受速率窗口缺样本影响（D212）。
 
     拥塞期传输窗口可能读零，旧逻辑在缺速率样本时直接放行，已过期的取回
     仍会进入层等待，把引擎主循环拖到分钟级。
@@ -1616,7 +1616,7 @@ def test_admission_rejects_expired_deadline_without_rate_sample(hub):
 
 
 def test_admission_reservation_released_on_finish_get_finished_and_abort(hub):
-    """准入预留随请求结束、终态回报与 abort 释放（D180）。
+    """准入预留随请求结束、终态回报与 abort 释放（D212）。
 
     槽位未分配的放行不经登记，收尾路径不释放会把预留块永久留在账上，
     后续请求的准入被持续压低。
@@ -1865,7 +1865,7 @@ def test_recompute_decision_cleared_after_request_finished(hub):
 
 
 def test_deadline_reattaches_to_alloc_clock_placeholder_path(hub):
-    """占位路径（未配置决策地址）期限同样重锚到登记时刻（D182）。
+    """占位路径（未配置决策地址）期限同样重锚到登记时刻（D214）。
 
     deadline_provider 以查询时刻生成期限；登记时以查询锚点取出相对预算
     再重锚到登记时刻，命中查询与传输登记之间的调度等待不消耗取回预算。

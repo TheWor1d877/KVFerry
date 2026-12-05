@@ -550,7 +550,7 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
 
 
 def test_upstream_decision_deadlines_reattach_to_alloc_clock(hub):
-    """块期限在传输登记时重锚到登记时刻（D182）。
+    """块期限在传输登记时重锚到登记时刻（D214）。
 
     决策期限锚在决策查询时刻；查询与传输登记之间隔着 vLLM 调度放行
     （update_state_after_alloc），等待期内传输未开始、重算也未开始。登记
