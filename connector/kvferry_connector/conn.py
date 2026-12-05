@@ -41,6 +41,9 @@ def connect(
     host, port = _split_addr(addr)
     sock = socket.create_connection((host, port), timeout=timeout_s)
     sock.settimeout(timeout_s)
+    # 层段请求帧与 ACK 都是小帧，Nagle 会把小帧压到前一段数据被确认后，
+    # 逐段流水多出一次 RTT 级等待（D58 单连接顺序流水口径）。
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if path is not None:
         logger.info("data channel connected: path=%s addr=%s:%d", path, host, port)
     return sock

@@ -13,6 +13,7 @@ connector 提供 FetchView 只读视图与命中登记入口。装配在 connect
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import threading
 import time
@@ -28,6 +29,11 @@ from .scheduler import AbortEvent, RequestDoneEvent, Scheduler
 from .state import BlockState, BlockTable
 
 logger = logging.getLogger(__name__)
+
+# 取回分段计时开关（KVFERRY_TRANSFER_TIMING=1）：每块收齐层段后记一条
+# INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
+# 每块耗时口径排查；缺省关闭，不改变生产日志体积与行为。
+_TRANSFER_TIMING = os.environ.get("KVFERRY_TRANSFER_TIMING", "0") not in ("", "0")
 
 
 def _monotonic_ms() -> int:
@@ -89,6 +95,13 @@ class TransferEngine:
         # 取回批次起点：register 成功时登记 request_id 的单调时钟读数，
         # 完成打点取差值后清除。dict 读写受 GIL 保证原子，不引入同步点。
         self._starts: dict[str, int] = {}
+        # 分段计时账本：请求帧发完时刻、首段与末段装配时刻、已装配段数。
+        # 只在开关打开时写入，块收齐层段后记一条并清除。
+        self._timing = _TRANSFER_TIMING
+        self._send_ns: dict[str, int] = {}
+        self._seg_first_ns: dict[str, int] = {}
+        self._seg_last_ns: dict[str, int] = {}
+        self._seg_counts: dict[str, int] = {}
 
         self._table = BlockTable()
         self._buffer: PinnedPool | None = None
@@ -388,10 +401,38 @@ class TransferEngine:
     ) -> None:
         # D109 段回执喂层聚合：第 l 层全部命中块的第 l 段装配齐才产生层 l
         # 事件（D149 段账本记账口径）。
+        if self._timing:
+            self._record_segment_timing(block_id)
         scheduler = self._scheduler
         if scheduler is None:
             return
         scheduler.on_segment_assembled(request_id, block_id, layer_no)
+
+    def _record_segment_timing(self, block_id: str) -> None:
+        """记录一块的分段耗时，末段装配齐后记一条并清账。"""
+        now_ns = time.monotonic_ns()
+        first_ns = self._seg_first_ns.setdefault(block_id, now_ns)
+        self._seg_last_ns[block_id] = now_ns
+        count = self._seg_counts.get(block_id, 0) + 1
+        self._seg_counts[block_id] = count
+        if count < self._num_layers:
+            return
+        send_ns = self._send_ns.pop(block_id, None)
+        last_ns = self._seg_last_ns.pop(block_id, now_ns)
+        self._seg_first_ns.pop(block_id, None)
+        self._seg_counts.pop(block_id, None)
+        if send_ns is None:
+            return
+        logger.info(
+            "kvferry transfer block timing block_id=%s layers=%d bytes=%d "
+            "send_to_first_ms=%.3f first_to_last_ms=%.3f send_to_last_ms=%.3f",
+            block_id,
+            self._num_layers,
+            self._block_bytes,
+            (first_ns - send_ns) / 1e6,
+            (last_ns - first_ns) / 1e6,
+            (last_ns - send_ns) / 1e6,
+        )
 
     def _handle_abort(self, event: AbortEvent) -> None:
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
@@ -409,6 +450,11 @@ class TransferEngine:
         # 失败后装配回执不会到来，槽在此释放；不在映射里的块无槽占用。
         for block_id in failed_block_ids or ():
             self._received.pop(block_id, None)
+            if self._timing:
+                self._send_ns.pop(block_id, None)
+                self._seg_first_ns.pop(block_id, None)
+                self._seg_last_ns.pop(block_id, None)
+                self._seg_counts.pop(block_id, None)
             if self._assembly is not None:
                 self._assembly.discard(request_id, block_id)
 
@@ -477,6 +523,8 @@ class TransferEngine:
                             length=self._layer_bytes,
                         ),
                     )
+                if self._timing:
+                    self._send_ns[block.block_id] = time.monotonic_ns()
             except (ConnectionError, OSError) as exc:
                 self._close_socket()
                 scheduler = self._scheduler

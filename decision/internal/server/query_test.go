@@ -1092,6 +1092,8 @@ func (t enumTables) FetchPath(p arbitrate.Path) (float64, float64, bool) {
 	return 5e8, 2e-4, true
 }
 
+func (enumTables) FetchMinBlock(arbitrate.Path) (int64, float64, bool) { return 0, 0, false }
+
 func (enumTables) ForwardDiscount(int, int) float64 { return 0.8 }
 func (enumTables) TokenTime(int64) float64          { return 2e-6 }
 func (enumTables) BackwardBoost(int, int) float64   { return 1.5 }

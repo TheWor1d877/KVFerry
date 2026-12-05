@@ -59,6 +59,10 @@ type Tables interface {
 	// FetchPath 返回 T1 路径行的稳态带宽（字节/秒）与固定开销（秒）（D27）；
 	// 未标定路径返回 false，登记在该路径的块退回重算（D92）。
 	FetchPath(path Path) (bandwidthBytesPerSec, fixedOverheadSec float64, ok bool)
+	// FetchMinBlock 返回 T1 路径行的最小档字节数与 p25 直测耗时（秒）（D27）；
+	// 块字节低于最小档时按直测值线性折算，固定开销已含在直测值内。最小档
+	// 未标定返回 false，调用方按带宽项加固定开销直算。
+	FetchMinBlock(path Path) (minBlockBytes int64, minBlockSec float64, ok bool)
 	// ForwardDiscount 返回 T3 正向折扣，坐标为 decode 批与每步 prefill 段量（D28）。
 	ForwardDiscount(decodeBatch, prefillTokens int) float64
 	// TokenTime 返回 T2 每 token 时间（秒），按命中段 token 数取档（D27）。
@@ -339,8 +343,10 @@ func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs, floorMs float64) bo
 }
 
 // retrieveCost 按逐层混合口径算取回总耗时（D62）：每块从登记层位按本层路径口径计
-// 排队延迟、固定开销与字节项，排队延迟按来源节点指令一次，固定开销按块请求一次。
-// 同块多份副本按各候选的本层带宽项比耗时取最小者作来源层（D89）。
+// 排队延迟、固定开销与字节项，排队延迟按来源节点指令一次。块字节不低于最小档时
+// 按带宽项加固定开销计，固定开销按块请求一次；低于最小档时按最小档 p25 直测耗时
+// 线性折算，直测值已含固定开销，不再另加（D27）。
+// 同块多份副本按各候选的本层耗时项比耗时取最小者作来源层（D89）。
 // 档位折扣比例乘进取回侧有效带宽合成（R78、D116）：候选选路与层汇总两处用调用方
 // 读入的同一比例，本次算术全程一致。
 // 缺行截断（D92 部分取回口径）：某块的全部候选路径缺行或有效带宽被压零时，选路
@@ -353,14 +359,18 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 	keep := 1 - snap.InflightRatio
 
 	type pick struct {
-		layer Path
-		node  string
+		layer     Path
+		node      string
+		direct    bool
+		directSec float64
 	}
 	picks := make([]pick, len(in.Blocks))
 	layerBandwidth := make(map[Path]float64)
 	layerBytes := make(map[Path]float64)
+	layerDirect := make(map[Path]float64)
 	nodeFixed := make(map[string]float64)
 	blocksByNode := make(map[string]int)
+	nodesUsed := make(map[string]bool)
 	for i, b := range in.Blocks {
 		var best pick
 		var bestCost float64
@@ -373,6 +383,23 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			eff := bw * discount * keep * gearRatioVal
 			if eff <= 0 {
 				continue // 折扣与占用把有效带宽压到零时该候选不可用
+			}
+			// 低于最小档的块按最小档 p25 直测耗时线性折算，直测值已含固定
+			// 开销，不再另加（D27）。
+			if minBytes, minSec, ok := a.tables.FetchMinBlock(r.Layer); ok &&
+				b.Bytes > 0 && b.Bytes < minBytes {
+				directSec := minSec * float64(b.Bytes) / float64(minBytes)
+				cost := directSec / eff
+				if !found || cost < bestCost {
+					best = pick{
+						layer:     r.Layer,
+						node:      r.Node,
+						direct:    true,
+						directSec: directSec,
+					}
+					bestCost, found = cost, true
+				}
+				continue
 			}
 			layerBandwidth[r.Layer] = bw
 			if cur, seen := nodeFixed[r.Node]; !seen || fixed > cur {
@@ -388,6 +415,11 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		}
 		picks[i] = best
 		usable = i + 1
+		nodesUsed[best.node] = true
+		if best.direct {
+			layerDirect[best.layer] += best.directSec
+			continue
+		}
 		layerBytes[best.layer] += float64(b.Bytes)
 		blocksByNode[best.node]++
 	}
@@ -395,25 +427,36 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		return 0, nil, 0, false
 	}
 
-	// 排队延迟按指令计（每来源节点一次）；固定开销按块请求计：每个块在数据面是
-	// 一条独立请求帧，存储侧每帧各付一次固定开销（D62、R20）。
-	nodeNames := make([]string, 0, len(blocksByNode))
-	for node, blocks := range blocksByNode {
-		if blocks > 0 {
-			nodeNames = append(nodeNames, node)
-		}
+	// 排队延迟按指令计（每来源节点一次）；固定开销按块请求计，每个块在数据面
+	// 是一条独立请求帧，存储侧每帧各付一次固定开销（D62、R20）。低于最小档的
+	// 块走直测折算，直测值已含固定开销，不计入 blocksByNode；节点排队延迟仍按
+	// 实际使用到的来源节点计一次。
+	nodeNames := make([]string, 0, len(nodesUsed))
+	for node := range nodesUsed {
+		nodeNames = append(nodeNames, node)
 	}
 	sort.Strings(nodeNames)
 	for _, node := range nodeNames {
 		totalSec += snap.QueueDelaySec + nodeFixed[node]*float64(blocksByNode[node])
 	}
-	layerPaths := make([]Path, 0, len(layerBytes))
+	layerPaths := make([]Path, 0, len(layerBytes)+len(layerDirect))
 	for path := range layerBytes {
 		layerPaths = append(layerPaths, path)
 	}
+	for path := range layerDirect {
+		if _, seen := layerBytes[path]; !seen {
+			layerPaths = append(layerPaths, path)
+		}
+	}
 	sort.Slice(layerPaths, func(i, j int) bool { return layerPaths[i] < layerPaths[j] })
+	effFactor := discount * keep * gearRatioVal
 	for _, path := range layerPaths {
-		totalSec += layerBytes[path] / (layerBandwidth[path] * discount * keep * gearRatioVal)
+		if bytes := layerBytes[path]; bytes > 0 {
+			totalSec += bytes / (layerBandwidth[path] * effFactor)
+		}
+		if directSec := layerDirect[path]; directSec > 0 {
+			totalSec += directSec / effFactor
+		}
 	}
 
 	// 来源层块列表按来源层路径与来源节点分组，组内按前缀深度顺序（D68）。
@@ -429,12 +472,8 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 	}
 
 	nodeByPath := make(map[Path][]string)
-	for node := range nodeFixed {
-		for _, p := range layerPaths {
-			if _, hit := grouped[groupKey{layer: p, node: node}]; hit {
-				nodeByPath[p] = append(nodeByPath[p], node)
-			}
-		}
+	for key := range grouped {
+		nodeByPath[key.layer] = append(nodeByPath[key.layer], key.node)
 	}
 	for _, path := range layerPaths {
 		nodes := nodeByPath[path]

@@ -29,6 +29,8 @@ func (stubTables) FetchPath(p arbitrate.Path) (float64, float64, bool) {
 	return 0, 0, false
 }
 
+func (stubTables) FetchMinBlock(arbitrate.Path) (int64, float64, bool) { return 0, 0, false }
+
 func (stubTables) ForwardDiscount(int, int) float64 { return 0.8 }
 func (stubTables) TokenTime(int64) float64          { return 1e-3 }
 func (stubTables) BackwardBoost(int, int) float64   { return 1.5 }
@@ -347,6 +349,8 @@ type probeTables struct{}
 func (probeTables) FetchPath(arbitrate.Path) (float64, float64, bool) {
 	return 8.37e8, 1e-3, true
 }
+
+func (probeTables) FetchMinBlock(arbitrate.Path) (int64, float64, bool) { return 0, 0, false }
 
 func (probeTables) ForwardDiscount(int, int) float64 { return 0.8 }
 func (probeTables) TokenTime(int64) float64          { return 1.85e-7 }

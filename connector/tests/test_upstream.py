@@ -1292,6 +1292,27 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
     assert call.requests[0].prefix_hashes == keys[1:]
 
 
+def test_recompute_decision_queried_once_per_request(hub):
+    """重算结论按请求登记一次，后续调度步不再查询决策服务（D67）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    call = FakeDecisionCall(
+        _decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE)
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert connector.get_num_new_matched_tokens(request, BLOCK_SIZE) == (0, False)
+
+    assert len(call.requests) == 1
+
+
 # --------------------------------------------------------------- 期限撤读改重算（D71/D59/D61）
 
 

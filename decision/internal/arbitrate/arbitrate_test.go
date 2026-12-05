@@ -7,10 +7,13 @@ import (
 	"testing"
 )
 
-// pathRow 是 T1 路径行的表值：稳态带宽（字节/秒）与固定开销（秒）（D27）。
+// pathRow 是 T1 路径行的表值：稳态带宽（字节/秒）、固定开销（秒）与最小档
+// 字节数、p25 直测耗时（秒）（D27）。
 type pathRow struct {
-	bw    float64
-	fixed float64
+	bw       float64
+	fixed    float64
+	minBytes int64
+	minSec   float64
 }
 
 // fakeTables 是表值注入桩：按字段返回固定表值，算例与取回与重算公式的手算对齐。
@@ -41,6 +44,14 @@ func (f *fakeTables) FetchPath(p Path) (float64, float64, bool) {
 	f.count.Add(1)
 	r, ok := f.t1[p]
 	return r.bw, r.fixed, ok
+}
+
+func (f *fakeTables) FetchMinBlock(p Path) (int64, float64, bool) {
+	r, ok := f.t1[p]
+	if !ok || r.minBytes <= 0 || r.minSec <= 0 {
+		return 0, 0, false
+	}
+	return r.minBytes, r.minSec, true
 }
 
 func (f *fakeTables) ForwardDiscount(int, int) float64 { f.count.Add(1); return f.fwd }
@@ -727,6 +738,33 @@ func TestRetrieveCostTruncatesAtMissingRow(t *testing.T) {
 	}
 	if len(groups) != 1 || groups[0].Node != "node-1" || len(groups[0].Hashes) != 1 || groups[0].Hashes[0] != "h1" {
 		t.Errorf("groups = %+v, want 仅 node-1 的 h1", groups)
+	}
+}
+
+// TestRetrieveCostUsesMinBlockDirectTime 覆盖低于最小档的块按最小档 p25 直测
+// 耗时线性折算，且不再另加固定开销（D27）。
+// 手算：块 4e6 字节，最小档 8e6 字节、直测 3e-3s，折算 1.5e-3s；折扣 0.8、
+// keep 0.8，eff = 0.64；total = 排队 0.01 + 1.5e-3 ÷ 0.64 = 0.01234375，
+// 固定开销 2e-4 不参与。
+func TestRetrieveCostUsesMinBlockDirectTime(t *testing.T) {
+	f := newFake()
+	f.t1[PathNVMeDirect] = pathRow{bw: 5e8, fixed: 2e-4, minBytes: 8000000, minSec: 3e-3}
+	a := New(f)
+	in := Input{
+		PrefixHashes: []string{"h1"},
+		Blocks: []HitBlock{
+			{Hash: "h1", Bytes: 4000000, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-1"}}},
+		},
+		Snapshot:    baseSnap(),
+		FormChunked: true,
+	}
+	total, groups, usable, ok := a.retrieveCost(in, 1)
+	if !ok || usable != 1 || len(groups) != 1 {
+		t.Fatalf("ok/usable/groups = %v/%d/%d, want true/1/1", ok, usable, len(groups))
+	}
+	want := 0.01 + 1.5e-3/0.64
+	if !almostEq(total, want) {
+		t.Errorf("totalSec = %v, want %v", total, want)
 	}
 }
 

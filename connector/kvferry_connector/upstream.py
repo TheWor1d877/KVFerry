@@ -102,6 +102,9 @@ DEFAULT_BLOCK_SIZE = 16
 # no_block 追踪集合上限：每请求首次 no_block 查询升 warning 用，超出挤掉最旧
 # request_id（LRU 口径），防长会话内存泄漏。
 _NO_BLOCK_TRACE_LIMIT = 8192
+# 决策结论为不可取回（重算、缺行、形态不支持、超时）时按请求登记一次，后续
+# 调度步不再查询决策服务（D67 命中查询只在该请求首次进入查询口时发生）。
+_DECISION_SETTLED_LIMIT = 8192
 
 # 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
@@ -1595,6 +1598,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._completion_reported: set[str] = set()
         # no_block 查询追踪：每请求首次查询升 warning，有界集合防内存泄漏。
         self._no_block_seen: OrderedDict[str, None] = OrderedDict()
+        # 已给出不可取回结论的请求：chunked prefill 每步都会进查询口，同请求
+        # 重复查询只会重复得到同一结论，登记后直接按重算放行。
+        self._decision_settled: OrderedDict[str, None] = OrderedDict()
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
         self._finished_recving: set[str] = set()
@@ -2285,6 +2291,22 @@ class KVFerryConnector(KVConnectorBase_V1):
             seen.popitem(last=False)
         return True
 
+    def _decision_settled_before(self, request_id: str) -> bool:
+        """返回该请求是否已得到不可取回的决策结论；集合有界防内存泄漏。"""
+        seen = self._decision_settled
+        if request_id in seen:
+            seen.move_to_end(request_id)
+            return True
+        return False
+
+    def _note_decision_settled(self, request_id: str) -> None:
+        """登记不可取回的决策结论，后续调度步不再查询决策服务。"""
+        seen = self._decision_settled
+        seen[request_id] = None
+        seen.move_to_end(request_id)
+        while len(seen) > _DECISION_SETTLED_LIMIT:
+            seen.popitem(last=False)
+
     def get_num_new_matched_tokens(
         self, request: Any, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -2424,6 +2446,15 @@ class KVFerryConnector(KVConnectorBase_V1):
         # update_state_after_alloc 平移，锚点偏晚只让期限偏紧（毫秒级），无碍。
         queried_ms = self._clock()
         if self._decision is not None:
+            # 同一请求在同一前缀上只查询一次决策服务：重算、缺行、形态不支持
+            # 与超时都是该请求的终局结论，chunked prefill 后续调度步直接按
+            # 重算放行（D67、D69、R58）。
+            if self._decision_settled_before(request_id):
+                logger.debug(
+                    "kvferry upstream lookup request_id=%s result=decision_settled_skip",
+                    request_id,
+                )
+                return 0, False
             # 配置 decision_addr：命中查询先调决策服务（D67），决策输出替代
             # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。must_fetch
             # 承诺标记随查询携带（D126）。
@@ -2441,6 +2472,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 request, request_id, hashes, start_block, block_size, num_computed_tokens
             )
         if plan is None:
+            if self._decision is not None:
+                self._note_decision_settled(request_id)
             return 0, False
         matched, deadlines, nodes, deadline_ms = plan
         external_tokens = matched * block_size

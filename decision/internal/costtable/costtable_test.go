@@ -274,6 +274,22 @@ func TestFetchPathValues(t *testing.T) {
 	}
 }
 
+// TestFetchMinBlockValues 断言最小档字节数与 p25 直测耗时按表值返回（D27、R16）。
+func TestFetchMinBlockValues(t *testing.T) {
+	root, version := writeFixture(t, nil, nil)
+	tb, err := Load(root, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minBytes, minSec, ok := tb.FetchMinBlock(arbitrate.PathDRAM)
+	if !ok || minBytes != 8<<20 || !almostEq(minSec, 0.01) {
+		t.Fatalf("最小档 = (%d, %v, %v), want (8388608, 0.01, true)", minBytes, minSec, ok)
+	}
+	if _, _, ok := tb.FetchMinBlock(arbitrate.PathNVMeStaged); ok {
+		t.Fatal("fixture 未标定路径不应有最小档")
+	}
+}
+
 // TestFetchPathMissingRow 断言未标定路径返回缺行信号不抛错（D92、R62），
 // 并断言单机装置下 tcp-remote 无表行查即缺行（D91）。
 func TestFetchPathMissingRow(t *testing.T) {
