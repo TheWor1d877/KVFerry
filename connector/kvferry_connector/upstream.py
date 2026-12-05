@@ -1503,6 +1503,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 块字节与层数非整除时层间流水降级整块交付（D113，层数按 1 处理）。
         derived = self._derive_num_layers(extra)
         self._num_layers = derived if derived is not None else 1
+        # 单块字节本地留存（D180 准入排队校验）：调度进程内的装配中心没有
+        # worker 侧绑定，hub.block_bytes 在多进程形态恒为空；块字节按配置键
+        # 或缓存布局在构造期推导，供准入折算队列排空时间。
+        self._block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
         # force_action 旁路动作（D125）：强制对照组由 bench 装配层经
         # kv_connector_extra_config 的 force_action 键下发，vLLM 加载路径与显式
@@ -2230,8 +2234,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         回也不让请求卡在期限出口。
         """
         rate = int(self._inflight_bytes_per_ms())
-        raw_bytes = self._hub.block_bytes
-        block_bytes = int(raw_bytes) if raw_bytes else 0
+        block_bytes = int(self._block_bytes or 0)
+        if block_bytes <= 0:
+            raw_bytes = self._hub.block_bytes
+            block_bytes = int(raw_bytes) if raw_bytes else 0
         if rate <= 0 or block_bytes <= 0 or not deadlines:
             return None
         queue_blocks = int(self._queue_length())

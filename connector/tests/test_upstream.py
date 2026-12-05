@@ -1366,6 +1366,45 @@ def test_admission_allows_retrieve_when_queue_fits_deadline(hub):
     assert connector.get_num_new_matched_tokens(request, 0) == (4, False)
 
 
+def test_admission_uses_configured_block_bytes_without_worker_binding(hub):
+    """多进程形态：调度进程装配中心无 worker 绑定，块字节按配置键取。
+
+    引擎侧 extra_config 携带 block_bytes 时准入校验仍能折算排空时间，
+    不因 hub.block_bytes 为空而放行超期取回（D180）。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    hub.bind_transfer(registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 10,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(2)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 1500),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+        extra={"block_bytes": 64},
+    )
+    request = _real_request("r1", _hashes(2))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+
+
 def test_recompute_decision_queried_once_per_request(hub):
     """重算结论按请求登记一次，后续调度步不再查询决策服务（D67）。"""
     _arm_hub(hub)
