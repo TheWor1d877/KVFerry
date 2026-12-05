@@ -3051,6 +3051,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             self._bindings.pop(request_id, None)
         self._async.pop(request_id, None)
         self._completion_reported.discard(request_id)
+        # 请求结束即清除重算登记（D67）：登记只约束本请求的后续调度步，跨请求
+        # 复用同一请求号时不得沿用上一请求的结论。
+        self._decision_settled.pop(request_id, None)
         accepted = self._register_save_plan(request_id, request, block_ids)
         logger.info(
             "kvferry upstream request finished request_id=%s blocks=%d result=%s",
@@ -3946,6 +3949,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             self._reported.discard(request_id)
             self._failed_reqs.discard(request_id)
             self._retract_sync_reported.discard(request_id)
+            # 终态回报同样清除重算登记（D67）：request_finished 缺席的收尾路径
+            # 也从这里放行，避免请求号复用时沿用上一请求的结论。
+            self._decision_settled.pop(request_id, None)
         sending = set()
         if self._uploader is not None:
             sending = self._uploader.take_finished()

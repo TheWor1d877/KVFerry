@@ -1313,6 +1313,36 @@ def test_recompute_decision_queried_once_per_request(hub):
     assert len(call.requests) == 1
 
 
+def test_recompute_decision_cleared_after_request_finished(hub):
+    """请求结束清除重算登记：同一请求号再次进入查询口重新查询（D67）。
+
+    登记只约束本请求的后续调度步；请求号在下一轮复用时，上一轮结论不得
+    吞掉下一轮的决策查询。
+    """
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    call = FakeDecisionCall(
+        _decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE)
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    connector.request_finished(request, [])
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert len(call.requests) == 2
+
+    # 终态回报路径同样清除登记：request_finished 未覆盖的收尾也能重新查询。
+    connector.get_finished({"r1"})
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert len(call.requests) == 3
+
+
 # --------------------------------------------------------------- 期限撤读改重算（D71/D59/D61）
 
 
