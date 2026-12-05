@@ -1258,6 +1258,7 @@ def test_hit_query_goes_through_decision_client(hub):
         set(),
         lookup=lookup,
         decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
     request = _real_request("r1", hashes)
@@ -1283,6 +1284,7 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
         set(),
         lookup=FakeLookup(set()),
         decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
     request = _real_request("r1", hashes)
@@ -1488,6 +1490,33 @@ def test_admission_includes_enqueue_lag_ewma(hub):
     )
     third = _real_request("r3", _hashes(1))
     assert connector.get_num_new_matched_tokens(third, 0) == (0, False)
+
+
+def test_admission_rejects_expired_deadline_without_rate_sample(hub):
+    """期限已过期时无条件拒绝，不受速率窗口缺样本影响（D180）。
+
+    拥塞期传输窗口可能读零，旧逻辑在缺速率样本时直接放行，已过期的取回
+    仍会进入层等待，把引擎主循环拖到分钟级。
+    """
+    _arm_hub(hub, registrar=lambda binding: None)
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 900),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+
+    request = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert connector._admission_reserved == {}
 
 
 def test_admission_reservation_released_on_finish_get_finished_and_abort(hub):

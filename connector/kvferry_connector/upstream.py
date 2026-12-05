@@ -2252,22 +2252,27 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         积压取调度器待发加在飞块数与其他请求的已放行未登记预留；速率取传输
         引擎窗口的聚合搬运速率，再叠加放行到登记间隔的 EWMA，覆盖决策之后
-        引擎调度放行与槽位等待吃掉的期限。排空时间乘安全系数后向上取整；无
-        速率样本、块字节未知或期限缺失时不拦截。
+        引擎调度放行与槽位等待吃掉的期限。期限已过期时不看速率样本直接拒绝：
+        拥塞期窗口常读零，放过过期取回只会把层等待拖到分钟级。排空时间乘安全
+        系数后向上取整；期限缺失时不拦截。
         """
+        if not deadlines:
+            return None
+        queue_blocks = int(self._queue_length()) + self._reserved_blocks()
+        remaining_ms = min(deadlines) - self._clock()
+        if remaining_ms <= 0:
+            return queue_blocks, 0, remaining_ms
         rate = int(self._inflight_bytes_per_ms())
         block_bytes = int(self._block_bytes or 0)
         if block_bytes <= 0:
             raw_bytes = self._hub.block_bytes
             block_bytes = int(raw_bytes) if raw_bytes else 0
-        if rate <= 0 or block_bytes <= 0 or not deadlines:
+        if rate <= 0 or block_bytes <= 0:
             return None
-        queue_blocks = int(self._queue_length()) + self._reserved_blocks()
         scaled = (queue_blocks + blocks) * block_bytes * _ADMISSION_SAFETY_NUM
         transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
         lag_ms = int(self._enqueue_lag_ms or 0)
         est_ms = lag_ms + transfer_ms
-        remaining_ms = min(deadlines) - self._clock()
         if est_ms <= remaining_ms:
             return None
         return queue_blocks, est_ms, remaining_ms
