@@ -37,9 +37,9 @@ const reasonSinkDemoted = "sink_demoted"
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
 
-// rdmaAssembler 由后续里程碑的真实 verbs 实现注入；M2 只固定装配点与暂存注册契约。
-// 未注入时 rdma 配置在装配期按 D121 报错退出，不静默退化 TCP。
-var rdmaAssembler transfer.RDMAAssembler
+// rdmaAssembler 注入回环 verbs 装配器（D121）：本机回环形态下暂存注册与释放
+// 在进程内缓冲模拟执行，地址与 rkey 语义与注册契约一致（D184）。
+var rdmaAssembler transfer.RDMAAssembler = transfer.NewLoopbackAssembler()
 
 func main() {
 	os.Exit(run(os.Args[1:]))
