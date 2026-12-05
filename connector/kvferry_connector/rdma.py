@@ -26,7 +26,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -921,25 +921,30 @@ class RdmaTransferEngine(TransferEngine):
 
     # ------------------------------------------------------------- 数据面
 
-    def _send_request(self, block: Any) -> None:
-        """出队下发（D185）：在空闲 QP 上按地址与 rkey post RDMA READ。"""
-        if self._on_fetch_start is not None:
-            self._on_fetch_start(block.request_id)
+    def _send_request(self, batch: Sequence[Any]) -> None:
+        """出队下发（D185、R129）：逐块在空闲 QP 上按地址与 rkey post RDMA READ。
+
+        调度侧按请求攒批后整批交来，RDMA 读以块为单位，批内按块序逐块
+        下发；某块缺地址或通道未就绪按块级失败上报，不影响同批其余块。
+        """
         channel = self._channel
-        addr = self._rdma_addrs.get(block.block_id)
-        if channel is None or addr is None:
-            scheduler = self._scheduler
-            if scheduler is not None:
-                scheduler.on_block_failed(block.block_id, "rdma_channel_unready")
-            return
-        channel.read_block(
-            request_id=block.request_id,
-            block_id=block.block_id,
-            source_node=block.source_node,
-            remote_addr=addr,
-            rkey=self._rdma_rkeys.get(block.block_id, 0),
-            crc=self._rdma_crcs.get(block.block_id),
-        )
+        for block in batch:
+            if self._on_fetch_start is not None:
+                self._on_fetch_start(block.request_id)
+            addr = self._rdma_addrs.get(block.block_id)
+            if channel is None or addr is None:
+                scheduler = self._scheduler
+                if scheduler is not None:
+                    scheduler.on_block_failed(block.block_id, "rdma_channel_unready")
+                continue
+            channel.read_block(
+                request_id=block.request_id,
+                block_id=block.block_id,
+                source_node=block.source_node,
+                remote_addr=addr,
+                rkey=self._rdma_rkeys.get(block.block_id, 0),
+                crc=self._rdma_crcs.get(block.block_id),
+            )
 
     def _on_rdma_complete(
         self, block_id: str, request_id: str, slot: Slot, nbytes: int
