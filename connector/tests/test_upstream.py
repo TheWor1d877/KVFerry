@@ -32,7 +32,7 @@ from kvferry_connector.report import (
     FETCH_FAILURE_KIND_WORKER_REPORT_FAILED,
     FETCH_STATUS_FAILED,
 )
-from kvferry_connector.scheduler import RequestDoneEvent
+from kvferry_connector.scheduler import AbortEvent, RequestDoneEvent
 from kvferry_connector.upstream import (
     AssemblyHub,
     Binding,
@@ -1403,6 +1403,142 @@ def test_admission_uses_configured_block_bytes_without_worker_binding(hub):
     request = _real_request("r1", _hashes(2))
 
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+
+
+def test_admission_counts_sibling_reservation_in_same_step(hub):
+    """准入核算计入同一步已放行未登记的兄弟请求（D180）。
+
+    速率 1 B/ms、块字节 64、期限剩 500ms：首个 4 块请求排空 256ms 放行，
+    其块尚未登记时第二个 4 块请求要排 (4+4) 块共 512ms，超过期限改重算。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    keys = [h.hex() for h in _hashes(4)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, tuple((k, 1500) for k in keys)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    first = _real_request("r1", _hashes(4))
+    second = _real_request("r2", _hashes(4))
+
+    assert connector.get_num_new_matched_tokens(first, 0) == (16, False)
+    assert connector._admission_reserved["r1"][0] == 4
+    # 首个请求的块尚未登记，第二个请求的排空估算必须带上这 4 块。
+    assert connector.get_num_new_matched_tokens(second, 0) == (0, False)
+    assert "r2" not in connector._admission_reserved
+
+
+def test_admission_includes_enqueue_lag_ewma(hub):
+    """准入核算叠加放行到登记的间隔 EWMA（D180）。
+
+    首条采样 3000ms 直接采用，第二条 1000ms 按 0.3 平滑到 2400ms；第三条
+    请求只剩 900ms 期限，即使队列为空也拒绝，覆盖调度放行与槽位等待。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    clock = FakeClock(1000)
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 65000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=clock,
+        registrar=lambda binding: None,
+    )
+    first = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(first, 0) == (4, False)
+
+    clock.advance(3000)
+    connector.update_state_after_alloc(first, _real_blocks([5]), 4)
+    assert connector._enqueue_lag_ms == pytest.approx(3000)
+    assert connector._admission_reserved == {}
+
+    second = _real_request("r2", _hashes(1))
+    assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
+    clock.advance(1000)
+    connector.update_state_after_alloc(second, _real_blocks([6]), 4)
+    assert connector._enqueue_lag_ms == pytest.approx(2400)
+
+    call.response = _decision_response(
+        decision_pb2.DECISION_ACTION_RETRIEVE,
+        ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5900),)),),
+    )
+    third = _real_request("r3", _hashes(1))
+    assert connector.get_num_new_matched_tokens(third, 0) == (0, False)
+
+
+def test_admission_reservation_released_on_finish_get_finished_and_abort(hub):
+    """准入预留随请求结束、终态回报与 abort 释放（D180）。
+
+    槽位未分配的放行不经登记，收尾路径不释放会把预留块永久留在账上，
+    后续请求的准入被持续压低。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    keys = [h.hex() for h in _hashes(4)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, tuple((k, 1500) for k in keys)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+
+    finished = _real_request("r1", _hashes(4))
+    assert connector.get_num_new_matched_tokens(finished, 0) == (16, False)
+    assert connector._admission_reserved
+    connector.request_finished(finished, [])
+    assert connector._admission_reserved == {}
+
+    recving = _real_request("r2", _hashes(4))
+    assert connector.get_num_new_matched_tokens(recving, 0) == (16, False)
+    connector.get_finished({"r2"})
+    assert connector._admission_reserved == {}
+
+    aborted = _real_request("r3", _hashes(4))
+    assert connector.get_num_new_matched_tokens(aborted, 0) == (16, False)
+    connector.on_request_abort(
+        AbortEvent(
+            request_id="r3",
+            completed_block_ids=frozenset(),
+            prefix_depth=0,
+            transferred_bytes=0,
+        )
+    )
+    assert connector._admission_reserved == {}
 
 
 def test_recompute_decision_queried_once_per_request(hub):

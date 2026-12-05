@@ -106,6 +106,18 @@ _NO_BLOCK_TRACE_LIMIT = 8192
 # 调度步不再查询决策服务（D67 命中查询只在该请求首次进入查询口时发生）。
 _DECISION_SETTLED_LIMIT = 8192
 
+# 准入预留账上限（D180）：决策已放行但槽位未分配、传输未登记的请求仍会占住
+# 传输队列，准入按请求预留块数；登记、撤读、请求结束与 abort 释放，上限防
+# 长会话内存泄漏。
+_ADMISSION_RESERVED_LIMIT = 8192
+# 放行到登记间隔的 EWMA 系数：间隔由调度步与槽位等待支配，单次采样抖动大，
+# 取 0.3 平滑，首条采样直接采用。
+_ENQUEUE_LAG_EWMA_ALPHA = 0.3
+# 准入核算安全系数（分子/分母）：实测聚合速率有窗口抖动，排空时间留四分之一
+# 余量，宁可少取回也不让请求卡在期限出口。
+_ADMISSION_SAFETY_NUM = 5
+_ADMISSION_SAFETY_DEN = 4
+
 # 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
 # 消费 must_fetch 承诺语义：随决策查询携带（D126），其余值与缺省按非承诺。
@@ -1605,6 +1617,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 已给出不可取回结论的请求：chunked prefill 每步都会进查询口，同请求
         # 重复查询只会重复得到同一结论，登记后直接按重算放行。
         self._decision_settled: OrderedDict[str, None] = OrderedDict()
+        # 准入预留账（D180）：request_id → (预留块数, 放行时刻)。放行到传输
+        # 登记之间这些块必然占住队列，其他请求的准入核算要计入；登记时释放
+        # 并把间隔喂进 EWMA，收尾清理入口与 _decision_settled 同两处加 abort。
+        self._admission_reserved: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._enqueue_lag_ms: float | None = None
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
         self._finished_recving: set[str] = set()
@@ -2203,9 +2220,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         nodes = tuple(b.node_id for b in blocks)
         # 准入排队校验（D100 速率窗口、D180 队列口径）：决策按表行稳态带宽
         # 估的取回成本不含并发积压，批量请求同时放行时后到请求排在已有块流
-        # 之后，期限到点仍收不齐。用调度器积压块数与实测聚合速率折算排空
-        # 时间，连同本请求块字节一起超过期限即改走重算，避免层间等待被超期
-        # 取回拖住。强制动作与承诺取回不受此限（D125、D126）。
+        # 之后，期限到点仍收不齐。用调度器积压块数、其他请求的已放行未登记
+        # 预留与本请求块字节折算排空时间，再加上放行到登记的历史间隔，超过
+        # 期限即改走重算，避免层间等待被超期取回拖住。强制动作与承诺取回
+        # 不受此限（D125、D126）。
         if self._force_action == 0 and not must_fetch:
             overrun = self._admission_overrun(len(blocks), deadlines)
             if overrun is not None:
@@ -2222,6 +2240,9 @@ class KVFerryConnector(KVConnectorBase_V1):
                     remaining_ms,
                 )
                 return None
+        # 放行即预留：加上本请求块数直到传输登记或撤读收尾（D180），同一步
+        # 后续请求的准入核算才不会把兄弟请求占用的队列当成空。
+        self._note_admission_grant(request_id, len(blocks))
         return len(blocks), deadlines, nodes, min(deadlines)
 
     def _admission_overrun(
@@ -2229,9 +2250,10 @@ class KVFerryConnector(KVConnectorBase_V1):
     ) -> tuple[int, int, int] | None:
         """取回准入的排队排空校验：返回 (积压块数, 预估毫秒, 剩余毫秒)。
 
-        速率取传输引擎窗口的聚合搬运速率，积压取调度器待发加在飞块数；无
-        速率样本、块字节未知或期限缺失时不拦截。预估值向上取整，宁可少取
-        回也不让请求卡在期限出口。
+        积压取调度器待发加在飞块数与其他请求的已放行未登记预留；速率取传输
+        引擎窗口的聚合搬运速率，再叠加放行到登记间隔的 EWMA，覆盖决策之后
+        引擎调度放行与槽位等待吃掉的期限。排空时间乘安全系数后向上取整；无
+        速率样本、块字节未知或期限缺失时不拦截。
         """
         rate = int(self._inflight_bytes_per_ms())
         block_bytes = int(self._block_bytes or 0)
@@ -2240,8 +2262,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             block_bytes = int(raw_bytes) if raw_bytes else 0
         if rate <= 0 or block_bytes <= 0 or not deadlines:
             return None
-        queue_blocks = int(self._queue_length())
-        est_ms = -(-(queue_blocks + blocks) * block_bytes // rate)
+        queue_blocks = int(self._queue_length()) + self._reserved_blocks()
+        scaled = (queue_blocks + blocks) * block_bytes * _ADMISSION_SAFETY_NUM
+        transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
+        lag_ms = int(self._enqueue_lag_ms or 0)
+        est_ms = lag_ms + transfer_ms
         remaining_ms = min(deadlines) - self._clock()
         if est_ms <= remaining_ms:
             return None
@@ -2323,6 +2348,43 @@ class KVFerryConnector(KVConnectorBase_V1):
         if scheduler is None:
             return 0
         return scheduler.pending_block_count() + scheduler.inflight_block_count()
+
+    def _reserved_blocks(self) -> int:
+        """已放行未登记请求占用的预留块数（D180）。
+
+        这部分块尚未进调度器队列，`_scheduler_queue_length` 读不到，但传输
+        登记后必然排在其他请求之前，准入核算按预留计入。登记、撤读与收尾
+        释放，账本随请求数有界。
+        """
+        return sum(blocks for blocks, _ in self._admission_reserved.values())
+
+    def _note_admission_grant(self, request_id: str, blocks: int) -> None:
+        """登记决策放行但尚未发起传输的块（D180）。"""
+        reserved = self._admission_reserved
+        reserved[request_id] = (int(blocks), self._clock())
+        reserved.move_to_end(request_id)
+        while len(reserved) > _ADMISSION_RESERVED_LIMIT:
+            reserved.popitem(last=False)
+
+    def _release_admission_grant(
+        self, request_id: str, *, sample_lag: bool = False
+    ) -> None:
+        """释放准入预留；sample_lag 只在真正发起传输登记时喂间隔。
+
+        撤读、请求结束与 abort 的释放不代表调度间隔，喂进 EWMA 会把基线
+        拉向错误值；登记时刻的间隔取本机单调时钟差值。
+        """
+        item = self._admission_reserved.pop(request_id, None)
+        if item is None or not sample_lag:
+            return
+        lag = max(0, self._clock() - item[1])
+        if self._enqueue_lag_ms is None:
+            self._enqueue_lag_ms = float(lag)
+        else:
+            self._enqueue_lag_ms = (
+                (1.0 - _ENQUEUE_LAG_EWMA_ALPHA) * self._enqueue_lag_ms
+                + _ENQUEUE_LAG_EWMA_ALPHA * lag
+            )
 
     def _note_no_block(self, request_id: str) -> bool:
         """登记 no_block 查询并返回是否该请求首次；集合有界防内存泄漏。
@@ -2578,9 +2640,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             if binding is None:
                 return
             if num_external_tokens <= 0:
-                # 上游回退（partial_tail 分支等）：清理候选登记。
+                # 上游回退（partial_tail 分支等）：清理候选登记与准入预留，
+                # 不产孤儿传输，也不把回退间隔喂进 EWMA。
                 if binding.phase is BindingPhase.PENDING:
                     del self._bindings[request_id]
+                    self._release_admission_grant(request_id)
                     logger.info(
                         "kvferry upstream alloc request_id=%s external_tokens=%d "
                         "result=retracted",
@@ -2598,6 +2662,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             if count <= 0:
                 del self._bindings[request_id]
+                self._release_admission_grant(request_id)
                 logger.warning(
                     "kvferry upstream alloc request_id=%s external_tokens=%d "
                     "result=retracted",
@@ -2608,6 +2673,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
             mappings, mismatch = self._map_blocks(binding, blocks, count)
             if mismatch is not None:
+                self._release_admission_grant(request_id)
                 self._settle_failed_locked(binding, mismatch)
                 return
             # 先落映射与占位状态再放锁：登记回调可能同步触发 D61 回调
@@ -2626,6 +2692,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             binding.mappings = mappings
             binding.phase = BindingPhase.TRANSFERRING
 
+        # 真正发起传输登记：释放准入预留并把放行到登记的间隔喂进 EWMA
+        # （D180），后续请求的准入核算据此覆盖调度放行与槽位等待。
+        self._release_admission_grant(request_id, sample_lag=True)
         registrar = self._registrar or self._hub.registrar
         try:
             registrar(binding)
@@ -2968,6 +3037,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         if self._layer_aggregator is not None:
             self._layer_aggregator.clear_request(event.request_id)
+        # abort 路径同样释放准入预留（D180）：撤读后该请求不再发起传输，
+        # 账上残留会永久压低其他请求的准入。
+        self._release_admission_grant(event.request_id)
         self._hooks.set_layer_no(0)
         logger.warning(
             "kvferry upstream abort request_id=%s result=layer_state_cleared",
@@ -3102,6 +3174,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 请求结束即清除重算登记（D67）：登记只约束本请求的后续调度步，跨请求
         # 复用同一请求号时不得沿用上一请求的结论。
         self._decision_settled.pop(request_id, None)
+        # 准入预留与收尾同口径释放（D180）：槽位未分配的放行不经登记，请求
+        # 结束时不得把预留块留在账上。
+        self._release_admission_grant(request_id)
         accepted = self._register_save_plan(request_id, request, block_ids)
         logger.info(
             "kvferry upstream request finished request_id=%s blocks=%d result=%s",
@@ -4000,6 +4075,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 终态回报同样清除重算登记（D67）：request_finished 缺席的收尾路径
             # 也从这里放行，避免请求号复用时沿用上一请求的结论。
             self._decision_settled.pop(request_id, None)
+            self._release_admission_grant(request_id)
         sending = set()
         if self._uploader is not None:
             sending = self._uploader.take_finished()
