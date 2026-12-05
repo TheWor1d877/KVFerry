@@ -64,7 +64,9 @@ def test_build_write_fit_ladder_and_fit(monkeypatch):
 
 
 def test_build_write_fit_check_fail_raises(monkeypatch):
-    fake, _ = _make_fake({8: (0.196, 0.198, 0.2, 0.202, 0.204)})
+    # 最小档 8 MiB 是直测参考不进线性与残差检查（D31），异常样本须落在
+    # 非最小档才会触发三重检查失败
+    fake, _ = _make_fake({64: (0.196, 0.198, 0.2, 0.202, 0.204)})
     monkeypatch.setattr(writebench, "measure_write_block", fake)
     # 三重检查未过抛 RuntimeError，由标定命令按 D31 以退出码 1 结束
     with pytest.raises(RuntimeError, match="三重检查"):

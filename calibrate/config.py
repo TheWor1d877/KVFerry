@@ -90,6 +90,7 @@ class Provenance:
     model: str
     kv_precision: str
     block_tokens: int
+    acs_status: str = "unknown"
 
 
 def collect_provenance(
@@ -105,6 +106,7 @@ def collect_provenance(
         model=model,
         kv_precision=kv_precision,
         block_tokens=block_tokens,
+        acs_status=_probe_acs_status(),
     )
 
 
@@ -146,16 +148,44 @@ def _probe_nic() -> str:
 
 
 def _probe_pcie_topology() -> str:
+    bus_id = _gpu_bus_id()
+    if bus_id is None:
+        return _UNKNOWN
+    return _run_command(["lspci", "-s", bus_id]) or _UNKNOWN
+
+
+def _gpu_bus_id() -> str | None:
     raw = _run_command(
         ["nvidia-smi", "--query-gpu=pci.bus_id", "--format=csv,noheader"]
     )
     if not raw:
-        return _UNKNOWN
+        return None
     bus_id = raw.splitlines()[0].strip()
     segments = bus_id.split(":")
     if len(segments) == 4 and len(segments[0]) == 8:
         bus_id = "0000:" + ":".join(segments[1:])
-    return _run_command(["lspci", "-s", bus_id]) or _UNKNOWN
+    return bus_id or None
+
+
+def _probe_acs_status() -> str:
+    # D26：ACS 状态经系统命令探测，lspci -vv 的 ACSCtl 行给出各开关；任一
+    # 外部命令失败或输出缺该行时记 unknown，函数不抛错
+    bus_id = _gpu_bus_id()
+    if bus_id is None:
+        return _UNKNOWN
+    raw = _run_command(["lspci", "-vv", "-s", bus_id])
+    if not raw:
+        return _UNKNOWN
+    for line in raw.splitlines():
+        if "ACSCtl:" not in line:
+            continue
+        switches = line.split("ACSCtl:", 1)[1]
+        if "+" in switches:
+            return "enabled"
+        if "-" in switches:
+            return "disabled"
+        return _UNKNOWN
+    return _UNKNOWN
 
 
 def _query_engine_version(engine_endpoint: str) -> str:

@@ -61,6 +61,9 @@ type Fields struct {
 	Count int64
 	// Blocks 记批级聚合的块数，数据面批次打点使用。
 	Blocks int64
+	// StagingBytes 与 StagingPct 记 RDMA 暂存水位（D182）。
+	StagingBytes int64
+	StagingPct   int
 	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
 	Version string
 }
@@ -203,6 +206,12 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Blocks != 0 {
 		attrs = append(attrs, slog.Int64("blocks", f.Blocks))
+	}
+	if f.StagingBytes != 0 {
+		attrs = append(attrs, slog.Int64("staging_bytes", f.StagingBytes))
+	}
+	if f.StagingPct != 0 {
+		attrs = append(attrs, slog.Int("staging_pct", f.StagingPct))
 	}
 	if f.Version != "" {
 		attrs = append(attrs, slog.String("version", f.Version))

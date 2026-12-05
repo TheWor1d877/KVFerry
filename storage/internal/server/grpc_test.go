@@ -476,6 +476,16 @@ func (f *fakePeer) GetBlock(ctx context.Context, in *api.GetBlockRequest, opts .
 	return nil, status.Error(codes.NotFound, "block not found")
 }
 
+// CompleteRead 与 AbortRead 是 RDMA 暂存回收端点的桩（D184）：远端传输桩不参与
+// 暂存回收，只满足 BlockStoreClient 接口。
+func (f *fakePeer) CompleteRead(ctx context.Context, in *api.CompleteReadRequest, opts ...grpc.CallOption) (*api.CompleteReadResponse, error) {
+	return &api.CompleteReadResponse{}, nil
+}
+
+func (f *fakePeer) AbortRead(ctx context.Context, in *api.AbortReadRequest, opts ...grpc.CallOption) (*api.AbortReadResponse, error) {
+	return &api.AbortReadResponse{}, nil
+}
+
 // startServerWithRemote 起 Deps.Remote 注入的服务端（D50）。
 func startServerWithRemote(t *testing.T, nodeSpec spec.KVCacheSpec, rc *remote.Client, ready bool, cacheBytes int64) *env {
 	t.Helper()

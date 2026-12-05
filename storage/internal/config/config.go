@@ -12,6 +12,9 @@ import (
 // event.DefaultCapacity 同值，取值口径为正式跑最大单轮事件量乘安全系数。
 const DefaultEventBufferCapacity = 65536
 
+// DefaultRDMAStagingPinPct 是 RDMA 暂存占读缓存比例的缺省上限（D182）。
+const DefaultRDMAStagingPinPct = 50
+
 // Config 是存储节点运行配置，字段口径见 D42。
 type Config struct {
 	NodeID              string
@@ -45,6 +48,9 @@ type Config struct {
 	// RateLimitMbps 是数据帧令牌桶限速（D60），0 表示关闭；只作用于数据通道，
 	// 控制面批量查询与完成事件不经过令牌桶。
 	RateLimitMbps int
+	// RDMAStagingPinPct 是 RDMA 暂存占读缓存容量的比例上限（D182），缺省 50。
+	// 到达上限时 LookupBlocks 延迟回地址。
+	RDMAStagingPinPct int
 }
 
 type fileConfig struct {
@@ -73,6 +79,8 @@ type fileConfig struct {
 	// 空串表示未配置，缺省值由 defaults 补 :9101；数据通道监听与 gRPC 分开。
 	TransferListen string `yaml:"transfer_listen"`
 	RateLimitMbps  *int   `yaml:"rate_limit_mbps"`
+	// 空值表示未配置，缺省值由 defaults 补 50；RDMA 暂存占读缓存比例上限（D182）。
+	RDMAStagingPinPct *int `yaml:"rdma_staging_pin_pct"`
 }
 
 func defaults() Config {
@@ -96,6 +104,8 @@ func defaults() Config {
 		// 数据通道缺省监听与 gRPC 的 :9100 相邻，双实例各自改端口不冲突。
 		TransferListen: ":9101",
 		RateLimitMbps:  0,
+		// RDMA 暂存缺省占读缓存一半，到达上限时延迟回地址（D182）。
+		RDMAStagingPinPct: DefaultRDMAStagingPinPct,
 	}
 }
 
@@ -182,6 +192,9 @@ func Load(path string) (Config, error) {
 	if fc.RateLimitMbps != nil {
 		cfg.RateLimitMbps = *fc.RateLimitMbps
 	}
+	if fc.RDMAStagingPinPct != nil {
+		cfg.RDMAStagingPinPct = *fc.RDMAStagingPinPct
+	}
 
 	var missing []string
 	if cfg.NodeID == "" {
@@ -221,6 +234,11 @@ func Load(path string) (Config, error) {
 	// 拒绝，不静默兜底。
 	if cfg.EventBufferCapacity <= 0 {
 		return Config{}, fmt.Errorf("event_buffer_capacity must be positive, got %d", cfg.EventBufferCapacity)
+	}
+
+	// 暂存比例取 [0, 100] 的百分数（D182）：越界拒绝，0 表示不允许暂存。
+	if cfg.RDMAStagingPinPct < 0 || cfg.RDMAStagingPinPct > 100 {
+		return Config{}, fmt.Errorf("rdma_staging_pin_pct must be in [0, 100], got %d", cfg.RDMAStagingPinPct)
 	}
 
 	return cfg, nil

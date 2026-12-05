@@ -82,8 +82,31 @@ func TestDefaults(t *testing.T) {
 	if cfg.EventBufferCapacity != DefaultEventBufferCapacity {
 		t.Errorf("event_buffer_capacity = %d, want %d", cfg.EventBufferCapacity, DefaultEventBufferCapacity)
 	}
+	if cfg.RDMAStagingPinPct != 50 {
+		t.Errorf("rdma_staging_pin_pct = %d, want 50", cfg.RDMAStagingPinPct)
+	}
 	if DefaultEventBufferCapacity != event.DefaultCapacity {
 		t.Errorf("DefaultEventBufferCapacity = %d, want %d to match event.DefaultCapacity (D171)", DefaultEventBufferCapacity, event.DefaultCapacity)
+	}
+}
+
+// TestRDMAStagingPinPctExplicitAndInvalid 覆盖暂存比例键（D182）：显式取值生效，
+// 越界值拒绝，不静默兜底。
+func TestRDMAStagingPinPctExplicitAndInvalid(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: 30\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.RDMAStagingPinPct != 30 {
+		t.Errorf("rdma_staging_pin_pct = %d, want 30", cfg.RDMAStagingPinPct)
+	}
+	for _, value := range []string{"-1", "101"} {
+		_, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: "+value+"\n"))
+		if err == nil {
+			t.Errorf("rdma_staging_pin_pct %s should be rejected", value)
+		} else if !strings.Contains(err.Error(), "rdma_staging_pin_pct") {
+			t.Errorf("error %q should mention rdma_staging_pin_pct", err.Error())
+		}
 	}
 }
 

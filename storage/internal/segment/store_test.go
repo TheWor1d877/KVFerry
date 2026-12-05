@@ -615,6 +615,7 @@ func TestExpiredPinReleasedThenNotFound(t *testing.T) {
 		t.Error("released expired block should be evicted as normal candidate")
 	}
 }
+
 // TestSegmentBlockHash 校验发送端归属校验的取数口径：已写段返回段头哈希，
 // 未写段与越界段号返回 ok=false；驱逐只摘键不清盘，段未被复用前段头哈希
 // 仍是原块，发送端据此放行数据尚未被覆盖的段。
@@ -650,6 +651,7 @@ func TestSegmentBlockHash(t *testing.T) {
 		t.Fatalf("SegmentBlockHash after drop = %q, %v, want hash-a, true", h, ok)
 	}
 }
+
 // TestResetClearsIndexBitmapAndDisk 校验复位语义：Lookup 全 miss、容量回初始、
 // 高水位归零；复位后写入从最低段号重新分配。
 func TestResetClearsIndexBitmapAndDisk(t *testing.T) {
