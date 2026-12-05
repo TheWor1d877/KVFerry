@@ -297,3 +297,119 @@ def test_serve_remote_sink_survives_broken_connection():
         good.sendall(body)
         assert good.recv(1) == b"\x01"
     assert thread.is_alive()
+
+def test_rdma_row_keys_and_ladders():
+    # D180：rdma-hbm 与 rdma-pinned 两条跨机行键，字节档与跨机读口径一致五档
+    assert fetchbench.RDMA_PATHS == ("rdma-hbm", "rdma-pinned")
+    for path in fetchbench.RDMA_PATHS:
+        assert fetchbench.PATH_BLOCK_LADDERS[path] == (8, 64, 256, 1024, 4096)
+
+
+def test_rdma_measure_injected_and_fit(monkeypatch):
+    # D180：RDMA 取块测量抽象为可注入函数，注入后按同一拟合链路产出 PathFit
+    calls: list[tuple[str, int, int]] = []
+
+    def fake(path: str, block_mib: int, reps: int) -> list[float]:
+        calls.append((path, block_mib, reps))
+        center = _linear(block_mib)
+        return [center] * reps
+
+    monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", fake)
+    sample = fetchbench.measure_block("rdma-hbm", 8, reps=3)
+    assert sample.path == "rdma-hbm"
+    assert sample.elapsed_s == (_linear(8),) * 3
+    assert calls[0] == ("rdma-hbm", 8, 3)
+    fit = fetchbench.remeasure_path("rdma-pinned", None)
+    assert fit.bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-9)
+    assert fit.fixed_cost_s_median == pytest.approx(0.01, abs=1e-9)
+    assert [path for path, _, _ in calls[1:]] == ["rdma-pinned"] * 5
+
+
+def test_build_t1_rdma_rows_and_mr_record(monkeypatch):
+    # D181：RDMA 同一轮标定单独记一次 MR 注册耗时，两条行键照常产出拟合
+    fake, calls = _make_fake()
+    monkeypatch.setattr(fetchbench, "measure_block", fake)
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", "10.0.0.1:4791")
+    mr_calls: list[int] = []
+
+    def fake_mr(register_bytes: int) -> float:
+        mr_calls.append(register_bytes)
+        return 0.004
+
+    monkeypatch.setattr(fetchbench, "_MR_MEASURE", fake_mr)
+    t1, mr = fetchbench.build_t1_with_mr(None)
+    assert set(t1) == {
+        "dram",
+        "nvme-direct",
+        "nvme-staged",
+        "tcp-loopback",
+        "rdma-hbm",
+        "rdma-pinned",
+    }
+    for path in fetchbench.RDMA_PATHS:
+        assert [b for p, b in calls if p == path] == [8, 64, 256, 1024, 4096]
+        assert t1[path].bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)
+    assert mr == tables.MrRegistration(
+        elapsed_s_median=0.004, bytes=fetchbench.MR_REGISTER_BYTES
+    )
+    assert mr_calls == [fetchbench.MR_REGISTER_BYTES] * fetchbench.MEASURE_REPS
+
+
+
+def test_mr_registration_not_in_path_fit(monkeypatch):
+    # D181/R115：MR 注册耗时再大也不进 PathFit 拟合与固定开销
+    fake, _ = _make_fake()
+    monkeypatch.setattr(fetchbench, "measure_block", fake)
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", "10.0.0.1:4791")
+    monkeypatch.setattr(fetchbench, "_MR_MEASURE", lambda _bytes: 10.0)
+    t1, mr = fetchbench.build_t1_with_mr(None)
+    assert mr is not None
+    assert mr.elapsed_s_median == pytest.approx(10.0)
+    for path in fetchbench.RDMA_PATHS:
+        assert t1[path].fixed_cost_s_median == pytest.approx(0.01, abs=1e-9)
+        assert t1[path].bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)
+
+
+def test_build_t1_skips_rdma_without_sink(monkeypatch, capsys):
+    # D180：单机或无 IB 时两条 RDMA 行跳过不产出
+    fake, calls = _make_fake()
+    monkeypatch.setattr(fetchbench, "measure_block", fake)
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", None)
+    t1 = fetchbench.build_t1(None)
+    assert "rdma-hbm" not in t1
+    assert "rdma-pinned" not in t1
+    assert all(path not in fetchbench.RDMA_PATHS for path, _ in calls)
+    err = capsys.readouterr().err
+    assert "跳过 rdma-hbm" in err
+    assert "跳过 rdma-pinned" in err
+
+
+def test_software_roce_integration_not_in_t1(monkeypatch, capsys):
+    # R114：软件 RoCE 产出只记联调记录，不写进 t1 收益行
+    def fake_rdma(path: str, block_mib: int, reps: int) -> list[float]:
+        center = _linear(block_mib)
+        return [center] * reps
+
+    monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", fake_rdma)
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", None)
+    records = fetchbench.probe_roce_integration()
+    assert [record.path for record in records] == ["rdma-hbm", "rdma-pinned"]
+    assert records[0].block_mib == 64
+    assert len(records[0].elapsed_s) == fetchbench.MEASURE_REPS
+    assert "联调" in capsys.readouterr().err
+    fake, _ = _make_fake()
+    monkeypatch.setattr(fetchbench, "measure_block", fake)
+    t1 = fetchbench.build_t1(None)
+    assert "rdma-hbm" not in t1
+    assert "rdma-pinned" not in t1
+
+
+def test_software_roce_placeholders_raise(monkeypatch):
+    # D180/D181：verbs 客户端留待 M3，未注入测量时占位实现报错提醒
+    with pytest.raises(RuntimeError, match="M3"):
+        fetchbench.measure_rdma_software_roce("rdma-hbm", 8)
+    with pytest.raises(RuntimeError, match="M3"):
+        fetchbench.measure_mr_registration_software_roce(1024)
+    monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", None)
+    with pytest.raises(RuntimeError, match="M3"):
+        fetchbench.measure_block("rdma-pinned", 8)

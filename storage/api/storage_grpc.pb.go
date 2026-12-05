@@ -22,6 +22,8 @@ const (
 	BlockStore_PutBlock_FullMethodName     = "/kvferry.storage.v1.BlockStore/PutBlock"
 	BlockStore_GetBlock_FullMethodName     = "/kvferry.storage.v1.BlockStore/GetBlock"
 	BlockStore_LookupBlocks_FullMethodName = "/kvferry.storage.v1.BlockStore/LookupBlocks"
+	BlockStore_CompleteRead_FullMethodName = "/kvferry.storage.v1.BlockStore/CompleteRead"
+	BlockStore_AbortRead_FullMethodName    = "/kvferry.storage.v1.BlockStore/AbortRead"
 	BlockStore_SinkBlock_FullMethodName    = "/kvferry.storage.v1.BlockStore/SinkBlock"
 )
 
@@ -35,6 +37,10 @@ type BlockStoreClient interface {
 	GetBlock(ctx context.Context, in *GetBlockRequest, opts ...grpc.CallOption) (*GetBlockResponse, error)
 	// D57：批量查地址，一次调用处理整个块列表。
 	LookupBlocks(ctx context.Context, in *LookupBlocksRequest, opts ...grpc.CallOption) (*LookupBlocksResponse, error)
+	// D184：读完成回执，解暂存 pin。
+	CompleteRead(ctx context.Context, in *CompleteReadRequest, opts ...grpc.CallOption) (*CompleteReadResponse, error)
+	// D184：撤读通知，释放该请求的暂存。
+	AbortRead(ctx context.Context, in *AbortReadRequest, opts ...grpc.CallOption) (*AbortReadResponse, error)
 	// D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
 	SinkBlock(ctx context.Context, in *SinkBlockRequest, opts ...grpc.CallOption) (*SinkBlockResponse, error)
 }
@@ -77,6 +83,26 @@ func (c *blockStoreClient) LookupBlocks(ctx context.Context, in *LookupBlocksReq
 	return out, nil
 }
 
+func (c *blockStoreClient) CompleteRead(ctx context.Context, in *CompleteReadRequest, opts ...grpc.CallOption) (*CompleteReadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CompleteReadResponse)
+	err := c.cc.Invoke(ctx, BlockStore_CompleteRead_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockStoreClient) AbortRead(ctx context.Context, in *AbortReadRequest, opts ...grpc.CallOption) (*AbortReadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AbortReadResponse)
+	err := c.cc.Invoke(ctx, BlockStore_AbortRead_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockStoreClient) SinkBlock(ctx context.Context, in *SinkBlockRequest, opts ...grpc.CallOption) (*SinkBlockResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SinkBlockResponse)
@@ -97,6 +123,10 @@ type BlockStoreServer interface {
 	GetBlock(context.Context, *GetBlockRequest) (*GetBlockResponse, error)
 	// D57：批量查地址，一次调用处理整个块列表。
 	LookupBlocks(context.Context, *LookupBlocksRequest) (*LookupBlocksResponse, error)
+	// D184：读完成回执，解暂存 pin。
+	CompleteRead(context.Context, *CompleteReadRequest) (*CompleteReadResponse, error)
+	// D184：撤读通知，释放该请求的暂存。
+	AbortRead(context.Context, *AbortReadRequest) (*AbortReadResponse, error)
 	// D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
 	SinkBlock(context.Context, *SinkBlockRequest) (*SinkBlockResponse, error)
 	mustEmbedUnimplementedBlockStoreServer()
@@ -117,6 +147,12 @@ func (UnimplementedBlockStoreServer) GetBlock(context.Context, *GetBlockRequest)
 }
 func (UnimplementedBlockStoreServer) LookupBlocks(context.Context, *LookupBlocksRequest) (*LookupBlocksResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method LookupBlocks not implemented")
+}
+func (UnimplementedBlockStoreServer) CompleteRead(context.Context, *CompleteReadRequest) (*CompleteReadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CompleteRead not implemented")
+}
+func (UnimplementedBlockStoreServer) AbortRead(context.Context, *AbortReadRequest) (*AbortReadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AbortRead not implemented")
 }
 func (UnimplementedBlockStoreServer) SinkBlock(context.Context, *SinkBlockRequest) (*SinkBlockResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SinkBlock not implemented")
@@ -196,6 +232,42 @@ func _BlockStore_LookupBlocks_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockStore_CompleteRead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompleteReadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockStoreServer).CompleteRead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockStore_CompleteRead_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockStoreServer).CompleteRead(ctx, req.(*CompleteReadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockStore_AbortRead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AbortReadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockStoreServer).AbortRead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockStore_AbortRead_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockStoreServer).AbortRead(ctx, req.(*AbortReadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BlockStore_SinkBlock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SinkBlockRequest)
 	if err := dec(in); err != nil {
@@ -232,6 +304,14 @@ var BlockStore_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LookupBlocks",
 			Handler:    _BlockStore_LookupBlocks_Handler,
+		},
+		{
+			MethodName: "CompleteRead",
+			Handler:    _BlockStore_CompleteRead_Handler,
+		},
+		{
+			MethodName: "AbortRead",
+			Handler:    _BlockStore_AbortRead_Handler,
 		},
 		{
 			MethodName: "SinkBlock",

@@ -51,6 +51,9 @@ const (
 	envFormAlignmentPad           = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
 
 	envDecisionPassiveEnabled = "KVFERRY_DECISION_PASSIVE_ENABLED" // 被动聚合样本登记开关（D167），1 或 true 开启，缺省关闭
+
+	envDecisionTransferPath = "KVFERRY_DECISION_TRANSFER_PATH" // 装配期路径（D183），tcp 或 rdma，缺省 tcp
+	envDecisionRDMATopology = "KVFERRY_DECISION_RDMA_TOPOLOGY" // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
 )
 
 // 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
@@ -116,6 +119,15 @@ func run(args []string) int {
 	}
 	form := index.BuildForm(formCfg)
 
+	// 装配期路径与拓扑（D183）：跨机登记块的取回表行按它选 rdma-hbm、rdma-pinned
+	// 或 tcp-remote，本机登记块固定 tcp-loopback；映射随装配期确定，决策查询期间
+	// 不重读配置（D183）。非法取值报错退出。
+	tp, topo, err := loadTransferPath(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
 	// 决策记录写入器（D93）：落盘路径必填，缺失报错退出；记录与三张事件表分开
 	// 写入（D86）。
 	recPath := os.Getenv(envDecisionRecordPath)
@@ -133,7 +145,9 @@ func run(args []string) int {
 	querier := index.NewQuerier(ix, form, rb.Open, tracker, log)
 
 	// 升温判定装配（R59、D104）：间隔统计经 retention Tracker 注入（D77、D78），
-	// 取回耗时查询经 WarmupCosts 适配代价表远端与本机路径行（D81、D89、D92）。
+	// 取回耗时查询经 WarmupCosts 适配代价表路径行（D81、D89、D92）：收益里的远
+	// 层取回耗时按装配期 transfer_path 行取值，搬运耗时按升温所走 TCP 路径行取
+	// 值，两处取值分离（R117）。
 	// 组级配置当前装配单组缺省形态（D104）：warmup_enabled 缺省 true，取 false
 	// 整组关闭（D80）；warmup_bandwidth_mbps 显式配置优先（D82），未配置按路径
 	// 上限的 10% 折算，路径上限不可得时不升温（D104）。单块字节按装置口径注入
@@ -149,7 +163,7 @@ func run(args []string) int {
 			return warmup.GroupConfig{Enabled: warmupEnabled, BandwidthMbps: warmupBandwidth}
 		},
 		StatsOf:       intervals.Stats,
-		Costs:         server.WarmupCosts(tables),
+		Costs:         server.WarmupCosts(tables, tp, topo),
 		PathLimitMbps: func() int64 { return pathLimit },
 		BlockBytes:    blockBytes,
 		Log:           log,
@@ -165,9 +179,10 @@ func run(args []string) int {
 
 	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，档位读数源注入后按
 	// 请求副本标识取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位
-	// 映射由 ArbiterService 承载（D67、D89、D91）。
+	// 映射由 ArbiterService 承载（D67、D89、D91），装配期路径与拓扑经 Option 注入
+	// （D183）。
 	arb := arbitrate.New(tables, arbitrate.WithGearSource(gears))
-	arbSvc := server.NewArbiterService(querier, formCfg, arb)
+	arbSvc := server.NewArbiterService(querier, formCfg, arb, server.WithTransferPath(tp, topo))
 
 	// 退回状态机装配（D74、D123、D132）：表可用性判据经运行期重读判据源注入
 	// （D132）；开销判据经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存
@@ -417,6 +432,32 @@ func getenvInt64(v string) int64 {
 		return 0
 	}
 	return n
+}
+
+// loadTransferPath 读装配期路径与拓扑（D183）：路径取 tcp 或 rdma，缺省 tcp；
+// 拓扑取 hbm 或 pinned，缺省 pinned（主机中转口径保守，直落显存需显式声明），
+// tcp 路径下拓扑不消费但非法取值仍报错——写错即错，不静默吞配置。映射随装配
+// 期确定，决策查询期间不重读配置（D183）。
+func loadTransferPath(getenv func(string) string) (arbitrate.TransferPath, arbitrate.Topology, error) {
+	tp := arbitrate.TransferTCP
+	switch v := strings.ToLower(strings.TrimSpace(getenv(envDecisionTransferPath))); v {
+	case "", "tcp":
+		tp = arbitrate.TransferTCP
+	case "rdma":
+		tp = arbitrate.TransferRDMA
+	default:
+		return "", "", fmt.Errorf("%s must be tcp or rdma, got %q", envDecisionTransferPath, v)
+	}
+	topo := arbitrate.TopologyPinned
+	switch v := strings.ToLower(strings.TrimSpace(getenv(envDecisionRDMATopology))); v {
+	case "", "pinned":
+		topo = arbitrate.TopologyPinned
+	case "hbm":
+		topo = arbitrate.TopologyHBM
+	default:
+		return "", "", fmt.Errorf("%s must be hbm or pinned, got %q", envDecisionRDMATopology, v)
+	}
+	return tp, topo, nil
 }
 
 // passiveEnabled 读被动聚合样本登记开关（D167）：取 1 或 true 开启，其余取值

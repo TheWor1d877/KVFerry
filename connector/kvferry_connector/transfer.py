@@ -247,6 +247,37 @@ class TransferEngine:
 
     # ------------------------------------------------------------- 内部
 
+    def _build_buffer(self) -> tuple[PinnedPool, SharedPinnedAllocator | None]:
+        """构造接收落点缓冲（D63）：共享 pinned 中转区优先，建不起来退进程内池。
+
+        返回 (池, 共享分配器)；分配器为 None 表示降级形态（R52 同口径的降级
+        面），调用方据返回接线两段式或单段式装配。池完全建不起来时抛错，
+        由 _ensure_ready 按未就绪收口。
+        """
+        total_bytes = int(self._cfg.recv_buffer_mib) * 1024 * 1024
+        shared_alloc: SharedPinnedAllocator | None = None
+        try:
+            shared_alloc = SharedPinnedAllocator(
+                total_bytes, pinned_fallback=self._cfg.pinned_fallback
+            )
+            buffer = PinnedPool(
+                total_bytes, self._block_bytes, allocator=shared_alloc.allocate
+            )
+        except (RuntimeError, ValueError) as exc:
+            if shared_alloc is not None:
+                shared_alloc.close()
+                shared_alloc.unlink()
+            # 共享区建不起来时退进程内缓冲：接收与装配照常，数据面不下沉，
+            # 多进程命中由装配守卫拒绝。
+            logger.warning(
+                "kvferry transfer shared region unassembled reason=%s "
+                "result=fallback_inprocess",
+                exc,
+            )
+            # 降级池构造失败时异常向上抛，由 _ensure_ready 按未就绪收口。
+            buffer = PinnedPool(total_bytes, self._block_bytes)
+        return buffer, shared_alloc
+
     def _ensure_ready(self) -> bool:
         if self._scheduler is not None:
             return True
@@ -258,34 +289,15 @@ class TransferEngine:
             return False
         from .upstream import SchedulerRegistrar
 
-        total_bytes = int(self._cfg.recv_buffer_mib) * 1024 * 1024
-        shared_alloc: SharedPinnedAllocator | None = None
         try:
-            shared_alloc = SharedPinnedAllocator(
-                total_bytes, pinned_fallback=self._cfg.pinned_fallback
-            )
-            self._buffer = PinnedPool(
-                total_bytes, self._block_bytes, allocator=shared_alloc.allocate
-            )
+            buffer, shared_alloc = self._build_buffer()
         except (RuntimeError, ValueError) as exc:
-            if shared_alloc is not None:
-                shared_alloc.close()
-                shared_alloc.unlink()
-            # 共享区建不起来时退进程内缓冲（R52 同口径的降级面）：接收与
-            # 装配照常，数据面不下沉，多进程命中由装配守卫拒绝。
             logger.warning(
-                "kvferry transfer shared region unassembled reason=%s "
-                "result=fallback_inprocess",
+                "kvferry transfer buffer unassembled reason=%s result=unassembled",
                 exc,
             )
-            try:
-                self._buffer = PinnedPool(total_bytes, self._block_bytes)
-            except (RuntimeError, ValueError) as pool_exc:
-                logger.warning(
-                    "kvferry transfer buffer unassembled reason=%s result=unassembled",
-                    pool_exc,
-                )
-                return False
+            return False
+        self._buffer = buffer
         self._shared_alloc = shared_alloc
         if shared_alloc is not None:
             # 共享中转区形态走两段式（D63/D64）：收满只置已收并保留槽，等

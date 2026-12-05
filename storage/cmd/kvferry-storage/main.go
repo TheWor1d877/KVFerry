@@ -37,6 +37,10 @@ const reasonSinkDemoted = "sink_demoted"
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
 
+// rdmaAssembler 注入回环 verbs 装配器（D121）：本机回环形态下暂存注册与释放
+// 在进程内缓冲模拟执行，地址与 rkey 语义与注册契约一致（D184）。
+var rdmaAssembler transfer.RDMAAssembler = transfer.NewLoopbackAssembler()
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -69,18 +73,24 @@ func run(args []string) int {
 
 	log := telemetry.New()
 
-	// 数据通道路径装配（D60）：启动最早期调用路径选择；rdma 当前是空实现，
-	// 在此失败退出（ErrRDMAUnavailable），不进段区恢复与服务状态。
+	// 数据通道路径装配（D60、D121）：启动最早期调用路径选择；rdma 在此建立 verbs
+	// 通道并注册暂存内存区，装配器缺失、verbs 不可用或注册失败都报错退出，
+	// 不进段区恢复与服务状态，不静默退化 TCP。
 	path, err := transfer.ParsePath(cfg.TransferPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("select transfer path: %w", err))
 		return 1
 	}
-	channel, err := transfer.Select(path, nil, log)
+	channel, err := transfer.SelectWithOptions(path, transfer.SelectOptions{
+		Log:          log,
+		RDMA:         rdmaAssembler,
+		StagingBytes: cfg.ReadCacheBytes,
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("select transfer path: %w", err))
 		return 1
 	}
+	defer channel.Close()
 
 	// 事件环形缓冲（D47、D171）：五类事件共用一套节点内 seq，emit 回调接入缓冲，
 	// seq 高水位随段清单快照同频落盘；容量经 event_buffer_capacity 配置注入（D42）。
@@ -277,10 +287,28 @@ func run(args []string) int {
 	go hb.Run(hbCtx)
 
 	lru := cache.New(cfg.ReadCacheBytes)
+	if path == transfer.PathRDMA {
+		// RDMA 暂存区复用读缓存与既有 pin 机制（D182、R116）：装配期注册器来自 verbs
+		// 通道，暂存块 pin 住不驱逐不覆写；未就绪的地址按暂存失败处理。
+		rdmaCh, ok := channel.(*transfer.RDMAChannel)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "rdma path selected without rdma channel")
+			return 1
+		}
+		lru = cache.NewStaging(cfg.ReadCacheBytes, cache.StagingOptions{
+			PinPct:     cfg.RDMAStagingPinPct,
+			TTL:        cache.DefaultStagingTTL,
+			BlockBytes: nodeSpec.BlockBytes,
+			Registrar:  rdmaCh.Registrar(),
+		})
+		stagingCtx, cancelStaging := context.WithCancel(context.Background())
+		defer cancelStaging()
+		go runStagingSweeper(stagingCtx, lru, log)
+	}
 
 	// 数据通道发送端装配（最小接线）：与 gRPC 服务同进程（R36），段文件
 	// 句柄与 DRAM LRU 都在本进程内。限速按 rate_limit_mbps 注入，0 关闭（D60）；
-	// 路径选择在启动早期完成，rdma 已被拒退出，本装配只服务 tcp 通道。
+	// 路径选择在启动早期完成，rdma 装配失败已在入口退出。
 	transferMaxBytes := uint32(nodeSpec.BlockBytes)
 	if nodeSpec.BlockBytes <= 0 || int64(transferMaxBytes) != nodeSpec.BlockBytes {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("block_bytes %d out of transfer range", nodeSpec.BlockBytes))
@@ -370,6 +398,7 @@ func run(args []string) int {
 		Pins:            pins,
 		Remote:          remoteClient,
 		Sink:            sink.Sink,
+		Staging:         path == transfer.PathRDMA,
 		Metrics:         metrics,
 		Log:             log,
 	}))
@@ -479,6 +508,31 @@ func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) serve
 			})
 		}
 	})
+}
+
+// runStagingSweeper 周期释放 rkey 到期的 RDMA 暂存（D184）：无回执且无撤读时
+// 按 rkey 有效期回收，是暂存三源释放的最后一源。
+func runStagingSweeper(ctx context.Context, lru *cache.LRU, log *telemetry.Logger) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			released := lru.SweepStaging()
+			if len(released) == 0 {
+				continue
+			}
+			bytes, _, pct := lru.StagingStats()
+			log.Info("rdma staging expired", telemetry.Fields{
+				Result:       "staging_expired",
+				Blocks:       int64(len(released)),
+				StagingBytes: bytes,
+				StagingPct:   pct,
+			})
+		}
+	}
 }
 
 func readEngineSpec(path string) (spec.KVCacheSpec, error) {

@@ -39,6 +39,9 @@ type Deps struct {
 	// Sink 是下沉触发编排入口（D76）：保留决策指定的块哈希到达时同步执行节点侧
 	// 下沉流程（D50）；取 nil 时端点按受理完成返回，不触发下沉（D42）。
 	Sink func(blockHash string)
+	// Staging 为 true 时 LookupBlocks 命中块先暂存进读缓存并 pin，暂存完成才回注册
+	// 地址与 rkey（D182、D184）；false 时按 TCP 口径只回偏移与长度。
+	Staging bool
 	// Metrics 是 Prometheus 指标集合（D153），nil 时打点跳过。
 	Metrics *telemetry.StorageMetrics
 	Log     *telemetry.Logger
@@ -222,32 +225,32 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 		if s.deps.Remote != nil && isLocalMiss(err) {
 			if rdata, ok := s.deps.Remote.GetRemote(ctx, hash); ok {
 				s.deps.Cache.Put(hash, rdata)
-			s.log.Info("getblock returned", telemetry.Fields{
-				TraceID:    traceID,
-				NodeID:     s.deps.NodeID,
-				BlockHash:  hash,
-				Bytes:      int64(len(rdata)),
-				Result:     "hit_remote",
-				Layer:      "remote",
-				DurationMs: time.Since(start).Milliseconds(),
-			})
-			s.deps.Metrics.IncGet("hit_remote")
-			return &api.GetBlockResponse{BlockData: rdata, FileDescriptor: 0, RegisteredMemory: 0}, nil
+				s.log.Info("getblock returned", telemetry.Fields{
+					TraceID:    traceID,
+					NodeID:     s.deps.NodeID,
+					BlockHash:  hash,
+					Bytes:      int64(len(rdata)),
+					Result:     "hit_remote",
+					Layer:      "remote",
+					DurationMs: time.Since(start).Milliseconds(),
+				})
+				s.deps.Metrics.IncGet("hit_remote")
+				return &api.GetBlockResponse{BlockData: rdata, FileDescriptor: 0, RegisteredMemory: 0}, nil
+			}
+			err = fmt.Errorf("%w: %s", segment.ErrNotFound, hash)
 		}
-		err = fmt.Errorf("%w: %s", segment.ErrNotFound, hash)
+		s.log.Warn("getblock failed", telemetry.Fields{
+			TraceID:    traceID,
+			NodeID:     s.deps.NodeID,
+			BlockHash:  hash,
+			Result:     "failed",
+			Reason:     err.Error(),
+			Layer:      "local",
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+		s.deps.Metrics.IncGet("failed")
+		return nil, status.Error(block.MapError(err), err.Error())
 	}
-	s.log.Warn("getblock failed", telemetry.Fields{
-		TraceID:    traceID,
-		NodeID:     s.deps.NodeID,
-		BlockHash:  hash,
-		Result:     "failed",
-		Reason:     err.Error(),
-		Layer:      "local",
-		DurationMs: time.Since(start).Milliseconds(),
-	})
-	s.deps.Metrics.IncGet("failed")
-	return nil, status.Error(block.MapError(err), err.Error())
-}
 
 	s.deps.Cache.Put(hash, data)
 

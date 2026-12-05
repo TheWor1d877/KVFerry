@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,12 +31,19 @@ PATH_BLOCK_LADDERS: dict[str, tuple[int, ...]] = {
     # （固定开销语义非负，负值即拟合无法分辨）。8 MiB 保留为直测参考（R21）。
     "tcp-loopback": (8, 256, 1024, 4096),
     "tcp-remote": (8, 64, 256, 1024, 4096),
+    # D180：跨机 RDMA 直落显存与 pinned 主机中转两条行键，字节档与跨机
+    # 读口径一致为五档
+    "rdma-hbm": (8, 64, 256, 1024, 4096),
+    "rdma-pinned": (8, 64, 256, 1024, 4096),
 }
+RDMA_PATHS = ("rdma-hbm", "rdma-pinned")
 MIN_FIT_BLOCK_MIB = 8
 MEASURE_REPS = 5
 
+
 _MIB_BYTES = 1024**2
 _GIB_BYTES = 1024**3
+MR_REGISTER_BYTES = 64 * _MIB_BYTES  # D181：MR 注册探针字节量
 _IO_CHUNK_BYTES = 64 * _MIB_BYTES
 _FILL_CHUNK_BYTES = 4 * _MIB_BYTES
 _BENCH_DIR = ".fetchbench"
@@ -46,6 +54,31 @@ _REFINE_ROUNDS_MAX = 2  # 档位加密至多两轮（D31）
 _LEN_HEADER_BYTES = 8  # 远端 sink 协议的块长度头，网络字节序 uint64
 
 _REMOTE_SINK: tuple[str, int] | None = None  # tcp-remote 远端 sink 地址（D91）
+
+# D180/D181：RDMA 取块测量与 MR 注册耗时均抽象为可注入函数；verbs 客户端
+# 本身留待 M3，本轮只留接口与软件 RoCE 占位实现
+_RDMA_SINK: str | None = None
+_RDMA_MEASURE: Callable[[str, int, int], list[float]] | None = None
+_MR_MEASURE: Callable[[int], float] | None = None
+
+
+def set_rdma_sink(addr: str | None) -> None:
+    """配置 RDMA 双机标定远端 sink，None 清除配置（D180）。"""
+    global _RDMA_SINK
+    text = (addr or "").strip()
+    _RDMA_SINK = text or None
+
+
+def set_rdma_measure(measure: Callable[[str, int, int], list[float]] | None) -> None:
+    """注入 RDMA 取块测量函数；单测注入假测量，M3 注入 verbs 客户端（D180）。"""
+    global _RDMA_MEASURE
+    _RDMA_MEASURE = measure
+
+
+def set_mr_measure(measure: Callable[[int], float] | None) -> None:
+    """注入 MR 注册测量函数，返回注册耗时秒（D181）。"""
+    global _MR_MEASURE
+    _MR_MEASURE = measure
 
 
 def set_remote_sink(addr: str | None) -> None:
@@ -112,6 +145,14 @@ class FitResult:
     residuals_s: dict[int, float]  # 键为字节档，值为中位数拟合残差，单位秒
 
 
+@dataclass(frozen=True)
+class RoceIntegration:
+    # R114：软件 RoCE 联调记录，只作联调，不写进 t1 收益行
+    path: str
+    block_mib: int
+    elapsed_s: tuple[float, ...]
+
+
 def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockSample:
     if path not in PATH_BLOCK_LADDERS:
         raise RuntimeError(f"未知传输路径: {path}（R21）")
@@ -122,11 +163,66 @@ def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockS
         times = _measure_nvme_direct(_block_file(block_mib), block_bytes, reps)
     elif path == "nvme-staged":
         times = _measure_nvme_staged(_block_file(block_mib), block_bytes, reps)
+    elif path in RDMA_PATHS:
+        times = _measure_rdma(path, block_mib, reps)
     elif path == "tcp-remote":
         times = _measure_tcp_remote(block_bytes, reps)
     else:
         times = _measure_tcp_loopback(block_bytes, reps)
     return BlockSample(path=path, block_mib=block_mib, elapsed_s=tuple(times))
+
+
+def measure_rdma_software_roce(
+    path: str, block_mib: int, reps: int = MEASURE_REPS
+) -> list[float]:
+    # D180：软件 RoCE 路径先留接口与占位实现，verbs 网络客户端本身留待 M3；
+    # 本机软件栈跑通的产出只记联调，不进 t1 收益行（R114）
+    raise RuntimeError(
+        f"RDMA 取块探针 {path} 为软件 RoCE 占位实现，verbs 客户端留待 M3（D180）"
+    )
+
+
+def measure_mr_registration_software_roce(register_bytes: int) -> float:
+    # D181：MR 注册探针为软件 RoCE 占位实现，verbs 客户端留待 M3
+    raise RuntimeError("MR 注册探针为软件 RoCE 占位实现，verbs 客户端留待 M3（D181）")
+
+
+def _measure_rdma(path: str, block_mib: int, reps: int) -> list[float]:
+    measure = _RDMA_MEASURE or measure_rdma_software_roce
+    return list(measure(path, block_mib, reps))
+
+
+def _measure_mr_registration(
+    register_bytes: int = MR_REGISTER_BYTES,
+) -> tables.MrRegistration:
+    measure = _MR_MEASURE or measure_mr_registration_software_roce
+    times = [float(measure(register_bytes)) for _ in range(MEASURE_REPS)]
+    return tables.MrRegistration(
+        elapsed_s_median=_median(times), bytes=register_bytes
+    )
+
+
+def probe_roce_integration(
+    paths: tuple[str, ...] = RDMA_PATHS,
+    block_mib: int = 64,
+    reps: int = MEASURE_REPS,
+) -> list[RoceIntegration]:
+    # R114：本机软件 RoCE 联调只产出记录，不落 t1 收益行；真 IB 双机实测
+    # 由 build_t1_with_mr 独立产出
+    measure = _RDMA_MEASURE or measure_rdma_software_roce
+    records: list[RoceIntegration] = []
+    for path in paths:
+        if path not in RDMA_PATHS:
+            raise RuntimeError(f"未知 RDMA 路径: {path}（D180）")
+        times = measure(path, block_mib, reps)
+        records.append(
+            RoceIntegration(path=path, block_mib=block_mib, elapsed_s=tuple(times))
+        )
+    print(
+        "RDMA 软件 RoCE 联调记录，只记联调不进 t1 收益行（R114）",
+        file=sys.stderr,
+    )
+    return records
 
 
 def fit_bandwidth(samples: list[BlockSample]) -> FitResult:
@@ -204,7 +300,15 @@ def check_fit(
 
 
 def build_t1(nominal: dict[str, float] | None = None) -> dict[str, tables.PathFit]:
+    result, _ = build_t1_with_mr(nominal)
+    return result
+
+
+def build_t1_with_mr(
+    nominal: dict[str, float] | None = None,
+) -> tuple[dict[str, tables.PathFit], tables.MrRegistration | None]:
     result: dict[str, tables.PathFit] = {}
+    mr_registration: tables.MrRegistration | None = None
     for path, ladder in PATH_BLOCK_LADDERS.items():
         if path == "tcp-remote" and _REMOTE_SINK is None:
             # D91：单机装置跳过跨机行不产出表行，标定命令正常完成其余路径
@@ -213,10 +317,22 @@ def build_t1(nominal: dict[str, float] | None = None) -> dict[str, tables.PathFi
                 file=sys.stderr,
             )
             continue
+        if path in RDMA_PATHS:
+            if _RDMA_SINK is None:
+                # D180：无 IB 或未配置远端 RDMA sink 时两行跳过不产出
+                print(
+                    f"跳过 {path}：未配置远端 RDMA sink，跨机 RDMA 行不产出（D180）",
+                    file=sys.stderr,
+                )
+                continue
+            if mr_registration is None:
+                # D181/R115：MR 注册耗时在 RDMA 同一轮标定单独记一项，
+                # 不进 PathFit 拟合、不计入固定开销
+                mr_registration = _measure_mr_registration()
         result[path] = _calibrate_path(
             path, ladder, nominal.get(path) if nominal else None
         )
-    return result
+    return result, mr_registration
 
 
 def remeasure_path(path: str, nominal_gib_s: float | None) -> tables.PathFit:
