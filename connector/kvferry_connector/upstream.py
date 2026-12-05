@@ -2197,7 +2197,49 @@ class KVFerryConnector(KVConnectorBase_V1):
             return None
         deadlines = tuple(b.deadline_ms for b in blocks)
         nodes = tuple(b.node_id for b in blocks)
+        # 准入排队校验（D100 速率窗口、D180 队列口径）：决策按表行稳态带宽
+        # 估的取回成本不含并发积压，批量请求同时放行时后到请求排在已有块流
+        # 之后，期限到点仍收不齐。用调度器积压块数与实测聚合速率折算排空
+        # 时间，连同本请求块字节一起超过期限即改走重算，避免层间等待被超期
+        # 取回拖住。强制动作与承诺取回不受此限（D125、D126）。
+        if self._force_action == 0 and not must_fetch:
+            overrun = self._admission_overrun(len(blocks), deadlines)
+            if overrun is not None:
+                queue_blocks, est_ms, remaining_ms = overrun
+                logger.info(
+                    "kvferry upstream decision request_id=%s blocks=%d "
+                    "prefix_depth=%d queue_blocks=%d est_ms=%d remaining_ms=%d "
+                    "result=queue_overrun",
+                    request_id,
+                    len(blocks),
+                    start_block,
+                    queue_blocks,
+                    est_ms,
+                    remaining_ms,
+                )
+                return None
         return len(blocks), deadlines, nodes, min(deadlines)
+
+    def _admission_overrun(
+        self, blocks: int, deadlines: tuple[int, ...]
+    ) -> tuple[int, int, int] | None:
+        """取回准入的排队排空校验：返回 (积压块数, 预估毫秒, 剩余毫秒)。
+
+        速率取传输引擎窗口的聚合搬运速率，积压取调度器待发加在飞块数；无
+        速率样本、块字节未知或期限缺失时不拦截。预估值向上取整，宁可少取
+        回也不让请求卡在期限出口。
+        """
+        rate = int(self._inflight_bytes_per_ms())
+        raw_bytes = self._hub.block_bytes
+        block_bytes = int(raw_bytes) if raw_bytes else 0
+        if rate <= 0 or block_bytes <= 0 or not deadlines:
+            return None
+        queue_blocks = int(self._queue_length())
+        est_ms = -(-(queue_blocks + blocks) * block_bytes // rate)
+        remaining_ms = min(deadlines) - self._clock()
+        if est_ms <= remaining_ms:
+            return None
+        return queue_blocks, est_ms, remaining_ms
 
     @staticmethod
     def _dump_lookup_hashes(request_id: str, prefix: tuple[str, ...]) -> None:

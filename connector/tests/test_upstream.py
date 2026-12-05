@@ -1292,6 +1292,80 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
     assert call.requests[0].prefix_hashes == keys[1:]
 
 
+def test_admission_rejects_retrieve_when_queue_cannot_drain(hub):
+    """准入排队校验：积压块数按实测速率折算的排空时间超过期限时改走重算。
+
+    队列 10 块加本请求 1 块，块字节 64、速率 1 B/ms 折 704ms，期限剩余
+    500ms，取回不划算；拒绝后同请求后续调度步不再查询（D67）。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 10,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(2)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 1500),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", _hashes(2))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert len(call.requests) == 1
+
+
+def test_admission_allows_retrieve_when_queue_fits_deadline(hub):
+    """准入排队校验放行：积压为空、本请求 64ms 折时低于剩余 4000ms，正常取回。"""
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 0,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(2)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", _hashes(2))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)
+
+
 def test_recompute_decision_queried_once_per_request(hub):
     """重算结论按请求登记一次，后续调度步不再查询决策服务（D67）。"""
     _arm_hub(hub)
