@@ -1,4 +1,4 @@
-"""M5 真实多进程数据面验证：共享中转区 + 真实 TransferEngine + 假 storage。
+"""真实多进程数据面验证：共享中转区 + 真实 TransferEngine + 假 storage。
 
 vLLM 0.34 单机形态下 EngineCore 子进程内同时承载 scheduler 与 worker 两个
 connector 角色（同一 hub），主进程与 EngineCore 之间是真实进程边界。本脚本
@@ -33,7 +33,7 @@ PROMPT_TOKEN_IDS = [100 + (index % 200) for index in range(128)]
 
 sys.path.insert(0, str(REPO / "connector"))
 
-# M5 验证目标即多进程形态：移除单进程强制开关，vLLM 默认开 V1 多进程
+# 验证目标即多进程形态：移除单进程强制开关，vLLM 默认开 V1 多进程
 # （EngineCore 独立子进程）。
 os.environ.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
 
@@ -160,7 +160,7 @@ def main() -> int:
             hit_prefixes.append(prefix)
             return [LookupResult(block_hash=h, found=h in found) for h in hashes]
 
-    # 生产装配点经类方法构造 lookup（GrpcLookupClient），M5 只验数据面，
+    # 生产装配点经类方法构造 lookup（GrpcLookupClient），本脚本只验数据面，
     # 查询换共享桩。
     upstream.KVFerryConnector._build_lookup = staticmethod(lambda extra: SharedLookup())
 
