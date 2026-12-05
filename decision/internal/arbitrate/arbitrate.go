@@ -245,8 +245,8 @@ func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
 	}
 	recompute := a.recomputeCost(truncateBlocks(in, usable))
 	return Decision{
-		Action:       ActionRetrieve,
-		Layers:       groups,
+		Action: ActionRetrieve,
+		Layers: groups,
 		// 期限取传输账（totalSec 同源）兜取回通道故障，重算时间不进期限（D71）。
 		DeadlineMs:   computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, totalSec),
 		RetrieveSec:  totalSec,
@@ -339,7 +339,7 @@ func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs, floorMs float64) bo
 }
 
 // retrieveCost 按逐层混合口径算取回总耗时（D62）：每块从登记层位按本层路径口径计
-// 排队延迟、固定开销与字节项，固定开销按来源节点一次计，同节点的各层共用一次。
+// 排队延迟、固定开销与字节项，排队延迟按来源节点指令一次，固定开销按块请求一次。
 // 同块多份副本按各候选的本层带宽项比耗时取最小者作来源层（D89）。
 // 档位折扣比例乘进取回侧有效带宽合成（R78、D116）：候选选路与层汇总两处用调用方
 // 读入的同一比例，本次算术全程一致。
@@ -360,6 +360,7 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 	layerBandwidth := make(map[Path]float64)
 	layerBytes := make(map[Path]float64)
 	nodeFixed := make(map[string]float64)
+	blocksByNode := make(map[string]int)
 	for i, b := range in.Blocks {
 		var best pick
 		var bestCost float64
@@ -375,7 +376,7 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			}
 			layerBandwidth[r.Layer] = bw
 			if cur, seen := nodeFixed[r.Node]; !seen || fixed > cur {
-				nodeFixed[r.Node] = fixed // 同节点各层共用一次，取各层路径固定开销的最大值以免低估
+				nodeFixed[r.Node] = fixed // 同节点各层取各路径固定开销的最大值，块数在汇总时按块计
 			}
 			cost := float64(b.Bytes) / eff
 			if !found || cost < bestCost {
@@ -388,19 +389,23 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		picks[i] = best
 		usable = i + 1
 		layerBytes[best.layer] += float64(b.Bytes)
+		blocksByNode[best.node]++
 	}
 	if usable == 0 {
 		return 0, nil, 0, false
 	}
 
-	// 排队延迟与固定开销按指令计，指令按来源节点拆分，每节点各一次。
-	nodeNames := make([]string, 0, len(nodeFixed))
-	for node := range nodeFixed {
-		nodeNames = append(nodeNames, node)
+	// 排队延迟按指令计（每来源节点一次）；固定开销按块请求计：每个块在数据面是
+	// 一条独立请求帧，存储侧每帧各付一次固定开销（D62、R20）。
+	nodeNames := make([]string, 0, len(blocksByNode))
+	for node, blocks := range blocksByNode {
+		if blocks > 0 {
+			nodeNames = append(nodeNames, node)
+		}
 	}
 	sort.Strings(nodeNames)
 	for _, node := range nodeNames {
-		totalSec += snap.QueueDelaySec + nodeFixed[node]
+		totalSec += snap.QueueDelaySec + nodeFixed[node]*float64(blocksByNode[node])
 	}
 	layerPaths := make([]Path, 0, len(layerBytes))
 	for path := range layerBytes {

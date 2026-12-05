@@ -198,10 +198,22 @@ def _make_connector(
         kv_transfer_config=cfg,
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
     )
+    kv_cache_config = SimpleNamespace(
+        num_blocks=8,
+        hash_block_size=BLOCK_SIZE,
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=["layer0"],
+                offset=0,
+                layer_stride=8 * BLOCK_SPAN,
+                block_stride=BLOCK_SPAN,
+            )
+        ],
+    )
     return KVFerryConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        None,
+        kv_cache_config,
         lookup=FakeLookup(found),
         registrar=registrar,
         clock=FakeClock(0),

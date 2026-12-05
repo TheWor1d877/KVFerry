@@ -251,11 +251,13 @@ class Scheduler:
                 self._layers.register(request_id, layer_no, layer_delta)
 
         logger.info(
-            "transfer enqueue request_id=%s blocks=%d source_node=%s earliest_deadline_ms=%s",
+            "transfer enqueue request_id=%s blocks=%d source_node=%s "
+            "earliest_deadline_ms=%s remaining_ms=%s",
             request_id,
             len(specs),
             source_node,
             earliest,
+            None if earliest is None else max(0, earliest - self._clock()),
         )
 
     @staticmethod

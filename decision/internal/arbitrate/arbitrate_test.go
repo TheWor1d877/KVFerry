@@ -87,9 +87,9 @@ func TestDecideFormNotChunkedOutputsNotRetrievable(t *testing.T) {
 }
 
 // TestDecideSingleLayerMatchesWholeSegment 覆盖命中块只在单层时与整段口径一致：
-// 排队延迟与固定开销各计一次，字节项按总字节除以有效带宽（D62）。
+// 排队延迟按节点一次、固定开销按块请求各一次，字节项按总字节除以有效带宽（D62）。
 // 手算：有效带宽 = 1e9 × 0.8 × 0.8 = 6.4e8；
-// 取回 = 0.01 + 1e-4 + 768e6 ÷ 6.4e8 = 1.2101；
+// 取回 = 0.01 + 2 × 1e-4 + 768e6 ÷ 6.4e8 = 1.2102；
 // 重算 = 768000 × 2e-6 × 1.5 = 2.304，输出取回。
 func TestDecideSingleLayerMatchesWholeSegment(t *testing.T) {
 	a := New(newFake())
@@ -106,8 +106,8 @@ func TestDecideSingleLayerMatchesWholeSegment(t *testing.T) {
 	if d.Action != ActionRetrieve {
 		t.Fatalf("action = %v, want 取回", d.Action)
 	}
-	if !almostEq(d.RetrieveSec, 1.2101) {
-		t.Errorf("retrieve = %v, want 1.2101", d.RetrieveSec)
+	if !almostEq(d.RetrieveSec, 1.2102) {
+		t.Errorf("retrieve = %v, want 1.2102", d.RetrieveSec)
 	}
 	if !almostEq(d.RecomputeSec, 2.304) {
 		t.Errorf("recompute = %v, want 2.304", d.RecomputeSec)
@@ -275,7 +275,7 @@ func TestDecideAllRowsMissingFallsBack(t *testing.T) {
 }
 
 // TestDecideHysteresisKeepsWithinBand 覆盖两笔耗时的差距落在迟滞带内时沿用上一次动作：
-// 手算第二次较小耗时 1.1 与较大耗时 1.2101 之比 0.909 ≥ 0.8，带内沿用（D72）。
+// 手算第二次较小耗时 1.1 与较大耗时 1.2102 之比 0.909 ≥ 0.8，带内沿用（D72）。
 func TestDecideHysteresisKeepsWithinBand(t *testing.T) {
 	f := newFake()
 	a := New(f)
@@ -292,7 +292,7 @@ func TestDecideHysteresisKeepsWithinBand(t *testing.T) {
 	if d := a.Decide(in); d.Action != ActionRetrieve {
 		t.Fatalf("first action = %v, want 取回", d.Action)
 	}
-	// 第二次裸比较会翻转（1.1 < 1.2101），带内沿用输出取回。
+	// 第二次裸比较会翻转（1.1 < 1.2102），带内沿用输出取回。
 	f.tokenTime = 1.1 / (768000.0 * 1.5)
 	if d := a.Decide(in); d.Action != ActionRetrieve {
 		t.Errorf("second action = %v, want kept 取回", d.Action)
@@ -300,7 +300,7 @@ func TestDecideHysteresisKeepsWithinBand(t *testing.T) {
 }
 
 // TestDecideHysteresisFlipsOutsideBand 覆盖两笔耗时的差距落在迟滞带外时取耗时小的
-// 一侧输出重算：0.5 与 1.2101 之比 0.413 < 0.8，带外翻转（D72）。
+// 一侧输出重算：0.5 与 1.2102 之比 0.413 < 0.8，带外翻转（D72）。
 func TestDecideHysteresisFlipsOutsideBand(t *testing.T) {
 	f := newFake()
 	a := New(f)
@@ -819,6 +819,7 @@ func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 		t.Errorf("layers blocks = %d, want 1", blocks)
 	}
 }
+
 // TestDecideInflightRateShrinksEffectiveBandwidth 覆盖请求携带的窗口聚合速率
 // 换算成在途占用比例进取回账（D88 快照随查询携带、D173 keep 项）：
 // 表行带宽 1e9 字节/秒，上报 200000 字节/毫秒即 2e8 字节/秒，比例 0.2，

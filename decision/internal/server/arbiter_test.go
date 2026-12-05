@@ -216,6 +216,7 @@ func TestArbiterServiceEnumerateRetrieveMissedUnlisted(t *testing.T) {
 		t.Errorf("form not chunked = (%v, %v), want unlisted nil response", resp, ok)
 	}
 }
+
 // TestArbiterServiceInflightRateShiftsCosts 覆盖请求携带的窗口聚合速率经仲裁
 // 换算进取回账（D88 快照随查询携带、D173 keep 项）：stub 表本机行带宽 5e8 字节/秒、
 // 折扣 0.8、固定开销 2e-4，块字节 64。零值账 = 2e-4 + 64 ÷ 4e8 = 2.0016e-4；
@@ -249,6 +250,7 @@ func TestArbiterServiceInflightRateShiftsCosts(t *testing.T) {
 		t.Errorf("rate retrieve %v not above zero-case %v", rate, zero)
 	}
 }
+
 // TestArbiterServiceHitDepthCountsHitBlocks 覆盖响应 hit_depth 记进账的命中块数
 // （D67、D89）：登记哈希与请求前缀链的交集块数，未登记哈希不进账——请求链 3 项、
 // 登记 2 项时 hit_depth=2，不再记请求全长。
@@ -272,7 +274,7 @@ func TestArbiterServiceHitDepthCountsHitBlocks(t *testing.T) {
 func TestArbiterServiceConcurrentCostsNoCrossTalk(t *testing.T) {
 	ix := index.New()
 	for i := 0; i < 8; i++ {
-		ix.Insert("node-1", fmt.Sprintf("hash-%d", i), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i)*64, Length: 64})
+		ix.Insert("node-1", fmt.Sprintf("hash-%d", i), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i) * 64, Length: 64})
 	}
 	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
 	ab := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}))
@@ -282,7 +284,9 @@ func TestArbiterServiceConcurrentCostsNoCrossTalk(t *testing.T) {
 		t.Fatalf("open recorder: %v", err)
 	}
 	svc := NewDecisionService(WithArbiter(ab), WithRecorder(rec))
-	wantRetrieve := func(blocks int) float64 { return 2e-4 + float64(blocks)*64.0/4e8 }
+	wantRetrieve := func(blocks int) float64 {
+		return float64(blocks)*2e-4 + float64(blocks)*64.0/4e8
+	}
 	wantRecompute := func(blocks int) float64 { return float64(blocks) * 8 * 1e-3 * 1.5 }
 	var wg sync.WaitGroup
 	for n := 0; n < 8; n++ {
@@ -334,6 +338,7 @@ func TestArbiterServiceConcurrentCostsNoCrossTalk(t *testing.T) {
 		}
 	}
 }
+
 // probeTables 是已知答案探针的实测口径表桩（D27）：0.78 GiB/s 共享带宽、固定
 // 开销 1e-3、折扣 0.8、每 token 时间 1.85e-7、反向增幅 1.5、迟滞带 0.8，两笔账
 // 同量级，复刻 bulk 判重算排查场景的表口径。
@@ -348,18 +353,18 @@ func (probeTables) TokenTime(int64) float64          { return 1.85e-7 }
 func (probeTables) BackwardBoost(int, int) float64   { return 1.5 }
 func (probeTables) HysteresisBand() float64          { return 0.8 }
 
-// TestArbiterServiceKnownAnswerProbeRetrieve 是已知答案探针（排查回归锚）：
-// hit_depth=31、bulk 并发（queue=4、窗口无样本）场景。修复前队列估兜底把占用
-// 比例估为 0.8（keep=0.2），取回账 ≈ 1.6169e-2 大于重算账 ≈ 4.4045e-3，
-// 结构性判重算；修复后竞争项取零，取回账 ≈ 4.0338e-3 小于重算账，判取回。
-// 手算：31 块 × 65536 字节 = 2031616 字节；取回 = 1e-3 + 2031616 ÷ 6.696e8
-// ≈ 4.0338e-3；重算 = 31 × 512 token × 1.85e-7 × 1.5 ≈ 4.4045e-3。
-func TestArbiterServiceKnownAnswerProbeRetrieve(t *testing.T) {
+// TestArbiterServiceKnownAnswerProbeRecompute 是已知答案探针（排查回归锚）：
+// hit_depth=31、bulk 并发（queue=4、窗口无样本）场景。固定开销按块请求计
+// （D62）：31 块各付 1e-3，取回账 ≈ 3.4034e-2 大于重算账 ≈ 4.4045e-3，判重算。
+// 修复前固定开销按来源节点只计一次，取回账 ≈ 4.0338e-3，会把该场景误判取回。
+// 手算：31 块 × 65536 字节 = 2031616 字节；取回 = 31 × 1e-3 + 2031616 ÷ 6.696e8
+// ≈ 3.4034e-2；重算 = 31 × 512 token × 1.85e-7 × 1.5 ≈ 4.4045e-3。
+func TestArbiterServiceKnownAnswerProbeRecompute(t *testing.T) {
 	ix := index.New()
 	hashes := make([]string, 31)
 	for i := range hashes {
 		hashes[i] = fmt.Sprintf("hash-%02d", i)
-		ix.Insert("node-1", hashes[i], index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i)*65536, Length: 65536})
+		ix.Insert("node-1", hashes[i], index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i) * 65536, Length: 65536})
 	}
 	form := index.FormConfig{
 		ChunkedRetrieval: true,
@@ -371,13 +376,13 @@ func TestArbiterServiceKnownAnswerProbeRetrieve(t *testing.T) {
 	req := arbReq(hashes...)
 	req.QueueLength = 4
 	resp := s.Decide(context.Background(), req)
-	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
-		t.Fatalf("action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Fatalf("action = %v reason %q, want recompute", resp.GetAction(), resp.GetReason())
 	}
 	if got := resp.GetHitDepth(); got != 31 {
 		t.Errorf("hit_depth = %d, want 31", got)
 	}
-	wantRetrieve := 1e-3 + 31.0*65536.0/(8.37e8*0.8)
+	wantRetrieve := 31.0*1e-3 + 31.0*65536.0/(8.37e8*0.8)
 	if math.Abs(resp.GetRetrieveSec()-wantRetrieve) > 1e-12 {
 		t.Errorf("retrieve = %v, want %v", resp.GetRetrieveSec(), wantRetrieve)
 	}
@@ -385,7 +390,7 @@ func TestArbiterServiceKnownAnswerProbeRetrieve(t *testing.T) {
 	if math.Abs(resp.GetRecomputeSec()-wantRecompute) > 1e-12 {
 		t.Errorf("recompute = %v, want %v", resp.GetRecomputeSec(), wantRecompute)
 	}
-	if resp.GetRetrieveSec() >= resp.GetRecomputeSec() {
-		t.Errorf("retrieve %v not below recompute %v", resp.GetRetrieveSec(), resp.GetRecomputeSec())
+	if resp.GetRetrieveSec() <= resp.GetRecomputeSec() {
+		t.Errorf("retrieve %v not above recompute %v", resp.GetRetrieveSec(), resp.GetRecomputeSec())
 	}
 }

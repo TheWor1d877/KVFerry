@@ -200,6 +200,63 @@ def test_shared_region_view_roundtrip():
         alloc.unlink()
 
 
+def test_shared_region_view_live_offset_provider():
+    """同进程引擎的实时槽偏移优先于计划账本：块在 forward 等待期间到达即可读。"""
+    alloc = SharedPinnedAllocator(BLOCK_BYTES * 4, pinned_fallback=True)
+    try:
+        pool = PinnedPool(BLOCK_BYTES * 4, BLOCK_BYTES, allocator=alloc.allocate)
+        slot = pool.acquire()
+        slot.view[:BLOCK_BYTES] = b"\xab" * BLOCK_BYTES
+
+        view = SharedRegionFetchView(
+            SharedPinnedAllocator.worker_attach(alloc.name, pinned_fallback=True),
+            BLOCK_BYTES,
+            offset_provider=lambda block_hash: 0 if block_hash == "h0" else None,
+        )
+        assert view.state("req-1", "h0") == "done"
+        assert view.state("req-1", "h1") == "pending"
+        assert view.segment_received("h0", 0) is True
+        data = view.segment_data("h0", 0)
+        assert data is not None
+        assert bytes(data) == b"\xab" * BLOCK_BYTES
+        view.close()
+    finally:
+        alloc.close()
+        alloc.unlink()
+
+
+def test_shared_region_view_prefers_live_segment_ledger():
+    """同进程段账本优先：段就绪可在块收齐前放行，块级偏移仍作兜底。"""
+    alloc = SharedPinnedAllocator(BLOCK_BYTES * 4, pinned_fallback=True)
+    try:
+        pool = PinnedPool(BLOCK_BYTES * 4, BLOCK_BYTES, allocator=alloc.allocate)
+        slot = pool.acquire()
+        slot.view[:BLOCK_BYTES] = b"\xab" * BLOCK_BYTES
+
+        view = SharedRegionFetchView(
+            SharedPinnedAllocator.worker_attach(alloc.name, pinned_fallback=True),
+            BLOCK_BYTES,
+            offset_provider=lambda block_hash: 0 if block_hash == "h1" else None,
+            segment_received_provider=lambda block_hash, layer_no: (
+                block_hash == "h0" and layer_no == 0
+            ),
+            segment_data_provider=lambda block_hash, layer_no: (
+                memoryview(b"\xcd" * BLOCK_BYTES)
+                if block_hash == "h0" and layer_no == 0
+                else None
+            ),
+        )
+        assert view.segment_received("h0", 0) is True
+        assert bytes(view.segment_data("h0", 0)) == b"\xcd" * BLOCK_BYTES
+        assert view.segment_received("h0", 1) is False
+        assert view.segment_received("h1", 1) is True
+        assert bytes(view.segment_data("h1", 0)) == b"\xab" * BLOCK_BYTES
+        view.close()
+    finally:
+        alloc.close()
+        alloc.unlink()
+
+
 def test_meta_defaults_carry_shared_fields():
     plan = LoadPlan(
         request_id="r",

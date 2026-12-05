@@ -226,9 +226,56 @@ def test_step_interval_only_counts_consecutive_decode_steps(hub):
     assert connector._step_interval_s() == pytest.approx(0.01)
 
 
-def test_queue_length_defaults_to_scheduler_pending_blocks(hub):
-    """期限等待项的队列长度取调度器待发块数（D180）：传输未装配返回 0，
-    登记调度器后随待发块数变化；档位回路的在飞块数走同一延迟解析。"""
+def test_num_layers_uses_block_bytes_divisibility(hub):
+    """层数推导的整除判据用块字节（D148）：hash_block_size 是命中粒度（令牌
+    数），与层数不整除时不降级整块交付。"""
+    layers = [f"layer{i}" for i in range(28)]
+    kv_cache_config = SimpleNamespace(
+        num_blocks=8,
+        hash_block_size=BLOCK_SIZE,
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=layers,
+                offset=0,
+                layer_stride=8 * 64,
+                block_stride=64,
+            )
+        ],
+    )
+    connector, _ = _make_connector(
+        set(),
+        kv_cache_config=kv_cache_config,
+        extra={"layered_prefill_enabled": True},
+    )
+
+    assert connector._num_layers == 28
+
+
+def test_block_offsets_fall_back_to_transfer_engine(hub):
+    """单进程引擎把接收视图换成共享区视图后，调度侧槽偏移仍从传输引擎读。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    block_hash = _hashes(1)[0].hex()
+    connector._fetch = _DummyFetch()
+    connector._transfer_engine = SimpleNamespace(
+        received_offset=lambda key: 128 if key == block_hash else None
+    )
+
+    assert connector._block_offsets_of((block_hash, "missing")) == (128, -1)
+
+
+def test_inflight_bytes_falls_back_to_transfer_engine(hub):
+    """接收视图无速率出口时，在途速率从同进程传输引擎读，决策侧不再恒收 0。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    connector._fetch = _DummyFetch()
+    connector._transfer_engine = SimpleNamespace(inflight_bytes_per_ms=lambda: 42)
+
+    assert connector._inflight_bytes_per_ms() == 42
+
+
+def test_queue_length_defaults_to_scheduler_backlog_blocks(hub):
+    """期限等待项的队列长度取调度器积压块数（待发块数加在飞块数，D180）：
+    传输未装配返回 0，登记调度器后随积压块数变化；档位回路的在飞块数走
+    同一延迟解析。"""
     connector, _ = _make_connector(set(), kv_cache_config=None)
     assert connector._queue_length() == 0
     scheduler = SimpleNamespace(
@@ -237,7 +284,7 @@ def test_queue_length_defaults_to_scheduler_pending_blocks(hub):
         full_cap=lambda: 73,
     )
     hub.note_transfer_scheduler(scheduler)
-    assert connector._queue_length() == 7
+    assert connector._queue_length() == 10
     assert upstream._DeferredGearScheduler(hub).inflight_blocks() == 3
 
 

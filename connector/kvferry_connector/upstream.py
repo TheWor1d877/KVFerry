@@ -700,9 +700,23 @@ class SharedRegionFetchView:
     块级 done 判定，段数据按块内相对偏移 × 段字节切段。
     """
 
-    def __init__(self, region: AttachedPinnedRegion, block_bytes: int) -> None:
+    def __init__(
+        self,
+        region: AttachedPinnedRegion,
+        block_bytes: int,
+        offset_provider: Callable[[str], int | None] | None = None,
+        segment_received_provider: Callable[[str, int], bool] | None = None,
+        segment_data_provider: Callable[[str, int], memoryview | None] | None = None,
+    ) -> None:
         self._region = region
         self._block_bytes = block_bytes
+        # 同进程引擎的实时槽偏移来源：单进程形态下块在 forward 等待期间到达，
+        # 计划账本要等下一步 meta 才刷新，实时来源让等待侧当场看到已收块。
+        self._offset_provider = offset_provider
+        # 同进程段账本来源：单进程下 worker 与调度侧共享装配中心，段就绪可
+        # 按层提前查；多进程 worker 侧无段账本，调用方不传，保持块级兜底。
+        self._segment_received_provider = segment_received_provider
+        self._segment_data_provider = segment_data_provider
         self._num_layers = 1
         self._offsets: dict[str, int] = {}
         self._failed: set[str] = set()
@@ -728,27 +742,42 @@ class SharedRegionFetchView:
                 self._offsets[block_hash] = offset
         self._failed.update(plan.failed_hashes)
 
+    def _offset_of(self, block_hash: str) -> int | None:
+        """块在共享区的槽偏移：实时来源优先，其次计划账本。"""
+        if self._offset_provider is not None:
+            offset = self._offset_provider(block_hash)
+            if offset is not None:
+                return offset
+        return self._offsets.get(block_hash)
+
     def state(self, request_id: str, block_hash: str) -> str:
         if block_hash in self._failed:
             return "failed"
-        if block_hash in self._offsets:
+        if self._offset_of(block_hash) is not None:
             return "done"
         return "pending"
 
     def data(self, block_hash: str) -> memoryview | None:
-        offset = self._offsets.get(block_hash)
+        offset = self._offset_of(block_hash)
         if offset is None:
             return None
         return self._region.view[offset : offset + self._block_bytes]
 
     def segment_received(self, block_hash: str, layer_no: int) -> bool:
-        """段就绪查询（D149）：偏移按块级数据面完成登记，块级 done 蕴含
-        全部段就绪。"""
-        return block_hash in self._offsets
+        """段就绪查询（D149）：同进程段账本优先，块级 done 蕴含全部段就绪。"""
+        if self._segment_received_provider is not None and (
+            self._segment_received_provider(block_hash, layer_no)
+        ):
+            return True
+        return self._offset_of(block_hash) is not None
 
     def segment_data(self, block_hash: str, layer_no: int) -> memoryview | None:
-        """段数据切片（D149）：槽视图按块内相对偏移 × 段字节切段。"""
-        offset = self._offsets.get(block_hash)
+        """段数据切片（D149）：段账本槽视图优先，其次按块内相对偏移切段。"""
+        if self._segment_data_provider is not None:
+            data = self._segment_data_provider(block_hash, layer_no)
+            if data is not None:
+                return data
+        offset = self._offset_of(block_hash)
         if offset is None:
             return None
         segment_bytes = self._block_bytes // self._num_layers
@@ -1641,7 +1670,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _resolve_num_layers(extra: dict[str, Any], layout_layers: int | None) -> int | None:
-        """层数本地推导（D148/D148）：显式配置键优先，缓存布局推导兜底。
+        """层数本地推导（D148）：显式配置键优先，缓存布局推导兜底。
 
         kv_spec_num_layers 显式声明直接采用；未声明时用布局推导值。推导不出
         返回 None；层数与块字节非整除同样返回 None，调用方降级整块交付（D113）。
@@ -1663,7 +1692,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         num_layers = self._resolve_num_layers(extra, layout_layers)
         if num_layers is None:
             return None
-        if self._hash_block_size <= 0 or self._hash_block_size % num_layers != 0:
+        # 段寻址按块字节切层段（D146/D148）：整除判据必须用块字节，hash_block_size
+        # 是命中粒度（令牌数），用它判定会在层数不整除令牌数时误降级整块交付。
+        block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
+        if block_bytes <= 0 or block_bytes % num_layers != 0:
             return None
         return num_layers
 
@@ -2214,22 +2246,29 @@ class KVFerryConnector(KVConnectorBase_V1):
         view = self._fetch_view()
         reader = getattr(view, "inflight_bytes_per_ms", None)
         if not callable(reader):
+            # 单进程引擎里接收视图换成共享区视图后没有速率出口，传输引擎
+            # 仍在同进程，窗口读数从引擎读，避免决策侧恒收 0。
+            reader = getattr(
+                getattr(self, "_transfer_engine", None), "inflight_bytes_per_ms", None
+            )
+        if not callable(reader):
             return 0
         return reader()
 
     def _scheduler_queue_length(self) -> int:
-        """期限等待项的队列长度代理（D180）：本进程调度器的待发块数。
+        """期限等待项的队列长度代理（D180）：调度器积压块数。
 
         引擎等待队列长度在 connector 回调里不可读（D67 语义的来源在取回
-        组件）；生产装配取调度器「已登记未出队」的块数作代理。块拿不到额度
-        或槽时在排队等前面请求的搬运完成，等待时长与该数同向，正好补上期限
-        等待项在批量取回下恒为零的缺口。调度器未登记（传输未装配或命中守卫
-        拒绝命中）返回 0，期限退回只含传输项。
+        组件）；生产装配取调度器「已登记未出队」的待发块数加「已出队未装配」
+        的在飞块数。满额档下瓶颈是已在飞的整批块，单连接一次只送一批，只数
+        待发会漏掉占着传输队列的前一批（2026-12-04 第八跑实测：待发接近零、
+        39 块在飞，期限只剩 2.4 秒，取回零块完成）。调度器未登记（传输未
+        装配或命中守卫拒绝命中）返回 0，期限退回只含传输项。
         """
         scheduler = self._hub.transfer_scheduler
         if scheduler is None:
             return 0
-        return scheduler.pending_block_count()
+        return scheduler.pending_block_count() + scheduler.inflight_block_count()
 
     def _note_no_block(self, request_id: str) -> bool:
         """登记 no_block 查询并返回是否该请求首次；集合有界防内存泄漏。
@@ -2661,14 +2700,18 @@ class KVFerryConnector(KVConnectorBase_V1):
         接收侧视图挂共享中转区引擎时逐块读槽偏移，未收块记 -1；挂单进程
         快照视图或未接线时不带偏移，worker 维持既有装配路径。
         """
-        fetch = self._fetch_view()
-        reader = getattr(fetch, "received_offset", None)
+        reader = getattr(self._fetch_view(), "received_offset", None)
+        if not callable(reader):
+            # 单进程引擎里 worker 接线把接收视图换成共享区视图（_ensure_shared_view），
+            # 该视图没有槽偏移出口；传输引擎仍在同进程，调度侧偏移从引擎读。
+            reader = getattr(getattr(self, "_transfer_engine", None), "received_offset", None)
         if not callable(reader):
             return ()
-        return tuple(
-            int(reader(block_hash)) if reader(block_hash) is not None else -1
-            for block_hash in hashes
-        )
+        offsets: list[int] = []
+        for block_hash in hashes:
+            offset = reader(block_hash)
+            offsets.append(int(offset) if offset is not None else -1)
+        return tuple(offsets)
 
     def _report_completion(
         self,
@@ -3124,7 +3167,23 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return
         self._shared_region = region_name
-        self._shared_view = SharedRegionFetchView(region, block_bytes)
+        engine = getattr(self, "_transfer_engine", None)
+        provider = getattr(engine, "received_offset", None)
+        # 同进程段账本在装配中心一侧：单进程形态 worker 与调度侧共享
+        # AssemblyHub，段查询走已接线的接收视图，层等待可在块收齐前放行；
+        # 多进程 worker 侧 hub 无段账本，保持块级兜底。
+        segment_source = self._hub.fetch
+        segment_received = getattr(segment_source, "segment_received", None)
+        segment_data = getattr(segment_source, "segment_data", None)
+        self._shared_view = SharedRegionFetchView(
+            region,
+            block_bytes,
+            offset_provider=provider if callable(provider) else None,
+            segment_received_provider=(
+                segment_received if callable(segment_received) else None
+            ),
+            segment_data_provider=segment_data if callable(segment_data) else None,
+        )
         self._fetch = self._shared_view
         logger.info(
             "kvferry worker shared attach name=%s block_bytes=%d result=ready",
