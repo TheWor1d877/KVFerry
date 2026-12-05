@@ -606,7 +606,7 @@ def test_engine_abort_sends_abort_read_and_fails_pending():
 
 
 def test_engine_completes_when_lookup_entry_omits_source_crc():
-    """LookupEntry 未捎带 source_crc 时完成不走整块 CRC 比对（D186、R118）。"""
+    """LookupEntry 未捎带 source_crc 时完成不走整块 CRC 比对（D200、R118）。"""
     hashes = [_h(0)]
     done_events: list = []
     remote, addrs, _ = _remote_for(hashes)

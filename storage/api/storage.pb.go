@@ -508,7 +508,7 @@ func (x *LookupBlocksRequest) GetBlockHashes() []string {
 
 // D57：未命中项 found 为 false，segment_offset 与 block_bytes 置零。
 // D184：RDMA 路径命中项另携注册内存地址与 rkey；数据搬运不用偏移与长度。
-// D186：source_crc 是暂存完成时算出的整块 CRC32C，随地址交换捎带（R118）。
+// D200：source_crc 是暂存完成时算出的整块 CRC32C，随地址交换捎带（R118）。
 type LookupEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`

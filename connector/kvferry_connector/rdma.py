@@ -896,7 +896,7 @@ class RdmaTransferEngine(TransferEngine):
                 )
             addrs[hashes[index]] = addr
             rkeys[hashes[index]] = rkey
-            # 源端 CRC 随地址交换捎带，未携带时为 None，完成不走整块比对（D186、R118）。
+            # 源端 CRC 随地址交换捎带，未携带时为 None，完成不走整块比对（D200、R118）。
             source_crc = result.source_crc
             crcs[hashes[index]] = int(source_crc) if source_crc is not None else None
 

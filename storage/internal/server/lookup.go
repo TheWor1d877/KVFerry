@@ -16,7 +16,7 @@ import (
 // LookupBlocks 一次处理整个块列表，按请求顺序逐块查段层，命中填偏移与长度（D57）。
 // 未命中只置 found=false，偏移与长度保持零；整份列表走一次调用，不逐块发 RPC。
 // RDMA 路径命中块先暂存进读缓存并 pin，暂存完成才回注册地址、rkey 与源端 CRC
-// （D182、D184、D186）；暂存未完成（到比例上限、注册失败、缓存关闭）的块按
+// （D182、D184、D200）；暂存未完成（到比例上限、注册失败、缓存关闭）的块按
 // 未命中返回，不回地址。
 // 未就绪按 Unavailable 拒绝，与 GetBlock 一致（D46）。
 func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest) (*api.LookupBlocksResponse, error) {
@@ -107,7 +107,7 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 
 // stageBlock 把命中块暂存进读缓存（D182、D184）：缓存已有块直接用其注册地址，
 // 未命中时从段层读进缓存。暂存完成才返回注册地址与 rkey，并带回暂存记录保存的
-// 整块 CRC32C（D186）。
+// 整块 CRC32C（D200）。
 func (s *Server) stageBlock(hash string) (cache.Region, uint32, error) {
 	if s.deps.Cache == nil {
 		return cache.Region{}, 0, cache.ErrStagingDisabled

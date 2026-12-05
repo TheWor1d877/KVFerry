@@ -290,7 +290,7 @@ func TestLookupBlocksRDMAStagingLimitDefersAddress(t *testing.T) {
 	}
 }
 
-// TestLookupBlocksRDMAEntryCarriesSourceCRC 覆盖暂存应答捎带源端 CRC（D186）：
+// TestLookupBlocksRDMAEntryCarriesSourceCRC 覆盖暂存应答捎带源端 CRC（D200）：
 // 命中项 source_crc 与整块现算 CRC32C 一致，重复暂存稳定，未命中项为零。
 func TestLookupBlocksRDMAEntryCarriesSourceCRC(t *testing.T) {
 	srv, store, _ := newStagingLookupServer(t, 256, 50)

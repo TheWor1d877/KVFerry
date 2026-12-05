@@ -132,7 +132,7 @@ func TestRDMAStagingRegistersBlockOnce(t *testing.T) {
 	}
 }
 
-// TestRDMAStagingReplyCarriesSourceCRC 覆盖暂存应答捎带源端 CRC（D186、R118）：
+// TestRDMAStagingReplyCarriesSourceCRC 覆盖暂存应答捎带源端 CRC（D200、R118）：
 // 暂存完成时对整块算出的 CRC32C 随暂存记录保存，StagingCRC 读出的值与现算
 // 一致，重复暂存不改变该值。
 func TestRDMAStagingReplyCarriesSourceCRC(t *testing.T) {

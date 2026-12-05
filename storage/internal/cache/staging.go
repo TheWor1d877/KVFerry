@@ -6,10 +6,10 @@ import (
 	"time"
 )
 
-// crc32cTable 是 Castagnoli 多项式的查表，与段层块字节校验同一条口径（D186）。
+// crc32cTable 是 Castagnoli 多项式的查表，与段层块字节校验同一条口径（D200）。
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
-// blockCRC32C 对整块字节现算 CRC32C（D186）。
+// blockCRC32C 对整块字节现算 CRC32C（D200）。
 func blockCRC32C(data []byte) uint32 {
 	return crc32.Checksum(data, crc32cTable)
 }
@@ -53,7 +53,7 @@ type stagingEntry struct {
 	// expiresAt 是 rkey 到期时刻，到期由 SweepStaging 释放（D184）。
 	expiresAt time.Time
 	// crc 是暂存完成时对整块算出的 CRC32C，暂存块 pin 住到回执为止内存不变，
-	// 值随暂存记录保存供 LookupBlocks 应答捎带（D186）。
+	// 值随暂存记录保存供 LookupBlocks 应答捎带（D200）。
 	crc uint32
 }
 
@@ -143,7 +143,7 @@ func (c *LRU) Stage(hash string, data []byte) (Region, error) {
 	return e.region, nil
 }
 
-// StagingCRC 返回暂存记录保存的整块 CRC32C（D186）：暂存完成时算出，随
+// StagingCRC 返回暂存记录保存的整块 CRC32C（D200）：暂存完成时算出，随
 // LookupBlocks 应答捎带给接收端（R118）；块不在暂存集合时返回 false。
 func (c *LRU) StagingCRC(hash string) (uint32, bool) {
 	if c.staging == nil || c.capBytes <= 0 {

@@ -22,7 +22,7 @@ class LookupResult:
     """单块查询结果；未命中时偏移与长度为零（D57）。
 
     RDMA 路径命中项另携注册内存地址与 rkey，暂存完成才回地址（D184）；
-    source_crc 是随地址交换捎带的源端 CRC（D186），主机中转档在落点完成时对
+    source_crc 是随地址交换捎带的源端 CRC（D200），主机中转档在落点完成时对
     整块比对一次，直落显存档 CPU 不接触数据不做整块比对，链路层 CRC 兜底
     （R118）。
     """
@@ -100,7 +100,7 @@ class GrpcLookupClient(LookupClient):
                 block_bytes=entry.block_bytes,
                 mem_addr=entry.mem_addr,
                 rkey=entry.rkey,
-                # proto3 整型零值不区分未携带：source_crc 为 0 按 None 上抛（D186）。
+                # proto3 整型零值不区分未携带：source_crc 为 0 按 None 上抛（D200）。
                 source_crc=entry.source_crc or None,
             )
             for entry in response.entries

@@ -115,7 +115,7 @@ def test_empty_list_returns_empty_without_calling():
     assert calls == []
 
 def test_grpc_lookup_reads_source_crc_from_entry():
-    """gRPC 应答的 source_crc 透传进结果；零值按未携带处理（D186）。"""
+    """gRPC 应答的 source_crc 透传进结果；零值按未携带处理（D200）。"""
     response = storage_pb2.LookupBlocksResponse(
         entries=[
             storage_pb2.LookupEntry(
