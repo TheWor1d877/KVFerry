@@ -114,7 +114,7 @@ class Scheduler:
         table: BlockTable,
         buffer: PinnedPool,
         clock: Callable[[], int],
-        send_request: Callable[[ScheduledBlock], None],
+        send_request: Callable[[Sequence[ScheduledBlock]], None],
         on_abort: Callable[[AbortEvent], None],
         on_request_done: Callable[[RequestDoneEvent], None],
         cap: int,
@@ -122,6 +122,7 @@ class Scheduler:
         rate_window_ms: int = _RATE_WINDOW_MS,
         num_layers: int = 1,
         layer_aggregator: LayerAggregator | None = None,
+        flush_sends: Callable[[], None] | None = None,
     ) -> None:
         if cap <= 0:
             raise ValueError(f"cap must be positive, got {cap}")
@@ -167,6 +168,9 @@ class Scheduler:
         self._num_layers = max(int(num_layers), 1)
         self._layers = layer_aggregator if layer_aggregator is not None else LayerAggregator()
         self._layer_registered: dict[str, int] = {}
+        # 调度步末发送钩子（M3/R117）：发送回调只登记待发批次，tick 的所有
+        # 出口在 finally 里调用一次，把同一 tick 内多请求的批次按层交错发出。
+        self._flush_sends = flush_sends
 
     # ------------------------------------------------------------------ 入队
 
@@ -340,18 +344,54 @@ class Scheduler:
         提前改判（D100）挂在出队阶段最前：估算赶不上块期限的请求先把未发起
         块改判重算，改判先于到期撤读发生，撤读兜底口径不变。不阻塞：额度或槽
         不足时返回，测试与调度线程可自行决定下一次驱动时机。
+
+        层段发送按请求批层优先（R116）：同请求连续出队项攒成一个发送批，
+        攒到队列取空、额度/槽不足、请求切换或遇到撤读/重试动作时才一次交给
+        发送回调。遇到撤读动作先把已攒批 flush 再撤读，避免批内块只迁了
+        在飞态却没发出。发送回调只登记批次；tick 的所有出口在 finally 里
+        调用一次 flush_sends 钩子（M3/R117），同一 tick 内多请求按层交错。
         """
         self._flip_ahead()
-        while True:
-            action = self._next_action()
-            if action is None:
-                return
-            kind, value = action
-            if kind == "abort":
-                self.abort_request(value, "deadline")
-            # sent 与 retry 都表示本次已消耗一个队列项，继续看下一个。
+        batch: list[ScheduledBlock] = []
+        try:
+            while True:
+                action = self._next_action()
+                if action is None:
+                    self._flush_batch(batch)
+                    return
+                kind, value = action
+                if kind == "send":
+                    if batch and batch[0].request_id != value.request_id:
+                        # 请求切换：先把上一个请求的批 flush，再开新批。
+                        self._flush_batch(batch)
+                        batch = []
+                    batch.append(value)
+                    continue
+                # 撤读与重试都要先落盘已攒批：批内块已迁在飞态并占着额度与槽，
+                # 不先发送就撤读会让它们停在未发出状态。
+                self._flush_batch(batch)
+                batch = []
+                if kind == "abort":
+                    self.abort_request(value, "deadline")
+                # retry 表示本次已消耗一个队列项，继续看下一个。
+        finally:
+            if self._flush_sends is not None:
+                self._flush_sends()
 
-    def _next_action(self) -> tuple[str, str] | None:
+    def _flush_batch(self, batch: Sequence[ScheduledBlock]) -> None:
+        """发送一批块，发送返回后逐块复判期限，到期按撤读收尾。
+
+        令牌等待或发送阻塞可能跨过期限，复判用注入的单调时钟，不靠睡眠赌
+        时间（原单块口径在发送返回后立即复判，此处逐块保持）。
+        """
+        if not batch:
+            return
+        self._send_request(batch)
+        for block in batch:
+            if block.deadline_ms is not None and self._clock() >= block.deadline_ms:
+                self.abort_request(block.request_id, "deadline")
+
+    def _next_action(self) -> tuple[str, str | ScheduledBlock] | None:
         with self._lock:
             now = self._clock()
             # 在飞块的期限也要盯：它已拿到额度，但仍可能到期撤读。已收未
@@ -418,12 +458,9 @@ class Scheduler:
             BlockState.INFLIGHT.value,
             len(self._inflight_ids),
         )
-        self._send_request(scheduled)
-        # 令牌等待或发送阻塞可能跨过期限，发送返回后立刻复判并撤读；
-        # 到期判定用注入的单调时钟，不靠睡眠赌时间。
-        if record.deadline_ms is not None and self._clock() >= record.deadline_ms:
-            self.abort_request(record.request_id, "deadline")
-        return ("sent", record.block_id)
+        # 交给 tick 攒批（R116）：本函数只取额度、迁状态并返回待发块，不再
+        # 单块直发；期限复判在 flush 发送返回后逐块做（_flush_batch）。
+        return ("send", scheduled)
 
     def _peek_locked(
         self, heap: list[_HeapEntry], allowed: BlockState | tuple[BlockState, ...]

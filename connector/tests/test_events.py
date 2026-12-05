@@ -146,7 +146,7 @@ class Harness:
             self.table,
             self.buffer,
             self.clock,
-            self.sent.append,
+            lambda batch: self.sent.extend(batch),
             self.aborts.append,
             on_done,
             4,

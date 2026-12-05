@@ -17,7 +17,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from .assembly import Assembly
@@ -25,6 +25,7 @@ from .buffer import PinnedPool, SharedPinnedAllocator
 from .config import TransferConfig
 from .conn import DEFAULT_TIMEOUT_S, connect, send_frame
 from .frame import FRAME_REQUEST, Frame
+from .ledger import get_ledger
 from .scheduler import AbortEvent, RequestDoneEvent, Scheduler
 from .state import BlockState, BlockTable
 
@@ -82,6 +83,14 @@ class TransferEngine:
         self._layer_bytes = self._block_bytes // self._num_layers
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
+        # 待发队列与每请求层游标（M3/R117）：_send_request 只登记批次，
+        # 调度步末尾 flush_sends 按层轮转发送，同一 tick 内多请求按层交错。
+        self._pending_lock = threading.Lock()
+        self._pending_sends: dict[str, list[Any]] = {}
+        self._layer_cursor: dict[str, int] = {}
+        # 已撤读或已失败的块：flush 前从待发队列移除，发送过程中按块跳过，
+        # 避免向已撤读的块继续发剩余层段。
+        self._cancelled_blocks: set[str] = set()
         self._closed = threading.Event()
         self._sock: socket.socket | None = None
         self._recv_thread: threading.Thread | None = None
@@ -95,6 +104,8 @@ class TransferEngine:
         # 取回批次起点：register 成功时登记 request_id 的单调时钟读数，
         # 完成打点取差值后清除。dict 读写受 GIL 保证原子，不引入同步点。
         self._starts: dict[str, int] = {}
+        # 首帧账本（M1）：同一请求只记一次 first_frame，请求终态时清理。
+        self._first_frame_seen: set[str] = set()
         # 分段计时账本：请求帧发完时刻、首段与末段装配时刻、已装配段数。
         # 只在开关打开时写入，块收齐层段后记一条并清除。
         self._timing = _TRANSFER_TIMING
@@ -335,10 +346,13 @@ class TransferEngine:
             self._handle_request_done,
             cap=self._buffer.slot_count,
             num_layers=self._num_layers,
+            flush_sends=self.flush_sends,
         )
         # 接收侧复用调度出队预占的槽（D63/D64 槽账本单一来源）：装配中心在
         # Scheduler 之前构造，此处后置注入。
         self._assembly.set_slot_provider(self._scheduler.take_inflight_slot)
+        # 层就绪账本（M1）：层事件既有订阅回调处落一条 layer_ready。
+        self._scheduler.layer_aggregator.subscribe(self._on_layer_event)
         self._registrar = SchedulerRegistrar(self._scheduler)
         logger.info(
             "kvferry transfer engine assembled storage_addr=%s transfer_addr=%s "
@@ -390,6 +404,7 @@ class TransferEngine:
     ) -> None:
         # R91 段失败按块级失败即时上报：不再静默等待期限兜底，缩短撤读到
         # 重算的时延；在飞其余层段由段账本按 discarded 读掉丢弃。
+        self._drop_pending_block(block_id)
         self._discard_failed_slots(request_id, (block_id,))
         scheduler = self._scheduler
         if scheduler is None:
@@ -433,21 +448,47 @@ class TransferEngine:
             block_id,
             self._num_layers,
             self._block_bytes,
-            (first_ns - send_ns) / 1e6,
+            max(0, first_ns - send_ns) / 1e6,
             (last_ns - first_ns) / 1e6,
             (last_ns - send_ns) / 1e6,
         )
 
     def _handle_abort(self, event: AbortEvent) -> None:
+        # 撤读先清待发批次（M3）：已撤读请求的剩余层段不再发送。
+        self._drop_pending(event.request_id, event.failed_block_ids)
+        self._first_frame_seen.discard(event.request_id)
+        start_ns = self._starts.get(event.request_id)
+        duration_ms = 0
+        if start_ns is not None:
+            duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
+        get_ledger().record(
+            "abort",
+            request_id=event.request_id,
+            completed=len(event.completed_block_ids),
+            failed=len(event.failed_block_ids),
+            bytes=event.transferred_bytes,
+            duration_ms=duration_ms,
+            reason=getattr(event, "reason", "") or None,
+        )
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
         if self._on_abort is not None:
             self._on_abort(event)
 
     def _handle_request_done(self, event: RequestDoneEvent) -> None:
+        self._drop_pending(event.request_id, event.failed_block_ids)
+        self._first_frame_seen.discard(event.request_id)
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
         self._log_request_done(event)
         if self._on_request_done is not None:
             self._on_request_done(event)
+
+    def _on_layer_event(self, event: Any) -> None:
+        """层事件订阅回调（M1）：层 l 全部块装配齐时落一条 layer_ready。"""
+        get_ledger().record(
+            "layer_ready",
+            request_id=event.request_id,
+            layer_no=event.layer_no,
+        )
 
     def _discard_failed_slots(self, request_id: str, failed_block_ids: Any) -> None:
         # 两段式下失败块占用的槽由终态事件驱动回池（D64）：撤读与期限把块置
@@ -499,43 +540,176 @@ class TransferEngine:
             duration_ms,
             result,
         )
+        get_ledger().record(
+            "done",
+            request_id=event.request_id,
+            blocks=completed + failed,
+            completed=completed,
+            failed=failed,
+            bytes=event.transferred_bytes,
+            duration_ms=duration_ms,
+            result=result,
+        )
 
-    def _send_request(self, block: Any) -> None:
+    def _send_request(self, batch: Sequence[Any]) -> None:
+        """登记一批待发块（M3/R117）：发送推迟到调度步末尾的 flush_sends。"""
         if self._on_fetch_start is not None:
             # 出队首发回调（D101 取回发起取点）：逐块触发，首发块判重在
             # 回调侧；发送失败不影响取点（出队即发起，R71）。
-            self._on_fetch_start(block.request_id)
+            for block in batch:
+                self._on_fetch_start(block.request_id)
+        if not batch:
+            return
+        with self._pending_lock:
+            for block in batch:
+                if block.block_id in self._cancelled_blocks:
+                    continue
+                request_id = getattr(block, "request_id", "") or ""
+                self._pending_sends.setdefault(request_id, []).append(block)
+
+    def flush_sends(self) -> None:
+        """按层轮转发送全部待发批次（M3/R117）。
+
+        同一 tick 内多个请求的批次按层交错：先发全部请求的 layer 0，再发
+        全部请求的 layer 1，直到各自的层游标推进到全部层；每层按批内块序
+        发该块的段帧。一次调用发完所有层，不把单批拆到多个 tick。无待发时
+        直接返回。
+        """
+        with self._pending_lock:
+            if not self._pending_sends:
+                return
+            pending = list(self._pending_sends.items())
+            self._pending_sends.clear()
+            cancelled = set(self._cancelled_blocks)
+            live: list[tuple[str, list[Any]]] = []
+            snapshot_ids: list[str] = []
+            for request_id, blocks in pending:
+                snapshot_ids.extend(block.block_id for block in blocks)
+                remaining = [
+                    block for block in blocks if block.block_id not in cancelled
+                ]
+                if remaining:
+                    live.append((request_id, remaining))
+            cursors = {
+                request_id: self._layer_cursor.get(request_id, 0)
+                for request_id, _ in live
+            }
+        if not live:
+            with self._pending_lock:
+                for request_id, _ in pending:
+                    self._layer_cursor.pop(request_id, None)
+                for block_id in snapshot_ids:
+                    self._cancelled_blocks.discard(block_id)
+            return
         with self._send_lock:
+            self._flush_live(live, cursors, snapshot_ids)
+
+    def _flush_live(
+        self,
+        pending: list[tuple[str, list[Any]]],
+        cursors: dict[str, int],
+        snapshot_ids: list[str],
+    ) -> None:
+        try:
             sock = self._ensure_connection()
             if sock is None:
-                scheduler = self._scheduler
-                if scheduler is not None:
-                    scheduler.on_block_failed(block.block_id, "connect_failed")
+                self._fail_pending(pending, "connect_failed")
                 return
-            offset = self._offsets.get(block.block_id, 0)
-            # 块按层序连发层段帧（R73）：第 l 段寻址 = lookup 偏移 + l×层段字节，
-            # 长度取层段字节（D146）。单层（L=1）时偏移即 lookup 偏移、长度即
-            # 块字节，是整块请求的特例形态，存储发送端路径不变（D148）。
-            try:
-                for layer_no in range(self._num_layers):
-                    send_frame(
-                        sock,
-                        Frame(
-                            type=FRAME_REQUEST,
-                            block_id=block.block_id,
-                            segment_offset=offset + layer_no * self._layer_bytes,
-                            length=self._layer_bytes,
-                        ),
-                    )
-                if self._timing:
-                    self._send_ns[block.block_id] = time.monotonic_ns()
-            except (ConnectionError, OSError) as exc:
-                self._close_socket()
-                scheduler = self._scheduler
-                if scheduler is not None:
-                    scheduler.on_block_failed(
-                        block.block_id, f"send_error:{type(exc).__name__}"
-                    )
+            # 段寻址 = lookup 偏移 + l×层段字节（D146）。
+            offsets = {
+                block.block_id: self._offsets.get(block.block_id, 0)
+                for _, blocks in pending
+                for block in blocks
+            }
+            # 首帧账本（M1）：发首帧前按请求去重记一条。
+            for request_id, blocks in pending:
+                if not request_id or request_id in self._first_frame_seen:
+                    continue
+                self._first_frame_seen.add(request_id)
+                get_ledger().record(
+                    "first_frame", request_id=request_id, blocks=len(blocks)
+                )
+            if self._timing:
+                # 发送时刻在发首帧前记录（P10）：同一 flush 内取同一个时钟
+                # 读数，首段回执早于发送完成时读数仍非负。
+                send_ns = time.monotonic_ns()
+                for _, blocks in pending:
+                    for block in blocks:
+                        self._send_ns[block.block_id] = send_ns
+            for layer_no in range(self._num_layers):
+                for request_id, blocks in pending:
+                    if layer_no < cursors.get(request_id, 0):
+                        continue
+                    sent = 0
+                    for block in blocks:
+                        with self._pending_lock:
+                            if block.block_id in self._cancelled_blocks:
+                                continue
+                        send_frame(
+                            sock,
+                            Frame(
+                                type=FRAME_REQUEST,
+                                block_id=block.block_id,
+                                segment_offset=offsets[block.block_id]
+                                + layer_no * self._layer_bytes,
+                                length=self._layer_bytes,
+                            ),
+                        )
+                        sent += 1
+                    if sent:
+                        with self._pending_lock:
+                            self._layer_cursor[request_id] = layer_no + 1
+                        # 发送进度账本（M3）：每发完一个请求的一层记一条，
+                        # 不逐帧记。
+                        get_ledger().record(
+                            "send_layer",
+                            request_id=request_id,
+                            layer_no=layer_no,
+                            blocks=sent,
+                        )
+        except (ConnectionError, OSError) as exc:
+            self._close_socket()
+            self._fail_pending(pending, f"send_error:{type(exc).__name__}")
+        finally:
+            with self._pending_lock:
+                for request_id, _ in pending:
+                    self._layer_cursor.pop(request_id, None)
+                for block_id in snapshot_ids:
+                    self._cancelled_blocks.discard(block_id)
+
+    def _fail_pending(
+        self, pending: list[tuple[str, list[Any]]], reason: str
+    ) -> None:
+        """按既有块失败语义上报一批待发块（连接或发送失败）。"""
+        scheduler = self._scheduler
+        if scheduler is None:
+            return
+        for _, blocks in pending:
+            for block in blocks:
+                scheduler.on_block_failed(block.block_id, reason)
+
+    def _drop_pending(
+        self, request_id: str, block_ids: Sequence[str] | frozenset[str] = ()
+    ) -> None:
+        """请求终态时清掉待发批次与层游标，并标记其失败块不再发送。"""
+        with self._pending_lock:
+            self._pending_sends.pop(request_id, None)
+            self._layer_cursor.pop(request_id, None)
+            if block_ids:
+                self._cancelled_blocks.update(block_ids)
+
+    def _drop_pending_block(self, block_id: str) -> None:
+        """块失败时把它从待发批次里摘掉，剩余层段不再发送。"""
+        with self._pending_lock:
+            self._cancelled_blocks.add(block_id)
+            for request_id, blocks in list(self._pending_sends.items()):
+                remaining = [
+                    block for block in blocks if block.block_id != block_id
+                ]
+                if remaining:
+                    self._pending_sends[request_id] = remaining
+                else:
+                    self._pending_sends.pop(request_id, None)
 
     def _ensure_connection(self) -> socket.socket | None:
         if self._sock is not None:

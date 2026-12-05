@@ -159,6 +159,24 @@ pin 清单只记块哈希与到期时刻。
 
 send done 的 layer 字段记发送介质（sendfile 或 zerocopy）；批次按连接聚合，相邻块完成间隔超过 100 毫秒拆批；发送失败与写期限到期同打点位置，reason 记错误文本。
 
+## 请求账本
+
+connector 进程可经环境变量 `KVFERRY_REQUEST_LEDGER` 指定一个 JSONL 文件，逐请求记录准入、登记、首帧、发送进度、层就绪与结束事件。变量为空时不建文件、不写行，记录函数直接返回。路径在写入时解析，路径变化后重建文件句柄；打开或写入失败只记一次告警并关闭账本，后续记录静默丢弃，业务路径不受影响。
+
+每条记录固定带 `t_ms`（单调时钟毫秒）、`event` 与事件字段。事件与字段：
+
+| 事件 | 字段 | 触发点 |
+|:--|:--|:--|
+| admission | request_id、result（admit 或 deny）、blocks、queue_blocks、rate_bytes_per_ms、est_ms、remaining_ms、rate_source、reason | 准入放行与拒绝两条分支各一条，拒绝时 reason 为 queue_overrun |
+| register | request_id、blocks、deadline_ms、remaining_ms、budget_ms、reanchored | 传输登记完成、期限重锚后 |
+| first_frame | request_id、blocks | 请求首个帧发出前 |
+| send_layer | request_id、layer_no、blocks | 每发完一个请求的一层 |
+| layer_ready | request_id、layer_no | 层内全部块装配齐 |
+| done | request_id、result、failed、completed、bytes、duration_ms | 请求进入终态，result 取 ok 或 failed |
+| abort | request_id、completed、failed、bytes、duration_ms、reason | 撤读与期限撤读收尾 |
+
+`send_layer` 与 `layer_ready` 按层各记一条，不逐帧记；`done` 的 bytes 是该请求本次传输的字节数，bench 报告的成功取回字节只聚合 `result=ok`、failed 为 0 且 completed 大于 0 的最后一条 `done`。
+
 接收端打点位置与字段：
 
 | 打点                                     | 级别      | 字段                                                          |

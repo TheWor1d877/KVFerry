@@ -491,3 +491,92 @@ def test_report_dir_rejects_existing(bench, tmp_path):
     plan = _plan(bench, tmp_path, (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")))
     with pytest.raises(RuntimeError, match="拒绝覆盖"):
         bench.layered.report_dir(tmp_path / "root", plan, explicit=existing)
+
+# ---- connector 账本汇总（M1） ----
+
+def _write_ledger(path, events):
+    with open(path, "w", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def test_summarize_ledger_takes_last_lifecycle(bench, tmp_path):
+    path = tmp_path / "connector_ledger.jsonl"
+    _write_ledger(
+        path,
+        [
+            {"t_ms": 100, "event": "register", "request_id": "r1", "blocks": 2},
+            {"t_ms": 110, "event": "first_frame", "request_id": "r1", "blocks": 2},
+            {"t_ms": 120, "event": "layer_ready", "request_id": "r1", "layer_no": 0},
+            {
+                "t_ms": 200,
+                "event": "done",
+                "request_id": "r1",
+                "blocks": 2,
+                "completed": 2,
+                "failed": 0,
+                "bytes": 128,
+                "duration_ms": 100,
+                "result": "ok",
+            },
+            {
+                "t_ms": 300,
+                "event": "admission",
+                "request_id": "r1",
+                "result": "admit",
+                "blocks": 2,
+                "queue_blocks": 0,
+                "rate_bytes_per_ms": 5,
+                "est_ms": 10,
+                "remaining_ms": 500,
+            },
+            {"t_ms": 310, "event": "register", "request_id": "r1", "blocks": 2},
+            {"t_ms": 330, "event": "first_frame", "request_id": "r1", "blocks": 2},
+            {"t_ms": 340, "event": "layer_ready", "request_id": "r1", "layer_no": 0},
+            {
+                "t_ms": 360,
+                "event": "done",
+                "request_id": "r1",
+                "blocks": 2,
+                "completed": 2,
+                "failed": 0,
+                "bytes": 128,
+                "duration_ms": 50,
+                "result": "ok",
+            },
+            {
+                "t_ms": 50,
+                "event": "admission",
+                "request_id": "r2",
+                "result": "reject",
+                "blocks": 2,
+                "queue_blocks": 3,
+                "rate_bytes_per_ms": 2,
+                "est_ms": 700,
+                "remaining_ms": 500,
+                "reason": "queue_overrun",
+            },
+        ],
+    )
+    summary = bench.layered.summarize_ledger(path)
+    assert summary["requests"] == 2
+    assert summary["admitted"] == 1
+    assert summary["rejected"] == 1
+    assert summary["queue_overrun"] == 1
+    assert summary["rate_bytes_per_ms_p50"] == 3.5
+    assert summary["queue_blocks_p50"] == 1.5
+    assert summary["queue_blocks_max"] == 3
+    assert summary["est_ms_p50"] == 355
+    assert summary["remaining_ms_p50"] == 500
+    assert summary["first_frame_ms_p50"] == 20
+    assert summary["first_layer_ms_p50"] == 30
+    assert summary["done"] == 1
+    assert summary["abort"] == 0
+    assert summary["completed_blocks"] == 2
+    assert summary["failed_blocks"] == 0
+    assert summary["est_ms_gt_remaining_ms"] == 1
+
+
+def test_summarize_ledger_missing_file_is_skipped(bench, tmp_path):
+    summary = bench.layered.summarize_ledger(tmp_path / "missing.jsonl")
+    assert "skipped" in summary

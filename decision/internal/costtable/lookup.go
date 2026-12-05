@@ -77,10 +77,14 @@ func (t *Tables) ForwardDiscount(decodeBatch, prefillTokens int) float64 {
 	return gridValue(t.t3Forward, decodeBatch, prefillTokens, true)
 }
 
-// BackwardBoost 返回 T3 反向增幅（D28），坐标为拟发在飞块数与 decode 批。
+// BackwardBoost 返回 T3 反向增幅比值（D28），坐标为拟发在飞块数与 decode 批。
 // 坐标落格间时先向不占便宜方向取整到格点再取值，不插值（R17）：增幅取两邻格
-// 较高值一侧，偏差压向重算一侧。
+// 较高值一侧，偏差压向重算一侧。基线行已在加载时剔除（D94、R64），只剩下界
+// 增幅行时按它钳制；子表无增幅行时按无增幅 1 兜底。
 func (t *Tables) BackwardBoost(inflightBlocks, decodeBatch int) float64 {
+	if len(t.t3Reverse) == 0 {
+		return 1
+	}
 	return gridValue(t.t3Reverse, inflightBlocks, decodeBatch, false)
 }
 

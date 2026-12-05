@@ -51,7 +51,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.v1.outputs import KVConnectorOutput
 
-from .baseline import StepTimeBaseline, load_static_baseline
+from .baseline import (
+    StepTimeBaseline,
+    load_fetch_capacity_bytes_per_ms,
+    load_static_baseline,
+)
 from .buffer import AttachedPinnedRegion, SharedPinnedAllocator
 from .config import ConfigError, TransferConfig, validate_config
 from .conn import StepStatsHub
@@ -71,6 +75,7 @@ from .hooks import (
     report_enabled,
 )
 from .layer import LayerAggregator
+from .ledger import get_ledger
 from .lookup import GrpcLookupClient, LookupResult
 from .metrics import (
     MODE_OVERLAP,
@@ -106,17 +111,26 @@ _NO_BLOCK_TRACE_LIMIT = 8192
 # 调度步不再查询决策服务（D67 命中查询只在该请求首次进入查询口时发生）。
 _DECISION_SETTLED_LIMIT = 8192
 
-# 准入预留账上限（D180）：决策已放行但槽位未分配、传输未登记的请求仍会占住
-# 传输队列，准入按请求预留块数；登记、撤读、请求结束与 abort 释放，上限防
+# 准入预留账上限（D180、P15）：决策已放行未完成的请求占住传输能力，准入按请求
+# 预留块数；预留覆盖到完成、失败或撤读，登记只刷新块数与期限、不释放，上限防
 # 长会话内存泄漏。
 _ADMISSION_RESERVED_LIMIT = 8192
-# 放行到登记间隔的 EWMA 系数：间隔由调度步与槽位等待支配，单次采样抖动大，
-# 取 0.3 平滑，首条采样直接采用。
-_ENQUEUE_LAG_EWMA_ALPHA = 0.3
 # 准入核算安全系数（分子/分母）：实测聚合速率有窗口抖动，排空时间留四分之一
 # 余量，宁可少取回也不让请求卡在期限出口。
 _ADMISSION_SAFETY_NUM = 5
 _ADMISSION_SAFETY_DEN = 4
+# 速率兜底（字节/毫秒）：代价表不可用且窗口也没有样本时，准入仍需一个正速率
+# 才能算排空时间。该值只在两级依据都缺失时使用（P13：有表时按静态能力减占用
+# 估算，不再用单请求低端值顶替整条路径能力）。
+_ADMISSION_RATE_FLOOR_BYTES_PER_MS = 15 * 1024 * 1024 // 1000
+# 在途占用比例上限（P13，对齐决策侧 inflightRatioCap）：剩余能力保留至少
+# 一成，避免实测聚合速率瞬时超过表值 p25 时 1−ratio 归零或为负，把准入
+# 除数压到零。
+_ADMISSION_OCCUPANCY_RATIO_CAP = 0.9
+# 期限重锚后的绝对预算上限（D182）：登记时以查询锚点取出相对预算再重锚到
+# 登记时刻，重锚会拉长总等待；上限约束单次取回的预算，超出按失败处理，
+# 避免把期限推到分钟级。
+_MAX_DEADLINE_BUDGET_MS = 30_000
 
 # 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
@@ -244,11 +258,36 @@ def _build_control_config(extra: dict[str, Any]) -> TransferConfig:
     return cfg
 
 
-def _build_transfer_config(extra: dict[str, Any]) -> TransferConfig:
+def _derive_recv_buffer_mib(
+    extra: dict[str, Any], kv_cache_config: Any
+) -> int | None:
+    """按引擎 KV 池容量推导接收中转区缺省容量（P14）。
+
+    中转区槽数必须覆盖单请求可能的最深前缀：层间流水要等一层在全部块上收齐
+    才放行，接收槽少一个块就有一批块进不了接收区，层等待到期后整请求 abort
+    （P14 冒烟：缺省 64MiB 对 7MiB 块只有 9 槽，前缀超过 9 块的请求 layer 0
+    等到期限）。单请求前缀块数上界就是引擎 KV 池块数，按 num_blocks × 块字节
+    折算 MiB 即所需容量；推导不出（无缓存布局、无块字节）时返回 None，保持
+    TransferConfig 既有缺省。
+    """
+    block_bytes = _transfer_block_bytes(extra, kv_cache_config)
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    if block_bytes <= 0 or num_blocks <= 0:
+        return None
+    total_bytes = block_bytes * num_blocks
+    mib = -(-total_bytes // (1024 * 1024))
+    # 不把缺省压到旧缺省以下：小块模型（池容量小于 64MiB）仍保留旧容量。
+    return mib if mib > 64 else 64
+
+
+def _build_transfer_config(
+    extra: dict[str, Any], kv_cache_config: Any = None
+) -> TransferConfig:
     """从 extra_config 解析运输引擎六键与回路口径七键（D60、D97）。
 
     运输引擎与回路口径共用 TransferConfig，但解析分开：运输键非法只让运输
-    装配失败，不影响 stats 旁路的既有装配口径。
+    装配失败，不影响 stats 旁路的既有装配口径。recv_buffer_mib 未显式配置时
+    按引擎 KV 池容量推导（P14），显式配置以显式值为准。
     """
     values: dict[str, Any] = {
         key: convert(extra[key])
@@ -265,6 +304,10 @@ def _build_transfer_config(extra: dict[str, Any]) -> TransferConfig:
             values[key] = raw
         else:
             values[key] = convert(raw)
+    if "recv_buffer_mib" not in extra:
+        derived_mib = _derive_recv_buffer_mib(extra, kv_cache_config)
+        if derived_mib is not None:
+            values["recv_buffer_mib"] = derived_mib
     cfg = TransferConfig(**values)
     validate_config(cfg)
     return cfg
@@ -451,9 +494,9 @@ class Binding:
     deadline_ms: int
     num_computed_tokens: int
     external_tokens: int
-    # 期限锚点（D71）：决策查询发起时刻的自钟读数（毫秒），0 表示无锚不平移。
-    # 传输登记推迟到 update_state_after_alloc，期限在登记时按锚点差值平移到
-    # 入队时刻，决策与登记之间的调度等待不进取回预算。
+    # 期限锚点（D182）：决策查询发起时刻的自钟读数（毫秒）。传输登记推迟到
+    # update_state_after_alloc，登记时以锚点取出相对预算再重锚到登记时刻，
+    # 决策与登记之间的调度等待不进取回预算。
     deadline_anchor_ms: int = 0
     # 决策输出的逐块期限（D68）；空时统一用 deadline_ms（D56 同请求各块同值）。
     block_deadlines: tuple[int, ...] = ()
@@ -1519,6 +1562,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         # worker 侧绑定，hub.block_bytes 在多进程形态恒为空；块字节按配置键
         # 或缓存布局在构造期推导，供准入折算队列排空时间。
         self._block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
+        # 准入静态能力上限（P13）：取代价表 T1 tcp-loopback p25 带宽，与决策
+        # 侧期限同一行（local 映射 tcp-loopback，D91）。表不可用时为 None，
+        # 准入退回窗口实测与低端兜底（既有降级路径）。
+        self._fetch_capacity_bytes_per_ms = self._load_fetch_capacity()
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
         # force_action 旁路动作（D125）：强制对照组由 bench 装配层经
         # kv_connector_extra_config 的 force_action 键下发，vLLM 加载路径与显式
@@ -1617,11 +1664,13 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 已给出不可取回结论的请求：chunked prefill 每步都会进查询口，同请求
         # 重复查询只会重复得到同一结论，登记后直接按重算放行。
         self._decision_settled: OrderedDict[str, None] = OrderedDict()
-        # 准入预留账（D180）：request_id → (预留块数, 放行时刻)。放行到传输
-        # 登记之间这些块必然占住队列，其他请求的准入核算要计入；登记时释放
-        # 并把间隔喂进 EWMA，收尾清理入口与 _decision_settled 同两处加 abort。
-        self._admission_reserved: OrderedDict[str, tuple[int, int]] = OrderedDict()
-        self._enqueue_lag_ms: float | None = None
+        # 准入预留账（D180、P15）：request_id → (预留块数, 刷新时刻, 块期限)。
+        # 预留覆盖放行到完成、失败或撤读的整个生命周期，其他请求的准入核算
+        # 按它扣减能力占用；传输登记只刷新块数与期限，不释放。块期限用于把
+        # 预留块折算成速率份额（P15）。
+        self._admission_reserved: OrderedDict[str, tuple[int, int, int]] = (
+            OrderedDict()
+        )
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
         self._finished_recving: set[str] = set()
@@ -1906,6 +1955,15 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return None
 
+    @staticmethod
+    def _load_fetch_capacity() -> int | None:
+        """读准入静态能力上限（P13）：T1 tcp-loopback p25 带宽，字节/毫秒。
+
+        表库根未配置或表不可用时返回 None，准入退回运行时窗口与低端兜底；
+        该接口只服务准入估算，不挡引擎加载。
+        """
+        return load_fetch_capacity_bytes_per_ms()
+
     def _step_interval_s(self) -> float | None:
         """引擎 decode 计时的 connector 侧读数：相邻两个纯 decode 步的时钟差。
 
@@ -1998,7 +2056,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return None
         try:
-            cfg = _build_transfer_config(extra)
+            cfg = _build_transfer_config(extra, self._kv_cache_config)
             block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
             engine = TransferEngine(
                 storage_addr=str(storage_addr),
@@ -2218,64 +2276,120 @@ class KVFerryConnector(KVConnectorBase_V1):
             return None
         deadlines = tuple(b.deadline_ms for b in blocks)
         nodes = tuple(b.node_id for b in blocks)
-        # 准入排队校验（D100 速率窗口、D180 队列口径）：决策按表行稳态带宽
+        # 准入排队校验（D100 速率窗口、D183 队列口径）：决策按表行稳态带宽
         # 估的取回成本不含并发积压，批量请求同时放行时后到请求排在已有块流
         # 之后，期限到点仍收不齐。用调度器积压块数、其他请求的已放行未登记
-        # 预留与本请求块字节折算排空时间，再加上放行到登记的历史间隔，超过
-        # 期限即改走重算，避免层间等待被超期取回拖住。强制动作与承诺取回
-        # 不受此限（D125、D126）。
+        # 预留与本请求块字节折算排空时间，超过期限即改走重算，避免层间等待
+        # 被超期取回拖住。强制动作与承诺取回不受此限（D125、D126）。
         if self._force_action == 0 and not must_fetch:
             overrun = self._admission_overrun(len(blocks), deadlines)
             if overrun is not None:
-                queue_blocks, est_ms, remaining_ms = overrun
+                queue_blocks, est_ms, remaining_ms, rate_bytes_per_ms = overrun
+                get_ledger().record(
+                    "admission",
+                    request_id=request_id,
+                    result="reject",
+                    blocks=len(blocks),
+                    queue_blocks=queue_blocks,
+                    rate_bytes_per_ms=rate_bytes_per_ms,
+                    est_ms=est_ms,
+                    remaining_ms=remaining_ms,
+                    rate_source=self._admission_rate_source(),
+                    reason="queue_overrun",
+                )
                 logger.info(
                     "kvferry upstream decision request_id=%s blocks=%d "
                     "prefix_depth=%d queue_blocks=%d est_ms=%d remaining_ms=%d "
-                    "result=queue_overrun",
+                    "rate_bytes_per_ms=%d result=queue_overrun",
                     request_id,
                     len(blocks),
                     start_block,
                     queue_blocks,
                     est_ms,
                     remaining_ms,
+                    rate_bytes_per_ms,
                 )
                 return None
-        # 放行即预留：加上本请求块数直到传输登记或撤读收尾（D180），同一步
-        # 后续请求的准入核算才不会把兄弟请求占用的队列当成空。
-        self._note_admission_grant(request_id, len(blocks))
+            # 放行分支同样落账（M1）：est_ms/remaining_ms 按拒绝分支同一口径，
+            # 速率或块字节不可算时记空值，速率与队列块数仍照常写。
+            (
+                queue_blocks,
+                est_ms,
+                remaining_ms,
+                rate_bytes_per_ms,
+            ) = self._admission_reading(len(blocks), deadlines)
+            get_ledger().record(
+                "admission",
+                request_id=request_id,
+                result="admit",
+                blocks=len(blocks),
+                queue_blocks=queue_blocks,
+                rate_bytes_per_ms=rate_bytes_per_ms,
+                est_ms=est_ms,
+                remaining_ms=remaining_ms,
+                rate_source=self._admission_rate_source(),
+                reason=None,
+            )
+        # 放行即预留：加上本请求块数，覆盖到请求完成、失败或撤读（D180）。
+        # 传输登记只刷新块数与期限，不释放；否则预留只在 PENDING 的几毫秒内
+        # 存在，后续请求的准入核算读不到任何在途请求（P15）。
+        self._note_admission_grant(request_id, len(blocks), min(deadlines))
         return len(blocks), deadlines, nodes, min(deadlines)
 
     def _admission_overrun(
         self, blocks: int, deadlines: tuple[int, ...]
-    ) -> tuple[int, int, int] | None:
-        """取回准入的排队排空校验：返回 (积压块数, 预估毫秒, 剩余毫秒)。
+    ) -> tuple[int, int, int, int] | None:
+        """取回准入的排队排空校验：返回 (积压块数, 预估毫秒, 剩余毫秒,
+        速率读数)。
 
-        积压取调度器待发加在飞块数与其他请求的已放行未登记预留；速率取传输
-        引擎窗口的聚合搬运速率，再叠加放行到登记间隔的 EWMA，覆盖决策之后
-        引擎调度放行与槽位等待吃掉的期限。期限已过期时不看速率样本直接拒绝：
-        拥塞期窗口常读零，放过过期取回只会把层等待拖到分钟级。排空时间乘安全
-        系数后向上取整；期限缺失时不拦截。
+        积压块数只作观测与账本口径，分子只按本请求 `blocks` 折算排空时间；
+        其他请求的能力占用（含已放行到完成整个生命周期的预留请求）统一走
+        `_admission_rate` 的分母预留需求，不再计这里的分母块数。同一批块
+        若既压分母又进分子，估算会被放大两次（P15）。
+        期限已过期时不看速率样本直接拒绝：拥塞期窗口常读零，放过过期取回只会
+        把层等待拖到分钟级。排空时间乘安全系数后向上取整；期限缺失时不拦截。
         """
         if not deadlines:
             return None
-        queue_blocks = int(self._queue_length()) + self._reserved_blocks()
+        queue_blocks = int(self._queue_length())
         remaining_ms = min(deadlines) - self._clock()
         if remaining_ms <= 0:
-            return queue_blocks, 0, remaining_ms
-        rate = int(self._inflight_bytes_per_ms())
-        block_bytes = int(self._block_bytes or 0)
+            # 过期不看速率样本，日志侧速率读数记 0。
+            return queue_blocks, 0, remaining_ms, 0
+        rate = self._admission_rate()
+        block_bytes = self._admission_block_bytes()
         if block_bytes <= 0:
-            raw_bytes = self._hub.block_bytes
-            block_bytes = int(raw_bytes) if raw_bytes else 0
-        if rate <= 0 or block_bytes <= 0:
             return None
-        scaled = (queue_blocks + blocks) * block_bytes * _ADMISSION_SAFETY_NUM
+        scaled = blocks * block_bytes * _ADMISSION_SAFETY_NUM
         transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
-        lag_ms = int(self._enqueue_lag_ms or 0)
-        est_ms = lag_ms + transfer_ms
-        if est_ms <= remaining_ms:
+        if transfer_ms <= remaining_ms:
             return None
-        return queue_blocks, est_ms, remaining_ms
+        return queue_blocks, transfer_ms, remaining_ms, rate
+
+    def _admission_reading(
+        self, blocks: int, deadlines: tuple[int, ...]
+    ) -> tuple[int, int | None, int | None, int]:
+        """准入放行分支的观测读数（M1）：不参与放行判定，口径与
+        _admission_overrun 一致。
+
+        积压块数只作观测值写入返回元组与账本；分子只按本请求 `blocks`
+        折算，其他请求的能力占用走 `_admission_rate` 的分母预留需求。
+        返回 (积压块数, 预估毫秒, 剩余毫秒, 速率读数)；速率或块字节不可算时
+        预估毫秒记 None，期限缺失时剩余毫秒记 None。
+        """
+        queue_blocks = int(self._queue_length())
+        rate = self._admission_rate()
+        if not deadlines:
+            return queue_blocks, None, None, rate
+        remaining_ms = min(deadlines) - self._clock()
+        if remaining_ms <= 0:
+            return queue_blocks, 0, remaining_ms, rate
+        block_bytes = self._admission_block_bytes()
+        if block_bytes <= 0:
+            return queue_blocks, None, remaining_ms, rate
+        scaled = blocks * block_bytes * _ADMISSION_SAFETY_NUM
+        transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
+        return queue_blocks, transfer_ms, remaining_ms, rate
 
     @staticmethod
     def _dump_lookup_hashes(request_id: str, prefix: tuple[str, ...]) -> None:
@@ -2326,6 +2440,15 @@ class KVFerryConnector(KVConnectorBase_V1):
         决策查询同进程，窗口可直接读。速率窗口记录全部请求的聚合搬运速率，即
         「在途占用」分母口径，不做按请求拆分。视图无该出口（测试替身或降级
         形态）、调度器未就绪或窗口无数据返回 0，决策侧保持现状口径。
+
+        读 0 的实际成因（P15 核实）：生产调度进程里装配中心 fetch 位挂的就是
+        TransferEngine，出口链路完整（TransferEngine.inflight_bytes_per_ms →
+        Scheduler.inflight_bytes_per_ms → RateWindow）；worker 侧把 `_fetch`
+        换成 SharedRegionFetchView 只影响 worker 实例，调度侧读的是装配中心
+        位。RateWindow 只在块首次收满时记样本（scheduler._handle_block_done），
+        且要求窗口内至少两个样本、跨度非零；突发批次在前几秒没有任何块完成，
+        准入口读到的必然是 None→0。因此 0 值表示「还没有完成样本」，不是速率
+        出口缺失；跨进程回传窗口读数没有必要性（窗口在调度进程内）。
         """
         view = self._fetch_view()
         reader = getattr(view, "inflight_bytes_per_ms", None)
@@ -2338,6 +2461,90 @@ class KVFerryConnector(KVConnectorBase_V1):
         if not callable(reader):
             return 0
         return reader()
+
+    def _admission_block_bytes(self) -> int:
+        """准入折算用的单块字节：配置/缓存布局推导值优先，其次装配中心读数。"""
+        block_bytes = int(self._block_bytes or 0)
+        if block_bytes <= 0:
+            raw_bytes = self._hub.block_bytes
+            block_bytes = int(raw_bytes) if raw_bytes else 0
+        return block_bytes
+
+    def _reserved_rate_demand(self) -> int:
+        """已放行未完成请求按剩余期限折算的速率需求份额，字节/毫秒（P15）。
+
+        预留从决策放行持续到请求完成、失败或撤读，传输登记只刷新块数与
+        期限，不释放，因此在途请求同样计入。每个预留请求的块字节除以它的
+        剩余期限，即该请求按期交付至少需要的速率；加总得到路径必须留出的
+        能力。剩余期限按预留账的块期限算，已过期的按 1ms 计（需求顶上能力
+        上限，由比例钳位兜住）。这部分只进 `_admission_rate` 的分母占用，
+        不进 `_admission_overrun` 的排队分子，同一批块不会既压分母又进分子。
+        """
+        block_bytes = self._admission_block_bytes()
+        if block_bytes <= 0:
+            return 0
+        now = self._clock()
+        demand = 0
+        for blocks, _, deadline_ms in self._admission_reserved.values():
+            remaining_ms = deadline_ms - now
+            if remaining_ms <= 0:
+                remaining_ms = 1
+            nbytes = int(blocks) * block_bytes
+            demand += -(-nbytes // remaining_ms)
+        return demand
+
+    def _admission_rate(self) -> int:
+        """准入排空估算的剩余能力，字节/毫秒（P13、P15）。
+
+        口径：静态能力上限（T1 该路径 p25 带宽）减去占用比例，占用比例按决策
+        侧同一上限钳到 0.9，剩余至少保留一成。占用由两项相加（P15）：
+        1. 窗口实测聚合速率（已登记在飞请求的完成吞吐）；
+        2. 已放行未完成请求按剩余期限折算的速率需求（`_reserved_rate_demand`）。
+        两项覆盖不同口径（窗口是在飞请求的完成吞吐读数，预留账是按剩余
+        期限折算的全部已放行未完成请求），相加不重复；A 轮突发起点窗口无
+        完成样本，只看窗口会把路径当空载，准入按 0.9GiB/s 估，实际共享
+        速率约 0.44GiB/s（P15 根因）。
+
+        其他请求的能力占用全部在这里按速率份额扣减：`_admission_overrun`
+        与 `_admission_reading` 的分子只算本请求块数，同一块只算一次。
+        表不可用时退回窗口实测（有预留需求按同一比例扣减），窗口也无样本
+        再退回低端兜底（保持既有降级路径）。
+        """
+        capacity = self._fetch_capacity_bytes_per_ms
+        window = int(self._inflight_bytes_per_ms())
+        demand = self._reserved_rate_demand()
+        if capacity and capacity > 0:
+            occupancy = window + demand
+            ratio = occupancy / capacity if occupancy > 0 else 0.0
+            if ratio > _ADMISSION_OCCUPANCY_RATIO_CAP:
+                ratio = _ADMISSION_OCCUPANCY_RATIO_CAP
+            remaining = int(capacity * (1.0 - ratio))
+            return remaining if remaining > 0 else 1
+        if window > 0:
+            if demand > 0:
+                ratio = demand / window
+                if ratio > _ADMISSION_OCCUPANCY_RATIO_CAP:
+                    ratio = _ADMISSION_OCCUPANCY_RATIO_CAP
+                remaining = int(window * (1.0 - ratio))
+                return remaining if remaining > 0 else 1
+            return window
+        return _ADMISSION_RATE_FLOOR_BYTES_PER_MS
+
+    def _admission_rate_source(self) -> str:
+        """准入速率来源（P13、P15）：table_capacity 空载表值、table_remaining
+        表值减窗口占用、table_reserved 表值减「窗口加预留需求」占用、window
+        表不可用退回窗口、window_reserved 表不可用时窗口扣预留需求、floor
+        两级都缺。"""
+        capacity = self._fetch_capacity_bytes_per_ms
+        window = int(self._inflight_bytes_per_ms())
+        demand = self._reserved_rate_demand()
+        if capacity and capacity > 0:
+            if demand > 0:
+                return "table_reserved"
+            return "table_remaining" if window > 0 else "table_capacity"
+        if window > 0:
+            return "window_reserved" if demand > 0 else "window"
+        return "floor"
 
     def _scheduler_queue_length(self) -> int:
         """期限等待项的队列长度代理（D180）：调度器积压块数。
@@ -2355,41 +2562,38 @@ class KVFerryConnector(KVConnectorBase_V1):
         return scheduler.pending_block_count() + scheduler.inflight_block_count()
 
     def _reserved_blocks(self) -> int:
-        """已放行未登记请求占用的预留块数（D180）。
+        """已放行未完成请求占用的预留块数（D180、P15）。
 
-        这部分块尚未进调度器队列，`_scheduler_queue_length` 读不到，但传输
-        登记后必然排在其他请求之前，准入核算按预留计入。登记、撤读与收尾
-        释放，账本随请求数有界。
+        这部分块随请求进度进入调度器队列前 `_scheduler_queue_length` 读
+        不到；它们的资源需求由 `_reserved_rate_demand` 压准入分母（P15），
+        本读数只作观测口径保留。预留从放行持续到完成、失败或撤读，登记只
+        刷新块数与期限、不释放，账本随请求数有界。
         """
-        return sum(blocks for blocks, _ in self._admission_reserved.values())
+        return sum(blocks for blocks, _, _ in self._admission_reserved.values())
 
-    def _note_admission_grant(self, request_id: str, blocks: int) -> None:
-        """登记决策放行但尚未发起传输的块（D180）。"""
+    def _note_admission_grant(
+        self, request_id: str, blocks: int, deadline_ms: int
+    ) -> None:
+        """登记放行预留的块数与块期限（D180、P15）。
+
+        预留从决策放行持续到请求完成、失败或撤读，覆盖整个请求生命周期。
+        传输登记时再次调用刷新实际登记块数与重锚后的期限，不释放；只有
+        请求确实不再取回时才由 `_release_admission_grant` 清账。
+        """
         reserved = self._admission_reserved
-        reserved[request_id] = (int(blocks), self._clock())
+        reserved[request_id] = (int(blocks), self._clock(), int(deadline_ms))
         reserved.move_to_end(request_id)
         while len(reserved) > _ADMISSION_RESERVED_LIMIT:
             reserved.popitem(last=False)
 
-    def _release_admission_grant(
-        self, request_id: str, *, sample_lag: bool = False
-    ) -> None:
-        """释放准入预留；sample_lag 只在真正发起传输登记时喂间隔。
+    def _release_admission_grant(self, request_id: str) -> None:
+        """释放准入预留（D180、P15）。
 
-        撤读、请求结束与 abort 的释放不代表调度间隔，喂进 EWMA 会把基线
-        拉向错误值；登记时刻的间隔取本机单调时钟差值。
+        只在请求确实不再取回时调用：撤读、映射失败、期限预算非法、abort、
+        请求结束与终态回报。传输登记不释放，登记只刷新块数与期限；预留
+        覆盖请求整个生命周期，供其他请求的准入核算扣减能力占用。
         """
-        item = self._admission_reserved.pop(request_id, None)
-        if item is None or not sample_lag:
-            return
-        lag = max(0, self._clock() - item[1])
-        if self._enqueue_lag_ms is None:
-            self._enqueue_lag_ms = float(lag)
-        else:
-            self._enqueue_lag_ms = (
-                (1.0 - _ENQUEUE_LAG_EWMA_ALPHA) * self._enqueue_lag_ms
-                + _ENQUEUE_LAG_EWMA_ALPHA * lag
-            )
+        self._admission_reserved.pop(request_id, None)
 
     def _note_no_block(self, request_id: str) -> bool:
         """登记 no_block 查询并返回是否该请求首次；集合有界防内存泄漏。
@@ -2684,22 +2888,56 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 先落映射与占位状态再放锁：登记回调可能同步触发 D61 回调
             # （期限立即到期时撤读链路会回到 on_request_done），回调需要
             # 重新拿本锁，不能在锁内调用。
-            # 期限重锚到入队时刻（D71 锚点口径）：决策期限锚在决策服务的
-            # 决策时刻，决策查询与传输登记之间隔着引擎调度放行，槽位等待
-            # 不可预知；等待期内传输未开始、重算也未开始，期限按锚点差值
-            # 平移，相对预算（等待项加重算项）不被调度等待吃掉，入队即
-            # 过期的立即撤读不再发生。
-            shift = max(0, self._clock() - binding.deadline_anchor_ms)
-            binding.deadline_ms += shift
-            binding.block_deadlines = tuple(
-                deadline + shift for deadline in binding.block_deadlines
+            # 期限重锚到登记时刻（D182）：决策期限锚在决策查询时刻，查询与
+            # 传输登记之间隔着引擎调度与槽位等待，等待期内传输与重算都未
+            # 开始。先以锚点取出相对预算，再以登记时刻重锚，期限只覆盖传输
+            # 与重算，不被调度等待吃掉；绝对预算超上限时按失败处理（见
+            # _MAX_DEADLINE_BUDGET_MS）。
+            anchor = binding.deadline_anchor_ms
+            now = self._clock()
+            budget_ms = binding.deadline_ms - anchor
+            block_budgets = tuple(
+                deadline - anchor for deadline in binding.block_deadlines
             )
+            if budget_ms <= 0 or (
+                block_budgets and max(block_budgets) > _MAX_DEADLINE_BUDGET_MS
+            ):
+                self._release_admission_grant(request_id)
+                reason = (
+                    "deadline_budget_nonpositive"
+                    if budget_ms <= 0
+                    else "deadline_budget_exceeds_cap"
+                )
+                # 保留 FAILED 登记：失败计划经 build_connector_meta 下发给
+                # worker 才会触发重算；删登记会让已放行外部令牌的请求永远
+                # 等不到装载或失败回调。与映射校验失败路径同口径。
+                self._settle_failed_locked(binding, reason)
+                logger.warning(
+                    "kvferry upstream alloc request_id=%s budget_ms=%d "
+                    "result=budget_rejected reason=%s",
+                    request_id,
+                    budget_ms,
+                    reason,
+                )
+                return
+            binding.deadline_ms = now + budget_ms
+            binding.block_deadlines = tuple(now + b for b in block_budgets)
             binding.mappings = mappings
             binding.phase = BindingPhase.TRANSFERRING
 
-        # 真正发起传输登记：释放准入预留并把放行到登记的间隔喂进 EWMA
-        # （D180），后续请求的准入核算据此覆盖调度放行与槽位等待。
-        self._release_admission_grant(request_id, sample_lag=True)
+        # 传输登记只刷新预留块数与重锚后的期限，不释放（P15）：预留要覆盖
+        # 整个请求生命周期，在途请求的能力占用继续由 `_reserved_rate_demand`
+        # 计入准入分母；释放只在请求确实不再取回时发生。
+        self._note_admission_grant(request_id, len(mappings), binding.deadline_ms)
+        get_ledger().record(
+            "register",
+            request_id=request_id,
+            blocks=len(mappings),
+            deadline_ms=binding.deadline_ms,
+            remaining_ms=binding.deadline_ms - self._clock(),
+            budget_ms=budget_ms,
+            reanchored=True,
+        )
         registrar = self._registrar or self._hub.registrar
         try:
             registrar(binding)
@@ -2718,10 +2956,11 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         logger.info(
             "kvferry upstream alloc request_id=%s mapped_blocks=%d "
-            "prefix_depth=%d result=mapped",
+            "prefix_depth=%d budget_ms=%d reanchored=true result=mapped",
             request_id,
             len(mappings),
             binding.start_block,
+            budget_ms,
         )
 
     def _settle_failed_locked(self, binding: Binding, reason: str) -> None:

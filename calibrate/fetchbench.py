@@ -355,9 +355,16 @@ class _CudaRuntime:
         ]
         lib.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
         lib.cuStreamCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
-        lib.cuMemAllocHost.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
-        lib.cuMemAlloc.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
-        lib.cuMemcpyHtoDAsync.argtypes = [
+        # 新版驱动只保留 _v2 符号的实现，非版本化入口返回 201。
+        lib.cuMemAllocHost_v2.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_size_t,
+        ]
+        lib.cuMemAlloc_v2.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_size_t,
+        ]
+        lib.cuMemcpyHtoDAsync_v2.argtypes = [
             ctypes.c_uint64,
             ctypes.c_void_p,
             ctypes.c_size_t,
@@ -365,7 +372,7 @@ class _CudaRuntime:
         ]
         lib.cuStreamSynchronize.argtypes = [ctypes.c_void_p]
         lib.cuMemFreeHost.argtypes = [ctypes.c_void_p]
-        lib.cuMemFree.argtypes = [ctypes.c_uint64]
+        lib.cuMemFree_v2.argtypes = [ctypes.c_uint64]
         self._check(lib.cuInit(0))
         device = ctypes.c_int()
         self._check(lib.cuDeviceGet(ctypes.byref(device), 0))
@@ -383,7 +390,7 @@ class _CudaRuntime:
 
     def alloc_pinned(self, size: int) -> ctypes.c_void_p:
         ptr = ctypes.c_void_p()
-        self._check(self._lib.cuMemAllocHost(ctypes.byref(ptr), ctypes.c_size_t(size)))
+        self._check(self._lib.cuMemAllocHost_v2(ctypes.byref(ptr), ctypes.c_size_t(size)))
         return ptr
 
     def free_pinned(self, ptr: ctypes.c_void_p) -> None:
@@ -391,15 +398,15 @@ class _CudaRuntime:
 
     def alloc_device(self, size: int) -> int:
         ptr = ctypes.c_uint64()
-        self._check(self._lib.cuMemAlloc(ctypes.byref(ptr), ctypes.c_size_t(size)))
+        self._check(self._lib.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(size)))
         return ptr.value
 
     def free_device(self, ptr: int) -> None:
-        self._check(self._lib.cuMemFree(ctypes.c_uint64(ptr)))
+        self._check(self._lib.cuMemFree_v2(ctypes.c_uint64(ptr)))
 
     def memcpy_h2d(self, dst_device: int, src_host: ctypes.c_void_p, size: int) -> None:
         self._check(
-            self._lib.cuMemcpyHtoDAsync(
+            self._lib.cuMemcpyHtoDAsync_v2(
                 ctypes.c_uint64(dst_device),
                 src_host,
                 ctypes.c_size_t(size),
@@ -420,7 +427,18 @@ def _cuda() -> _CudaRuntime:
 
 
 def _fill_buffer(buf, size: int) -> None:
+    """向缓冲写入随机字节；ctypes 字符数组走 memmove，其余走切片赋值。"""
+    if isinstance(buf, ctypes.Array):
+        base = ctypes.addressof(buf)
+        offset = 0
+        while offset < size:
+            chunk = min(_FILL_CHUNK_BYTES, size - offset)
+            ctypes.memmove(base + offset, os.urandom(chunk), chunk)
+            offset += chunk
+        return
     view = memoryview(buf)
+    if view.format != "B":
+        view = view.cast("B")
     offset = 0
     while offset < size:
         chunk = min(_FILL_CHUNK_BYTES, size - offset)

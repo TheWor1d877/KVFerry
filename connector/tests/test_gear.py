@@ -52,7 +52,7 @@ def _make(
         table,
         buffer,
         now,
-        sent.append,
+        lambda batch: sent.extend(batch),
         lambda event: None,
         lambda event: None,
         cap,

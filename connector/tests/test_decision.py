@@ -550,13 +550,12 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
 
 
 def test_upstream_decision_deadlines_reattach_to_alloc_clock(hub):
-    """块期限在传输登记时重锚到入队时刻（D71 锚点口径）。
+    """块期限在传输登记时重锚到登记时刻（D182）。
 
-    决策期限锚在决策服务的决策时刻（D71）；决策查询与传输登记之间隔着
-    vLLM 调度放行（update_state_after_alloc），槽位等待不可预知，等待期内
-    传输未开始、重算也未开始。期限按锚点差值平移到入队时刻，决策下发的
-    相对预算（等待项加重算项）不被调度等待吃掉，入队即过期的立即撤读不再
-    发生。
+    决策期限锚在决策查询时刻；查询与传输登记之间隔着 vLLM 调度放行
+    （update_state_after_alloc），等待期内传输未开始、重算也未开始。登记
+    时以锚点取出相对预算再重锚，决策下发的预算不被调度等待吃掉，入队即
+    过期的立即撤读不再发生。
     """
     _arm_hub(hub)
     hashes = _hashes(3)
@@ -578,13 +577,12 @@ def test_upstream_decision_deadlines_reattach_to_alloc_clock(hub):
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
     assert (tokens, is_async) == (8, False)
 
-    # 决策到入队之间引擎调度等待 3 秒：期限锚点取决策查询时刻，平移量即
-    # 调度等待时长。
+    # 决策到登记之间引擎调度等待 3 秒：预算取查询锚点差值 3000/3100ms，
+    # 登记时刻 5000 重锚为 8000/8100。
     clock.advance(3000)
     connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
 
     binding = connector._bindings["r1"]
-    # 决策期限按锚点差值平移：相对预算 3000/3100ms 从入队时刻起算。
     assert binding.deadline_ms == 8000
     assert binding.block_deadlines == (8000, 8100)
 
@@ -600,7 +598,9 @@ def test_upstream_decision_excludes_hbm_hit_prefix(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(set())
+        decision=DecisionClient(call),
+        lookup=FakeLookup(set()),
+        clock=FakeClock(),
     )
     request = _real_request("r1", hashes)
 
@@ -680,7 +680,9 @@ def test_upstream_decision_blocks_truncated_to_remaining_tokens(hub):
             ),
         )
     )
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+    )
     request = SimpleNamespace(
         request_id="r1", block_hashes=hashes, num_tokens=10  # 10 token 只够 2 块
     )
@@ -706,7 +708,9 @@ def test_upstream_decision_carries_per_block_nodes(hub):
             ),
         )
     )
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+    )
     request = _real_request("r1", hashes)
 
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
@@ -750,7 +754,9 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
             groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
         )
     )
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+    )
 
     for index, policy in enumerate(("pin", "release", None)):
         request = _real_request(f"r-{index}", hashes)
@@ -822,7 +828,9 @@ def test_upstream_decision_force_action_defaults_unspecified(hub):
             groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
         )
     )
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+    )
     request = _real_request("r1", hashes)
 
     assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
@@ -852,6 +860,7 @@ def test_upstream_decision_assembly_carries_replica_id_from_extra_config(hub, mo
             "replica_id": "replica-1",
             "layered_prefill_enabled": False,
         },
+        clock=FakeClock(),
     )
     request = _real_request("r1", hashes)
 
@@ -875,6 +884,7 @@ def test_upstream_decision_assembly_replica_id_defaults_empty(hub, monkeypatch):
     connector = _make_connector(
         lookup=FakeLookup(set()),
         extra_config={"decision_addr": "127.0.0.1:1", "layered_prefill_enabled": False},
+        clock=FakeClock(),
     )
     request = _real_request("r1", hashes)
 

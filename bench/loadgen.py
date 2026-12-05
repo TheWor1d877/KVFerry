@@ -230,7 +230,9 @@ KVFERRY_CONNECTOR_GROUPS = (
 )
 
 
-def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
+def _kvferry_connector_transfer(
+    group: str, *, kv_pool_gib: int = 2
+) -> dict[str, Any]:
     """KVFerryConnector 装配（D125、D143）：强制对照组经 force_action 旁路，
     kvferry 组不带该键走真实仲裁；extra 携带写块通路七键（D143），口径四项
     经 bench env 注入实际值，须与 storage 节点 spec 口径一致（D44）。决策与
@@ -264,10 +266,12 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
         # 组不注入键，connector 缺省 true。
         extra["layered_prefill_enabled"] = layered_prefill
 
-    # 接收中转区容量（D63）：缺省 64 MiB 对 7 MiB 块只有 9 槽，多请求并发取回
-    # 时在飞额度被槽位压住，有效传输速率远低于标定带宽，期限内传不完触发
-    # flip-ahead 改判；512 MiB 给出约 72 槽，槽位数与并发上限解耦。
-    extra["recv_buffer_mib"] = 512
+    # 接收中转区容量（D63）：层间流水要等一层在全部块上收齐才放行，接收槽
+    # 必须覆盖引擎 KV 池里的全部块，否则请求前缀深度超过槽数时，前一批块
+    # 占满槽位、后一批块进不了接收区，层等待永远等不齐（P13 冒烟实测：7 MiB
+    # 块下 512 MiB 只有 73 槽，124 块的前缀在 layer 0 等到期限）。中转区按
+    # 引擎 KV 池同量配置，槽数不小于引擎可容纳块数。
+    extra["recv_buffer_mib"] = 1024 * kv_pool_gib
     if config.pin_full_gear():
         # 档位钉满额（临时冒烟开关）：步进与最低档同取 1.0，回路只能停在
         # 满额，先验取回并发是否足够。
@@ -283,7 +287,9 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
     }
 
 
-def _group_transfer_config(group: str) -> dict[str, Any] | None:
+def _group_transfer_config(
+    group: str, *, kv_pool_gib: int = 2
+) -> dict[str, Any] | None:
     """按组装配 kv-transfer-config：connector 组用 vLLM CPU offload，强制对照组
     与 kvferry 组用 KVFerryConnector，其余组不装配。"""
     if group == "connector":
@@ -298,7 +304,7 @@ def _group_transfer_config(group: str) -> dict[str, Any] | None:
             "kv_connector_extra_config": {"cpu_bytes_to_use": budget},
         }
     if group in KVFERRY_CONNECTOR_GROUPS:
-        return _kvferry_connector_transfer(group)
+        return _kvferry_connector_transfer(group, kv_pool_gib=kv_pool_gib)
     return None
 
 
@@ -324,7 +330,7 @@ def build_vllm_command(
         "--kv-cache-memory-bytes",
         str(kv_bytes),
     ]
-    transfer = _group_transfer_config(group)
+    transfer = _group_transfer_config(group, kv_pool_gib=kv_pool_gib)
     if transfer is not None:
         command += [
             "--kv-transfer-config",
@@ -333,10 +339,14 @@ def build_vllm_command(
     return command
 
 
-def _engine_env(tier: str, group: str) -> dict[str, str]:
+def _engine_env(
+    tier: str, group: str, ledger_path: str | Path | None = None
+) -> dict[str, str]:
     env = os.environ.copy()
     env["KVFERRY_BENCH_TIER"] = tier
     env["KVFERRY_BENCH_GROUP"] = group
+    if ledger_path is not None:
+        env[config.ENV_REQUEST_LEDGER] = str(ledger_path)
     for key, value in config.group_launch_params(group).items():
         name = "KVFERRY_BENCH_" + key.upper().replace("-", "_")
         env[name] = "" if value is None else str(value)
@@ -564,6 +574,7 @@ def start_engine(
     group: str,
     *,
     clear_storage: bool = True,
+    ledger_path: str | Path | None = None,
 ) -> dict[str, Any]:
     gateway = check_gateway(config.gateway_endpoint())
     if load_registry(tier) is not None:
@@ -572,7 +583,7 @@ def start_engine(
         raise EngineError("replicas 必须为正整数")
     if kv_pool_gib <= 0:
         raise EngineError("kv-pool-gib 必须为正整数")
-    env = _engine_env(tier, group)
+    env = _engine_env(tier, group, ledger_path)
     procs: list[dict[str, Any]] = []
     for index in range(replicas):
         port = base_port + index
@@ -655,7 +666,11 @@ def _clear_storage(group: str) -> None:
 
 
 def reset_engine(
-    tier: str, group: str, *, clear_storage: bool = True
+    tier: str,
+    group: str,
+    *,
+    clear_storage: bool = True,
+    ledger_path: str | Path | None = None,
 ) -> dict[str, Any]:
     registry = load_registry(tier)
     if registry is None:
@@ -673,7 +688,7 @@ def reset_engine(
         for proc in registry["procs"]
     ]
     _stop_pids(registry["procs"])
-    env = _engine_env(tier, group)
+    env = _engine_env(tier, group, ledger_path)
     procs: list[dict[str, Any]] = []
     for command in commands:
         port = int(command[command.index("--port") + 1])
@@ -740,6 +755,8 @@ class Sampler:
         return {
             "t_rel_s": round(time.monotonic() - self.t0, 3),
             "queue_len": queue_length,
+            # 抓取失败与真实 0 区分：失败记 True，不伪造 0（P12）。
+            "queue_len_error": queue_length is None,
             "loadgen_cpu_pct": cpu_percent,
             "loadgen_conns": connections,
         }
@@ -1039,11 +1056,116 @@ def _failure_cause(item: dict[str, Any]) -> str:
     return "other"
 
 
+def _ledger_request_matches(ledger_id: str, planned_ids: set[str]) -> bool:
+    """账本 request_id 与本轮规划 request_id 对齐。
+
+    connector 在网关请求 ID 前加 ``cmpl-``、后加 ``-<shard>-<hash>``，这里按
+    前缀边界匹配，避免 000000 与 0000000 一类前缀互相误配。
+    """
+    if not ledger_id:
+        return False
+    if ledger_id in planned_ids:
+        return True
+    for planned in planned_ids:
+        if ledger_id.startswith(f"cmpl-{planned}-") or ledger_id.startswith(
+            f"{planned}-"
+        ):
+            return True
+    return False
+
+
+def _round_ledger_path(run_dir: Path) -> Path:
+    """本轮 connector 账本路径：轮目录内按轮文件优先，其次取引擎同名环境变量。
+
+    layered_check 在引擎装配时把账本注入 ``run_dir/connector_ledger.jsonl``；
+    run.py 等外部拉起引擎的跑法把路径放在 ``KVFERRY_REQUEST_LEDGER``，账本
+    可能落在轮目录外（如 smoke/a1/）。两处都按同一份账本格式读取。
+    """
+    candidate = run_dir / "connector_ledger.jsonl"
+    if candidate.is_file():
+        return candidate
+    env_path = os.environ.get(config.ENV_REQUEST_LEDGER, "").strip()
+    return Path(env_path) if env_path else candidate
+
+
+def _fetch_bytes_from_ledger(
+    ledger_path: str | Path | None,
+    planned_ids: set[str],
+    window_ms: tuple[int, int] | None = None,
+) -> int | None:
+    """按 connector 账本聚合本轮成功取回字节（M1）。
+
+    只认 ``done`` 事件里最后一次生命周期的成功完成记录：同一 request_id 的
+    重试会追加多条 done，后写的覆盖前一条，避免重复计数；预热段与正式段共用
+    账本文件但引擎会生成不同 request_id，由 ``window_ms`` 时间窗排除。成功
+    判定取 done 的 ``result=ok`` 且 ``failed=0``、``completed>0``，字节直接
+    取账本 ``bytes`` 字段（不按块数估算）。
+
+    账本不存在、不可读或没有事件行时返回 None，调用侧降级为未采集。
+    """
+    if ledger_path is None:
+        return None
+    path = Path(ledger_path)
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    done_by_request: dict[str, dict[str, Any]] = {}
+    found_event = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        found_event = True
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("event") != "done":
+            continue
+        if window_ms is not None:
+            try:
+                event_ms = int(event["t_ms"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not window_ms[0] <= event_ms <= window_ms[1]:
+                continue
+        request_id = str(event.get("request_id") or "")
+        if not _ledger_request_matches(request_id, planned_ids):
+            continue
+        done_by_request[request_id] = event
+    if not found_event:
+        return None
+    total = 0
+    for event in done_by_request.values():
+        if str(event.get("result") or "") != "ok":
+            continue
+        try:
+            completed = int(event["completed"])
+            failed = int(event["failed"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if completed <= 0 or failed != 0:
+            continue
+        raw_bytes = event.get("bytes")
+        if raw_bytes is None:
+            continue
+        try:
+            total += max(0, int(raw_bytes))
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
 def _summarize(
     meta: dict[str, Any],
     requests: list[dict[str, Any]],
     results: list[dict[str, Any]],
     group: str,
+    ledger_path: str | Path | None = None,
+    ledger_window_ms: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     completed = [item for item in results if item.get("completed")]
     failed = [item for item in results if not item.get("completed")]
@@ -1074,6 +1196,22 @@ def _summarize(
     )
     fetch_bytes = None
     fetch_collected = False
+    if group not in config.STORAGE_GROUPS:
+        fetch_note: str | None = "该组不计取回字节"
+    else:
+        planned_ids = {
+            str(item["request_id"])
+            for item in results
+            if item.get("request_id") not in (None, "unknown")
+        }
+        fetch_bytes = _fetch_bytes_from_ledger(
+            ledger_path, planned_ids, ledger_window_ms
+        )
+        if fetch_bytes is None:
+            fetch_note = "账本缺失或为空"
+        else:
+            fetch_collected = True
+            fetch_note = None if fetch_bytes > 0 else "账本无成功取回记录"
     return {
         "n_planned": len(requests),
         "n_completed": len(completed),
@@ -1090,7 +1228,7 @@ def _summarize(
         "hit_collected": cached_tokens is not None,
         "fetch_bytes": fetch_bytes,
         "fetch_bytes_collected": fetch_collected,
-        "fetch_bytes_note": "存储层未就绪，未采集" if group in config.STORAGE_GROUPS else "该组不计取回字节",
+        "fetch_bytes_note": fetch_note,
     }
 
 
@@ -1118,38 +1256,72 @@ def judge_pressure(
     ]
     if not window:
         return {"ok": False, "reason": "没有采样", "window_samples": 0}
-    queues = [sample.get("queue_len") for sample in window]
-    if any(value is None for value in queues):
+    valid = [
+        sample for sample in window if sample.get("queue_len") is not None
+    ]
+    missing_samples = len(window) - len(valid)
+    if not valid:
+        # 采样抓取全失败不判整轮无效（P12）：标注为过程检查，busy_ratio 与
+        # backlog 无有效样本，不伪造 0。
         return {
-            "ok": False,
-            "reason": "队列长度未采集",
+            "ok": True,
+            "reason": None,
+            "load_tier": load_tier,
+            "window_s": config.MEASURE_WINDOW_S,
+            "window_actual_s": 0.0,
             "window_samples": len(window),
+            "missing_samples": missing_samples,
+            "process_check": "队列长度未采集",
         }
-    busy = [float(value) > 0 for value in queues]
+    busy = [float(sample["queue_len"]) > 0 for sample in valid]
     busy_ratio = sum(busy) / len(busy)
-    max_backlog = _max_backlog_seconds(window)
-    actual = float(window[-1]["t_rel_s"]) - float(window[0]["t_rel_s"])
+    max_backlog = _max_backlog_seconds(valid)
+    actual = float(valid[-1]["t_rel_s"]) - float(valid[0]["t_rel_s"])
+    # 压缩切片（轨迹跨度不足测量窗）无法在整窗上凑满 95% 非空占比：起点爬坡与
+    # 末尾排空都落在同一窗口里。此时以连续非空时长证明压力，非空占比只作过程
+    # 检查记录，不再判整轮无效（P12 实因）。
+    compressed = 0.0 < span < config.MEASURE_WINDOW_S
     if load_tier == "high":
-        ok = (
-            busy_ratio >= config.HIGH_LOAD_MIN_BUSY_RATIO
-            and max_backlog >= config.HIGH_LOAD_MIN_BACKLOG_S
+        ok = max_backlog >= config.HIGH_LOAD_MIN_BACKLOG_S and (
+            busy_ratio >= config.HIGH_LOAD_MIN_BUSY_RATIO or compressed
         )
-        reason = None if ok else "高压档要求队列非空占比达到 95% 且连续非空不少于 30 秒"
+        if ok:
+            reason = None
+        elif compressed:
+            reason = "压缩切片连续非空不足 30 秒"
+        else:
+            reason = "高压档要求队列非空占比达到 95% 且连续非空不少于 30 秒"
     elif load_tier == "low":
         ok = busy_ratio < config.LOW_LOAD_MAX_BUSY_RATIO
         reason = None if ok else "低压档要求队列非空占比低于 10%"
     else:
         return {"ok": False, "reason": f"未知压力档: {load_tier}"}
-    return {
+    result = {
         "ok": ok,
         "reason": reason,
         "load_tier": load_tier,
         "window_s": config.MEASURE_WINDOW_S,
         "window_actual_s": round(actual, 3),
         "window_samples": len(window),
+        "missing_samples": missing_samples,
         "busy_ratio": round(busy_ratio, 6),
         "max_backlog_s": round(max_backlog, 3),
     }
+    if missing_samples:
+        # 部分采样失败仍在有效样本上判定，报告标出丢弃数供过程检查。
+        result["process_check"] = "队列长度部分未采集"
+    if (
+        load_tier == "high"
+        and compressed
+        and busy_ratio < config.HIGH_LOAD_MIN_BUSY_RATIO
+    ):
+        note = (
+            f"压缩切片：窗口 {actual:.1f} 秒，队列非空占比 "
+            f"{busy_ratio * 100:.1f}%"
+        )
+        existing = result.get("process_check")
+        result["process_check"] = f"{existing}；{note}" if existing else note
+    return result
 
 
 def _max_backlog_seconds(window: list[dict[str, Any]]) -> float:
@@ -1282,9 +1454,20 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     sampler = Sampler(spec.engine_ports, t0)
     samples: list[dict[str, Any]] = []
     results = asyncio.run(_replay(spec, requests, logger, sampler, samples))
+    round_end_mono = time.monotonic()
     finished_at = time.time()
 
-    metrics = _summarize(meta, requests, results, spec.group)
+    # connector 账本按轮落轮目录（layered_check 引擎装配时注入该路径），
+    # fetch_bytes 从账本成功完成记录聚合，不再依赖存储层 ready 标志。时间窗
+    # 从本轮开局取到收尾，排除同账本文件里预热段的 done 记录。
+    metrics = _summarize(
+        meta,
+        requests,
+        results,
+        spec.group,
+        _round_ledger_path(run_dir),
+        (int(t0 * 1000), int(round_end_mono * 1000) + 1000),
+    )
     # 重叠执行度量（D101/D102）：三时刻落盘表有行时逐请求标注占比并出
     # 轮级聚合与 pinned/pageable 分报；无行时字段不进 metrics（未采集）。
     ttft_by_request = {

@@ -73,7 +73,7 @@ def _make(
         table,
         buffer,
         now,
-        sent.append,
+        lambda batch: sent.extend(batch),
         aborts.append,
         dones.append,
         cap,

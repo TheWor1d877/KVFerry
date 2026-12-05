@@ -114,13 +114,17 @@ class DemoEngine:
             layer_aggregator=hub.layer_aggregator,
         )
 
-    def _send(self, block) -> None:
-        self.sent.append(block.block_id)
+    def _send(self, batch) -> None:
+        # 发送回调按批交付（R116）：逐块记账并排完成定时器。
         import threading
 
-        timer = threading.Timer(SEND_DELAY_S or self.send_delay_s, self._complete, args=(block,))
-        timer.daemon = True
-        timer.start()
+        for block in batch:
+            self.sent.append(block.block_id)
+            timer = threading.Timer(
+                SEND_DELAY_S or self.send_delay_s, self._complete, args=(block,)
+            )
+            timer.daemon = True
+            timer.start()
 
     def _complete(self, block) -> None:
         import time

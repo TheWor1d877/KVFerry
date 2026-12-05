@@ -295,9 +295,9 @@ def test_engine_dispatch_forwards_fetch_start():
     without_on = engine(on_fetch_start=None)
     try:
         block = SimpleNamespace(request_id="r1", block_seq=0, block_id="a0")
-        with_on._send_request(block)  # 连接失败路径不影响取点（出队即发起）
+        with_on._send_request([block])  # 连接失败路径不影响取点（出队即发起）
         assert started == ["r1"]
-        without_on._send_request(block)  # 未注入零开销直通
+        without_on._send_request([block])  # 未注入零开销直通
     finally:
         with_on.close()
         without_on.close()

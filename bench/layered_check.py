@@ -103,6 +103,196 @@ def assert_trace_reproducible(
         )
 
 
+def _p50(values: list[Any]) -> float | None:
+    numbers = [
+        float(value)
+        for value in values
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    ]
+    if not numbers:
+        return None
+    return recheck._percentile(numbers, 50)
+
+
+def _last_lifecycle(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """取请求最后一段生命周期（P11 账本口径）。
+
+    warmup 与正式轮共用引擎，同一 request_id 会有两段生命周期；以最后一次
+    register 为锚，向前带上同段的 admission。锚前遇到 done/abort 说明上段
+    已结束，不再向前取。
+    """
+    register_indexes = [
+        index
+        for index, event in enumerate(events)
+        if event.get("event") == "register"
+    ]
+    if register_indexes:
+        start = register_indexes[-1]
+        for index in range(start - 1, -1, -1):
+            kind = events[index].get("event")
+            if kind in ("done", "abort"):
+                break
+            if kind == "admission":
+                start = index
+                break
+        return events[start:]
+    admission_indexes = [
+        index
+        for index, event in enumerate(events)
+        if event.get("event") == "admission"
+    ]
+    return events[admission_indexes[-1]:] if admission_indexes else events
+
+
+def summarize_ledger(
+    paths: str | Path | list[str] | list[Path] | tuple[str | Path, ...],
+) -> dict[str, Any]:
+    """从 connector 账本汇总每请求观测读数（M1）。
+
+    文件缺失给 skipped 口径不报错；每请求只取最后一段生命周期（最后一次
+    register 起，含同段 admission），warmup 段不计。
+    """
+    if isinstance(paths, (str, Path)):
+        path_list: list[str | Path] = [paths]
+    else:
+        path_list = list(paths)
+    events_by_request: dict[str, list[dict[str, Any]]] = {}
+    found = False
+    for raw_path in path_list:
+        path = Path(raw_path)
+        if not path.is_file():
+            continue
+        found = True
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            request_id = event.get("request_id")
+            if request_id is None:
+                continue
+            events_by_request.setdefault(str(request_id), []).append(event)
+    if not found:
+        return {"skipped": "connector_ledger.jsonl 缺失"}
+
+    requests = 0
+    admitted = 0
+    rejected = 0
+    queue_overrun = 0
+    done_count = 0
+    abort_count = 0
+    completed_blocks = 0
+    failed_blocks = 0
+    est_gt_remaining = 0
+    rates: list[Any] = []
+    queue_blocks_values: list[Any] = []
+    est_values: list[Any] = []
+    remaining_values: list[Any] = []
+    first_frame_values: list[Any] = []
+    first_layer_values: list[Any] = []
+
+    for events in events_by_request.values():
+        lifecycle = _last_lifecycle(events)
+        if not lifecycle:
+            continue
+        requests += 1
+        admission = None
+        register = None
+        first_frame = None
+        first_layer = None
+        done = None
+        abort = None
+        for event in lifecycle:
+            kind = event.get("event")
+            if kind == "admission":
+                admission = event
+            elif kind == "register":
+                register = event
+            elif kind == "first_frame" and first_frame is None:
+                first_frame = event
+            elif (
+                kind == "layer_ready"
+                and int(event.get("layer_no", -1)) == 0
+                and first_layer is None
+            ):
+                first_layer = event
+            elif kind == "done":
+                done = event
+            elif kind == "abort":
+                abort = event
+        if admission is not None:
+            result = admission.get("result")
+            if result == "admit":
+                admitted += 1
+            elif result == "reject":
+                rejected += 1
+            if admission.get("reason") == "queue_overrun":
+                queue_overrun += 1
+            rates.append(admission.get("rate_bytes_per_ms"))
+            queue_blocks_values.append(admission.get("queue_blocks"))
+            est_values.append(admission.get("est_ms"))
+            remaining_values.append(admission.get("remaining_ms"))
+            est_ms = admission.get("est_ms")
+            remaining_ms = admission.get("remaining_ms")
+            if isinstance(est_ms, (int, float)) and isinstance(
+                remaining_ms, (int, float)
+            ):
+                if est_ms > remaining_ms:
+                    est_gt_remaining += 1
+        anchor = register.get("t_ms") if register is not None else None
+        if isinstance(anchor, (int, float)):
+            if first_frame is not None and isinstance(
+                first_frame.get("t_ms"), (int, float)
+            ):
+                first_frame_values.append(first_frame["t_ms"] - anchor)
+            if first_layer is not None and isinstance(
+                first_layer.get("t_ms"), (int, float)
+            ):
+                first_layer_values.append(first_layer["t_ms"] - anchor)
+        if done is not None:
+            done_count += 1
+            completed_blocks += int(done.get("completed") or 0)
+            failed_blocks += int(done.get("failed") or 0)
+        if abort is not None:
+            abort_count += 1
+            if done is None:
+                completed_blocks += int(abort.get("completed") or 0)
+                failed_blocks += int(abort.get("failed") or 0)
+
+    numeric_queue = [
+        float(value)
+        for value in queue_blocks_values
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    ]
+    return {
+        "requests": requests,
+        "admitted": admitted,
+        "rejected": rejected,
+        "queue_overrun": queue_overrun,
+        "rate_bytes_per_ms_p50": _p50(rates),
+        "queue_blocks_p50": _p50(queue_blocks_values),
+        "queue_blocks_max": max(numeric_queue) if numeric_queue else None,
+        "est_ms_p50": _p50(est_values),
+        "remaining_ms_p50": _p50(remaining_values),
+        "first_frame_ms_p50": _p50(first_frame_values),
+        "first_layer_ms_p50": _p50(first_layer_values),
+        "done": done_count,
+        "abort": abort_count,
+        "completed_blocks": completed_blocks,
+        "failed_blocks": failed_blocks,
+        "est_ms_gt_remaining_ms": est_gt_remaining,
+    }
+
+
 def collect_round_artifacts(
     run_dir: Path,
     group: str,
@@ -134,6 +324,8 @@ def collect_round_artifacts(
                 )
             )
     metrics = meta.get("metrics") or {}
+    validity = meta.get("validity") or {}
+    pressure = validity.get("pressure") or {}
     return {
         "group": group,
         "rep": rep,
@@ -141,6 +333,8 @@ def collect_round_artifacts(
         "ttft_ms": ttft,
         "layer_waits": waits,
         "trace_sha256": str(meta.get("trace_sha256") or ""),
+        "process_check": pressure.get("process_check"),
+        "connector_ledger_path": str(run_dir / "connector_ledger.jsonl"),
     }
 
 
@@ -162,9 +356,19 @@ def summarize_group_rounds(
             "ttft_p50_ms": recheck._percentile(list(art["ttft_ms"].values()), 50),
             "n_wait_records": len(art["layer_waits"]),
             "prefill_wait_p50_ms": recheck._percentile(list(totals.values()), 50),
+            "process_check": art.get("process_check"),
+            "connector_ledger": art.get("connector_ledger"),
         }
     buckets = layer_metrics.bucket_layer_waits(waits)
     totals = layer_metrics.per_request_wait_totals(waits)
+    process_checks = sorted(
+        {str(art["process_check"]) for art in rounds if art.get("process_check")}
+    )
+    ledger_paths = [
+        art["connector_ledger_path"]
+        for art in rounds
+        if art.get("connector_ledger_path")
+    ]
     return {
         "ttft_p50_ms": recheck._percentile(ttft, 50),
         "ttft_p99_ms": recheck._percentile(ttft, 99),
@@ -173,6 +377,12 @@ def summarize_group_rounds(
         "layer_distribution": buckets,
         "distribution_reading": layer_metrics.classify_layer_distribution(buckets),
         "n_wait_records": len(waits),
+        "process_check": process_checks,
+        "connector_ledger": (
+            summarize_ledger(ledger_paths)
+            if ledger_paths
+            else {"skipped": "connector_ledger.jsonl 缺失"}
+        ),
         "runs": runs,
     }
 
@@ -244,6 +454,8 @@ def run_layered_check(
                         f"轮产物标识不符: 请求 {group}-{rep}，"
                         f"返回 {art['group']}-{art['rep']}"
                     )
+                if "connector_ledger" in result:
+                    art["connector_ledger"] = result["connector_ledger"]
                 if baseline_sha is None:
                     baseline_sha = art["trace_sha256"]
                 else:
@@ -298,6 +510,10 @@ def make_engine_hook(plan: LayeredPlan) -> ENGINE_HOOK:
 
     def hook(cell: config.Cell, group: str, rep: int) -> None:
         keep_storage = plan.share_warmup and group != first_group
+        run_dir = config.round_dir(
+            plan.tier, group, cell.cell_id, plan.mode, rep
+        )
+        ledger_path = run_dir / "connector_ledger.jsonl"
         if rep == 1:
             loadgen.start_engine(
                 tier=plan.tier,
@@ -307,9 +523,15 @@ def make_engine_hook(plan: LayeredPlan) -> ENGINE_HOOK:
                 replicas=plan.replicas,
                 group=group,
                 clear_storage=not keep_storage,
+                ledger_path=ledger_path,
             )
         else:
-            loadgen.reset_engine(plan.tier, group, clear_storage=not keep_storage)
+            loadgen.reset_engine(
+                plan.tier,
+                group,
+                clear_storage=not keep_storage,
+                ledger_path=ledger_path,
+            )
         if group in LAYERED_GROUPS:
             loadgen.start_decision_for_round(
                 tier=plan.tier,
@@ -359,7 +581,11 @@ def make_round_runner(plan: LayeredPlan) -> ROUND_RUNNER:
             # 间隔自然覆盖该窗口，本编排 warmup 与正式轮共用同一引擎，需要
             # 显式等待。共用预热时第二组也留该窗，覆盖第一组尾批的传播余量。
             time.sleep(config.WARMUP_SETTLE_S)
-        return loadgen.run_round(spec)
+        result = loadgen.run_round(spec)
+        result["connector_ledger"] = summarize_ledger(
+            Path(result["run_dir"]) / "connector_ledger.jsonl"
+        )
+        return result
 
     return runner
 

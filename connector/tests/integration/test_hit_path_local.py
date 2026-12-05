@@ -118,14 +118,18 @@ class DemoEngine:
         for timer in self._timers:
             timer.cancel()
 
-    def _send(self, block) -> None:
-        self.sent.append(block.block_id)
-        if self.send_delay_s <= 0:
-            self._complete(block)
-        else:
-            timer = threading.Timer(self.send_delay_s, self._complete, args=(block,))
-            timer.daemon = True
-            timer.start()
+    def _send(self, batch) -> None:
+        # 发送回调按批交付（R116）：逐块记账并按延迟排完成。
+        for block in batch:
+            self.sent.append(block.block_id)
+            if self.send_delay_s <= 0:
+                self._complete(block)
+            else:
+                timer = threading.Timer(
+                    self.send_delay_s, self._complete, args=(block,)
+                )
+                timer.daemon = True
+                timer.start()
             self._timers.append(timer)
 
     def _complete(self, block) -> None:

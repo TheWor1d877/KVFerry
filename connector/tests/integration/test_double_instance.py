@@ -212,15 +212,17 @@ class Pipeline:
             cap,
         )
 
-    def _send_request(self, block) -> None:
-        send_frame(
-            self.sock,
-            Frame(
-                type=FRAME_REQUEST,
-                block_id=block.block_id,
-                segment_offset=self.offset_of[block.block_id],
-            ),
-        )
+    def _send_request(self, batch) -> None:
+        # 发送回调按批交付（R116）：测试桩逐块发整块请求帧。
+        for block in batch:
+            send_frame(
+                self.sock,
+                Frame(
+                    type=FRAME_REQUEST,
+                    block_id=block.block_id,
+                    segment_offset=self.offset_of[block.block_id],
+                ),
+            )
 
     def _copy_to_hbm(self, payload: memoryview, block_id: str, _offset: int) -> None:
         if self.aborted:
