@@ -1,15 +1,53 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
+	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
+	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 )
+
+// TestSwapEventWriterAdaptsToFallbackEventTable 覆盖切换事件写入适配（D188）：
+// 切换事件经适配器落退回与降级事件表，行 kind 取表版本切换并携前后版本号与
+// 切换时刻。
+func TestSwapEventWriterAdaptsToFallbackEventTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fallback.jsonl")
+	w := swapEventWriter{w: fallback.NewFileWriter(path)}
+	if err := w.AppendSwap(costtable.SwapEvent{
+		TimestampMs: 1234,
+		FromVersion: "20260101T000101Z",
+		ToVersion:   "20260101T000201Z",
+	}); err != nil {
+		t.Fatalf("append swap: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read events: %v", err)
+	}
+	var e fallback.Event
+	if err := json.Unmarshal(data, &e); err != nil {
+		t.Fatalf("unmarshal event: %v", err)
+	}
+	if e.Kind != costtable.EventTableSwitch {
+		t.Errorf("kind = %q, want %s（D188）", e.Kind, costtable.EventTableSwitch)
+	}
+	if e.FromVersion != "20260101T000101Z" || e.ToVersion != "20260101T000201Z" {
+		t.Errorf("versions = (%q, %q), want switch from and to（D188）", e.FromVersion, e.ToVersion)
+	}
+	if e.TimestampMs != 1234 {
+		t.Errorf("timestamp = %d, want 1234", e.TimestampMs)
+	}
+}
 
 // TestLoadFormRequiresPositiveNumbers 覆盖形态配置必填项（D122）：块字节与每
 // token 字节数缺项或非正数时返回错误，错误消息带键名。
@@ -165,5 +203,66 @@ func TestBuildSinkDispatcherInjectsIntoService(t *testing.T) {
 	}
 	for _, conn := range conns {
 		_ = conn.Close()
+	}
+}
+
+// TestAssemblePromiseWithoutPath 覆盖违约事件清单路径未注入口径（D126、D206）：
+// 路径为空时写入器与拉取口都不装配，事件只打点不落盘、拉取端点不挂载。
+func TestAssemblePromiseWithoutPath(t *testing.T) {
+	writer, fetcher := assemblePromise("", telemetry.New(), telemetry.NewMetrics())
+	if writer != nil || fetcher != nil {
+		t.Errorf("writer = %v fetcher = %v, want both nil without path", writer != nil, fetcher != nil)
+	}
+}
+
+// TestAssemblePromiseWiresWriterAndFetcher 覆盖路径注入装配（D126、D206）：写
+// 入器与拉取口读同一文件，写入器追加的事件经拉取口按游标读出。
+func TestAssemblePromiseWiresWriterAndFetcher(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "promise.jsonl")
+	writer, fetcher := assemblePromise(path, telemetry.New(), telemetry.NewMetrics())
+	if writer == nil || fetcher == nil {
+		t.Fatalf("writer = %v fetcher = %v, want both assembled for non-empty path", writer != nil, fetcher != nil)
+	}
+	if err := writer.Append(promise.Event{
+		Kind:      promise.KindMissed,
+		SessionID: "sess-1",
+		RequestID: "req-1",
+		Promise:   promise.PromiseMustFetch,
+		Reason:    promise.ReasonBypassInject,
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	events, next, err := fetcher.ReadFrom(0)
+	if err != nil {
+		t.Fatalf("read from 0: %v", err)
+	}
+	if len(events) != 1 || events[0].RequestID != "req-1" || next == 0 {
+		t.Errorf("events = %+v cursor = %d, want req-1 with advanced cursor", events, next)
+	}
+}
+
+// TestAdminMuxHidesPromiseEndpointWithoutFetcher 覆盖 admin 开关复用与端点隐
+// 藏（D189、D206）：拉取口未装配时 /promise-events 不挂载（404），装配后同一
+// mux 返回 200；/healthz 挂载不受影响。
+func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
+	ready := func() bool { return true }
+	without := buildAdminMux(ready, telemetry.NewMetrics(), nil)
+	rec := httptest.NewRecorder()
+	without.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("without fetcher: code = %d, want 404", rec.Code)
+	}
+	path := filepath.Join(t.TempDir(), "promise.jsonl")
+	_, fetcher := assemblePromise(path, telemetry.New(), telemetry.NewMetrics())
+	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher)
+	rec = httptest.NewRecorder()
+	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("with fetcher: code = %d, want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("healthz code = %d, want 200", rec.Code)
 	}
 }

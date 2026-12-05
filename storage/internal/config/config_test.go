@@ -85,6 +85,18 @@ func TestDefaults(t *testing.T) {
 	if cfg.RDMAStagingPinPct != 50 {
 		t.Errorf("rdma_staging_pin_pct = %d, want 50", cfg.RDMAStagingPinPct)
 	}
+	if cfg.ProbeMode != DefaultProbeMode {
+		t.Errorf("probe_mode = %q, want %q", cfg.ProbeMode, DefaultProbeMode)
+	}
+	if cfg.ProbeIntervalS != DefaultProbeIntervalS {
+		t.Errorf("probe_interval_s = %d, want %d", cfg.ProbeIntervalS, DefaultProbeIntervalS)
+	}
+	if cfg.ProbeFailThreshold != DefaultProbeFailThreshold {
+		t.Errorf("probe_fail_threshold = %d, want %d", cfg.ProbeFailThreshold, DefaultProbeFailThreshold)
+	}
+	if cfg.ProbeSuccessThreshold != DefaultProbeSuccessThreshold {
+		t.Errorf("probe_success_threshold = %d, want %d", cfg.ProbeSuccessThreshold, DefaultProbeSuccessThreshold)
+	}
 	if DefaultEventBufferCapacity != event.DefaultCapacity {
 		t.Errorf("DefaultEventBufferCapacity = %d, want %d to match event.DefaultCapacity (D171)", DefaultEventBufferCapacity, event.DefaultCapacity)
 	}
@@ -128,6 +140,42 @@ func TestEventBufferCapacityExplicitAndInvalid(t *testing.T) {
 			t.Errorf("event_buffer_capacity %s should be rejected", value)
 		} else if !strings.Contains(err.Error(), "event_buffer_capacity") {
 			t.Errorf("error %q should mention event_buffer_capacity", err.Error())
+		}
+	}
+}
+
+// TestProbeKeysExplicitAndInvalid 覆盖盘探测四项键（D190）：显式取值生效，方式
+// 取值越界与周期、阈值的 0 与负值拒绝，不静默兜底。
+func TestProbeKeysExplicitAndInvalid(t *testing.T) {
+	content := fullRequired + "\nprobe_mode: stat\nprobe_interval_s: 60\nprobe_fail_threshold: 5\nprobe_success_threshold: 2\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.ProbeMode != "stat" {
+		t.Errorf("probe_mode = %q, want stat", cfg.ProbeMode)
+	}
+	if cfg.ProbeIntervalS != 60 {
+		t.Errorf("probe_interval_s = %d, want 60", cfg.ProbeIntervalS)
+	}
+	if cfg.ProbeFailThreshold != 5 {
+		t.Errorf("probe_fail_threshold = %d, want 5", cfg.ProbeFailThreshold)
+	}
+	if cfg.ProbeSuccessThreshold != 2 {
+		t.Errorf("probe_success_threshold = %d, want 2", cfg.ProbeSuccessThreshold)
+	}
+	for _, bad := range []string{
+		"probe_mode: udp",
+		"probe_interval_s: 0",
+		"probe_interval_s: -1",
+		"probe_fail_threshold: 0",
+		"probe_fail_threshold: -3",
+		"probe_success_threshold: 0",
+		"probe_success_threshold: -3",
+	} {
+		_, err := Load(writeConfig(t, fullRequired+"\n"+bad+"\n"))
+		if err == nil {
+			t.Errorf("config with %q should be rejected", bad)
 		}
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/passive"
+	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
@@ -42,6 +43,7 @@ const (
 	envDecisionRecordPath         = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
 	envDecisionFallbackEventPath  = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"       // 退回事件表落盘路径（D124），可选
 	envDecisionRetentionEventPath = "KVFERRY_DECISION_RETENTION_EVENT_PATH"      // 驱逐事件表落盘路径（D129、D86），可选
+	envDecisionPromiseEventPath   = "KVFERRY_DECISION_PROMISE_EVENT_PATH"        // 违约事件清单落盘路径（D126、D206），可选
 	envFormKVShape                = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
 	envFormBlockBytes             = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
 	envFormBytesPerToken          = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
@@ -58,6 +60,10 @@ const (
 
 // 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
 var _ fallback.TableStatusSource = (*costtable.Reloader)(nil)
+
+// 编译期断言（D186）：表持有 Provider 满足决策侧表快照源，仲裁、升温 Costs 与
+// 开销基准三处装配自同一 Provider。
+var _ server.CostSnapshotSource = (*costtable.Provider)(nil)
 
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
@@ -104,11 +110,9 @@ func run(args []string) int {
 		return 1
 	}
 
-	// 表版本运行期重读判据源（D132）：以启动装载结果为初始状态，判据读取点经
-	// 表库签名变化触发重读，装载失败判表版本漂移退回、装载成功恢复；重读结果
-	// 只服务退回判据与记录行表版本（D84），仲裁、升温与开销基准维持启动装载表
-	// （R88）。
-	reloader := costtable.StartReloader(tables, tableCfg.Root, tableCfg.DeclaredVersion, costtable.WithReloadLog(log))
+	// 表持有 Provider（D186）：以启动装载结果为初始状态，仲裁、升温 Costs 与
+	// 开销基准三处装配自同一 Provider，换引用由重读执行体单点写入（D186）。
+	provider := costtable.NewProvider(tables)
 
 	// 形态索引装配（D53、D122）：经 KVFERRY_DECISION_FORM_* 环境变量在启动时
 	// 重建，块字节与每 token 字节数必填，缺项或非法报错退出（D122）。
@@ -163,7 +167,7 @@ func run(args []string) int {
 			return warmup.GroupConfig{Enabled: warmupEnabled, BandwidthMbps: warmupBandwidth}
 		},
 		StatsOf:       intervals.Stats,
-		Costs:         server.WarmupCosts(tables, tp, topo),
+		Costs:         server.WarmupCosts(provider, tp, topo),
 		PathLimitMbps: func() int64 { return pathLimit },
 		BlockBytes:    blockBytes,
 		Log:           log,
@@ -177,26 +181,35 @@ func run(args []string) int {
 	steps := server.NewStepTimeCache()
 	probes := server.NewProbeSlots()
 
-	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，档位读数源注入后按
-	// 请求副本标识取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位
-	// 映射由 ArbiterService 承载（D67、D89、D91），装配期路径与拓扑经 Option 注入
-	// （D183）。
-	arb := arbitrate.New(tables, arbitrate.WithGearSource(gears))
+	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，表值经表持有 Provider
+	// 注入（D186），换引用后下一条决策按新表算；档位读数源注入后按请求副本标识
+	// 取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位映射由
+	// ArbiterService 承载（D67、D89、D91），装配期路径与拓扑经 Option 注入（D183）。
+	arb := arbitrate.New(provider, arbitrate.WithGearSource(gears))
 	arbSvc := server.NewArbiterService(querier, formCfg, arb, server.WithTransferPath(tp, topo))
 
-	// 退回状态机装配（D74、D123、D132）：表可用性判据经运行期重读判据源注入
-	// （D132）；开销判据经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存
-	// （D88）注入；探针偏差判据的信号源经探针偏差读数槽组注入（D130、D131），
-	// 未收到路径上报时聚合按无偏差处理，判据自然跳过。事件表路径可选注入
-	// （D124），未设置时事件只打点不落盘。
+	// 指标注册器（D160）：决策查询计数、耗时分布与在飞裁决 gauge 经服务侧
+	// WithMetrics 登记（D162、D163、D164），退回进入计数与状态 gauge 经退回
+	// 状态机侧登记（D165、D166），表版本切换计数经重读执行体侧登记（D205），
+	// /metrics 端点输出注册器读数（D161）。
+	metrics := telemetry.NewMetrics()
+
+	// 退回状态机装配（D74、D123、D132）：开销判据经 T4 lookup_s 与 rpc_s 基准
+	// （D28、D90）与步时间缓存（D88）注入，基准值经表持有 Provider 取当前快照表
+	// （D186）；探针偏差判据的信号源经探针偏差读数槽组注入（D130、D131），未收
+	// 到路径上报时聚合按无偏差处理，判据自然跳过。事件表路径可选注入（D124），
+	// 未设置时事件只打点不落盘；表版本切换事件落同一退回与降级事件表（D188），
+	// 与退回事件共用同一文件写入器与落盘路径。
 	fbOpts := []fallback.Option{
-		fallback.WithTables(reloader),
-		fallback.WithOverhead(server.OverheadOf(tables, steps)),
+		fallback.WithOverhead(server.OverheadOf(provider, steps)),
 		fallback.WithProbes(probes),
 		fallback.WithLog(log),
 	}
+	var swapEvents costtable.SwapEventWriter
 	if eventPath := os.Getenv(envDecisionFallbackEventPath); eventPath != "" {
-		fbOpts = append(fbOpts, fallback.WithEvents(fallback.NewFileWriter(eventPath)))
+		w := fallback.NewFileWriter(eventPath)
+		fbOpts = append(fbOpts, fallback.WithEvents(w))
+		swapEvents = swapEventWriter{w: w}
 	}
 	// 开销闸门绝对下限（D75）：整毫秒上报粒度的补偿，经 KVFERRY_OVERHEAD_FLOOR_MS
 	// 覆盖；未设置时零值由 New 落缺省 2.0ms。
@@ -207,11 +220,20 @@ func run(args []string) int {
 	} else if set {
 		fbCfg.OverheadFloorMs = v
 	}
-	// 指标注册器（D160）：决策查询计数、耗时分布与在飞裁决 gauge 经服务侧
-	// WithMetrics 登记（D162、D163、D164），退回进入计数与状态 gauge 经退回
-	// 状态机侧登记（D165、D166），/metrics 端点输出注册器读数（D161）。
-	metrics := telemetry.NewMetrics()
-	fbOpts = append(fbOpts, fallback.WithMetrics(metrics))
+
+	// 表版本运行期重读判据源（D132）：以启动装载结果为初始状态，判据读取点经
+	// 表库签名变化触发重读，装载失败判表版本漂移退回、装载成功恢复；装载成功
+	// 经表持有 Provider 原子换引用（D186），下一条决策按新表算，决策记录行表版
+	// 本取决策请求进入时快照版本（D187），换引用成功记表版本切换事件（D188），
+	// 切换事件落退回与降级事件表（D124 路径注入），切换计数经同一注册器登记
+	// （D205）。
+	reloader := costtable.StartReloader(tables, tableCfg.Root, tableCfg.DeclaredVersion,
+		costtable.WithReloadLog(log),
+		costtable.WithSwapTarget(provider),
+		costtable.WithSwapEvents(swapEvents),
+		costtable.WithReloadMetrics(metrics),
+	)
+	fbOpts = append(fbOpts, fallback.WithTables(reloader), fallback.WithMetrics(metrics))
 	fb := fallback.New(fbCfg, fbOpts...)
 	// 退回状态 gauge（D165）：采集器每次抓取读状态机 State()，0 正常 1 退回，
 	// 采集只读不写业务状态。
@@ -247,6 +269,13 @@ func run(args []string) int {
 		retEvents = retention.NewFileWriter(eventPath)
 	}
 
+	// 违约事件清单装配（D126、D206）：清单路径经 KVFERRY_DECISION_PROMISE_EVENT_PATH
+	// 可选注入，值为当轮 promise.jsonl 完整文件路径；设置时装载违约事件清单写入器
+	// 与拉取口，两者读同一文件，写入器注入后违约事件落盘留存（D126），拉取口按文
+	// 件字节偏移游标只读增量采集（D189）。键未设置时两者都不装配，事件只打点不落
+	// 盘（D126），拉取端点不挂载（D206）。
+	promiseWriter, promiseFetch := assemblePromise(os.Getenv(envDecisionPromiseEventPath), log, metrics)
+
 	// sink_remote 下发装配（D76、D129）：保留查询对沉远层指令经下发模块把块
 	// 哈希发到存储节点 SinkBlock 端点（D50 受理即执行下沉），地址经 -sink-addr
 	// 注入，逗号分隔多节点，地址串作目标标识；未配置时返回 nil 不注入，服务侧
@@ -277,7 +306,9 @@ func run(args []string) int {
 	// 档位读数槽组经 WithGearSlots 注入（D117），探针偏差读数槽组经 WithProbeSlots
 	// 注入（D131），决策记录经 WithRecorder 注入（D84、D93），退回状态机经
 	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。表
-	// 版本来源经 WithTableStatus 注入运行期重读判据源（D84、D132）。保留
+	// 版本来源经 WithTableStatus 注入运行期重读判据源（D84、D132），表快照源经
+	// WithCostTable 注入表持有 Provider（D186），决策记录行表版本取进入时快照
+	// 版本（D187）。保留
 	// 决策入口经 WithRetention 注入、间隔统计经 WithRetentionTracker 注入供决策
 	// 查询处理累计样本（D129、D77），驱逐事件表写入器经 WithRetentionEvents 注入
 	// （D86）。sink_remote 指令下发模块经 WithSinkDispatcher 注入（D76），未配置
@@ -292,11 +323,13 @@ func run(args []string) int {
 		server.WithFallback(fb),
 		server.WithRecorder(rec),
 		server.WithTableStatus(reloader),
+		server.WithCostTable(provider),
 		server.WithStepTimeCache(steps),
 		server.WithWarmup(decider),
 		server.WithRetention(retDecider),
 		server.WithRetentionTracker(intervals),
 		server.WithRetentionEvents(retEvents),
+		server.WithPromiseEvents(promiseWriter),
 		server.WithSinkDispatcher(sinkDisp),
 		server.WithDecisionLog(log),
 		server.WithMetrics(metrics),
@@ -320,14 +353,14 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, fmt.Errorf("listen admin %s: %w", *adminListen, err))
 			return 1
 		}
-		// 管理端点（D161）：-admin-listen 的 HTTP 服务挂 ServeMux，/healthz
-		// 判据不变（D87），/metrics 输出决策服务指标注册器读数（D160），指标
-		// 与健康端点同开关，-admin-listen 为空时两者都不暴露。
-		adminMux := http.NewServeMux()
-		adminMux.Handle("/healthz", healthzHandler(ready))
-		adminMux.Handle("/metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
+		// 管理端点（D161、D189）：-admin-listen 的 HTTP 服务挂 ServeMux，/healthz
+		// 判据不变（D87），/metrics 输出决策服务指标注册器读数（D160），违约事件
+		// 拉取端点 /promise-events 复用同一 admin 开关（D189），-admin-listen 为
+		// 空时三者都不暴露。拉取端点按字节偏移游标返回违约事件清单增量：游标为
+		// 文件字节偏移，响应携带新游标（D189、D206），事件清单路径未注入时拉取
+		// 端点不挂载（D206）。
 		adminSrv := &http.Server{
-			Handler:           adminMux,
+			Handler:           buildAdminMux(ready, metrics, promiseFetch),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() { _ = adminSrv.Serve(adminLis) }()
@@ -363,6 +396,49 @@ func healthzHandler(ready func() bool) http.HandlerFunc {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("not_serving\n"))
 	}
+}
+
+// buildAdminMux 组装 admin HTTP 管理端点（D161、D189）：/healthz 按 D87 判据、
+// /metrics 输出指标注册器读数（D160），违约事件拉取端点 /promise-events 复用
+// 同一 admin 开关（D189）。违约事件清单路径未注入（fetcher 为 nil）时拉取端点
+// 不挂载（D206）。
+func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", healthzHandler(ready))
+	mux.Handle("/metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
+	if promiseFetch != nil {
+		mux.Handle("/promise-events", promiseFetch)
+	}
+	return mux
+}
+
+// assemblePromise 按清单路径装配违约事件清单写入器与拉取口（D126、D206）：路
+// 径非空时两者读同一文件（D189），路径为空返回双 nil，事件只打点不落盘（D126），
+// 拉取端点不挂载（D206）。
+func assemblePromise(path string, log *telemetry.Logger, metrics *telemetry.Metrics) (promise.Writer, *promise.Fetcher) {
+	if path == "" {
+		return nil, nil
+	}
+	w := promise.NewFileWriter(path)
+	return w, promise.NewFetcher(path, promise.WithFetchLog(log), promise.WithFetchMetrics(metrics))
+}
+
+// swapEventWriter 把表版本切换事件写进退回与降级事件表（D188）：切换事件复用
+// 退回事件表的文件写入器与落盘路径（D124），行 kind 取表版本切换（D188），携
+// 切换前后版本号与切换时刻。
+type swapEventWriter struct {
+	w *fallback.FileWriter
+}
+
+// AppendSwap 把切换事件转成退回与降级事件表切换行追加写（D188），写失败返回
+// 错误由重读执行体打点不回错。
+func (s swapEventWriter) AppendSwap(e costtable.SwapEvent) error {
+	return s.w.Append(fallback.Event{
+		TimestampMs: e.TimestampMs,
+		Kind:        costtable.EventTableSwitch,
+		FromVersion: e.FromVersion,
+		ToVersion:   e.ToVersion,
+	})
 }
 
 // parseNodes 把逗号分隔的节点名单拆成集合入参，空白段忽略。

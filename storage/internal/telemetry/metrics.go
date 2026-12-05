@@ -54,6 +54,8 @@ type StorageMetrics struct {
 	PutTotal *prometheus.CounterVec
 	// EvictTotal 是驱逐计数（D157），reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch。
 	EvictTotal *prometheus.CounterVec
+	// ProbeTotal 是盘路径探测计数（D190），result 取 ok、failed。
+	ProbeTotal *prometheus.CounterVec
 }
 
 // NewStorageMetrics 建立指标集合（D153）：独立 Registry，counter 名加 kferry_storage_
@@ -73,6 +75,7 @@ func NewStorageMetrics(nodeID string) *StorageMetrics {
 	m.GetTotal = counter("get_total", "读回请求计数。", "result")
 	m.PutTotal = counter("put_total", "写入计数。", "result")
 	m.EvictTotal = counter("evict_total", "驱逐计数。", "reason")
+	m.ProbeTotal = counter("probe_total", "盘路径探测计数。", "result")
 	reg.MustRegister(m)
 	return m
 }
@@ -113,6 +116,14 @@ func (m *StorageMetrics) IncEvict(reason string) {
 		return
 	}
 	m.EvictTotal.WithLabelValues(reason).Inc()
+}
+
+// IncProbe 记盘路径探测计数（D190）。
+func (m *StorageMetrics) IncProbe(result string) {
+	if m == nil {
+		return
+	}
+	m.ProbeTotal.WithLabelValues(result).Inc()
 }
 
 // Describe 输出两个抓取期 gauge 的描述（D158、D159）。

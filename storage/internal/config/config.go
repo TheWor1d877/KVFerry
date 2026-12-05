@@ -15,6 +15,18 @@ const DefaultEventBufferCapacity = 65536
 // DefaultRDMAStagingPinPct 是 RDMA 暂存占读缓存比例的缺省上限（D182）。
 const DefaultRDMAStagingPinPct = 50
 
+// DefaultProbeMode 是盘探测方式的缺省取值（D190）：read 在可达性检查之上加
+// 探测文件写读回读，覆盖面最全。
+const DefaultProbeMode = "read"
+
+// 盘探测周期与两个阈值的缺省值（D190）：当前为部署演练回填前的临时保守值，
+// 演练实测后回填正式缺省值。
+const (
+	DefaultProbeIntervalS        = 30
+	DefaultProbeFailThreshold    = 3
+	DefaultProbeSuccessThreshold = 3
+)
+
 // Config 是存储节点运行配置，字段口径见 D42。
 type Config struct {
 	NodeID              string
@@ -51,6 +63,15 @@ type Config struct {
 	// RDMAStagingPinPct 是 RDMA 暂存占读缓存容量的比例上限（D182），缺省 50。
 	// 到达上限时 LookupBlocks 延迟回地址。
 	RDMAStagingPinPct int
+	// ProbeMode 是盘探测方式（D190），取 stat 或 read：stat 只检查数据目录与
+	// 探测文件可达，read 在 stat 之上加探测文件写读回读。
+	ProbeMode string
+	// ProbeIntervalS 是盘探测周期（D190），秒。
+	ProbeIntervalS int
+	// ProbeFailThreshold 是连续失败翻转 NOT_SERVING 的次数（D190）。
+	ProbeFailThreshold int
+	// ProbeSuccessThreshold 是连续成功恢复 SERVING 的次数（D190）。
+	ProbeSuccessThreshold int
 }
 
 type fileConfig struct {
@@ -81,6 +102,14 @@ type fileConfig struct {
 	RateLimitMbps  *int   `yaml:"rate_limit_mbps"`
 	// 空值表示未配置，缺省值由 defaults 补 50；RDMA 暂存占读缓存比例上限（D182）。
 	RDMAStagingPinPct *int `yaml:"rdma_staging_pin_pct"`
+	// 空串表示未配置，缺省值由 defaults 补 read；盘探测方式（D190）。
+	ProbeMode string `yaml:"probe_mode"`
+	// 空值表示未配置，缺省值由 defaults 补 30；盘探测周期（D190）。
+	ProbeIntervalS *int `yaml:"probe_interval_s"`
+	// 空值表示未配置，缺省值由 defaults 补 3；连续失败翻转次数（D190）。
+	ProbeFailThreshold *int `yaml:"probe_fail_threshold"`
+	// 空值表示未配置，缺省值由 defaults 补 3；连续成功恢复次数（D190）。
+	ProbeSuccessThreshold *int `yaml:"probe_success_threshold"`
 }
 
 func defaults() Config {
@@ -106,6 +135,12 @@ func defaults() Config {
 		RateLimitMbps:  0,
 		// RDMA 暂存缺省占读缓存一半，到达上限时延迟回地址（D182）。
 		RDMAStagingPinPct: DefaultRDMAStagingPinPct,
+		// 盘探测四项缺省（D190）：read 方式、30 秒周期、3 次翻转与 3 次恢复，
+		// 数值为演练回填前的临时保守值。
+		ProbeMode:             DefaultProbeMode,
+		ProbeIntervalS:        DefaultProbeIntervalS,
+		ProbeFailThreshold:    DefaultProbeFailThreshold,
+		ProbeSuccessThreshold: DefaultProbeSuccessThreshold,
 	}
 }
 
@@ -195,6 +230,18 @@ func Load(path string) (Config, error) {
 	if fc.RDMAStagingPinPct != nil {
 		cfg.RDMAStagingPinPct = *fc.RDMAStagingPinPct
 	}
+	if fc.ProbeMode != "" {
+		cfg.ProbeMode = fc.ProbeMode
+	}
+	if fc.ProbeIntervalS != nil {
+		cfg.ProbeIntervalS = *fc.ProbeIntervalS
+	}
+	if fc.ProbeFailThreshold != nil {
+		cfg.ProbeFailThreshold = *fc.ProbeFailThreshold
+	}
+	if fc.ProbeSuccessThreshold != nil {
+		cfg.ProbeSuccessThreshold = *fc.ProbeSuccessThreshold
+	}
 
 	var missing []string
 	if cfg.NodeID == "" {
@@ -239,6 +286,23 @@ func Load(path string) (Config, error) {
 	// 暂存比例取 [0, 100] 的百分数（D182）：越界拒绝，0 表示不允许暂存。
 	if cfg.RDMAStagingPinPct < 0 || cfg.RDMAStagingPinPct > 100 {
 		return Config{}, fmt.Errorf("rdma_staging_pin_pct must be in [0, 100], got %d", cfg.RDMAStagingPinPct)
+	}
+
+	// 盘探测方式只允许 stat 或 read（D190），与 transfer_path 同口径不做大小写归一。
+	if cfg.ProbeMode != "stat" && cfg.ProbeMode != "read" {
+		return Config{}, fmt.Errorf("probe_mode must be stat or read, got %q", cfg.ProbeMode)
+	}
+
+	// 盘探测周期与两个阈值必须为正整数（D190）：0 与负值无意义，非法值拒绝
+	// 而不是静默兜底。
+	if cfg.ProbeIntervalS <= 0 {
+		return Config{}, fmt.Errorf("probe_interval_s must be positive, got %d", cfg.ProbeIntervalS)
+	}
+	if cfg.ProbeFailThreshold <= 0 {
+		return Config{}, fmt.Errorf("probe_fail_threshold must be positive, got %d", cfg.ProbeFailThreshold)
+	}
+	if cfg.ProbeSuccessThreshold <= 0 {
+		return Config{}, fmt.Errorf("probe_success_threshold must be positive, got %d", cfg.ProbeSuccessThreshold)
 	}
 
 	return cfg, nil

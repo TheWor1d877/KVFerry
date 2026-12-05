@@ -5,6 +5,9 @@
 
 ## 未发布
 
+- 平台壳新增 mock 副本组件与 kind 一键拉起（D193-D198）：mock 副本进程暴露 /health 健康端点并对任意路径回 200 固定 JSON 体，网关的路由、摘除与演练链路有真实对端；deploy/overlays/mock 把三组件 base 叠加成四组件拓扑，scripts/kind_up.sh 提供 up、down、check 三个子命令，up 从空 kind 集群按建群、构建导入镜像、渲染 apply、就绪等待拉起四组件，重复执行按复用处理
+- 网关新增演练事件落盘与采集口（D22）：摘除、恢复与改路事件按 JSONL 追加落盘，新增 GET /drill-events 按游标只读返回增量事件，重复请求幂等返回同一增量，事件留存文件不丢
+- bench 新增演练编排与轮内签名锁定（D191、D192）：负载台每轮开始锁定表库签名、轮结束比对，签名变化的轮作废移隔离目录；演练编排脚本按 kill-storage、kill-replica、cut-data-plane（含 --heartbeat）三类时间线执行动作并采集网关与决策事件进演练记录，按恢复窗口参数判定命中率回落与恢复，判定与对账结论随 run_meta.json 入库，恢复请求数落 summary.csv 的 hit_recovery_requests 列
 - 代价表运行期重读升级为行为级热替换（D186、R120）：表持有收口单一 Provider，重读成功原子换引用，下一条决策按新表算，决策记录表版本与实际算术同源，切换记事件含前后版本号；bench 轮内锁定表库签名，签名变化轮作废（D191）
 - 决策服务新增违约事件拉取口：HTTP GET 带游标只读增量，事件留存文件不丢，采集不再用拉取即清空语义
 - 存储节点 readiness 接盘路径运行期翻转：盘路径不可读写时 readiness 翻转触发 k8s 重启，重启走 startup 口径校验（match 不清盘）；网络故障由决策侧失联判定兜住

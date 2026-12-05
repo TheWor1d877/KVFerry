@@ -385,7 +385,7 @@ def test_build_t1_skips_rdma_without_sink(monkeypatch, capsys):
 
 
 def test_software_roce_integration_not_in_t1(monkeypatch, capsys):
-    # R114：软件 RoCE 产出只记联调记录，不写进 t1 收益行
+    # 软件 RoCE 产出只记联调记录，不写进 t1 收益行
     def fake_rdma(path: str, block_mib: int, reps: int) -> list[float]:
         center = _linear(block_mib)
         return [center] * reps
@@ -405,11 +405,11 @@ def test_software_roce_integration_not_in_t1(monkeypatch, capsys):
 
 
 def test_software_roce_placeholders_raise(monkeypatch):
-    # D180/D181：verbs 客户端留待 M3，未注入测量时占位实现报错提醒
-    with pytest.raises(RuntimeError, match="M3"):
+    # D180/D181：verbs 客户端未接入，未注入测量时占位实现报错提醒
+    with pytest.raises(RuntimeError, match="软件 RoCE 占位实现"):
         fetchbench.measure_rdma_software_roce("rdma-hbm", 8)
-    with pytest.raises(RuntimeError, match="M3"):
+    with pytest.raises(RuntimeError, match="软件 RoCE 占位实现"):
         fetchbench.measure_mr_registration_software_roce(1024)
     monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", None)
-    with pytest.raises(RuntimeError, match="M3"):
+    with pytest.raises(RuntimeError, match="软件 RoCE 占位实现"):
         fetchbench.measure_block("rdma-pinned", 8)

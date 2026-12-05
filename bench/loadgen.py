@@ -101,6 +101,31 @@ def _probe_component_endpoints(group: str) -> None:
         raise DependencyError(str(exc)) from None
 
 
+def cost_table_signature() -> dict[str, Any] | None:
+    """代价表库签名（D191）：表库根（KVFERRY_COST_TABLE_ROOT）下全部版本
+    目录名与当前版本目录各文件的修改时刻与大小，轮内比对与锁定值不一致即
+    整轮作废。根未配置、不可读或无版本目录返回 None，该轮签名锁定跳过
+    （决策侧表缺失退回语义不受影响，D30、D36）。"""
+    root_text = os.environ.get(config.ENV_COST_TABLE_ROOT, "")
+    versions = config.table_version_dirs(root_text)
+    if not versions:
+        return None
+    current = Path(root_text).expanduser() / versions[-1]
+    files: dict[str, dict[str, int]] = {}
+    try:
+        for path in sorted(current.iterdir()):
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            files[path.name] = {
+                "mtime_ns": stat.st_mtime_ns,
+                "size": stat.st_size,
+            }
+    except OSError:
+        return None
+    return {"versions": versions, "current_files": files}
+
+
 @dataclass
 class RoundSpec:
     tier: str
@@ -1061,6 +1086,15 @@ def _summarize(
     )
     fetch_bytes = None
     fetch_collected = False
+    # 逐请求命中序列（按轨迹顺序）：n_input 与 cached_tokens 成对，缺读数
+    # 记 None；恢复窗口判定（D192）按该序列出基线与逐窗命中率。
+    hit_series = [
+        {
+            "n_input": int(request["n_input"]),
+            "cached_tokens": item.get("cached_tokens") if item else None,
+        }
+        for request, item in zip(requests, results, strict=True)
+    ]
     return {
         "n_planned": len(requests),
         "n_completed": len(completed),
@@ -1075,6 +1109,7 @@ def _summarize(
         "cached_tokens": cached_tokens,
         "prefix_hit_rate": hit_rate,
         "hit_collected": cached_tokens is not None,
+        "hit_series": hit_series,
         "fetch_bytes": fetch_bytes,
         "fetch_bytes_collected": fetch_collected,
         "fetch_bytes_note": "存储层未就绪，未采集" if group in config.STORAGE_GROUPS else "该组不计取回字节",
@@ -1264,6 +1299,22 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     logger = RoundLogger(run_dir / ROUND_LOG_NAME, identity)
     started_at = time.time()
     logger.emit("round_start", started_at=_iso(started_at), n_requests=len(requests))
+    # 轮内签名锁定（D191）：每轮 run 前锁定代价表库签名，轮结束比对，锁定值
+    # 与轮内签名不一致整轮作废；签名与不一致时刻随 run_meta.json 入库。
+    signature_locked = cost_table_signature()
+    logger.emit(
+        "signature_locked",
+        root=os.environ.get(config.ENV_COST_TABLE_ROOT, ""),
+        locked=signature_locked is not None,
+        versions=(
+            len(signature_locked["versions"]) if signature_locked is not None else 0
+        ),
+        files=(
+            len(signature_locked["current_files"])
+            if signature_locked is not None
+            else 0
+        ),
+    )
 
     t0 = time.monotonic()
     sampler = Sampler(spec.engine_ports, t0)
@@ -1285,6 +1336,20 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     )
     saturation = judge_saturation(samples)
     pressure = judge_pressure(samples, spec.cell.load_tier)
+    signature_observed = cost_table_signature()
+    signature_matched = (
+        signature_locked is None or signature_observed == signature_locked
+    )
+    signature_check: dict[str, Any] = {
+        "locked": signature_locked,
+        "observed": signature_observed,
+    }
+    if not signature_matched:
+        signature_check["mismatch_at"] = _iso()
+    signature_judge = {
+        "ok": signature_matched,
+        "reason": None if signature_matched else "轮内代价表库签名与锁定值不一致",
+    }
     reasons: list[str] = []
     if not reconciliation["ok"]:
         reasons.append(reconciliation["reason"] or "对账不通过")
@@ -1292,6 +1357,8 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         reasons.append(saturation["reason"] or "饱和判定不通过")
     if not pressure["ok"]:
         reasons.append(pressure["reason"] or "压力档不通过")
+    if not signature_judge["ok"]:
+        reasons.append(signature_judge["reason"] or "表签名不通过")
     valid = not reasons
 
     machine = config.machine_info()
@@ -1316,6 +1383,8 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         "model_tier": meta.get("model_tier"),
         "group_params": spec.group_params,
         "cost_table_version": config.cost_table_version(),
+        "cost_table_signature": signature_check,
+        "hit_recovery_params": config.hit_recovery_params(),
         "bench_code_version": config.bench_code_version(),
 
         "machine": machine,
@@ -1336,9 +1405,15 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
             "reconciliation": reconciliation,
             "saturation": saturation,
             "pressure": pressure,
+            "signature": signature_judge,
         },
     }
     record.write_run_meta(run_dir, run_meta)
+    logger.emit(
+        "signature_check",
+        matched=signature_matched,
+        mismatch_at=signature_check.get("mismatch_at"),
+    )
     logger.emit(
         "round_end",
         finished_at=_iso(finished_at),

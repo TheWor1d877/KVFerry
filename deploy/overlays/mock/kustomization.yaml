@@ -1,0 +1,22 @@
+# mock overlay 渲染入口：kubectl kustomize --load-restrictor=LoadRestrictionsNone
+# deploy/overlays/mock 输出四组件清单。deploy/ 现状为平铺结构，无 base/ 目录，
+# kustomize 禁止 overlay 引用包含自身的父目录，resources 逐个引 ../../ 下五份
+# base 清单文件；build 时需要放行 root 外文件引用（D197 落点差异，见交付说明）。
+# mock 副本镜像 newTag 与三组件条目逐字一致（D197）。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../storage-daemonset.yaml
+  - ../../decision-deployment.yaml
+  - ../../gateway-configmap.yaml
+  - ../../gateway-deployment.yaml
+  - ../../gateway-service.yaml
+  - replica-mock-service.yaml
+  - replica-mock-statefulset.yaml
+  - replica-mock-configmap.yaml
+patches:
+  - path: decision-patch.yaml
+  - path: gateway-config-patch.yaml
+images:
+  - name: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock
+    newTag: v0.1.0

@@ -6,3 +6,4 @@ issue/
 docs/*.4-*.md
 docs/*.5-*.md
 docs/rdma-plan.md
+kvferry-mock-replica

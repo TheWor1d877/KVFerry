@@ -98,7 +98,7 @@ func TestWarmupCostsSplitFetchAndMoveRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load fixture: %v", err)
 	}
-	w := WarmupCosts(tb, arbitrate.TransferRDMA, arbitrate.TopologyHBM)
+	w := WarmupCosts(costtable.NewProvider(tb), arbitrate.TransferRDMA, arbitrate.TopologyHBM)
 	sec, ok := w.RemoteFetchSec(1 << 30)
 	if !ok || math.Abs(sec-0.1255) > 1e-12 {
 		t.Errorf("remote fetch = (%v, %v), want rdma-hbm row value 0.1255", sec, ok)
@@ -113,14 +113,14 @@ func TestWarmupCostsSplitFetchAndMoveRows(t *testing.T) {
 	}
 
 	// tcp 装配下收益远层行取 tcp-remote，与搬运行同源（R117 TCP 部署两值同源）。
-	wTCP := WarmupCosts(tb, arbitrate.TransferTCP, arbitrate.TopologyPinned)
+	wTCP := WarmupCosts(costtable.NewProvider(tb), arbitrate.TransferTCP, arbitrate.TopologyPinned)
 	sec, ok = wTCP.RemoteFetchSec(1 << 30)
 	if !ok || math.Abs(sec-1.0002) > 1e-12 {
 		t.Errorf("tcp-assembly remote fetch = (%v, %v), want tcp-remote row value 1.0002", sec, ok)
 	}
 
 	// 装配期拓扑定 rdma-pinned 行（D183 映射口径一致）。
-	wPinned := WarmupCosts(tb, arbitrate.TransferRDMA, arbitrate.TopologyPinned)
+	wPinned := WarmupCosts(costtable.NewProvider(tb), arbitrate.TransferRDMA, arbitrate.TopologyPinned)
 	sec, ok = wPinned.RemoteFetchSec(1 << 30)
 	if !ok || math.Abs(sec-(6e-4+0.25)) > 1e-12 {
 		t.Errorf("pinned-assembly remote fetch = (%v, %v), want rdma-pinned row value %v", sec, ok, 6e-4+0.25)

@@ -1,5 +1,5 @@
-# 网关配置 ConfigMap：upstreams 是存储节点地址列表，存储节点为 hostNetwork
-# DaemonSet，按部署机清单把节点 IP:9100 逐个填入。
+# 网关配置 ConfigMap：upstreams 是副本地址列表（D16），真部署按部署机清单
+# 填写；mock 场景经 overlay patch 改写为逐 Pod 地址（D202、D211）。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,3 +10,5 @@ data:
     listen: :9000
     upstreams:
       - 10.0.0.11:9100
+    drill:
+      events_path: /var/lib/kvferry/drill-events.jsonl

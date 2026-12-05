@@ -91,6 +91,16 @@ SESSION_MULTI_TURN_SHARE = 0.7   # D25、R14
 SESSION_ROUNDS_RANGE = (2, 4)    # D25：多轮会话轮数采样范围（含端点）
 SESSION_ROUND_GROWTH = (256, 1024)  # D25：轮间增量 token 数范围
 
+# 命中率恢复窗口四参数（D192）：滚动升级演练的命中率恢复判定，随
+# run_meta.json 入库（D192），判定口径与 4.3 命中率恢复窗口节一致。缺省值经
+# kind 集群三类演练实测回填：200ms 请求间隔下基线 200 请求约 40 秒、窗口 50
+# 请求约 10 秒，回落窗与恢复判定按 0.95 阈值连续 2 窗收敛（实测恢复请求数
+# 100 到 550 请求）。
+HIT_RECOVERY_BASELINE_N = 200
+HIT_RECOVERY_WINDOW_W = 50
+HIT_RECOVERY_THRESHOLD = 0.95
+HIT_RECOVERY_CONSECUTIVE_WINDOWS = 2
+
 LOW_LOAD_SCALE = 0.5
 HIGH_LOAD_SCALE = 1.5
 MEASURE_WINDOW_S = 300
@@ -292,12 +302,16 @@ SUMMARY_COLUMNS = (
     "prompt_tokens",
     "cached_tokens",
     "fetch_bytes",
+    # 命中率恢复窗口（D192）：恢复请求数取各有效轮恢复判定结果的均值，
+    # 非演练轮无该判定，列留空。
+    "hit_recovery_requests",
     # 重叠执行列（D101/D102）：占比为各轮轮值（窗口时长加权）的均值，
     # pinned 主口径与 pageable 降级口径分列，首 token 时间同口径分列。
     "overlap_ratio",
     "overlap_ratio_pageable",
     "ttft_p50_pinned_ms",
     "ttft_p50_pageable_ms",
+
 )
 
 
@@ -662,18 +676,34 @@ def cost_table_version() -> str:
 
 
 def _latest_table_version(root_text: str) -> str:
+    candidates = table_version_dirs(root_text)
+    return candidates[-1] if candidates else "unknown"
+
+
+def table_version_dirs(root_text: str) -> list[str]:
+    """表库根下全部版本目录名（D29 目录命名口径），字典序升序。根未配置、
+    不可读或无版本目录返回空列表。"""
     if not root_text:
-        return "unknown"
+        return []
     root = Path(root_text).expanduser()
     try:
-        candidates = sorted(
+        return sorted(
             p.name
             for p in root.iterdir()
             if p.is_dir() and _VERSION_DIR_RE.fullmatch(p.name)
         )
     except OSError:
-        return "unknown"
-    return candidates[-1] if candidates else "unknown"
+        return []
+
+
+def hit_recovery_params() -> dict[str, Any]:
+    """命中率恢复窗口四参数（D192）：进 run_meta.json 与恢复窗口判定。"""
+    return {
+        "baseline_n": HIT_RECOVERY_BASELINE_N,
+        "window_w": HIT_RECOVERY_WINDOW_W,
+        "threshold": HIT_RECOVERY_THRESHOLD,
+        "consecutive_windows": HIT_RECOVERY_CONSECUTIVE_WINDOWS,
+    }
 
 
 

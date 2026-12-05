@@ -386,6 +386,18 @@ func run(args []string) int {
 	var ready atomic.Bool
 	ready.Store(true)
 
+	// 盘探测循环（D190）：四项参数经 D42 配置键注入，周期探测数据目录可读写，
+	// 连续失败翻转 NOT_SERVING，连续成功恢复 SERVING，翻转联动标准健康检查。
+	probe := server.NewDiskProbe(cfg.NodeID, cfg.DataDir, server.DiskProbeConfig{
+		Mode:             cfg.ProbeMode,
+		Interval:         time.Duration(cfg.ProbeIntervalS) * time.Second,
+		FailThreshold:    cfg.ProbeFailThreshold,
+		SuccessThreshold: cfg.ProbeSuccessThreshold,
+	}, nil, metrics, log)
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	defer cancelProbe()
+	go probe.Run(probeCtx)
+
 	gsrv := grpc.NewServer(grpc.MaxRecvMsgSize(server.MaxRecvMsgSize(int64(cfg.RPCMaxMessageMB))))
 	api.RegisterBlockStoreServer(gsrv, server.New(server.Deps{
 		NodeID:          cfg.NodeID,
@@ -404,8 +416,8 @@ func run(args []string) int {
 	}))
 	// 标准健康检查（grpc.health.v1，TODO B 类条目一）：与业务 gRPC 同端口，
 	// 消费方连接前探活复用此端点；就绪状态与 BlockStore 的 Ready 同源（D46），
-	// 协议选型理由见 server.NewHealth。
-	grpc_health_v1.RegisterHealthServer(gsrv, server.NewHealth(ready.Load))
+	// 运行期盘故障翻转由盘探测循环联动（D190），协议选型理由见 server.NewHealth。
+	grpc_health_v1.RegisterHealthServer(gsrv, server.NewHealthWithProbe(ready.Load, probe))
 
 	lis, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {

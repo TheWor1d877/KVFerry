@@ -346,6 +346,7 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "overlap_ratio_pageable": [],
                 "ttft_pinned": [],
                 "ttft_pageable": [],
+                "hit_recovery_requests": [],
             },
         )
         bucket["reps"] += 1
@@ -379,6 +380,13 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
         if metrics.get("fetch_bytes_collected") and metrics.get("fetch_bytes") is not None:
             bucket["fetch_collected"] = True
             bucket["fetch"] += int(metrics["fetch_bytes"])
+        # 恢复请求数（D192）：收各有效轮恢复判定结果取均值，非演练轮无该
+        # 判定不收。
+        recovery = metrics.get("hit_recovery")
+        if isinstance(recovery, dict) and recovery.get("recovery_requests") is not None:
+            bucket["hit_recovery_requests"].append(
+                float(recovery["recovery_requests"])
+            )
 
     rows: list[dict[str, Any]] = []
     for (group_name, cell_id, mode), bucket in sorted(
@@ -412,6 +420,7 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "overlap_ratio_pageable": _mean(bucket["overlap_ratio_pageable"]),
                 "ttft_p50_pinned_ms": _percentile(bucket["ttft_pinned"], 50),
                 "ttft_p50_pageable_ms": _percentile(bucket["ttft_pageable"], 50),
+                "hit_recovery_requests": _mean(bucket["hit_recovery_requests"]),
             }
         )
     return rows
@@ -464,6 +473,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     _fmt(row["prompt_tokens"]),
                     _fmt(row["cached_tokens"]),
                     _fmt(row["fetch_bytes"]),
+                    _fmt(row["hit_recovery_requests"], 1),
                     _fmt(row["overlap_ratio"], 6),
                     _fmt(row["overlap_ratio_pageable"], 6),
                     _fmt(row["ttft_p50_pinned_ms"], 3),

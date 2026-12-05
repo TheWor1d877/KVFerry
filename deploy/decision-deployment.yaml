@@ -27,9 +27,11 @@ spec:
           args:
             - "-listen"
             - ":9200"
-            # 重建窗口登记节点集合（D49）：逐机替换为实际 node_id 名单。
+            # 重建窗口登记节点集合（D49）：逐机替换为实际 node_id 名单（D210），
+            # 存储侧 node_id 经 downward API 注入调度节点名（D210），真部署按
+            # 部署机清单填写；kind mock 场景由 overlay patch 改写为集群节点名名单。
             - "-nodes"
-            - "node-1"
+            - "node-a,node-b"
             # sink_remote 下发地址（D76）：存储节点为 hostNetwork DaemonSet，业务
             # gRPC 在节点 :9100，按部署机清单逐机填入，与网关 upstreams 口径一致
             # （gateway-configmap.yaml）；存储管理端点不在此列。

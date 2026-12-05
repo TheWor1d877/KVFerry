@@ -104,6 +104,23 @@ func WithTableStatus(t fallback.TableStatusSource) QueryOption {
 	return func(s *DecisionService) { s.tbl = t }
 }
 
+// CostSnapshotSource 是决策进程代价表的快照源（D186）：Snapshot 返回当前表引用
+// 与版本号，两值同一次读取取出（D187）。生产装配注入 costtable.Provider，仲裁、
+// 升温 Costs 与开销基准三处经同一 Provider 取表（D186）。
+type CostSnapshotSource interface {
+	Snapshot() costtable.Snapshot
+}
+
+// 编译期断言（D186）：生产表持有 Provider 满足决策侧表快照源，仲裁、升温 Costs
+// 与开销基准三处装配自同一 Provider。
+var _ CostSnapshotSource = (*costtable.Provider)(nil)
+
+// WithCostTable 注入表快照源（D186）：决策请求进入时取一次快照，决策记录行与
+// 违约事件的表版本同源取该快照（D187）；未注入时表版本回落表状态来源（D84）。
+func WithCostTable(p CostSnapshotSource) QueryOption {
+	return func(s *DecisionService) { s.cost = p }
+}
+
 // WarmupDecider 是升温判定注入点（R59、D103）：决策查询处理内调用，指令随响应
 // 填充；条件不满足输出空，响应升温字段置空（D68）。
 type WarmupDecider interface {
@@ -181,14 +198,14 @@ func WithStepTimeCache(c *StepTimeCache) QueryOption {
 // WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：收益里的
 // 远层取回耗时按装配期 transfer_path 行取值（R117），搬运耗时按升温所走 TCP 路
 // 径的 tcp-remote 行取值（R117），近层按本机 NVMe 直读路径行（D89 本机口径、
-// R57），整批字节按线性加固定开销计秒；缺行返回 false（D92）。tables 为 nil 时
-// 各路查询都缺行。
-func WarmupCosts(tables *costtable.Tables, tp arbitrate.TransferPath, topo arbitrate.Topology) warmup.CostSource {
+// R57），整批字节按线性加固定开销计秒；缺行返回 false（D92）。tables 为表快照
+// 源（D186），每次查询取当前快照表；快照无表时各路查询都缺行。
+func WarmupCosts(tables CostSnapshotSource, tp arbitrate.TransferPath, topo arbitrate.Topology) warmup.CostSource {
 	return warmupTables{t: tables, tp: tp, topo: topo}
 }
 
 type warmupTables struct {
-	t    *costtable.Tables
+	t    CostSnapshotSource
 	tp   arbitrate.TransferPath // 装配期路径（D183），收益远层行随它选（R117）
 	topo arbitrate.Topology     // 装配期拓扑（D183）
 }
@@ -197,7 +214,11 @@ func (w warmupTables) fetch(path arbitrate.Path, totalBytes int64) (float64, boo
 	if w.t == nil || totalBytes <= 0 {
 		return 0, false
 	}
-	bw, fixed, ok := w.t.FetchPath(path)
+	tables := w.t.Snapshot().Tables
+	if tables == nil {
+		return 0, false
+	}
+	bw, fixed, ok := tables.FetchPath(path)
 	if !ok || bw <= 0 {
 		return 0, false
 	}
@@ -287,6 +308,7 @@ type DecisionService struct {
 	rec            *record.Writer
 	fb             *fallback.Machine
 	tbl            fallback.TableStatusSource
+	cost           CostSnapshotSource // 表快照源（D186），进入时快照版本供记录行与违约事件（D187）
 	warm           WarmupDecider
 	gears          *GearSlots         // 档位读数按副本分槽（D117），装配读数源注入仲裁（D116）
 	probes         *ProbeSlots        // 探针偏差读数按路径分槽（D131），装配信号源注入退回状态机（D74）
@@ -374,6 +396,9 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	defer cancel()
 	start := time.Now()
 	trigger := triggerMs() // 触发时点取单调毫秒（R54、D84）
+	// 表版本进入时快照（D187）：决策请求进入时从快照源取一次版本，本次决策的
+	// 记录行与违约事件表版本同源用该值，换引用只影响后续决策。
+	tableVersion := s.tableVersion()
 	bypass := req.GetForceAction() != api.ForceAction_FORCE_ACTION_UNSPECIFIED
 	bypassMissed := false
 	var resp *api.DecisionQueryResponse
@@ -455,8 +480,8 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			Action:       recordAction(resp.GetAction()),
 			Reason:       resp.GetReason(),
 			TriggerMs:    trigger,
-			Confidence:   "", // 置信档当前无来源，传空值；升温与保留侧的置信档复用已有产物（D78、D84）
-			TableVersion: s.tableVersion(),
+			Confidence:   "",           // 置信档当前无来源，传空值；升温与保留侧的置信档复用已有产物（D78、D84）
+			TableVersion: tableVersion, // 进入时快照版本（D187），与本次算术同源
 			Source:       record.SourceArbiter,
 			MustFetch:    req.GetMustFetch(),
 		}
@@ -500,7 +525,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	// 承诺违约判定（D126）：must_fetch 请求最终输出重算或不可取回即违约，本次
 	// 决策可判定的三原因落违约事件清单。
 	if req.GetMustFetch() {
-		s.missOnQuery(req, resp, bypass, bypassMissed, trigger)
+		s.missOnQuery(req, resp, bypass, bypassMissed, trigger, tableVersion)
 	}
 	// prefix_depth 以 Entries 记命中深度块数（D67）；档位读数从仲裁取当次算账
 	// 用的读数（D116），占位裁决未提供 GearCostSource 时不带档位字段。
@@ -894,8 +919,8 @@ func fetchStatusLabel(v api.FetchStatus) string {
 // missOnQuery 判 must_fetch 请求本次决策的承诺违约并落违约事件清单（D126）：
 // 旁路注入重算与旁路取回枚举不可行退回重算同记 bypass 注入，表缺失退回覆盖
 // 次之，形态不可取回第三；重算代价按命中段块数乘单块 token 数折算，档位记
-// 当次决策档位读数。
-func (s *DecisionService) missOnQuery(req *api.DecisionQueryRequest, resp *api.DecisionQueryResponse, bypass, bypassMissed bool, triggerMs int64) {
+// 当次决策档位读数；表版本取进入时快照版本（D187），与记录行同源。
+func (s *DecisionService) missOnQuery(req *api.DecisionQueryRequest, resp *api.DecisionQueryResponse, bypass, bypassMissed bool, triggerMs int64, tableVersion string) {
 	reason := ""
 	switch {
 	case bypass && req.GetForceAction() == api.ForceAction_FORCE_ACTION_RECOMPUTE:
@@ -921,7 +946,7 @@ func (s *DecisionService) missOnQuery(req *api.DecisionQueryRequest, resp *api.D
 		Promise:         promise.PromiseMustFetch,
 		Reason:          reason,
 		RecomputeTokens: int64(len(req.GetPrefixHashes())) * s.tokensPerBlock,
-		TableVersion:    s.tableVersion(),
+		TableVersion:    tableVersion, // 进入时快照版本（D187），与记录行同源
 		GearBlocks:      gearBlocks,
 		FullBlocks:      fullBlocks,
 	})
@@ -994,12 +1019,17 @@ func layerOf(resp *api.DecisionQueryResponse) string {
 	return ""
 }
 
-// tableVersion 取注入的表版本来源（D84）：未注入时记录行表版本留空。
+// tableVersion 取决策请求进入时的表版本（D187）：表快照源注入时取当前快照版
+// 本，快照引用与版本号同源（D186），本次决策的记录行与违约事件共用该值；未注
+// 入时回落表状态来源（D84），两者皆无记录行表版本留空。
 func (s *DecisionService) tableVersion() string {
-	if s.tbl == nil {
-		return ""
+	if s.cost != nil {
+		return s.cost.Snapshot().Version
 	}
-	return s.tbl.Version()
+	if s.tbl != nil {
+		return s.tbl.Version()
+	}
+	return ""
 }
 
 // triggerMs 返回触发时点读数，单调毫秒（R54），与块期限时钟同源（D56）。

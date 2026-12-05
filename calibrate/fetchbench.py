@@ -56,7 +56,7 @@ _LEN_HEADER_BYTES = 8  # 远端 sink 协议的块长度头，网络字节序 uin
 _REMOTE_SINK: tuple[str, int] | None = None  # tcp-remote 远端 sink 地址（D91）
 
 # D180/D181：RDMA 取块测量与 MR 注册耗时均抽象为可注入函数；verbs 客户端
-# 本身留待 M3，本轮只留接口与软件 RoCE 占位实现
+# 未接入，当前只留接口与软件 RoCE 占位实现，接入后替换
 _RDMA_SINK: str | None = None
 _RDMA_MEASURE: Callable[[str, int, int], list[float]] | None = None
 _MR_MEASURE: Callable[[int], float] | None = None
@@ -70,7 +70,7 @@ def set_rdma_sink(addr: str | None) -> None:
 
 
 def set_rdma_measure(measure: Callable[[str, int, int], list[float]] | None) -> None:
-    """注入 RDMA 取块测量函数；单测注入假测量，M3 注入 verbs 客户端（D180）。"""
+    """注入 RDMA 取块测量函数；单测注入假测量，verbs 客户端接入后注入 verbs 实现（D180）。"""
     global _RDMA_MEASURE
     _RDMA_MEASURE = measure
 
@@ -147,7 +147,7 @@ class FitResult:
 
 @dataclass(frozen=True)
 class RoceIntegration:
-    # R114：软件 RoCE 联调记录，只作联调，不写进 t1 收益行
+    # 软件 RoCE 联调记录，只作联调，不写进 t1 收益行
     path: str
     block_mib: int
     elapsed_s: tuple[float, ...]
@@ -175,16 +175,16 @@ def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockS
 def measure_rdma_software_roce(
     path: str, block_mib: int, reps: int = MEASURE_REPS
 ) -> list[float]:
-    # D180：软件 RoCE 路径先留接口与占位实现，verbs 网络客户端本身留待 M3；
-    # 本机软件栈跑通的产出只记联调，不进 t1 收益行（R114）
+    # D180：软件 RoCE 路径为占位实现，verbs 网络客户端未接入，接入后替换；
+    # 本机软件栈跑通的产出只记联调，不进 t1 收益行
     raise RuntimeError(
-        f"RDMA 取块探针 {path} 为软件 RoCE 占位实现，verbs 客户端留待 M3（D180）"
+        f"RDMA 取块探针 {path} 为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D180）"
     )
 
 
 def measure_mr_registration_software_roce(register_bytes: int) -> float:
-    # D181：MR 注册探针为软件 RoCE 占位实现，verbs 客户端留待 M3
-    raise RuntimeError("MR 注册探针为软件 RoCE 占位实现，verbs 客户端留待 M3（D181）")
+    # D181：MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换
+    raise RuntimeError("MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D181）")
 
 
 def _measure_rdma(path: str, block_mib: int, reps: int) -> list[float]:
@@ -207,7 +207,7 @@ def probe_roce_integration(
     block_mib: int = 64,
     reps: int = MEASURE_REPS,
 ) -> list[RoceIntegration]:
-    # R114：本机软件 RoCE 联调只产出记录，不落 t1 收益行；真 IB 双机实测
+    # 本机软件 RoCE 联调只产出记录，不落 t1 收益行；真 IB 双机实测
     # 由 build_t1_with_mr 独立产出
     measure = _RDMA_MEASURE or measure_rdma_software_roce
     records: list[RoceIntegration] = []
@@ -219,7 +219,7 @@ def probe_roce_integration(
             RoceIntegration(path=path, block_mib=block_mib, elapsed_s=tuple(times))
         )
     print(
-        "RDMA 软件 RoCE 联调记录，只记联调不进 t1 收益行（R114）",
+        "RDMA 软件 RoCE 联调记录，只记联调不进 t1 收益行",
         file=sys.stderr,
     )
     return records

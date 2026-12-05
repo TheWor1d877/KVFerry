@@ -8,11 +8,21 @@
 
 ## 网关
 
-网关当前不暴露指标端点：演练与对账的观测走日志与 /drill-events 事件接口（D22），检测延迟、摘除与改路的计数从日志与事件统计得出。接入 Prometheus 时在网关一节按通用约定补指标族清单与标签（候选：请求计数、改路计数、健康副本数 gauge），清单定稿前进 5.2 契约。
+网关当前不暴露指标端点：演练与对账的观测走日志与 /drill-events 事件接口（D22），摘除与改路的计数指标按下表定名，接入 Prometheus 时启用指标端点并按本表对接；端点未启用时计数从日志（docs/logging.md 网关节摘除、恢复、改路打点）与事件统计得出。指标名按通用约定带 `kferry_gateway_` 前缀，全部指标默认带 module=gateway 标签：
+
+| 指标名                              | 类型    | 标签   | 含义                                         |
+|-------------------------------------|---------|--------|----------------------------------------------|
+| `kferry_gateway_remove_total`       | counter | node   | 探针摘除计数，node 记被摘除副本地址（D21）   |
+| `kferry_gateway_reroute_total`      | counter | result | 改路计数，result 取 ok、failed（D20）        |
+| `kferry_gateway_healthy_upstreams`  | gauge   | 无     | 健康副本数，探针摘除与恢复联动变化（D21）    |
 
 ## 实验装置
 
 bench 不暴露抓取端点：装置产出是数据目录里的轮次统计与汇总文件，指标口径由装置指标文档定义，抓取通道与之互不替代。
+
+轮作废与表签名（D191）：每轮 run_meta.json 的 validity.signature 记表签名判定（ok、reason），顶层 cost_table_signature 记锁定值 locked、轮末观察值 observed 与不一致时刻 mismatch_at；作废轮计数按各格 quarantine/ 目录内的轮目录数统计，逐轮作废原因见 run_meta.json 的 validity.reasons。命中率恢复窗口判定（D192）按 run_meta.json 的 hit_recovery 出逐窗命中率与恢复请求数，恢复请求数随 collect 进 summary.csv 的 hit_recovery_requests 列，非演练轮该列留空。
+
+演练记录计数（D209、D201）：演练轮 run_meta.json 记录三类对账读数——演练记录文件与事件表逐条对账的条数（reconciliation 的记录行数、一致行数与差异条数，R126）、决策日志失联四态打点计数（decision_log_counts，按 disconnected、dead、recovered、connected 分计，D51 状态迁移打点条数）、传输失败违约事件计数（transport_failure_violations，按事件条数与涉及请求数分计，D126 违约事件 reason=storage_unreachable 的口径）。断数据面演练的核对口径：缺省断法传输失败违约事件计数非零而失联打点计数为零，`--heartbeat` 断法失联打点计数非零（失联四态迁移驱动 /healthz 翻转与命中查询调度池摘除，D87）。演练负载逐请求读数（n_input、cached_tokens）落轮目录 hits.jsonl，窗口命中率与恢复点由 D192 判定参数出数，不产生独立指标族。
 
 ## 代价表
 
@@ -30,6 +40,7 @@ RDMA 行与 MR 注册记录随版本目录表文件落盘（D180、D181）：rdm
 | `kferry_storage_evict_total`   | counter | reason  | 驱逐计数，reason 记水位、pin 配额、抽读 |
 | `kferry_storage_used_segments` | gauge   | node_id | 占用段数，容量水位按段总数换算          |
 | `kferry_storage_event_lag`     | gauge   | node_id | 事件缓冲中未确认的 seq 数               |
+| `kferry_storage_probe_total`   | counter | result  | 盘路径探测计数，result 取 ok、failed    |
 
 读回计数 result 取值与含义：
 
@@ -40,7 +51,7 @@ RDMA 行与 MR 注册记录随版本目录表文件落盘（D180、D181）：rdm
 | `hit_remote`      | 远端命中     |
 | `failed`          | 读回失败，reason 为块不存在或段复用的计数即未命中 |
 
-写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch，下沉回收不计入（D157）。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。
+写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch，下沉回收不计入（D157）。盘路径探测计数按每次探测结论递增，result 取 ok 与 failed（D190），翻转与恢复的打点见 docs/logging.md 存储节点节。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。
 
 RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占读缓存比例上限）与回执、撤读、rkey 超期三源任一到达即释放的观测走存储节点日志的 staging_bytes 与 staging_pct 字段（docs/logging.md 存储节点节暂存释放、暂存超期释放行）。接入 Prometheus 时在本节按通用约定补暂存驻留字节 gauge。
 
@@ -55,6 +66,8 @@ RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占�
 | `kferry_decision_inflight_queries`       | gauge     | 无     | 在飞裁决数（D164），裁决 goroutine 进出场各增减      |
 | `kferry_decision_fallback_state`         | gauge     | 无     | 退回状态机当前状态（D165），0 正常 1 退回            |
 | `kferry_decision_fallback_enter_total`   | counter   | reason | 退回进入计数（D166），reason 取值见下表             |
+| `kferry_decision_costtable_switch_total` | counter   | 无     | 代价表版本切换计数（D205），重读成功换引用一次计一  |
+| `kferry_decision_promise_fetch_total`    | counter   | result | 违约事件拉取口访问计数（D207），result 取值见下表   |
 
 决策查询计数 action 取值与含义：
 
@@ -73,7 +86,15 @@ RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占�
 | `probe_drift`   | 主动探针偏差连续窗口越阈   |
 | `overhead`      | 决策开销超标               |
 
-指标采集只读不写业务状态：计数挂既有打点分支，耗时直方图挂处理耗时计算点，在飞 gauge 经裁决 goroutine 进出场增减、退回状态 gauge 经采集器读状态机 State() 读数；注册器未注入时指标不登记，业务行为不变（D160）。被动聚合样本登记（D167）不产指标：登记与窗口聚合的观测走决策侧日志（docs/logging.md 决策服务侧表被动聚合窗口行）。
+拉取口访问计数 result 取值（D207）：
+
+| result 取值 | 含义                                    |
+|-------------|-----------------------------------------|
+| `ok`        | 返回增量，含空增量                      |
+| `invalid`   | 非法请求拒绝（游标非法 400、非 GET 405） |
+| `error`     | 事件文件读取失败（500）                 |
+
+指标采集只读不写业务状态：计数挂既有打点分支，耗时直方图挂处理耗时计算点，在飞 gauge 经裁决 goroutine 进出场增减、退回状态 gauge 经采集器读状态机 State() 读数、表版本切换计数挂重读成功换引用沿（D205）；注册器未注入时指标不登记，业务行为不变（D160）。违约事件拉取口访问计数挂拉取请求收尾同一处理点（D207），拉取口只读事件文件，游标与文件状态不因拉取改变（D189、D206）。被动聚合样本登记（D167）不产指标：登记与窗口聚合的观测走决策侧日志（docs/logging.md 决策服务侧表被动聚合窗口行）。
 
 RDMA 路径行选择不产指标（D183）：行映射随装配期 transfer_path 与拓扑确定，决策查询计数与耗时指标不区分行键，行选择效果的观测走决策查询打点与日志（选中行进取回账，缺行按 D92 重算）。
 
