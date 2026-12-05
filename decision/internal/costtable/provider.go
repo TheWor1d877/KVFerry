@@ -94,6 +94,15 @@ func (p *Provider) FetchPath(path arbitrate.Path) (bandwidthBytesPerSec, fixedOv
 	return 0, 0, false
 }
 
+// FetchMinBlock 返回当前表 T1 路径行的最小档字节数与 p25 直测耗时（D27）；无表
+// 或最小档未标定返回 false，调用方按带宽项加固定开销直算。
+func (p *Provider) FetchMinBlock(path arbitrate.Path) (minBlockBytes int64, minBlockSec float64, ok bool) {
+	if t := p.current(); t != nil {
+		return t.FetchMinBlock(path)
+	}
+	return 0, 0, false
+}
+
 // TokenTime 返回当前表的 T2 每 token 时间（D27），无表返回零。
 func (p *Provider) TokenTime(tokens int64) float64 {
 	if t := p.current(); t != nil {
