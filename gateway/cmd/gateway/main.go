@@ -62,7 +62,7 @@ func run(args []string) int {
 		)
 		return 1
 	}
-	defer sink.Close()
+	defer func() { _ = sink.Close() }()
 	events.Attach(sink)
 
 	probes := probe.NewManager(cfg, probe.Callbacks{

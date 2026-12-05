@@ -170,9 +170,7 @@ def test_build_t1_min_block_noise_no_refine(monkeypatch):
 
 def test_build_t1_refine_rounds_exhausted(monkeypatch):
     # 非最小档单点异常：相邻档与残差持续违规，加密两轮仍不过即 raise（D31）。
-    fake, calls = _make_fake(
-        {("dram", 256): (0.3174, 0.3187, 0.32, 0.3213, 0.3226)}
-    )
+    fake, calls = _make_fake({("dram", 256): (0.3174, 0.3187, 0.32, 0.3213, 0.3226)})
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     with pytest.raises(RuntimeError, match="三重检查"):
         fetchbench.build_t1(None)
@@ -298,6 +296,7 @@ def test_serve_remote_sink_survives_broken_connection():
         assert good.recv(1) == b"\x01"
     assert thread.is_alive()
 
+
 def test_rdma_row_keys_and_ladders():
     # D180：rdma-hbm 与 rdma-pinned 两条跨机行键，字节档与跨机读口径一致五档
     assert fetchbench.RDMA_PATHS == ("rdma-hbm", "rdma-pinned")
@@ -353,7 +352,6 @@ def test_build_t1_rdma_rows_and_mr_record(monkeypatch):
         elapsed_s_median=0.004, bytes=fetchbench.MR_REGISTER_BYTES
     )
     assert mr_calls == [fetchbench.MR_REGISTER_BYTES] * fetchbench.MEASURE_REPS
-
 
 
 def test_mr_registration_not_in_path_fit(monkeypatch):

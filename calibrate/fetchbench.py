@@ -184,7 +184,9 @@ def measure_rdma_software_roce(
 
 def measure_mr_registration_software_roce(register_bytes: int) -> float:
     # D181：MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换
-    raise RuntimeError("MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D181）")
+    raise RuntimeError(
+        "MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D181）"
+    )
 
 
 def _measure_rdma(path: str, block_mib: int, reps: int) -> list[float]:
@@ -197,9 +199,7 @@ def _measure_mr_registration(
 ) -> tables.MrRegistration:
     measure = _MR_MEASURE or measure_mr_registration_software_roce
     times = [float(measure(register_bytes)) for _ in range(MEASURE_REPS)]
-    return tables.MrRegistration(
-        elapsed_s_median=_median(times), bytes=register_bytes
-    )
+    return tables.MrRegistration(elapsed_s_median=_median(times), bytes=register_bytes)
 
 
 def probe_roce_integration(
@@ -506,7 +506,9 @@ class _CudaRuntime:
 
     def alloc_pinned(self, size: int) -> ctypes.c_void_p:
         ptr = ctypes.c_void_p()
-        self._check(self._lib.cuMemAllocHost_v2(ctypes.byref(ptr), ctypes.c_size_t(size)))
+        self._check(
+            self._lib.cuMemAllocHost_v2(ctypes.byref(ptr), ctypes.c_size_t(size))
+        )
         return ptr
 
     def free_pinned(self, ptr: ctypes.c_void_p) -> None:

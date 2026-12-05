@@ -101,10 +101,13 @@ jobs:
         run: pip install pytest==9.2.0 grpcio==1.85.3 protobuf==7.36.2
       - name: Install engine deps
         run: |
-          pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install torch==2.14.0 torchaudio==2.11.0 torchvision==0.29.0 \
+            --index-url https://download.pytorch.org/whl/cpu
           pip install vllm==0.34.0
         # 版本取自 scripts/requirements.lock。CPU wheel 控体积；connector 单测
         # 不要求 GPU（CUDA 注册失败按 pinned_fallback 退 pageable）。
+        # torchaudio/torchvision 必须与 torch 同从 CPU 源装：vllm 依赖这两个包，
+        # 但 PyPI 上是 CUDA 13 构建，会因缺 libcudart.so.13 在 import 时失败。
       - name: Single-process regression
         run: pytest connector/tests -q --ignore=connector/tests/integration
         # 单进程回归：integration 需要 vLLM 引擎与 GPU，且默认 KVFERRY_RUN_E2E=1

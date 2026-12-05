@@ -175,6 +175,7 @@ def test_provenance_unknown_on_nonzero_exit(monkeypatch):
     assert prov.acs_status == "unknown"
     assert prov.engine_version == "unknown"
 
+
 def test_acs_status_enabled_disabled_and_unknown(monkeypatch):
     # D26：ACS 状态从 lspci -vv 的 ACSCtl 行判定，缺行或探测失败记 unknown
     monkeypatch.setattr(config, "_gpu_bus_id", lambda: "17:00.0")
