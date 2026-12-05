@@ -621,6 +621,7 @@ func TestWriteFullWithTimeoutHeaderTimeout(t *testing.T) {
 		t.Fatal("writeFullWithTimeout did not return within 2s on an unread pipe")
 	}
 }
+
 // reuseOnLookupSource 包装真实段存储，模拟 Lookup 拿到偏移后段被回收复用的
 // 竞态：Lookup 成功返回前执行 onLookup（驱逐旧块并写入新块），此后按段号的
 // 段头与 CRC 读取读到的是新块，段文件区间也是新块字节。
@@ -794,6 +795,7 @@ func TestSendBlockFailsOnSegmentHeadUnavailable(t *testing.T) {
 		})
 	}
 }
+
 // pinMissZeroCopy 模拟 Pin 失败的 zerocopy 会话：Send 恒返回
 // ErrZeroCopyPinMiss 使发送回退普通写路径，Close 用一次性关闭的 channel
 // 记录回收调用。
@@ -991,6 +993,7 @@ func TestSendTimeoutReclaimsZeroCopySession(t *testing.T) {
 	waitFor(t, func() bool { return srv.ActiveConns() == 0 })
 	assertConnClosedByServer(t, client)
 }
+
 // TestSendBlockServesBlockRanges 表驱动覆盖块内范围请求（层段传输按块内
 // 偏移与长度表达）：整块请求回归原路径，首段、中段、尾段与跨两层段的连续
 // 范围按请求范围发送，载荷与帧 CRC 都取范围口径。

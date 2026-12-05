@@ -1,6 +1,9 @@
-// Package promise 实现承诺违约事件与清单写入（D126）：用户请求带 must_fetch
-// 策略时，取回失败退回重算构成承诺违约。事件落违约事件清单 promise.jsonl，
-// 与决策记录及退回、驱逐、升温三张事件表分开写入（D86）；订阅口不做。
+// Package promise 实现承诺违约事件与违约事件清单（D126、D189）：用户请求带
+// must_fetch 策略时，取回失败退回重算构成承诺违约。事件落违约事件清单
+// promise.jsonl，与决策记录及退回、驱逐、升温三张事件表分开写入（D86），写入
+// 器未注入时事件只打点不落盘。事件留存文件供拉取口只读增量采集（D189）：拉取
+// 口按文件字节偏移游标返回增量事件，只读不改事件文件，无消费者拉取时事件留存
+// 文件不丢；采集侧按游标断点续读（R121）。
 package promise
 
 import (
@@ -13,7 +16,7 @@ import (
 
 // 事件类型与承诺类型取值（D126）。
 const (
-	KindMissed      = "promise_missed"
+	KindMissed       = "promise_missed"
 	PromiseMustFetch = "must_fetch"
 )
 
@@ -51,6 +54,7 @@ type Writer interface {
 
 // FileWriter 是违约事件清单的文件写入实现（D126）：path 为当轮 promise.jsonl
 // 的完整文件路径，装置按轮目录注入；追加写 JSON 行，经互斥串行支持并发写入。
+// 拉取口（Fetcher）读同一文件（D189），写入与拉取只经文件衔接。
 type FileWriter struct {
 	mu   sync.Mutex
 	path string
@@ -81,10 +85,10 @@ func (w *FileWriter) Append(e Event) error {
 // Log 违约事件打点（D126）：清单写入器未注入时事件只打点不落盘，写入失败同样打点。
 func Log(l *telemetry.Logger, e Event, err error) {
 	fields := telemetry.Fields{
-		Session:    e.SessionID,
-		RequestID:  e.RequestID,
-		Reason:     e.Reason,
-		Result:     "ok",
+		Session:   e.SessionID,
+		RequestID: e.RequestID,
+		Reason:    e.Reason,
+		Result:    "ok",
 	}
 	if err != nil {
 		fields.Result = "error"

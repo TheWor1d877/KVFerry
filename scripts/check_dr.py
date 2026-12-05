@@ -10,10 +10,11 @@ DEPLOY = ROOT / "deploy"
 DOC_NUM = re.compile(r"^(\d+)\.(\d+)-.+\.md$")
 VER_TITLE = re.compile(r"^## \[(v\d+\.\d+\.\d+)\] - (\d{4}-\d{2}-\d{2})\s*$")
 UNRELEASED = "## 未发布"
-IMAGE = re.compile(r"ghcr\.io/thewor1d877/kvferry/(kvferry-[a-z]+):(\S+)$")
+IMAGE = re.compile(r"ghcr\.io/thewor1d877/kvferry/(kvferry-[a-z-]+):(\S+)$")
 KUSTOM_ENTRY = re.compile(
-    r"-\s+name:\s*(ghcr\.io/thewor1d877/kvferry/kvferry-[a-z]+)\s*\n\s*newTag:\s*(\S+)")
-COMPONENTS = ("kvferry-storage", "kvferry-decision", "kvferry-gateway")
+    r"-\s+name:\s*(ghcr\.io/thewor1d877/kvferry/kvferry-[a-z-]+)\s*\n\s*newTag:\s*(\S+)")
+COMPONENTS = ("kvferry-storage", "kvferry-decision", "kvferry-gateway",
+              "kvferry-replica-mock")
 
 
 def check_doc_numbers(errors):

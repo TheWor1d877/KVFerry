@@ -13,14 +13,53 @@ import (
 // 本机回环行只用于传输机制验证，不进决策查询（D91）。
 type Path string
 
-// T1 来源路径行键（D27、D91）。
+// T1 来源路径行键（D27、D91、D180）。
 const (
 	PathDRAM        Path = "dram"
 	PathNVMeDirect  Path = "nvme-direct"
 	PathNVMeStaged  Path = "nvme-staged"
 	PathTCPLoopback Path = "tcp-loopback"
 	PathTCPRemote   Path = "tcp-remote"
+	PathRDMAHBM     Path = "rdma-hbm"    // 跨机 RDMA 直落显存行（D180、D183）
+	PathRDMAPinned  Path = "rdma-pinned" // 跨机 RDMA 主机中转行（D180、D183）
 )
+
+// TransferPath 是装配期路径口径（D183）：跨机取回走 tcp 或 rdma，与 connector
+// 侧 transfer_path 同名同值；映射随装配期确定，决策查询期间不重读配置（D183）。
+type TransferPath string
+
+// 装配期路径两值（D183）。
+const (
+	TransferTCP  TransferPath = "tcp"
+	TransferRDMA TransferPath = "rdma"
+)
+
+// Topology 是装配期拓扑口径（D183）：rdma 路径下接收落点直落显存或主机中转，
+// 决定跨机登记块取 rdma-hbm 还是 rdma-pinned 行。
+type Topology string
+
+// 装配期拓扑两值（D183）：hbm 直落显存，pinned 主机中转。
+const (
+	TopologyHBM    Topology = "hbm"
+	TopologyPinned Topology = "pinned"
+)
+
+// PathOfLayer 把登记层位映射成表行路径（D183）：本机登记固定取 tcp-loopback，
+// 与装配期路径无关；跨机登记按装配期 transfer_path 选行——rdma 按装配期拓扑取
+// rdma-hbm（直落显存）或 rdma-pinned（主机中转，拓扑缺省与未识别取值落主机中
+// 转），tcp 取 tcp-remote。选出的行缺表值时按缺行截断口径退回重算（D92）。
+func PathOfLayer(remote bool, tp TransferPath, topo Topology) Path {
+	if !remote {
+		return PathTCPLoopback
+	}
+	if tp == TransferRDMA {
+		if topo == TopologyHBM {
+			return PathRDMAHBM
+		}
+		return PathRDMAPinned
+	}
+	return PathTCPRemote
+}
 
 // Action 是决策动作（D68）：取回、重算、不可取回三值。
 type Action int

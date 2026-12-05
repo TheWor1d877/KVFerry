@@ -1,0 +1,58 @@
+# decision-deployment overlay patch（D197、D203、D208）：args 整体替换，保留
+# base 既有参数并注入 -admin-listen :9201（D203），决策经该监听暴露 /healthz
+# 供一键拉起脚本就绪等待轮询；env 注入决策记录、退回事件表与违约事件清单
+# 落盘路径（D124、D206）、
+# 表库根（D208）与形态五键（D122），未注入决策记录路径或表库时决策进程启动
+# 报错退出（D123）；形态五键与存储 spec.json 同源（D42），口径不一致时命中
+# 判定全空。表库经节点 hostPath 挂载，节点上由一键拉起脚本复制最新表版本
+# （D208）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kvferry-decision
+  namespace: kvferry
+spec:
+  template:
+    spec:
+      containers:
+        - name: kvferry-decision
+          args:
+            - "-listen"
+            - ":9200"
+            - "-nodes"
+            # 集群节点名名单与存储 node_id 集合一致（D210）：存储 node_id 经
+            # downward API 注入调度节点名，名单列集群三个节点名；kind 节点名
+            # 前缀随集群名，换集群名时同步改本名单。
+            - "kvferry-dev-control-plane,kvferry-dev-worker,kvferry-dev-worker2"
+            - "-sink-addr"
+            - "10.0.0.11:9100"
+            - "-admin-listen"
+            - ":9201"
+          env:
+            - name: KVFERRY_DECISION_RECORD_PATH
+              value: /tmp/kvferry-decision-records.jsonl
+            - name: KVFERRY_DECISION_FALLBACK_EVENT_PATH
+              value: /tmp/kvferry-decision-fallback-events.jsonl
+            - name: KVFERRY_DECISION_PROMISE_EVENT_PATH
+              value: /tmp/kvferry-decision-promise-events.jsonl
+            - name: KVFERRY_COST_TABLE_ROOT
+              value: /var/lib/kvferry/tables
+            - name: KVFERRY_DECISION_FORM_BLOCK_BYTES
+              value: "1048576"
+            - name: KVFERRY_DECISION_FORM_BYTES_PER_TOKEN
+              value: "16384"
+            - name: KVFERRY_DECISION_FORM_CHUNKED
+              value: "1"
+            - name: KVFERRY_DECISION_FORM_KV_PRECISION
+              value: fp16
+            - name: KVFERRY_DECISION_FORM_ALIGNMENT_PAD
+              value: "0"
+          volumeMounts:
+            - name: cost-tables
+              mountPath: /var/lib/kvferry/tables
+              readOnly: true
+      volumes:
+        - name: cost-tables
+          hostPath:
+            path: /var/lib/kvferry/tables
+            type: DirectoryOrCreate

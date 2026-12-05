@@ -102,6 +102,8 @@ def test_provenance_fields_from_injected_commands(monkeypatch):
         if cmd[0] == "lspci":
             return _fake_completed(
                 "17:00.0 VGA compatible controller: NVIDIA Corporation\n"
+                "\t\tACSCtl: SrcValid+ TransBlk- ReqRedir- CmpltRedir- "
+                "UpstreamFwd- EgressCtrl- DirectTrans-\n"
             )
         raise AssertionError(f"意外命令: {cmd}")
 
@@ -129,6 +131,7 @@ def test_provenance_fields_from_injected_commands(monkeypatch):
     assert prov.model == "qwen3-4b"
     assert prov.kv_precision == "fp16"
     assert prov.block_tokens == 16
+    assert prov.acs_status == "enabled"
 
 
 def test_provenance_unknown_on_command_failure(monkeypatch):
@@ -142,6 +145,7 @@ def test_provenance_unknown_on_command_failure(monkeypatch):
     assert prov.driver_version == "unknown"
     assert prov.nic == "unknown"
     assert prov.pcie_topology == "unknown"
+    assert prov.acs_status == "unknown"
     assert prov.engine_version == "unknown"
     assert prov.model == "qwen3-4b"
     assert prov.kv_precision == "fp16"
@@ -168,4 +172,27 @@ def test_provenance_unknown_on_nonzero_exit(monkeypatch):
     assert prov.driver_version == "unknown"
     assert prov.nic == "unknown"
     assert prov.pcie_topology == "unknown"
+    assert prov.acs_status == "unknown"
     assert prov.engine_version == "unknown"
+
+def test_acs_status_enabled_disabled_and_unknown(monkeypatch):
+    # D26：ACS 状态从 lspci -vv 的 ACSCtl 行判定，缺行或探测失败记 unknown
+    monkeypatch.setattr(config, "_gpu_bus_id", lambda: "17:00.0")
+    monkeypatch.setattr(
+        config,
+        "_run_command",
+        lambda cmd: "ACSCtl: SrcValid+ TransBlk- ReqRedir- CmpltRedir-",
+    )
+    assert config._probe_acs_status() == "enabled"
+    monkeypatch.setattr(
+        config,
+        "_run_command",
+        lambda cmd: "ACSCtl: SrcValid- TransBlk- ReqRedir- CmpltRedir-",
+    )
+    assert config._probe_acs_status() == "disabled"
+    monkeypatch.setattr(config, "_run_command", lambda cmd: "17:00.0 VGA controller")
+    assert config._probe_acs_status() == "unknown"
+    monkeypatch.setattr(config, "_run_command", lambda cmd: None)
+    assert config._probe_acs_status() == "unknown"
+    monkeypatch.setattr(config, "_gpu_bus_id", lambda: None)
+    assert config._probe_acs_status() == "unknown"

@@ -73,8 +73,8 @@ func TestArbiterServiceFormNotChunkedOutputsNotRetrievable(t *testing.T) {
 }
 
 // TestArbiterServiceLocatesBlocksOutputsRetrieve 覆盖命中块定位与来源层选路：
-// 本机登记选 nvme-direct 行、远端登记选 tcp-remote 行（D89、D91），动作输出取回
-// 且块列表按层分组携带来源节点（D68）。
+// 未注入装配期路径按 tcp 缺省，本机登记选 tcp-loopback 行、远端登记选 tcp-remote
+// 行（D89、D183），动作输出取回且块列表按层分组携带来源节点（D68）。
 func TestArbiterServiceLocatesBlocksOutputsRetrieve(t *testing.T) {
 	ix := index.New()
 	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
@@ -99,6 +99,63 @@ func TestArbiterServiceLocatesBlocksOutputsRetrieve(t *testing.T) {
 	retrieve, recompute := resp.GetRetrieveSec(), resp.GetRecomputeSec()
 	if retrieve <= 0 || recompute <= 0 {
 		t.Errorf("response costs = (%v, %v), want both positive", retrieve, recompute)
+	}
+}
+
+// TestArbiterServicePathRowsFollowTransferPath 覆盖装配期路径行映射接线（D183）：
+// 跨机登记块按注入的 transfer_path 与拓扑选 rdma-hbm、rdma-pinned 或 tcp-remote
+// 行，本机登记块固定 tcp-loopback；映射随装配期确定，决策查询期间不重读配置
+// （D183），未注入按 tcp 缺省口径。
+func TestArbiterServicePathRowsFollowTransferPath(t *testing.T) {
+	cases := []struct {
+		set  bool
+		tp   arbitrate.TransferPath
+		topo arbitrate.Topology
+		want arbitrate.Path
+	}{
+		{set: false, want: arbitrate.PathTCPRemote},
+		{set: true, tp: arbitrate.TransferTCP, topo: arbitrate.TopologyPinned, want: arbitrate.PathTCPRemote},
+		{set: true, tp: arbitrate.TransferRDMA, topo: arbitrate.TopologyHBM, want: arbitrate.PathRDMAHBM},
+		{set: true, tp: arbitrate.TransferRDMA, topo: arbitrate.TopologyPinned, want: arbitrate.PathRDMAPinned},
+	}
+	for _, c := range cases {
+		q := index.NewQuerier(index.New(), index.BuildForm(arbForm()), func() bool { return false }, nil)
+		var s *ArbiterService
+		if c.set {
+			s = NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}), WithTransferPath(c.tp, c.topo))
+		} else {
+			s = NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}))
+		}
+		if got := s.pathOfLayer(storageapi.BlockLayer_BLOCK_LAYER_REMOTE); got != c.want {
+			t.Errorf("remote path (set=%v, tp=%q, topo=%q) = %q, want %q", c.set, c.tp, c.topo, got, c.want)
+		}
+		if got := s.pathOfLayer(storageapi.BlockLayer_BLOCK_LAYER_LOCAL); got != arbitrate.PathTCPLoopback {
+			t.Errorf("local path (set=%v, tp=%q, topo=%q) = %q, want tcp-loopback", c.set, c.tp, c.topo, got)
+		}
+	}
+}
+
+// TestArbiterServiceRDMARowMissingFallsBackToRecompute 覆盖 RDMA 行缺表值的退
+// 回口径（D183、D92）：rdma 装配下跨机登记块映射 rdma-hbm 行，表无该行时候选
+// 缺行按 D92 输出重算，不产出无表值依据的账。
+func TestArbiterServiceRDMARowMissingFallsBackToRecompute(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-2", "hash-r", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 0, Length: 64})
+	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
+	s := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}), WithTransferPath(arbitrate.TransferRDMA, arbitrate.TopologyHBM))
+	resp := s.Decide(context.Background(), arbReq("hash-r"))
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Fatalf("action = %v reason %q, want recompute when rdma row missing", resp.GetAction(), resp.GetReason())
+	}
+	if resp.GetReason() != arbitrate.ReasonArithmetic {
+		t.Errorf("reason = %q, want %q", resp.GetReason(), arbitrate.ReasonArithmetic)
+	}
+	// 取回账无表值依据为 0；重算账按命中段照常计：8 token × 1e-3 × 1.5 = 0.012。
+	if resp.GetRetrieveSec() != 0 {
+		t.Errorf("retrieve = %v, want zero without table row", resp.GetRetrieveSec())
+	}
+	if math.Abs(resp.GetRecomputeSec()-0.012) > 1e-12 {
+		t.Errorf("recompute = %v, want 0.012 (8 tokens × 1e-3 × 1.5)", resp.GetRecomputeSec())
 	}
 }
 

@@ -47,6 +47,16 @@ func (f *failingPeer) SinkBlock(ctx context.Context, in *api.SinkBlockRequest, o
 	return nil, errors.New("peer sink failed")
 }
 
+// CompleteRead 与 AbortRead 是 RDMA 暂存回收端点的桩（D184）：远端读桩不参与
+// 暂存回收，只满足接口。
+func (f *failingPeer) CompleteRead(ctx context.Context, in *api.CompleteReadRequest, opts ...grpc.CallOption) (*api.CompleteReadResponse, error) {
+	return nil, errors.New("peer complete read failed")
+}
+
+func (f *failingPeer) AbortRead(ctx context.Context, in *api.AbortReadRequest, opts ...grpc.CallOption) (*api.AbortReadResponse, error) {
+	return nil, errors.New("peer abort read failed")
+}
+
 func (f *failingPeer) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

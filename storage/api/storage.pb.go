@@ -507,12 +507,17 @@ func (x *LookupBlocksRequest) GetBlockHashes() []string {
 }
 
 // D57：未命中项 found 为 false，segment_offset 与 block_bytes 置零。
+// D184：RDMA 路径命中项另携注册内存地址与 rkey；数据搬运不用偏移与长度。
+// D200：source_crc 是暂存完成时算出的整块 CRC32C，随地址交换捎带（R118）。
 type LookupEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
 	Found         bool                   `protobuf:"varint,2,opt,name=found,proto3" json:"found,omitempty"`
 	SegmentOffset int64                  `protobuf:"varint,3,opt,name=segment_offset,json=segmentOffset,proto3" json:"segment_offset,omitempty"`
 	BlockBytes    int64                  `protobuf:"varint,4,opt,name=block_bytes,json=blockBytes,proto3" json:"block_bytes,omitempty"`
+	MemAddr       uint64                 `protobuf:"varint,5,opt,name=mem_addr,json=memAddr,proto3" json:"mem_addr,omitempty"`
+	Rkey          uint32                 `protobuf:"varint,6,opt,name=rkey,proto3" json:"rkey,omitempty"`
+	SourceCrc     uint32                 `protobuf:"varint,7,opt,name=source_crc,json=sourceCrc,proto3" json:"source_crc,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -575,6 +580,27 @@ func (x *LookupEntry) GetBlockBytes() int64 {
 	return 0
 }
 
+func (x *LookupEntry) GetMemAddr() uint64 {
+	if x != nil {
+		return x.MemAddr
+	}
+	return 0
+}
+
+func (x *LookupEntry) GetRkey() uint32 {
+	if x != nil {
+		return x.Rkey
+	}
+	return 0
+}
+
+func (x *LookupEntry) GetSourceCrc() uint32 {
+	if x != nil {
+		return x.SourceCrc
+	}
+	return 0
+}
+
 // D57：批量查询响应。
 type LookupBlocksResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -620,6 +646,192 @@ func (x *LookupBlocksResponse) GetEntries() []*LookupEntry {
 	return nil
 }
 
+// D184：接收端读完全部段后的读完成回执，存储节点据此解暂存 pin。
+type CompleteReadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	BlockIds      []string               `protobuf:"bytes,2,rep,name=block_ids,json=blockIds,proto3" json:"block_ids,omitempty"`
+	Status        string                 `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompleteReadRequest) Reset() {
+	*x = CompleteReadRequest{}
+	mi := &file_storage_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompleteReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompleteReadRequest) ProtoMessage() {}
+
+func (x *CompleteReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompleteReadRequest.ProtoReflect.Descriptor instead.
+func (*CompleteReadRequest) Descriptor() ([]byte, []int) {
+	return file_storage_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *CompleteReadRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *CompleteReadRequest) GetBlockIds() []string {
+	if x != nil {
+		return x.BlockIds
+	}
+	return nil
+}
+
+func (x *CompleteReadRequest) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+type CompleteReadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompleteReadResponse) Reset() {
+	*x = CompleteReadResponse{}
+	mi := &file_storage_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompleteReadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompleteReadResponse) ProtoMessage() {}
+
+func (x *CompleteReadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompleteReadResponse.ProtoReflect.Descriptor instead.
+func (*CompleteReadResponse) Descriptor() ([]byte, []int) {
+	return file_storage_proto_rawDescGZIP(), []int{10}
+}
+
+// D184：撤读通知，与回执同源释放暂存；字段口径沿用撤读事件（D59）。
+type AbortReadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	BlockIds      []string               `protobuf:"bytes,2,rep,name=block_ids,json=blockIds,proto3" json:"block_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbortReadRequest) Reset() {
+	*x = AbortReadRequest{}
+	mi := &file_storage_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbortReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbortReadRequest) ProtoMessage() {}
+
+func (x *AbortReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbortReadRequest.ProtoReflect.Descriptor instead.
+func (*AbortReadRequest) Descriptor() ([]byte, []int) {
+	return file_storage_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *AbortReadRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *AbortReadRequest) GetBlockIds() []string {
+	if x != nil {
+		return x.BlockIds
+	}
+	return nil
+}
+
+type AbortReadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbortReadResponse) Reset() {
+	*x = AbortReadResponse{}
+	mi := &file_storage_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbortReadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbortReadResponse) ProtoMessage() {}
+
+func (x *AbortReadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbortReadResponse.ProtoReflect.Descriptor instead.
+func (*AbortReadResponse) Descriptor() ([]byte, []int) {
+	return file_storage_proto_rawDescGZIP(), []int{12}
+}
+
 // D76：保留决策指定的下沉触发请求，块哈希必携，节点标识随请求携带供链路排查。
 type SinkBlockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -631,7 +843,7 @@ type SinkBlockRequest struct {
 
 func (x *SinkBlockRequest) Reset() {
 	*x = SinkBlockRequest{}
-	mi := &file_storage_proto_msgTypes[9]
+	mi := &file_storage_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -643,7 +855,7 @@ func (x *SinkBlockRequest) String() string {
 func (*SinkBlockRequest) ProtoMessage() {}
 
 func (x *SinkBlockRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_storage_proto_msgTypes[9]
+	mi := &file_storage_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -656,7 +868,7 @@ func (x *SinkBlockRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SinkBlockRequest.ProtoReflect.Descriptor instead.
 func (*SinkBlockRequest) Descriptor() ([]byte, []int) {
-	return file_storage_proto_rawDescGZIP(), []int{9}
+	return file_storage_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SinkBlockRequest) GetNodeId() string {
@@ -683,7 +895,7 @@ type SinkBlockResponse struct {
 
 func (x *SinkBlockResponse) Reset() {
 	*x = SinkBlockResponse{}
-	mi := &file_storage_proto_msgTypes[10]
+	mi := &file_storage_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -695,7 +907,7 @@ func (x *SinkBlockResponse) String() string {
 func (*SinkBlockResponse) ProtoMessage() {}
 
 func (x *SinkBlockResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_storage_proto_msgTypes[10]
+	mi := &file_storage_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -708,7 +920,7 @@ func (x *SinkBlockResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SinkBlockResponse.ProtoReflect.Descriptor instead.
 func (*SinkBlockResponse) Descriptor() ([]byte, []int) {
-	return file_storage_proto_rawDescGZIP(), []int{10}
+	return file_storage_proto_rawDescGZIP(), []int{14}
 }
 
 var File_storage_proto protoreflect.FileDescriptor
@@ -754,16 +966,31 @@ const file_storage_proto_rawDesc = "" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
 	"blockBytes\"8\n" +
 	"\x13LookupBlocksRequest\x12!\n" +
-	"\fblock_hashes\x18\x01 \x03(\tR\vblockHashes\"\x8a\x01\n" +
+	"\fblock_hashes\x18\x01 \x03(\tR\vblockHashes\"\xd8\x01\n" +
 	"\vLookupEntry\x12\x1d\n" +
 	"\n" +
 	"block_hash\x18\x01 \x01(\tR\tblockHash\x12\x14\n" +
 	"\x05found\x18\x02 \x01(\bR\x05found\x12%\n" +
 	"\x0esegment_offset\x18\x03 \x01(\x03R\rsegmentOffset\x12\x1f\n" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
-	"blockBytes\"Q\n" +
+	"blockBytes\x12\x19\n" +
+	"\bmem_addr\x18\x05 \x01(\x04R\amemAddr\x12\x12\n" +
+	"\x04rkey\x18\x06 \x01(\rR\x04rkey\x12\x1d\n" +
+	"\n" +
+	"source_crc\x18\a \x01(\rR\tsourceCrc\"Q\n" +
 	"\x14LookupBlocksResponse\x129\n" +
-	"\aentries\x18\x01 \x03(\v2\x1f.kvferry.storage.v1.LookupEntryR\aentries\"J\n" +
+	"\aentries\x18\x01 \x03(\v2\x1f.kvferry.storage.v1.LookupEntryR\aentries\"i\n" +
+	"\x13CompleteReadRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1b\n" +
+	"\tblock_ids\x18\x02 \x03(\tR\bblockIds\x12\x16\n" +
+	"\x06status\x18\x03 \x01(\tR\x06status\"\x16\n" +
+	"\x14CompleteReadResponse\"N\n" +
+	"\x10AbortReadRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1b\n" +
+	"\tblock_ids\x18\x02 \x03(\tR\bblockIds\"\x13\n" +
+	"\x11AbortReadResponse\"J\n" +
 	"\x10SinkBlockRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
 	"\n" +
@@ -773,12 +1000,14 @@ const file_storage_proto_rawDesc = "" +
 	"BlockLayer\x12\x1b\n" +
 	"\x17BLOCK_LAYER_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11BLOCK_LAYER_LOCAL\x10\x01\x12\x16\n" +
-	"\x12BLOCK_LAYER_REMOTE\x10\x022\xf7\x02\n" +
+	"\x12BLOCK_LAYER_REMOTE\x10\x022\xb4\x04\n" +
 	"\n" +
 	"BlockStore\x12U\n" +
 	"\bPutBlock\x12#.kvferry.storage.v1.PutBlockRequest\x1a$.kvferry.storage.v1.PutBlockResponse\x12U\n" +
 	"\bGetBlock\x12#.kvferry.storage.v1.GetBlockRequest\x1a$.kvferry.storage.v1.GetBlockResponse\x12a\n" +
-	"\fLookupBlocks\x12'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponse\x12X\n" +
+	"\fLookupBlocks\x12'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponse\x12a\n" +
+	"\fCompleteRead\x12'.kvferry.storage.v1.CompleteReadRequest\x1a(.kvferry.storage.v1.CompleteReadResponse\x12X\n" +
+	"\tAbortRead\x12$.kvferry.storage.v1.AbortReadRequest\x1a%.kvferry.storage.v1.AbortReadResponse\x12X\n" +
 	"\tSinkBlock\x12$.kvferry.storage.v1.SinkBlockRequest\x1a%.kvferry.storage.v1.SinkBlockResponseB,Z*github.com/TheWor1d877/KVFerry/storage/apib\x06proto3"
 
 var (
@@ -794,7 +1023,7 @@ func file_storage_proto_rawDescGZIP() []byte {
 }
 
 var file_storage_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_storage_proto_goTypes = []any{
 	(BlockLayer)(0),              // 0: kvferry.storage.v1.BlockLayer
 	(*KVSpec)(nil),               // 1: kvferry.storage.v1.KVSpec
@@ -806,8 +1035,12 @@ var file_storage_proto_goTypes = []any{
 	(*LookupBlocksRequest)(nil),  // 7: kvferry.storage.v1.LookupBlocksRequest
 	(*LookupEntry)(nil),          // 8: kvferry.storage.v1.LookupEntry
 	(*LookupBlocksResponse)(nil), // 9: kvferry.storage.v1.LookupBlocksResponse
-	(*SinkBlockRequest)(nil),     // 10: kvferry.storage.v1.SinkBlockRequest
-	(*SinkBlockResponse)(nil),    // 11: kvferry.storage.v1.SinkBlockResponse
+	(*CompleteReadRequest)(nil),  // 10: kvferry.storage.v1.CompleteReadRequest
+	(*CompleteReadResponse)(nil), // 11: kvferry.storage.v1.CompleteReadResponse
+	(*AbortReadRequest)(nil),     // 12: kvferry.storage.v1.AbortReadRequest
+	(*AbortReadResponse)(nil),    // 13: kvferry.storage.v1.AbortReadResponse
+	(*SinkBlockRequest)(nil),     // 14: kvferry.storage.v1.SinkBlockRequest
+	(*SinkBlockResponse)(nil),    // 15: kvferry.storage.v1.SinkBlockResponse
 }
 var file_storage_proto_depIdxs = []int32{
 	1,  // 0: kvferry.storage.v1.PutBlockRequest.spec:type_name -> kvferry.storage.v1.KVSpec
@@ -817,13 +1050,17 @@ var file_storage_proto_depIdxs = []int32{
 	2,  // 4: kvferry.storage.v1.BlockStore.PutBlock:input_type -> kvferry.storage.v1.PutBlockRequest
 	4,  // 5: kvferry.storage.v1.BlockStore.GetBlock:input_type -> kvferry.storage.v1.GetBlockRequest
 	7,  // 6: kvferry.storage.v1.BlockStore.LookupBlocks:input_type -> kvferry.storage.v1.LookupBlocksRequest
-	10, // 7: kvferry.storage.v1.BlockStore.SinkBlock:input_type -> kvferry.storage.v1.SinkBlockRequest
-	3,  // 8: kvferry.storage.v1.BlockStore.PutBlock:output_type -> kvferry.storage.v1.PutBlockResponse
-	5,  // 9: kvferry.storage.v1.BlockStore.GetBlock:output_type -> kvferry.storage.v1.GetBlockResponse
-	9,  // 10: kvferry.storage.v1.BlockStore.LookupBlocks:output_type -> kvferry.storage.v1.LookupBlocksResponse
-	11, // 11: kvferry.storage.v1.BlockStore.SinkBlock:output_type -> kvferry.storage.v1.SinkBlockResponse
-	8,  // [8:12] is the sub-list for method output_type
-	4,  // [4:8] is the sub-list for method input_type
+	10, // 7: kvferry.storage.v1.BlockStore.CompleteRead:input_type -> kvferry.storage.v1.CompleteReadRequest
+	12, // 8: kvferry.storage.v1.BlockStore.AbortRead:input_type -> kvferry.storage.v1.AbortReadRequest
+	14, // 9: kvferry.storage.v1.BlockStore.SinkBlock:input_type -> kvferry.storage.v1.SinkBlockRequest
+	3,  // 10: kvferry.storage.v1.BlockStore.PutBlock:output_type -> kvferry.storage.v1.PutBlockResponse
+	5,  // 11: kvferry.storage.v1.BlockStore.GetBlock:output_type -> kvferry.storage.v1.GetBlockResponse
+	9,  // 12: kvferry.storage.v1.BlockStore.LookupBlocks:output_type -> kvferry.storage.v1.LookupBlocksResponse
+	11, // 13: kvferry.storage.v1.BlockStore.CompleteRead:output_type -> kvferry.storage.v1.CompleteReadResponse
+	13, // 14: kvferry.storage.v1.BlockStore.AbortRead:output_type -> kvferry.storage.v1.AbortReadResponse
+	15, // 15: kvferry.storage.v1.BlockStore.SinkBlock:output_type -> kvferry.storage.v1.SinkBlockResponse
+	10, // [10:16] is the sub-list for method output_type
+	4,  // [4:10] is the sub-list for method input_type
 	4,  // [4:4] is the sub-list for extension type_name
 	4,  // [4:4] is the sub-list for extension extendee
 	0,  // [0:4] is the sub-list for field type_name
@@ -840,7 +1077,7 @@ func file_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_storage_proto_rawDesc), len(file_storage_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   11,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

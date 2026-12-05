@@ -197,8 +197,9 @@ func TestPinChangeAppliesPinOnly(t *testing.T) {
 	}
 }
 
-// TestRunFailsFastOnRDMAPath 覆盖 rdma 空实现装配期失败（D60）：transfer_path
-// 配 rdma 时 run 在启动早期（段区恢复与服务状态之前）退出，返回 1。
+// TestRunFailsFastOnRDMAPath 覆盖 rdma 路径装配先于 spec 读取（D121）：
+// transfer_path 配 rdma 时通道经回环装配器装配，run 继续走启动流程，在 spec
+// 文件缺失处退出并返回 1，仍满足「装配失败不进服务状态」的口径。
 func TestRunFailsFastOnRDMAPath(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "cfg.yaml")

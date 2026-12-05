@@ -51,6 +51,14 @@ class TransferConfig:
     # 搬运速率滑动窗口时长（D100）：None 表示尚未标定，生效值回落构造注入，
     # 注入缺省为 scheduler 模块常量；取整数时表示显式指定窗口时长。
     rate_window_ms: int | None = None
+    # RDMA 数据通道五键（D60）：qp 数与显存池容量缺省取标定值，标定产出前
+    # None 表示未标定，生效值回落 rdma 模块常量；rdma_hbm_pool_mib 未标定或
+    # 取 0 时显存中转池不装配，接收落点固定主机中转（R119）。
+    rdma_qp_count: int | None = None
+    rdma_stripe_threshold_mib: int = 64
+    rdma_cq_poll_batch: int = 32
+    rdma_hbm_pool_mib: int | None = None
+    rdma_ack_timeout_ms: int | None = None
 
 
 def validate_config(cfg: TransferConfig) -> None:
@@ -114,4 +122,26 @@ def validate_config(cfg: TransferConfig) -> None:
     if cfg.rate_window_ms is not None and cfg.rate_window_ms <= 0:
         raise ConfigError(
             f"rate_window_ms must be positive or None, got {cfg.rate_window_ms}"
+        )
+    # RDMA 五键校验（D60）：未标定键取 None 或正整数，阈值允许 0 表示全部条带化。
+    if cfg.rdma_qp_count is not None and cfg.rdma_qp_count <= 0:
+        raise ConfigError(
+            f"rdma_qp_count must be positive or None, got {cfg.rdma_qp_count}"
+        )
+    if cfg.rdma_stripe_threshold_mib < 0:
+        raise ConfigError(
+            f"rdma_stripe_threshold_mib must be non-negative, "
+            f"got {cfg.rdma_stripe_threshold_mib}"
+        )
+    if cfg.rdma_cq_poll_batch <= 0:
+        raise ConfigError(
+            f"rdma_cq_poll_batch must be positive, got {cfg.rdma_cq_poll_batch}"
+        )
+    if cfg.rdma_hbm_pool_mib is not None and cfg.rdma_hbm_pool_mib <= 0:
+        raise ConfigError(
+            f"rdma_hbm_pool_mib must be positive or None, got {cfg.rdma_hbm_pool_mib}"
+        )
+    if cfg.rdma_ack_timeout_ms is not None and cfg.rdma_ack_timeout_ms <= 0:
+        raise ConfigError(
+            f"rdma_ack_timeout_ms must be positive or None, got {cfg.rdma_ack_timeout_ms}"
         )

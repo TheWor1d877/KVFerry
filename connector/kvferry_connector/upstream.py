@@ -83,8 +83,9 @@ from .metrics import (
     STAGING_PINNED,
     OverlapMetrics,
 )
-from .path import select_path
+from .path import RdmaUnavailable, select_path
 from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader, build_channel
+from .rdma import RdmaError
 from .report import (
     FETCH_FAILURE_KIND_BINDING_FAILED,
     FETCH_FAILURE_KIND_DEADLINE_MISSED,
@@ -198,7 +199,8 @@ _CONTROL_CFG_KEYS: dict[str, type] = {
 }
 
 # 运输引擎配置键（D60）：与回路口径七键分开解析，生产装配失败不牵连 stats
-# 旁路；非法值在装配期报错，由装配方按依赖未就绪拒绝命中。
+# 旁路；非法值在装配期报错，由装配方按依赖未就绪拒绝命中。RDMA 五键缺省
+# 取标定值，标定产出前 None 表示未标定，生效值回落 rdma 模块常量。
 _TRANSFER_CFG_KEYS: dict[str, type] = {
     "transfer_path": str,
     "inflight_blocks_cap": int,
@@ -207,6 +209,11 @@ _TRANSFER_CFG_KEYS: dict[str, type] = {
     "recv_buffer_mib": int,
     "pinned_fallback": bool,
     "rate_window_ms": int,
+    "rdma_qp_count": int,
+    "rdma_stripe_threshold_mib": int,
+    "rdma_cq_poll_batch": int,
+    "rdma_hbm_pool_mib": int,
+    "rdma_ack_timeout_ms": int,
 }
 
 # 写块通路配置键（D143）：与回路口径、运输引擎键分开解析；非法值装配期报
@@ -2058,7 +2065,14 @@ class KVFerryConnector(KVConnectorBase_V1):
         try:
             cfg = _build_transfer_config(extra, self._kv_cache_config)
             block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
-            engine = TransferEngine(
+            engine_cls: Any = TransferEngine
+            if cfg.transfer_path == "rdma":
+                # RDMA 路径装配独立引擎（D185）：数据面换成 RDMA READ，调度
+                # 与落点缓冲复用。装配失败上抛退出，不回退 TCP（D121）。
+                from .rdma import RdmaTransferEngine
+
+                engine_cls = RdmaTransferEngine
+            engine = engine_cls(
                 storage_addr=str(storage_addr),
                 transfer_addr=transfer_addr,
                 lookup=self._lookup,
@@ -2073,6 +2087,10 @@ class KVFerryConnector(KVConnectorBase_V1):
                 ),
                 tick_interval_s=0.005,
             )
+        except (RdmaUnavailable, RdmaError):
+            # rdma 装配失败上抛退出：verbs 不可用与注册失败同一待遇，不回退
+            # TCP（D121）。
+            raise
         except Exception as exc:
             logger.warning(
                 "kvferry transfer assembly failed storage_addr=%s reason=%s "

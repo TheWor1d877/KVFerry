@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"hash/crc32"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -9,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
@@ -169,5 +172,198 @@ func TestLookupBlocksEmptyList(t *testing.T) {
 	}
 	if resp == nil || len(resp.Entries) != 0 {
 		t.Errorf("empty lookup = %+v, want non-nil response with no entries", resp)
+	}
+}
+
+// lookupRegistrar 是读缓存注册替身（D184）：每次注册返回递增地址与 rkey。
+type lookupRegistrar struct {
+	next       uint64
+	register   int
+	unregister int
+}
+
+func (r *lookupRegistrar) Register(data []byte) (cache.Region, error) {
+	r.next++
+	r.register++
+	return cache.Region{Addr: 0x1000 * r.next, RKey: uint32(r.next)}, nil
+}
+
+func (r *lookupRegistrar) Unregister(cache.Region) error {
+	r.unregister++
+	return nil
+}
+
+// newStagingLookupServer 装配 RDMA 暂存模式的服务端，块已在段层登记（D182、D184）。
+func newStagingLookupServer(t *testing.T, cacheBytes int64, pct int, hashes ...string) (*Server, *segment.Store, *cache.LRU) {
+	t.Helper()
+	nodeSpec := baseSpec()
+	store, err := segment.Open(t.TempDir(), "node-1", nodeSpec, 256*4, segment.Options{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	for _, h := range hashes {
+		if _, _, err := store.Put(h, make([]byte, nodeSpec.BlockBytes)); err != nil {
+			t.Fatalf("put %s: %v", h, err)
+		}
+	}
+	lru := cache.NewStaging(cacheBytes, cache.StagingOptions{
+		PinPct:     pct,
+		BlockBytes: nodeSpec.BlockBytes,
+		Registrar:  &lookupRegistrar{},
+	})
+	srv := New(Deps{
+		NodeID:   "node-1",
+		Store:    store,
+		Cache:    lru,
+		NodeSpec: nodeSpec,
+		Ready:    func() bool { return true },
+		Staging:  true,
+		Log:      telemetry.New(),
+	})
+	return srv, store, lru
+}
+
+// TestLookupBlocksRDMAStagesBeforeAddress 覆盖命中先暂存、暂存完成才回地址（D184）：
+// 响应带注册地址与 rkey，暂存块被 pin 住。
+func TestLookupBlocksRDMAStagesBeforeAddress(t *testing.T) {
+	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a")
+
+	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-a"}})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if len(resp.Entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(resp.Entries))
+	}
+	e := resp.Entries[0]
+	if !e.Found || e.MemAddr == 0 || e.Rkey == 0 {
+		t.Fatalf("entry = %+v, want found with mem_addr and rkey", e)
+	}
+	if e.SegmentOffset == 0 || e.BlockBytes != baseSpec().BlockBytes {
+		t.Fatalf("entry offset/bytes = %d/%d, want non-zero offset and %d bytes",
+			e.SegmentOffset, e.BlockBytes, baseSpec().BlockBytes)
+	}
+	if rc := lru.RefCount("hash-a"); rc != 1 {
+		t.Fatalf("refcount = %d, want 1 after staging", rc)
+	}
+	if bytes_, blocks, _ := lru.StagingStats(); bytes_ != baseSpec().BlockBytes || blocks != 1 {
+		t.Fatalf("staging stats = %d/%d, want %d/1", bytes_, blocks, baseSpec().BlockBytes)
+	}
+}
+
+// TestLookupBlocksRDMAStagingLimitDefersAddress 覆盖比例上限时延迟回地址（D182、D184）：
+// 到上限的块按未命中返回且不带地址，释放后下一次可回地址。
+func TestLookupBlocksRDMAStagingLimitDefersAddress(t *testing.T) {
+	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a", "hash-b", "hash-c")
+
+	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
+		BlockHashes: []string{"hash-a", "hash-b", "hash-c"},
+	})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if len(resp.Entries) != 3 {
+		t.Fatalf("entries = %d, want 3", len(resp.Entries))
+	}
+	for _, i := range []int{0, 1} {
+		if e := resp.Entries[i]; !e.Found || e.MemAddr == 0 {
+			t.Errorf("entry %d = %+v, want staged with address", i, e)
+		}
+	}
+	if e := resp.Entries[2]; e.Found || e.MemAddr != 0 {
+		t.Fatalf("entry over limit = %+v, want not found without address", e)
+	}
+
+	if _, err := srv.AbortRead(context.Background(), &api.AbortReadRequest{RequestId: "r1", BlockIds: []string{"hash-a", "hash-b"}}); err != nil {
+		t.Fatalf("abort: %v", err)
+	}
+	resp, err = srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-c"}})
+	if err != nil {
+		t.Fatalf("lookup after release: %v", err)
+	}
+	if e := resp.Entries[0]; !e.Found || e.MemAddr == 0 {
+		t.Fatalf("entry after release = %+v, want staged with address", e)
+	}
+	if bytes_, _, _ := lru.StagingStats(); bytes_ == 0 {
+		t.Fatal("staging stats after restage = 0, want non-zero")
+	}
+}
+
+// TestLookupBlocksRDMAEntryCarriesSourceCRC 覆盖暂存应答捎带源端 CRC（D200）：
+// 命中项 source_crc 与整块现算 CRC32C 一致，重复暂存稳定，未命中项为零。
+func TestLookupBlocksRDMAEntryCarriesSourceCRC(t *testing.T) {
+	srv, store, _ := newStagingLookupServer(t, 256, 50)
+	nodeSpec := baseSpec()
+	data := bytes.Repeat([]byte{0x5A}, int(nodeSpec.BlockBytes))
+	if _, _, err := store.Put("hash-crc", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
+		BlockHashes: []string{"hash-crc", "missing"},
+	})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if len(resp.Entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(resp.Entries))
+	}
+	e := resp.Entries[0]
+	if !e.Found || e.MemAddr == 0 || e.Rkey == 0 {
+		t.Fatalf("hit entry = %+v, want found with mem_addr and rkey", e)
+	}
+	want := crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
+	if e.SourceCrc != want {
+		t.Fatalf("source_crc = %d, want %d", e.SourceCrc, want)
+	}
+	if e := resp.Entries[1]; e.Found || e.SourceCrc != 0 {
+		t.Fatalf("miss entry = %+v, want not found with zero source_crc", e)
+	}
+
+	// 同一块重复查询（重复暂存）：CRC 稳定不变。
+	resp, err = srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-crc"}})
+	if err != nil {
+		t.Fatalf("lookup restage: %v", err)
+	}
+	if got := resp.Entries[0].SourceCrc; got != want {
+		t.Fatalf("source_crc after restage = %d, want %d", got, want)
+	}
+}
+
+// TestCompleteReadUnpinsStaging 覆盖读完成回执解 pin（D184）。
+func TestCompleteReadUnpinsStaging(t *testing.T) {
+	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a")
+	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-a"}}); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if _, err := srv.CompleteRead(context.Background(), &api.CompleteReadRequest{
+		RequestId: "r1", BlockIds: []string{"hash-a"}, Status: "ok",
+	}); err != nil {
+		t.Fatalf("complete read: %v", err)
+	}
+	if rc := lru.RefCount("hash-a"); rc != 0 {
+		t.Fatalf("refcount after ack = %d, want 0", rc)
+	}
+	if bytes_, blocks, _ := lru.StagingStats(); bytes_ != 0 || blocks != 0 {
+		t.Fatalf("staging stats after ack = %d/%d, want 0/0", bytes_, blocks)
+	}
+}
+
+// TestAbortReadUnpinsStaging 覆盖撤读通知解 pin（D184），重复撤读幂等。
+func TestAbortReadUnpinsStaging(t *testing.T) {
+	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a")
+	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-a"}}); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := srv.AbortRead(context.Background(), &api.AbortReadRequest{
+			RequestId: "r1", BlockIds: []string{"hash-a"},
+		}); err != nil {
+			t.Fatalf("abort %d: %v", i, err)
+		}
+	}
+	if rc := lru.RefCount("hash-a"); rc != 0 {
+		t.Fatalf("refcount after abort = %d, want 0", rc)
 	}
 }

@@ -15,6 +15,8 @@ listen: 127.0.0.1:9000
 upstreams:
   - 127.0.0.1:8001
   - 127.0.0.1:8002
+drill:
+  events_path: /var/lib/kvferry/drill-events.jsonl
 `
 
 func writeMainConfig(t *testing.T, body string) string {

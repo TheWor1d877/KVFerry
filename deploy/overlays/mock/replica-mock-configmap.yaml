@@ -1,0 +1,13 @@
+# mock 副本配置 ConfigMap：KV 池容量、块大小与路径开关三个显式配置项
+# （D198），键名与真副本配置形态平移。mock 进程读配置只校验 YAML 可解析，
+# 三项不进 mock 运行行为（D198）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvferry-replica-mock-config
+  namespace: kvferry
+data:
+  config.yaml: |
+    kv_pool_gib: 16
+    block_bytes: 1048576
+    transfer_path: tcp

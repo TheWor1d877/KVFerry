@@ -1,0 +1,15 @@
+# mock 副本 Service：headless（clusterIP: None），per-Pod DNS 注册载体
+# （D202、D211）；网关探针与转发按 Pod DNS 地址直连副本 Pod（D211）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvferry-replica-mock
+  namespace: kvferry
+spec:
+  clusterIP: None
+  selector:
+    app: kvferry-replica-mock
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http

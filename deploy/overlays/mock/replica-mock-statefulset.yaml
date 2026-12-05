@@ -1,0 +1,56 @@
+# mock 副本 StatefulSet：单进程 Go 服务，健康端点与上游应答面同监听 :8080
+# （D195、D196）；控制器与 headless Service（D202、D211）配合产生 per-Pod
+# DNS 地址，网关 upstreams 逐 Pod 寻址（D211）。replicas 是显式配置项（D198），
+# 杀副本演练要求至少两个副本，其余副本照常服务。Pod 按序号命名，重建沿用
+# 同名，地址随 DNS 恢复（D211）。
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kvferry-replica-mock
+  namespace: kvferry
+  labels:
+    app: kvferry-replica-mock
+spec:
+  serviceName: kvferry-replica-mock
+  replicas: 2
+  selector:
+    matchLabels:
+      app: kvferry-replica-mock
+  template:
+    metadata:
+      labels:
+        app: kvferry-replica-mock
+    spec:
+      containers:
+        - name: kvferry-replica-mock
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/etc/kvferry/config.yaml"
+          ports:
+            - containerPort: 8080
+              name: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "20m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kvferry
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: kvferry-replica-mock-config

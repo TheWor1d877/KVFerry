@@ -21,6 +21,7 @@ import (
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
+	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
@@ -884,6 +885,73 @@ func TestPromiseMissedOnFormNotRetrievableAndTableMissing(t *testing.T) {
 	}
 	if evs[1].SessionID != "sess-t" || evs[1].RequestID != "req-t" {
 		t.Errorf("second event = %+v, want sess-t/req-t", evs[1])
+	}
+}
+
+// entrySnapshotSource 是进入时快照源桩（D186）：版本号可切换，模拟表持有 Provider
+// 换引用前后两次进入快照。
+type entrySnapshotSource struct {
+	mu      sync.Mutex
+	version string
+}
+
+func (s *entrySnapshotSource) Snapshot() costtable.Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return costtable.Snapshot{Version: s.version}
+}
+
+// TestTableVersionFromEntrySnapshotSameOrigin 覆盖决策记录行与违约事件的表版
+// 本同源口径（D187）：进入时取一次快照版本，同一条决策的记录行与违约事件用
+// 同一值；换引用后下一条决策按新版本取。
+func TestTableVersionFromEntrySnapshotSameOrigin(t *testing.T) {
+	stub := &actionStubArbiter{action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	col := &promiseCollector{}
+	src := &entrySnapshotSource{version: "t-entry"}
+	svc := NewDecisionService(
+		WithArbiter(stub), WithRecorder(rec), WithPromiseEvents(col),
+		WithTableStatus(okTables{}), WithCostTable(src),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 进入时快照 t-entry：must_fetch 不可取回记违约，记录行与违约事件表版本
+	// 同源取该值（D187）。
+	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"}, Session: "sess-es", RequestId: "req-es", MustFetch: true,
+	}); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	recRow, ok := rec.Lookup("req-es")
+	if !ok || recRow.TableVersion != "t-entry" {
+		t.Fatalf("record table_version = (%q, %v), want t-entry（D187）", recRow.TableVersion, ok)
+	}
+	evs := col.snapshot()
+	if len(evs) != 1 || evs[0].TableVersion != "t-entry" {
+		t.Fatalf("promise events = %+v, want one with table_version t-entry（D187）", evs)
+	}
+
+	// 换引用后下一条决策：进入时快照取新版本，换引用只影响后续决策（D187）。
+	src.mu.Lock()
+	src.version = "t-after"
+	src.mu.Unlock()
+	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes: []string{"hash-a"}, Session: "sess-es", RequestId: "req-es2", MustFetch: true,
+	}); err != nil {
+		t.Fatalf("query after swap: %v", err)
+	}
+	recRow, ok = rec.Lookup("req-es2")
+	if !ok || recRow.TableVersion != "t-after" {
+		t.Fatalf("record table_version after swap = (%q, %v), want t-after（D187）", recRow.TableVersion, ok)
+	}
+	evs = col.snapshot()
+	if len(evs) != 2 || evs[1].TableVersion != "t-after" {
+		t.Fatalf("promise events after swap = %+v, want second with table_version t-after（D187）", evs)
 	}
 }
 

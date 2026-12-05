@@ -21,12 +21,16 @@ listen: 127.0.0.1:9000
 upstreams:
   - 127.0.0.1:8001
   - 127.0.0.1:8002
+drill:
+  events_path: /var/lib/kvferry/drill-events.jsonl
 `
 
 func TestConfigDefaults(t *testing.T) {
 	path := writeConfig(t, `
 upstreams:
   - 127.0.0.1:8001
+drill:
+  events_path: /var/lib/kvferry/drill-events.jsonl
 `)
 	cfg, err := Load(path, nil)
 	if err != nil {
@@ -47,6 +51,9 @@ upstreams:
 	if cfg.ProbePath != "/health" {
 		t.Errorf("ProbePath = %q, want /health", cfg.ProbePath)
 	}
+	if cfg.DrillEventsPath != "/var/lib/kvferry/drill-events.jsonl" {
+		t.Errorf("DrillEventsPath = %q, want /var/lib/kvferry/drill-events.jsonl", cfg.DrillEventsPath)
+	}
 	if len(cfg.Upstreams) != 1 || cfg.Upstreams[0] != "127.0.0.1:8001" {
 		t.Errorf("Upstreams = %v, want [127.0.0.1:8001]", cfg.Upstreams)
 	}
@@ -60,6 +67,7 @@ func TestConfigOverrideSingle(t *testing.T) {
 		"probe.threshold=5",
 		"probe.timeout=2s",
 		"probe.path=/ready",
+		"drill.events_path=/tmp/kvferry/drill-events.jsonl",
 	})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -78,6 +86,9 @@ func TestConfigOverrideSingle(t *testing.T) {
 	}
 	if cfg.ProbePath != "/ready" {
 		t.Errorf("ProbePath = %q, want /ready", cfg.ProbePath)
+	}
+	if cfg.DrillEventsPath != "/tmp/kvferry/drill-events.jsonl" {
+		t.Errorf("DrillEventsPath = %q, want /tmp/kvferry/drill-events.jsonl", cfg.DrillEventsPath)
 	}
 	if len(cfg.Upstreams) != 2 {
 		t.Errorf("Upstreams = %v, want 2 entries", cfg.Upstreams)
@@ -124,6 +135,19 @@ func TestConfigMissingFile(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent.yaml")
 	if _, err := Load(missing, nil); err == nil {
 		t.Fatal("Load succeeded on missing file, want error")
+	}
+}
+
+func TestConfigMissingDrillEventsPath(t *testing.T) {
+	path := writeConfig(t, twoUpstreams+"\n")
+	overrides := []string{"drill.events_path="}
+	if _, err := Load(path, overrides); err == nil {
+		t.Fatal("Load succeeded with empty drill.events_path override, want error")
+	}
+
+	path = writeConfig(t, "listen: 127.0.0.1:9000\nupstreams:\n  - 127.0.0.1:8001\n")
+	if _, err := Load(path, nil); err == nil {
+		t.Fatal("Load succeeded without drill.events_path, want error")
 	}
 }
 

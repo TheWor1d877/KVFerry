@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 )
 
 // TestReloaderDetectsDriftAndRecovers 覆盖判据翻转与恢复（D132）：运行期改表
@@ -194,5 +196,71 @@ func drift(t *testing.T, path string, raw []byte, mutate func(map[string]any)) {
 	}
 	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// swapEventCollector 收集切换事件供断言（D188）。
+type swapEventCollector struct {
+	mu  sync.Mutex
+	got []SwapEvent
+}
+
+func (c *swapEventCollector) AppendSwap(e SwapEvent) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.got = append(c.got, e)
+	return nil
+}
+
+func (c *swapEventCollector) snapshot() []SwapEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]SwapEvent(nil), c.got...)
+}
+
+// TestReloaderSwapsProviderAndEmitsSwitchEvent 覆盖重读成功换引用接线（D186、
+// D188）：unknown 声明下运行期落更高版本目录（T1 行值不同），判据读取点重读
+// 成功后 Provider 换引用，下一条决策经 Provider 查表按新表算，切换事件含前后
+// 版本号。
+func TestReloaderSwapsProviderAndEmitsSwitchEvent(t *testing.T) {
+	root := t.TempDir()
+	writeVersionDir(t, root, "20260101T000101Z", nil, nil)
+	old, err := Load(root, "20260101T000101Z")
+	if err != nil {
+		t.Fatalf("load old: %v", err)
+	}
+	provider := NewProvider(old)
+	swap := &swapEventCollector{}
+	now := time.Now()
+	r := StartReloader(old, root, "unknown",
+		WithReloadNow(func() time.Time { return now }),
+		WithSwapTarget(provider),
+		WithSwapEvents(swap),
+	)
+
+	// 落更高版本目录：T1 dram 行带宽改 4 GiB/s，签名变化触发重读换引用（D186）。
+	writeVersionDir(t, root, "20260101T000201Z", func(files map[string]map[string]any) {
+		t1 := files[t1File]["t1"].(map[string]any)
+		t1["dram"] = swappedDramFit()
+	}, nil)
+	now = now.Add(2 * DefaultReloadInterval)
+	if !r.Healthy() {
+		t.Fatal("new version dir should keep healthy")
+	}
+	if v := provider.Version(); v != "20260101T000201Z" {
+		t.Fatalf("provider version after reload = %q, want 20260101T000201Z（D186）", v)
+	}
+	if bw, _, ok := provider.FetchPath(arbitrate.Path("dram")); !ok || bw != 4.0*(1<<30) {
+		t.Fatalf("fetch after reload = (%v, %v), want 4 GiB/s from new table（D186 下一条决策按新表算）", bw, ok)
+	}
+	evs := swap.snapshot()
+	if len(evs) != 1 {
+		t.Fatalf("switch events = %d, want 1（D188）", len(evs))
+	}
+	if evs[0].FromVersion != "20260101T000101Z" || evs[0].ToVersion != "20260101T000201Z" {
+		t.Fatalf("switch event = %+v, want from 20260101T000101Z to 20260101T000201Z（D188 前后版本号）", evs[0])
+	}
+	if evs[0].TimestampMs <= 0 {
+		t.Errorf("switch event timestamp = %d, want monotonic ms", evs[0].TimestampMs)
 	}
 }

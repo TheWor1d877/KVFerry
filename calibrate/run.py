@@ -101,7 +101,8 @@ def main(argv: list[str] | None = None) -> int:
             args.block_tokens,
         )
         print("T1 传输标定", file=sys.stderr)
-        t1 = fetchbench.build_t1(nominal)
+        # D180/D181：RDMA 行与 MR 注册耗时同一轮标定；软件 RoCE 联调记录不进收益行
+        t1, mr_registration = fetchbench.build_t1_with_mr(nominal)
         print("存储写标定", file=sys.stderr)
         # D39：写列标定紧跟 T1 读标定，同窗口冷态，不依赖引擎写路径；
         # 写方向标称带宽经 --nominal-file 的 nvme-write 键可选提供
@@ -130,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
             tuned={},
             # D39：写上限落 T1 表文件的 t1_write 列组，取回与重算两笔账不用写方向数据
             t1_write={writebench.WRITE_ROW: write_fit},
+            # D181：MR 注册耗时作为附加字段落 t1 表，不进拟合与固定开销
+            mr_registration=mr_registration,
         )
         print("T4 开销实测", file=sys.stderr)
         cost_tables.t4 = interbench.measure_decision_overhead(

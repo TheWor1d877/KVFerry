@@ -393,7 +393,7 @@ func TestEventLinesCarryFullFields(t *testing.T) {
 		t.Fatalf("read: %v", err)
 	}
 	wantKeys := []string{"timestamp_ms", "kind", "reason", "from_state", "to_state",
-		"duration_ms", "consecutive", "ratio"}
+		"duration_ms", "consecutive", "ratio", "from_version", "to_version"}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue

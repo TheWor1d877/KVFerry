@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="890" viewBox="0 0 1560 890" role="img" aria-label="平台壳架构" font-family="'Noto Sans CJK SC','PingFang SC','Microsoft YaHei','Inter',sans-serif">
+  <defs>
+    <marker id="m334155" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#334155"/></marker>
+    <marker id="m0D9488" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
+    <marker id="mEA580C" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#EA580C"/></marker>
+    <style>
+      text{font-synthesis:none;}
+      .tt{font-size:14px;font-weight:700;fill:#0F172A;}
+      .ts{font-size:10px;font-weight:500;fill:#64748B;}
+      .t{font-size:13px;font-weight:700;fill:#0F172A;}
+      .b{font-size:11.5px;font-weight:500;fill:#64748B;}
+      .s{font-size:10.5px;font-weight:500;fill:#64748B;}
+      .lab{font-size:11px;font-weight:600;fill:#334155;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.4px;stroke-linejoin:round;}
+      .lab-t{font-size:11px;font-weight:600;fill:#0D9488;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.4px;stroke-linejoin:round;}
+      .lab-o{font-size:11px;font-weight:600;fill:#EA580C;paint-order:stroke;stroke:#FFFFFF;stroke-width:3.4px;stroke-linejoin:round;}
+    </style>
+  </defs>
+
+  <rect width="1560" height="890" fill="#FFFFFF"/>
+
+  <!-- 分区带：组件族（靛）· 控制与观测族（青）· 部署与运维族（橙） -->
+  <rect x="36" y="36" width="700" height="340" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
+  <rect x="52" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
+  <text x="66" y="62" class="tt">① 接入与路由</text>
+  <text x="66" y="79" class="ts">透传 · 粘性 · 探针摘除</text>
+
+  <rect x="796" y="36" width="728" height="340" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
+  <rect x="812" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
+  <text x="826" y="62" class="tt">② 引擎副本</text>
+  <text x="826" y="79" class="ts">mock overlay 与真 vLLM 两态</text>
+
+  <rect x="36" y="400" width="700" height="250" rx="13" fill="#EFF9F7" stroke="#B5E0D8" stroke-width="1.3"/>
+  <rect x="52" y="414" width="4" height="15" rx="2" fill="#0D9488"/>
+  <text x="66" y="426" class="tt">③ 决策与索引</text>
+  <text x="66" y="443" class="ts">仲裁 · 表热替换 · 事件拉取</text>
+
+  <rect x="796" y="400" width="728" height="250" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
+  <rect x="812" y="414" width="4" height="15" rx="2" fill="#4F46E5"/>
+  <text x="826" y="426" class="tt">④ 存储</text>
+  <text x="826" y="443" class="ts">块读接口 · 盘故障翻转</text>
+
+  <rect x="36" y="674" width="1488" height="180" rx="13" fill="#FFF5EC" stroke="#F6D2B3" stroke-width="1.3"/>
+  <rect x="52" y="688" width="4" height="15" rx="2" fill="#EA580C"/>
+  <text x="66" y="700" class="tt">⑤ 集群底座</text>
+  <text x="1508" y="700" class="ts" text-anchor="end">k8s 清单拉起 · 滚动升级</text>
+
+  <!-- 区① 接入与路由 -->
+  <g>
+    <rect x="52" y="110" width="208" height="190" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="68" y="138" class="t">网关</text>
+    <text x="68" y="168" class="b">透传会话编号与策略字段</text>
+    <text x="68" y="192" class="b">按会话粘性执行路由</text>
+    <text x="68" y="216" class="b">探针失败摘除副本</text>
+    <text x="68" y="272" class="s">接入 · 透传 · 路由 · 摘除</text>
+  </g>
+  <g>
+    <rect x="280" y="110" width="208" height="190" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="296" y="138" class="t">会话粘性</text>
+    <text x="296" y="168" class="b">同会话请求发往同一副本</text>
+    <text x="296" y="192" class="b">粘性映射在网关进程内</text>
+    <text x="296" y="216" class="b">重启后按下一请求重新粘</text>
+    <text x="296" y="272" class="s">改路成功重写粘性映射</text>
+  </g>
+  <g>
+    <rect x="508" y="110" width="208" height="190" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="524" y="138" class="t">探针摘除与改路</text>
+    <text x="524" y="168" class="b">探针失败摘除 · 只影响新请求</text>
+    <text x="524" y="192" class="b">在飞请求跑完为止</text>
+    <text x="524" y="216" class="b">响应头到达前失败改路一次</text>
+    <text x="524" y="272" class="s">带原 request id · 全摘除快速失败</text>
+  </g>
+
+  <!-- 区② 引擎副本 -->
+  <g>
+    <rect x="820" y="110" width="325" height="190" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="836" y="138" class="t">mock 引擎副本</text>
+    <text x="836" y="168" class="b">kustomize overlay 可叠加</text>
+    <text x="836" y="192" class="b">kubectl kustomize overlays/mock 一条命令拉起</text>
+    <text x="836" y="216" class="b">kind 集群跑四组件 TCP 全流程</text>
+    <text x="836" y="272" class="s">覆盖摘除 · 改路 · 演练语义</text>
+  </g>
+  <g>
+    <rect x="1175" y="110" width="325" height="190" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="1191" y="138" class="t">真 vLLM 副本</text>
+    <text x="1191" y="168" class="b">清单不进仓库</text>
+    <text x="1191" y="192" class="b">走发布验收的手动验证通道</text>
+    <text x="1191" y="216" class="b">多进程 e2e 与 GPU kind 发版验收共用</text>
+    <text x="1191" y="272" class="s">GPU 透传配置只在发版验收执行</text>
+  </g>
+
+  <!-- 区③ 决策与索引 -->
+  <g>
+    <rect x="52" y="470" width="208" height="150" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="68" y="498" class="t">决策服务</text>
+    <text x="68" y="526" class="b">命中仲裁 · 块索引同进程</text>
+    <text x="68" y="550" class="b">响应动作与块期限</text>
+    <text x="68" y="574" class="b">就绪判据含重建窗口关闭</text>
+    <text x="68" y="598" class="s">失联四态兜网络故障</text>
+  </g>
+  <g>
+    <rect x="280" y="470" width="208" height="150" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="296" y="498" class="t">代价表 Provider</text>
+    <text x="296" y="526" class="b">表持有收口单一 Provider</text>
+    <text x="296" y="550" class="b">仲裁 · 升温 · 开销基准读表</text>
+    <text x="296" y="574" class="b">重读成功原子换引用</text>
+    <text x="296" y="598" class="s">下一条决策按新表算</text>
+  </g>
+  <g>
+    <rect x="508" y="470" width="208" height="150" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="524" y="498" class="t">违约事件拉取口</text>
+    <text x="524" y="526" class="b">HTTP GET 带游标只读增量</text>
+    <text x="524" y="550" class="b">事件留存文件不丢</text>
+    <text x="524" y="574" class="b">只读不改事件文件</text>
+    <text x="524" y="598" class="s">行结构沿用违约事件清单</text>
+  </g>
+
+  <!-- 区④ 存储 -->
+  <g>
+    <rect x="820" y="470" width="325" height="150" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
+    <text x="836" y="498" class="t">存储节点</text>
+    <text x="836" y="526" class="b">块写入 · 块读回 · 清单上报 · 挂本地 NVMe</text>
+    <text x="836" y="550" class="b">liveness 走 gRPC 标准健康检查</text>
+    <text x="836" y="574" class="b">兜进程 hang 与崩溃 · k8s 自动重启</text>
+    <text x="836" y="598" class="s">清单心跳维护块索引</text>
+  </g>
+  <g>
+    <rect x="1175" y="470" width="325" height="150" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="1191" y="498" class="t">readiness 翻转与 startup 校验</text>
+    <text x="1191" y="526" class="b">盘路径不可读写时 readiness 翻转</text>
+    <text x="1191" y="550" class="b">k8s 重启后走 startup 口径校验</text>
+    <text x="1191" y="574" class="b">match 不清盘 · rebuild 全量重报块清单</text>
+    <text x="1191" y="598" class="s">网络故障由决策侧失联四态兜住</text>
+  </g>
+
+  <!-- 区⑤ 集群底座 -->
+  <g>
+    <rect x="56" y="724" width="706" height="100" rx="10" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.2"/>
+    <text x="72" y="752" class="t">k8s / kind 集群</text>
+    <text x="72" y="780" class="b">集群底座承载网关 · 决策服务 · 存储节点三类组件清单</text>
+    <text x="72" y="804" class="s">GPU 透传按固定顺序配置 · 只在发版验收口径执行</text>
+  </g>
+  <g>
+    <rect x="794" y="724" width="710" height="100" rx="10" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.2"/>
+    <text x="810" y="752" class="t">清单拉起与滚动升级</text>
+    <text x="810" y="780" class="b">mock overlay 一条命令拉起四组件拓扑 · 存储节点逐台升级块留盘</text>
+    <text x="810" y="804" class="s">副本逐台升级 HBM 冷由存储层接住 · 升级窗口内该节点块按不可用处理</text>
+  </g>
+
+  <!-- 主数据与控制流（实线） -->
+  <g fill="none" stroke="#334155" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M156,110 L156,88 L982,88 L982,110" marker-end="url(#m334155)"/>
+    <path d="M1000,300 L1000,460" marker-end="url(#m334155)"/>
+    <path d="M716,240 L820,240" marker-end="url(#m334155)"/>
+  </g>
+  <text x="560" y="80" class="lab" text-anchor="middle">会话编号透传 · sticky 路由</text>
+  <text x="1010" y="392" class="lab">块读 · 字节回</text>
+  <text x="768" y="262" class="lab" text-anchor="middle">改路请求</text>
+
+  <!-- 控制与观测流（虚线，青） -->
+  <g fill="none" stroke="#0D9488" stroke-width="1" stroke-dasharray="6 5" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M820,190 L766,190 L766,452 L136,452 L136,470" marker-start="url(#m0D9488)" marker-end="url(#m0D9488)"/>
+    <path d="M716,180 L820,180" marker-end="url(#m0D9488)"/>
+    <path d="M905,610 L905,652 L156,652 L156,620" marker-end="url(#m0D9488)"/>
+    <path d="M280,545 L260,545" marker-end="url(#m0D9488)"/>
+  </g>
+  <text x="460" y="438" class="lab-t" text-anchor="middle">命中查询 · 动作与块期限</text>
+  <text x="768" y="170" class="lab-t" text-anchor="middle">周期探测健康端点</text>
+  <text x="530" y="666" class="lab-t" text-anchor="middle">清单心跳</text>
+  <text x="270" y="565" class="lab-t" text-anchor="middle">重读换引用</text>
+
+  <!-- 部署与运维流（虚线，橙） -->
+  <g fill="none" stroke="#EA580C" stroke-width="1" stroke-dasharray="6 5" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M1000,724 L1000,620" marker-end="url(#mEA580C)"/>
+    <path d="M1060,724 L1060,620" marker-end="url(#mEA580C)"/>
+    <path d="M1335,620 L1335,724" marker-end="url(#mEA580C)"/>
+  </g>
+  <text x="990" y="690" class="lab-o" text-anchor="end">清单一键拉起三类组件</text>
+  <text x="1070" y="702" class="lab-o">逐台升级 · 块留盘</text>
+  <text x="1345" y="690" class="lab-o">翻转触发 Pod 重启</text>
+</svg>
