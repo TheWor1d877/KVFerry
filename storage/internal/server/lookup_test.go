@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"hash/crc32"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -285,6 +287,47 @@ func TestLookupBlocksRDMAStagingLimitDefersAddress(t *testing.T) {
 	}
 	if bytes_, _, _ := lru.StagingStats(); bytes_ == 0 {
 		t.Fatal("staging stats after restage = 0, want non-zero")
+	}
+}
+
+// TestLookupBlocksRDMAEntryCarriesSourceCRC 覆盖暂存应答捎带源端 CRC（D186）：
+// 命中项 source_crc 与整块现算 CRC32C 一致，重复暂存稳定，未命中项为零。
+func TestLookupBlocksRDMAEntryCarriesSourceCRC(t *testing.T) {
+	srv, store, _ := newStagingLookupServer(t, 256, 50)
+	nodeSpec := baseSpec()
+	data := bytes.Repeat([]byte{0x5A}, int(nodeSpec.BlockBytes))
+	if _, _, err := store.Put("hash-crc", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
+		BlockHashes: []string{"hash-crc", "missing"},
+	})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if len(resp.Entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(resp.Entries))
+	}
+	e := resp.Entries[0]
+	if !e.Found || e.MemAddr == 0 || e.Rkey == 0 {
+		t.Fatalf("hit entry = %+v, want found with mem_addr and rkey", e)
+	}
+	want := crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
+	if e.SourceCrc != want {
+		t.Fatalf("source_crc = %d, want %d", e.SourceCrc, want)
+	}
+	if e := resp.Entries[1]; e.Found || e.SourceCrc != 0 {
+		t.Fatalf("miss entry = %+v, want not found with zero source_crc", e)
+	}
+
+	// 同一块重复查询（重复暂存）：CRC 稳定不变。
+	resp, err = srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-crc"}})
+	if err != nil {
+		t.Fatalf("lookup restage: %v", err)
+	}
+	if got := resp.Entries[0].SourceCrc; got != want {
+		t.Fatalf("source_crc after restage = %d, want %d", got, want)
 	}
 }
 

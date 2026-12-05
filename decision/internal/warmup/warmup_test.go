@@ -14,16 +14,20 @@ func newFakeClock() *fakeClock               { return &fakeClock{t: time.Unix(0,
 func (c *fakeClock) Now() time.Time          { return c.t }
 func (c *fakeClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
 
-// fakeCosts 按固定秒值回答两笔取回耗时（D81）。
+// fakeCosts 按固定秒值回答三笔取回耗时（D81、R117）：收益远层与搬运两笔分开
+// 注入，供两处取值分离的算例。
 type fakeCosts struct {
 	remoteSec float64
 	localSec  float64
+	moveSec   float64
 	remoteOK  bool
 	localOK   bool
+	moveOK    bool
 }
 
 func (f *fakeCosts) RemoteFetchSec(int64) (float64, bool) { return f.remoteSec, f.remoteOK }
 func (f *fakeCosts) LocalFetchSec(int64) (float64, bool)  { return f.localSec, f.localOK }
+func (f *fakeCosts) MoveFetchSec(int64) (float64, bool)   { return f.moveSec, f.moveOK }
 
 // events 收升温事件供断言（D86）。
 type events struct{ got []Event }
@@ -74,7 +78,8 @@ func newDecider(t *testing.T, clk *fakeClock, costs CostSource, mutate func(*Opt
 }
 
 func okCosts(remote, local float64) *fakeCosts {
-	return &fakeCosts{remoteSec: remote, localSec: local, remoteOK: true, localOK: true}
+	// TCP 部署下收益远层行与搬运行同源（R117 两值都取 TCP 行），桩按同值缺省。
+	return &fakeCosts{remoteSec: remote, localSec: local, moveSec: remote, remoteOK: true, localOK: true, moveOK: true}
 }
 
 // TestReactiveProbCappedAndFolded 覆盖再活跃概率口径（D105）：P50 间隔与搬运耗时
@@ -399,5 +404,42 @@ func TestCostsMissingRowSkipsWarmup(t *testing.T) {
 	}
 	if len(ev.got)+len(ev2.got) != 0 {
 		t.Errorf("events = %+v, want none", append(ev.got, ev2.got...))
+	}
+}
+
+// TestMoveAndFetchCostsSplitByRow 覆盖两处取值分离（R117）：收益里的远层取回
+// 耗时按 transfer_path 行取值，搬运耗时按升温所走 TCP 路径行取值——概率折算
+// （D105）与一半判据（D81）都按搬运行，下发事件的搬运估计耗时（D86）也按搬
+// 运行。
+// 算例一：远层 0.60、近层 0.10、搬运 2.0、P50 一秒。按搬运行判：概率 = 1/2 =
+// 0.5，收益 = 0.5 × 0.5 = 0.25 ≤ 1.0 不搬；误用远层行当搬运则概率封顶 1、收益
+// 0.5 > 0.3 判搬，混用即翻判向。
+func TestMoveAndFetchCostsSplitByRow(t *testing.T) {
+	clk := newFakeClock()
+	d, ev := newDecider(t, clk, &fakeCosts{remoteSec: 0.60, localSec: 0.10, moveSec: 2.0, remoteOK: true, localOK: true, moveOK: true}, nil)
+	if ins := d.Judge(baseInput()); len(ins) != 0 {
+		t.Errorf("instructions = %d, want 0 when half-threshold uses TCP move row", len(ins))
+	}
+	if len(ev.got) != 0 {
+		t.Errorf("events = %+v, want none below half of move cost", ev.got)
+	}
+
+	// 算例二：收益远层行 2.0、近层 0.10、搬运 0.40、P50 一秒。概率封顶 1，收益
+	// = 1.9 > 0.2 判搬，下发事件搬运估计耗时取搬运行 400ms，不取远层行 2000ms。
+	d2, ev2 := newDecider(t, clk, &fakeCosts{remoteSec: 2.0, localSec: 0.10, moveSec: 0.40, remoteOK: true, localOK: true, moveOK: true}, nil)
+	if ins := d2.Judge(baseInput()); len(ins) != 2 {
+		t.Fatalf("instructions = %d, want 2 when gain clears half of TCP move cost", len(ins))
+	}
+	if len(ev2.got) != 1 || ev2.got[0].Kind != EventDispatch || ev2.got[0].DurationMs != 400 {
+		t.Fatalf("dispatch = %+v, want one dispatch with move duration 400ms from TCP row", ev2.got)
+	}
+
+	// 搬运行缺行不升温（D92）。
+	d3, ev3 := newDecider(t, clk, &fakeCosts{remoteSec: 2.0, localSec: 0.10, remoteOK: true, localOK: true, moveOK: false}, nil)
+	if ins := d3.Judge(baseInput()); len(ins) != 0 {
+		t.Errorf("instructions = %d, want 0 when move row missing", len(ins))
+	}
+	if len(ev3.got) != 0 {
+		t.Errorf("events = %+v, want none without move cost", ev3.got)
 	}
 }

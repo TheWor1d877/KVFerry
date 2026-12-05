@@ -15,8 +15,9 @@ import (
 
 // LookupBlocks 一次处理整个块列表，按请求顺序逐块查段层，命中填偏移与长度（D57）。
 // 未命中只置 found=false，偏移与长度保持零；整份列表走一次调用，不逐块发 RPC。
-// RDMA 路径命中块先暂存进读缓存并 pin，暂存完成才回注册地址与 rkey（D182、D184）；
-// 暂存未完成（到比例上限、注册失败、缓存关闭）的块按未命中返回，不回地址。
+// RDMA 路径命中块先暂存进读缓存并 pin，暂存完成才回注册地址、rkey 与源端 CRC
+// （D182、D184、D186）；暂存未完成（到比例上限、注册失败、缓存关闭）的块按
+// 未命中返回，不回地址。
 // 未就绪按 Unavailable 拒绝，与 GetBlock 一致（D46）。
 func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest) (*api.LookupBlocksResponse, error) {
 	start := time.Now()
@@ -53,7 +54,7 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 			n = s.deps.NodeSpec.BlockBytes
 		}
 		if s.deps.Staging {
-			region, err := s.stageBlock(h)
+			region, crc, err := s.stageBlock(h)
 			if err != nil {
 				// 暂存未完成不回地址，本次按未命中返回，决策走重算（D184）。
 				entries = append(entries, &api.LookupEntry{BlockHash: h})
@@ -68,6 +69,7 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 				BlockBytes:    n,
 				MemAddr:       region.Addr,
 				Rkey:          region.RKey,
+				SourceCrc:     crc,
 			})
 			hit++
 			continue
@@ -104,20 +106,26 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 }
 
 // stageBlock 把命中块暂存进读缓存（D182、D184）：缓存已有块直接用其注册地址，
-// 未命中时从段层读进缓存。暂存完成才返回注册地址与 rkey。
-func (s *Server) stageBlock(hash string) (cache.Region, error) {
+// 未命中时从段层读进缓存。暂存完成才返回注册地址与 rkey，并带回暂存记录保存的
+// 整块 CRC32C（D186）。
+func (s *Server) stageBlock(hash string) (cache.Region, uint32, error) {
 	if s.deps.Cache == nil {
-		return cache.Region{}, cache.ErrStagingDisabled
+		return cache.Region{}, 0, cache.ErrStagingDisabled
 	}
 	data, ok := s.deps.Cache.Get(hash)
 	if !ok {
 		d, _, err := s.deps.Store.Get(hash)
 		if err != nil {
-			return cache.Region{}, err
+			return cache.Region{}, 0, err
 		}
 		data = d
 	}
-	return s.deps.Cache.Stage(hash, data)
+	region, err := s.deps.Cache.Stage(hash, data)
+	if err != nil {
+		return cache.Region{}, 0, err
+	}
+	crc, _ := s.deps.Cache.StagingCRC(hash)
+	return region, crc, nil
 }
 
 // lookupResult 把命中与未命中计数归一为日志 result 字段：hit、partial 或 miss。

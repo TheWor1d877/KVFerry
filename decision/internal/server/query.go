@@ -178,14 +178,20 @@ func WithStepTimeCache(c *StepTimeCache) QueryOption {
 	return func(s *DecisionService) { s.steps = c }
 }
 
-// WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：远层按远端
-// 路径行、近层按本机 NVMe 直读路径行（D89 本机口径、R57），整批字节按线性加固定
-// 开销计秒；缺行返回 false（D92）。tables 为 nil 时两路查询都缺行。
-func WarmupCosts(tables *costtable.Tables) warmup.CostSource {
-	return warmupTables{tables}
+// WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：收益里的
+// 远层取回耗时按装配期 transfer_path 行取值（R117），搬运耗时按升温所走 TCP 路
+// 径的 tcp-remote 行取值（R117），近层按本机 NVMe 直读路径行（D89 本机口径、
+// R57），整批字节按线性加固定开销计秒；缺行返回 false（D92）。tables 为 nil 时
+// 各路查询都缺行。
+func WarmupCosts(tables *costtable.Tables, tp arbitrate.TransferPath, topo arbitrate.Topology) warmup.CostSource {
+	return warmupTables{t: tables, tp: tp, topo: topo}
 }
 
-type warmupTables struct{ t *costtable.Tables }
+type warmupTables struct {
+	t    *costtable.Tables
+	tp   arbitrate.TransferPath // 装配期路径（D183），收益远层行随它选（R117）
+	topo arbitrate.Topology     // 装配期拓扑（D183）
+}
 
 func (w warmupTables) fetch(path arbitrate.Path, totalBytes int64) (float64, bool) {
 	if w.t == nil || totalBytes <= 0 {
@@ -198,14 +204,21 @@ func (w warmupTables) fetch(path arbitrate.Path, totalBytes int64) (float64, boo
 	return fixed + float64(totalBytes)/bw, true
 }
 
+// RemoteFetchSec 返回收益算式的远层取回耗时（D81），按装配期 transfer_path 行
+// 取值（R117）：跨机登记块的取回表行随装配期路径与拓扑映射（D183）。
 func (w warmupTables) RemoteFetchSec(totalBytes int64) (float64, bool) {
+	return w.fetch(arbitrate.PathOfLayer(true, w.tp, w.topo), totalBytes)
+}
+
+// MoveFetchSec 返回升温搬运所走 TCP 路径的整批取回耗时（D105），搬运耗时按
+// tcp-remote 行取值（R117）：升温搬运动作走 TCP 通路，不随装配期路径选行。
+func (w warmupTables) MoveFetchSec(totalBytes int64) (float64, bool) {
 	return w.fetch(arbitrate.PathTCPRemote, totalBytes)
 }
 
 func (w warmupTables) LocalFetchSec(totalBytes int64) (float64, bool) {
 	return w.fetch(arbitrate.PathNVMeDirect, totalBytes)
 }
-
 
 // GearCostSource 是仲裁实现可选提供的当次算账档位读数出口（D116）：返回最近
 // 一次裁决实际使用的档位块数与满额块数读数，决策查询返回打点带 gear_blocks
@@ -1056,12 +1069,14 @@ func actionFromArbitration(a arbitrate.Action) api.DecisionAction {
 	}
 }
 
-// layerFromArbitration 把来源层路径转成块层位（D68）：本机路径记近层，远端路径记远层。
+// layerFromArbitration 把来源层路径转成块层位（D68）：本机路径记近层，跨机路径
+// 记远层——tcp-remote 与两条跨机 RDMA 行（rdma-hbm、rdma-pinned）都是跨机路径
+// （D183）。
 func layerFromArbitration(p arbitrate.Path) storageapi.BlockLayer {
 	switch p {
 	case arbitrate.PathDRAM, arbitrate.PathTCPLoopback, arbitrate.PathNVMeDirect, arbitrate.PathNVMeStaged:
 		return storageapi.BlockLayer_BLOCK_LAYER_LOCAL
-	case arbitrate.PathTCPRemote:
+	case arbitrate.PathTCPRemote, arbitrate.PathRDMAHBM, arbitrate.PathRDMAPinned:
 		return storageapi.BlockLayer_BLOCK_LAYER_REMOTE
 	default:
 		return storageapi.BlockLayer_BLOCK_LAYER_UNSPECIFIED

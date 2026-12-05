@@ -68,6 +68,58 @@ func hysteresisEmpty(t *testing.T, a *Arbiter) {
 	}
 }
 
+// TestPathOfLayerSelectsRowsByTransferPath 覆盖装配期路径行映射（D183）：跨机
+// 登记按 transfer_path 选行——rdma 按装配期拓扑取 rdma-hbm 或 rdma-pinned（拓扑
+// 缺省落主机中转），tcp 取 tcp-remote；本机登记固定 tcp-loopback，与路径无关。
+func TestPathOfLayerSelectsRowsByTransferPath(t *testing.T) {
+	cases := []struct {
+		remote bool
+		tp     TransferPath
+		topo   Topology
+		want   Path
+	}{
+		{remote: true, tp: TransferTCP, topo: TopologyHBM, want: PathTCPRemote},
+		{remote: true, tp: TransferTCP, topo: TopologyPinned, want: PathTCPRemote},
+		{remote: true, tp: TransferRDMA, topo: TopologyHBM, want: PathRDMAHBM},
+		{remote: true, tp: TransferRDMA, topo: TopologyPinned, want: PathRDMAPinned},
+		{remote: true, tp: TransferRDMA, topo: "", want: PathRDMAPinned},
+		{remote: false, tp: TransferTCP, topo: "", want: PathTCPLoopback},
+		{remote: false, tp: TransferRDMA, topo: TopologyHBM, want: PathTCPLoopback},
+	}
+	for _, c := range cases {
+		if got := PathOfLayer(c.remote, c.tp, c.topo); got != c.want {
+			t.Errorf("PathOfLayer(remote=%v, %q, %q) = %q, want %q", c.remote, c.tp, c.topo, got, c.want)
+		}
+	}
+}
+
+// TestDecideBillsRDMAPathRow 覆盖 RDMA 行键进取回账（D180、D183）：跨机块登记
+// rdma-hbm 行后按该行带宽与固定开销算账。
+// 手算：rdma-hbm 行带宽 2e9、固定 5e-4，eff = 2e9 × 0.8 × 0.8 = 1.28e9，
+// 取回 = 0.01 + 5e-4 + 640000000 ÷ 1.28e9 = 0.5105；重算 = 640000 × 2e-6 × 1.5 =
+// 1.92，输出取回。
+func TestDecideBillsRDMAPathRow(t *testing.T) {
+	f := newFake()
+	f.t1[PathRDMAHBM] = pathRow{bw: 2e9, fixed: 5e-4}
+	a := New(f)
+	d := a.Decide(Input{
+		PrefixHashes:  []string{"r"},
+		Blocks:        []HitBlock{{Hash: "r", Bytes: 640000000, Replicas: []Replica{{Layer: PathRDMAHBM, Node: "node-2"}}}},
+		Snapshot:      baseSnap(),
+		FormChunked:   true,
+		BytesPerToken: 1000,
+	})
+	if d.Action != ActionRetrieve {
+		t.Fatalf("action = %v, want 取回", d.Action)
+	}
+	if !almostEq(d.RetrieveSec, 0.01+5e-4+640000000.0/1.28e9) {
+		t.Errorf("retrieve = %v, want 0.5105 billed by rdma-hbm row", d.RetrieveSec)
+	}
+	if len(d.Layers) != 1 || d.Layers[0].Layer != PathRDMAHBM || d.Layers[0].Node != "node-2" {
+		t.Errorf("layers = %+v, want rdma-hbm/node-2", d.Layers)
+	}
+}
+
 // TestDecideFormNotChunkedOutputsNotRetrievable 覆盖形态不支持分块取回时直接输出
 // 不可取回，不查表、不写迟滞（D70）。
 func TestDecideFormNotChunkedOutputsNotRetrievable(t *testing.T) {
@@ -819,6 +871,7 @@ func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 		t.Errorf("layers blocks = %d, want 1", blocks)
 	}
 }
+
 // TestDecideInflightRateShrinksEffectiveBandwidth 覆盖请求携带的窗口聚合速率
 // 换算成在途占用比例进取回账（D88 快照随查询携带、D173 keep 项）：
 // 表行带宽 1e9 字节/秒，上报 200000 字节/毫秒即 2e8 字节/秒，比例 0.2，

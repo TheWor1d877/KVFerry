@@ -77,11 +77,18 @@ type GroupConfig struct {
 	BandwidthMbps int64
 }
 
-// CostSource 是收益算式的取回耗时查询注入点（D81）：远层与近层取回耗时按整批字节
-// 查询，costtable 查询能力经本接口注入；ok 为 false 表示缺行（D92），不升温。
+// CostSource 是收益算式的取回耗时查询注入点（D81）：收益里的远层取回耗时按装配
+// 期 transfer_path 行取值（R117），搬运耗时按升温所走 TCP 路径的整批取回耗时取
+// 值（D105、R117），两处取值分离；近层取回耗时按本机行。ok 为 false 表示缺行
+// （D92），对应耗时缺失不升温。
 type CostSource interface {
+	// RemoteFetchSec 返回收益算式的远层取回耗时（D81），按 transfer_path 行（R117）。
 	RemoteFetchSec(totalBytes int64) (sec float64, ok bool)
+	// LocalFetchSec 返回收益算式的近层取回耗时（D81）。
 	LocalFetchSec(totalBytes int64) (sec float64, ok bool)
+	// MoveFetchSec 返回升温搬运所走 TCP 路径的整批取回耗时（D105），概率折算
+	// （D105）与一半判据（D81）都按它取值（R117）。
+	MoveFetchSec(totalBytes int64) (sec float64, ok bool)
 }
 
 // Options 是 Decider 构造选项。
@@ -204,11 +211,15 @@ func (d *Decider) Judge(in Input) []Instruction {
 	if !ok {
 		return nil
 	}
-	// 收益按 D81 算式，再活跃概率按 D105 口径；搬运耗时按远端路径口径的整批取回
-	// 耗时计（D105、R50）。
-	moveMs := int64(remoteSec * 1000)
-	gain := (remoteSec - localSec) * reactiveProb(stats.P50, remoteSec)
-	if !(gain > remoteSec/2) { // D81：收益大于本次搬运耗时的一半才搬
+	moveSec, ok := d.costs.MoveFetchSec(totalBytes)
+	if !ok {
+		return nil // 搬运耗时缺行（D92），不升温
+	}
+	// 收益按 D81 算式，再活跃概率按 D105 口径；收益里的远层取回耗时按 transfer_path
+	// 行取值，搬运耗时按升温所走 TCP 路径行取值，两处取值分离（R117）。
+	moveMs := int64(moveSec * 1000)
+	gain := (remoteSec - localSec) * reactiveProb(stats.P50, moveSec)
+	if !(gain > moveSec/2) { // D81：收益大于本次搬运耗时的一半才搬
 		return nil
 	}
 	budgetMbps := d.budgetMbps(cfg) // D82：显式配置优先，未配置按路径上限 10%（D104）

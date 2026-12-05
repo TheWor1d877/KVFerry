@@ -202,6 +202,24 @@ class PinnedPool:
     def slot_count(self) -> int:
         return len(self._slots)
 
+    def slot_views(self) -> list[memoryview]:
+        """返回按槽序排列的槽视图，供 RDMA 路径对接收落点注册 MR（D185）。"""
+        return [slot.view for slot in self._slots]
+
+    def close(self) -> None:
+        """释放全部槽视图并清空槽位账本（D63）。
+
+        共享内存对象在导出指针清零前无法关闭，引擎关闭路径先释放各槽
+        memoryview 再关闭共享分配器；关闭后槽位不再可用，available 归零。
+        """
+        for slot in self._slots:
+            try:
+                slot.view.release()
+            except (ValueError, BufferError):
+                pass
+        self._slots.clear()
+        self._free.clear()
+
     @property
     def block_bytes(self) -> int:
         return self._block_bytes

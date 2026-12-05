@@ -2,8 +2,17 @@ package cache
 
 import (
 	"errors"
+	"hash/crc32"
 	"time"
 )
+
+// crc32cTable 是 Castagnoli 多项式的查表，与段层块字节校验同一条口径（D186）。
+var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+// blockCRC32C 对整块字节现算 CRC32C（D186）。
+func blockCRC32C(data []byte) uint32 {
+	return crc32.Checksum(data, crc32cTable)
+}
 
 // 暂存路径的哨兵错误（D182）。调用方据错误决定本次是否回地址：
 // 到比例上限、缓存关闭、注册失败与块字节不符都不回地址。
@@ -32,7 +41,7 @@ type StagingOptions struct {
 	TTL time.Duration
 	// BlockBytes 是节点口径单块字节，用于校验暂存块长度；取 0 不校验。
 	BlockBytes int64
-	// Registrar 是装配期注入的注册内存抽象（M3 接真实 verbs）；nil 时暂存无法回地址。
+	// Registrar 是装配期注入的注册内存抽象（D184、D185）；nil 时暂存无法回地址。
 	Registrar Registrar
 	// Clock 为 rkey 超期判定提供时刻，nil 用系统时钟；测试注入假时钟。
 	Clock func() time.Time
@@ -43,6 +52,9 @@ type stagingEntry struct {
 	refs int
 	// expiresAt 是 rkey 到期时刻，到期由 SweepStaging 释放（D184）。
 	expiresAt time.Time
+	// crc 是暂存完成时对整块算出的 CRC32C，暂存块 pin 住到回执为止内存不变，
+	// 值随暂存记录保存供 LookupBlocks 应答捎带（D186）。
+	crc uint32
 }
 
 // NewStaging 建立兼作 RDMA 暂存注册区的读缓存（D182、R116）。
@@ -126,9 +138,24 @@ func (c *LRU) Stage(hash string, data []byte) (Region, error) {
 	}
 	e.refs++
 	c.ll.MoveToFront(el)
-	c.staging[hash] = &stagingEntry{refs: 1, expiresAt: now.Add(c.stagingTTL)}
+	c.staging[hash] = &stagingEntry{refs: 1, expiresAt: now.Add(c.stagingTTL), crc: blockCRC32C(data)}
 	c.stagedBytes += int64(len(e.data))
 	return e.region, nil
+}
+
+// StagingCRC 返回暂存记录保存的整块 CRC32C（D186）：暂存完成时算出，随
+// LookupBlocks 应答捎带给接收端（R118）；块不在暂存集合时返回 false。
+func (c *LRU) StagingCRC(hash string) (uint32, bool) {
+	if c.staging == nil || c.capBytes <= 0 {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.staging[hash]
+	if !ok {
+		return 0, false
+	}
+	return st.crc, true
 }
 
 // ReleaseStaging 减一次暂存引用，对应读完成回执或撤读通知（D184）。

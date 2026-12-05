@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 )
@@ -21,7 +23,13 @@ import (
 func writeTableRoot(t *testing.T, root, version string) string {
 	t.Helper()
 	files := map[string]map[string]any{
-		"t1_fetch.json":        {"version": version, "t1": map[string]any{"dram": map[string]any{"bandwidth_gib_s_p25": 2.0, "fixed_cost_s_p25": 1e-4}}},
+		"t1_fetch.json": {"version": version, "t1": map[string]any{
+			"dram":        map[string]any{"bandwidth_gib_s_p25": 2.0, "fixed_cost_s_p25": 1e-4},
+			"tcp-remote":  map[string]any{"bandwidth_gib_s_p25": 1.0, "fixed_cost_s_p25": 2e-4},
+			"rdma-hbm":    map[string]any{"bandwidth_gib_s_p25": 8.0, "fixed_cost_s_p25": 5e-4},
+			"rdma-pinned": map[string]any{"bandwidth_gib_s_p25": 4.0, "fixed_cost_s_p25": 6e-4},
+			"nvme-direct": map[string]any{"bandwidth_gib_s_p25": 3.0, "fixed_cost_s_p25": 3e-4},
+		}},
 		"t2_recompute.json":    {"version": version, "t2": map[string]any{"prefill-only": map[string]any{"1024": map[string]any{"per_token_s_p25": 3e-6}}, "mixed": map[string]any{"1024": map[string]any{"per_token_s_p25": 4e-6}}}},
 		"t3_interference.json": {"version": version, "t3_forward": map[string]any{"1": map[string]any{"0": 1.0}}, "t3_reverse": map[string]any{"1": map[string]any{"1": 1.0}}},
 		"t4_decision.json":     {"version": version, "t4": map[string]any{"lookup_s": 1e-5, "rpc_s": 2e-4}},
@@ -73,6 +81,50 @@ func readFallbackEvents(t *testing.T, path string) []fallback.Event {
 		events = append(events, e)
 	}
 	return events
+}
+
+// TestWarmupCostsSplitFetchAndMoveRows 覆盖升温耗时的两处取值分离接线（R117）：
+// 收益里的远层取回耗时按装配期 transfer_path 行取值（rdma+hbm 装配取 rdma-hbm
+// 行），搬运耗时按升温所走 TCP 路径的 tcp-remote 行取值，近层按本机 NVMe 直读
+// 行；整批字节按线性加固定开销计秒（D81）。
+// 手算（带宽 8×2^30 字节/秒，固定 5e-4）：RemoteFetchSec(1<<30) = 5e-4 +
+// 2^30 ÷ (8×2^30) = 0.1255；MoveFetchSec = 2e-4 + 2^30 ÷ (1×2^30) = 1.0002；
+// LocalFetchSec = 3e-4 + 2^30 ÷ (3×2^30) ≈ 3.33363e-1。
+func TestWarmupCostsSplitFetchAndMoveRows(t *testing.T) {
+	root := t.TempDir()
+	version := "20260101T000102Z"
+	writeTableRoot(t, root, version)
+	tb, err := costtable.Load(root, version)
+	if err != nil {
+		t.Fatalf("load fixture: %v", err)
+	}
+	w := WarmupCosts(tb, arbitrate.TransferRDMA, arbitrate.TopologyHBM)
+	sec, ok := w.RemoteFetchSec(1 << 30)
+	if !ok || math.Abs(sec-0.1255) > 1e-12 {
+		t.Errorf("remote fetch = (%v, %v), want rdma-hbm row value 0.1255", sec, ok)
+	}
+	sec, ok = w.MoveFetchSec(1 << 30)
+	if !ok || math.Abs(sec-1.0002) > 1e-12 {
+		t.Errorf("move fetch = (%v, %v), want tcp-remote row value 1.0002", sec, ok)
+	}
+	sec, ok = w.LocalFetchSec(1 << 30)
+	if !ok || math.Abs(sec-(3e-4+1.0/3.0)) > 1e-9 {
+		t.Errorf("local fetch = (%v, %v), want nvme-direct row value %v", sec, ok, 3e-4+1.0/3.0)
+	}
+
+	// tcp 装配下收益远层行取 tcp-remote，与搬运行同源（R117 TCP 部署两值同源）。
+	wTCP := WarmupCosts(tb, arbitrate.TransferTCP, arbitrate.TopologyPinned)
+	sec, ok = wTCP.RemoteFetchSec(1 << 30)
+	if !ok || math.Abs(sec-1.0002) > 1e-12 {
+		t.Errorf("tcp-assembly remote fetch = (%v, %v), want tcp-remote row value 1.0002", sec, ok)
+	}
+
+	// 装配期拓扑定 rdma-pinned 行（D183 映射口径一致）。
+	wPinned := WarmupCosts(tb, arbitrate.TransferRDMA, arbitrate.TopologyPinned)
+	sec, ok = wPinned.RemoteFetchSec(1 << 30)
+	if !ok || math.Abs(sec-(6e-4+0.25)) > 1e-12 {
+		t.Errorf("pinned-assembly remote fetch = (%v, %v), want rdma-pinned row value %v", sec, ok, 6e-4+0.25)
+	}
 }
 
 // TestQueryDecisionTableVersionDriftFallsBackAndWritesEvent 覆盖表版本运行期漂

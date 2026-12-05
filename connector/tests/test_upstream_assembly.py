@@ -23,6 +23,7 @@ import kvferry_connector.upstream as upstream
 from kvferry_connector.conn import recv_frame
 from kvferry_connector.frame import FRAME_REQUEST
 from kvferry_connector.lookup import GrpcLookupClient, LookupResult
+from kvferry_connector.path import RdmaUnavailable
 from kvferry_connector.transfer import TransferEngine
 from kvferry_connector.upstream import AssemblyHub, KVFerryConnector
 
@@ -252,6 +253,20 @@ def test_explicit_injection_wins_over_production_assembly(hub):
     assert hub.registrar is None
     assert hub.fetch is None
     assert connector._hit_guard_reason() is None
+
+
+def test_rdma_assembly_raises_when_verbs_unavailable():
+    """rdma 装配失败上抛退出：verbs 不可用不回退 TCP（D121）。"""
+    extra = {
+        "block_size": BLOCK_SIZE,
+        "deadline_ms": 1000,
+        "storage_addr": "127.0.0.1:1",
+        "transfer_path": "rdma",
+    }
+    with pytest.raises(RdmaUnavailable):
+        KVFerryConnector(
+            _vllm_config(extra), KVConnectorRole.SCHEDULER, _kv_cache_config()
+        )
 
 
 def test_worker_role_does_not_assemble_transfer(hub):

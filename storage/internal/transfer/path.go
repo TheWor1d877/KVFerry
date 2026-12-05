@@ -72,7 +72,7 @@ type RDMARegion struct {
 
 // RDMAVerbs 是 verbs 通道与注册内存的最小抽象（D184）。
 // 装配期由 RDMAAssembler 建立通道并注册暂存区；运行期 Registry 为读缓存注册单块缓冲。
-// M3 才接真实 verbs 收发，本里程碑用可注入实现与测试替身。
+// 真实 verbs 通道由装配方经该接口注入（D185）。
 type RDMAVerbs interface {
 	Register(data []byte) (cache.Region, error)
 	Unregister(region cache.Region) error
@@ -113,12 +113,14 @@ func (c *RDMAChannel) Close() error {
 	return c.verbs.Close()
 }
 
-// Send 是数据面空实现，固定返回 ErrRDMAUnavailable；真实 RDMA READ 属 M3。
+// Send 固定返回 ErrRDMAUnavailable：RDMA 数据面用 RDMA READ 直读远端注册内存，
+// 不经 TCP 帧收发（D185）。
 func (c *RDMAChannel) Send(Frame) error {
 	return fmt.Errorf("%w: send", ErrRDMAUnavailable)
 }
 
-// Recv 是数据面空实现，固定返回 ErrRDMAUnavailable；真实 RDMA READ 属 M3。
+// Recv 固定返回 ErrRDMAUnavailable：RDMA 数据面用 RDMA READ 直读远端注册内存，
+// 不经 TCP 帧收发（D185）。
 func (c *RDMAChannel) Recv() (Frame, error) {
 	return Frame{}, fmt.Errorf("%w: recv", ErrRDMAUnavailable)
 }

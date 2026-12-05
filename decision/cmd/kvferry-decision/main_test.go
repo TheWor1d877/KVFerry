@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 )
@@ -56,6 +57,35 @@ func TestLoadFormChunkedKeyAndDefaults(t *testing.T) {
 	env[envFormChunked] = "yes"
 	if _, err = loadForm(func(k string) string { return env[k] }); err == nil {
 		t.Fatal("err = nil, want invalid chunked value rejected")
+	}
+}
+
+// TestLoadTransferPathDefaultsAndValues 覆盖装配期路径与拓扑键的取值口径
+// （D183）：路径取 tcp 或 rdma，缺省 tcp；拓扑取 hbm 或 pinned，缺省 pinned；
+// 非法取值报错且错误消息带键名，tcp 路径下拓扑非法取值同样报错。
+func TestLoadTransferPathDefaultsAndValues(t *testing.T) {
+	tp, topo, err := loadTransferPath(func(string) string { return "" })
+	if err != nil || tp != arbitrate.TransferTCP || topo != arbitrate.TopologyPinned {
+		t.Fatalf("defaults = (%q, %q, %v), want tcp/pinned nil err", tp, topo, err)
+	}
+	env := map[string]string{envDecisionTransferPath: "rdma", envDecisionRDMATopology: "hbm"}
+	tp, topo, err = loadTransferPath(func(k string) string { return env[k] })
+	if err != nil || tp != arbitrate.TransferRDMA || topo != arbitrate.TopologyHBM {
+		t.Fatalf("rdma/hbm = (%q, %q, %v), want rdma/hbm nil err", tp, topo, err)
+	}
+	delete(env, envDecisionRDMATopology)
+	tp, topo, err = loadTransferPath(func(k string) string { return env[k] })
+	if err != nil || topo != arbitrate.TopologyPinned {
+		t.Fatalf("empty topo = (%q, %v), want pinned nil err", topo, err)
+	}
+	env[envDecisionTransferPath] = "udp"
+	if _, _, err = loadTransferPath(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), envDecisionTransferPath) {
+		t.Fatalf("err = %v, want invalid transfer path rejected with key", err)
+	}
+	env[envDecisionTransferPath] = "rdma"
+	env[envDecisionRDMATopology] = "cx5"
+	if _, _, err = loadTransferPath(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), envDecisionRDMATopology) {
+		t.Fatalf("err = %v, want invalid topology rejected with key", err)
 	}
 }
 

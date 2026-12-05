@@ -1,11 +1,37 @@
 import grpc
 
-from kvferry_connector.lookup import LookupClient, LookupResult, apply_results
+from kvferry_connector import storage_pb2
+from kvferry_connector.lookup import (
+    GrpcLookupClient,
+    LookupClient,
+    LookupResult,
+    apply_results,
+)
 
 
 class _DeadlineExceeded(grpc.RpcError):
     def code(self):
         return grpc.StatusCode.DEADLINE_EXCEEDED
+
+
+class _FakeUnaryStub:
+    """unary_unary 桩：忽略序列化配置，直接返回预造响应。"""
+
+    def __init__(self, response):
+        self._response = response
+
+    def __call__(self, request, timeout=None):
+        return self._response
+
+
+class _FakeChannel:
+    """grpc.Channel 桩：unary_unary 返回预造响应桩。"""
+
+    def __init__(self, response):
+        self._response = response
+
+    def unary_unary(self, method, request_serializer=None, response_deserializer=None):
+        return _FakeUnaryStub(self._response)
 
 
 def test_partial_hit_keeps_order_and_callbacks():
@@ -87,3 +113,27 @@ def test_empty_list_returns_empty_without_calling():
 
     assert LookupClient(call).lookup([]) == []
     assert calls == []
+
+def test_grpc_lookup_reads_source_crc_from_entry():
+    """gRPC 应答的 source_crc 透传进结果；零值按未携带处理（D186）。"""
+    response = storage_pb2.LookupBlocksResponse(
+        entries=[
+            storage_pb2.LookupEntry(
+                block_hash="a",
+                found=True,
+                segment_offset=64,
+                block_bytes=256,
+                mem_addr=0x2000,
+                rkey=9,
+                source_crc=0x1A2B3C4D,
+            ),
+            storage_pb2.LookupEntry(block_hash="b"),
+        ]
+    )
+    results = GrpcLookupClient(_FakeChannel(response)).lookup(["a", "b"])
+
+    assert results[0].found
+    assert results[0].mem_addr == 0x2000 and results[0].rkey == 9
+    assert results[0].source_crc == 0x1A2B3C4D
+    assert results[1].found is False
+    assert results[1].source_crc is None
