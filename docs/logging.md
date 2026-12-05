@@ -34,6 +34,8 @@ log/slog 的 JSONHandler 输出到 stdout，七处打点：
 
 事件输出集中在 calibrate/events.py，打点不改变任何业务状态；探针与被动聚合器所在进程内其余输出一律走 stderr，事件流保持纯 JSON 行。标定命令的进度与失败原因写 stderr，不进事件流；探针偏差上报走决策服务一元方法（D130、D131），不进事件流，上报失败记 warning 走 stderr，决策侧受理打点见存储节点节决策侧表。日志组件按 stdout JSON 行对接事件流。
 
+RDMA 探针与 MR 注册记录随标定命令输出（D180、D181）：RDMA 行未配置远端 RDMA sink 时跳过不产出，每行打一条跳过提示走 stderr，tcp-remote 未配置远端 sink 同口径；软件 RoCE 联调记录产出时打一条联调提示，只记联调不进 t1 收益行（R114）。MR 注册耗时在 RDMA 行标定同轮单独测量一次（D181、R115）：探针字节量固定 64 MiB，测五次取中位数，产出 elapsed_s_median（秒）与 bytes（注册字节量）两个字段落 t1 表文件 mr_registration 附加字段，不进拟合与固定开销（R115）。
+
 ## 存储节点
 
 存储节点（component=storage）与决策服务（component=decision）都是 stdout JSON 行。块字节与 prompt 内容不落日志，只记块哈希；请求级打点带 trace_id，过程级打点省略。节点侧打点位置与字段：
@@ -64,8 +66,12 @@ log/slog 的 JSONHandler 输出到 stdout，七处打点：
 | 缓冲覆盖         | warn      | node_id、seq、count、result                                                   |
 | 对账             | info/warn | node_id、block_hash、segment_seq、reason、result                              |
 | 复位             | info/warn | node_id、entries、reason、result                                              |
+| 暂存释放         | info      | trace_id、node_id、request_id、blocks、staging_bytes、staging_pct、state_to、reason、result |
+| 暂存超期释放     | info      | blocks、staging_bytes、staging_pct、result                                    |
 
 `spec` 是口径四项的紧凑描述（block_bytes、precision、bytes_per_token、alignment_pad），启动四处打点必带；`result` 区分读回五类去向（hit_nvme、hit_cache、hit_remote、failed 与对账结果），命中率分层统计从这里聚合；pin 配额回收并入 pin 变更打点，事件流首次补传完成前跳过的心跳并入心跳打点（reason 记等待补传）。同一请求的完成与拒收打点经 trace_id 关联。缓冲覆盖打点只在被覆盖事件未确认时打（覆盖已确认事件不产生续传缺口），seq 记被覆盖事件序号，单次覆盖一条即区间起止，count 记覆盖条数。
+
+暂存三源释放打点（D182、D184）：暂存由回执、撤读、rkey 超期三源任一到达即释放，回执与撤读共用同一打点位置，result 固定 staging_released，reason 区分 read_complete 与 read_abort，blocks 记本次释放块数，state_to 记回执携带的完成状态（撤读通知不带）；rkey 超期释放打点由暂存清扫周期任务输出，有释放才打，result 固定 staging_expired，过程级打点不带 trace_id 与 node_id。两类打点的 staging_bytes 记暂存驻留字节，staging_pct 记暂存占读缓存的比例上限（rdma_staging_pin_pct 配置值），不是当前占用百分比。批量查询打点在暂存启用时带两类读数，有块到比例上限延迟回地址时 reason 记 staging_deferred（D182），这些块本次按未命中返回、决策走重算（D184）。
 
 决策服务侧打点位置与字段：
 
@@ -100,6 +106,8 @@ log/slog 的 JSONHandler 输出到 stdout，七处打点：
 
 重建完成打点记本次重建窗口的节点数、分片数与条目数；单节点重报完成另打重报完成打点，记该节点的分片数与条目数，两类打点不复用累计值。失联四态迁移经 state_from 与 state_to 记状态前后值，duration_ms 记当前状态持续时长。决策查询打点在正常仲裁路径带当次算账档位读数 gear_blocks 与 full_blocks，旁路与占位裁决不带，超时按重算处理以超时打点代记；退回进入打点不带 duration_ms，恢复打点带窗口时长；升温派发打点带搬运估计耗时，中止打点带浪费字节与落空原因；下沉派发失败记 warn 不阻塞响应；决策记录写失败与回填请求 id 未命中打点不回错；违约事件写入器未注入时事件只打点不落盘，保留决策打点的 reason 记动作取值。完成上报、档位上报、探针偏差上报与保留查询四个入口的入参非法拒绝分支（InvalidArgument）各打一条拒收打点（D129、D130 拒绝口径），result 固定 rejected，reason 记拒绝原因；被动聚合窗口打点在关窗时输出（D167），entries 记窗口样本数，duration_ms 记窗口样本间隔均值毫秒，聚合器未装载时不打。事件批量应用打点只在多事件批输出，单事件批不打（D168），entries 记批条数，seq 记批应用后的确认位。
 
+RDMA 路径行选择与升温路径（D183、R117）：跨机登记块的取回表行随装配期 transfer_path 与拓扑映射成 rdma-hbm（直落显存）或 rdma-pinned（主机中转），本机登记固定 tcp-loopback，映射随装配期确定，决策查询期间不重读配置，无独立打点；选中行的带宽与固定开销经既有决策查询打点的算账读数体现，缺行按 D92 输出重算。升温收益的远层取回耗时按装配期路径行取值，搬运耗时按 TCP 路径行取值，两处取值分离无独立打点（R117）；升温派发打点的搬运估计耗时按搬运行取值（D86），升温路径的观测沿用升温派发与中止打点。
+
 存储节点与决策服务共用的结构化字段：
 
 | 字段                | 含义                                       |
@@ -116,6 +124,8 @@ log/slog 的 JSONHandler 输出到 stdout，七处打点：
 | result              | 记结果分类                                 |
 | retry               | 记事件流重试次数                           |
 | watermark_pct       | 记水位百分比                               |
+| staging_bytes       | 记暂存驻留字节                             |
+| staging_pct         | 记暂存占读缓存比例上限                     |
 | spec                | 记口径四项紧凑描述                         |
 | target              | 记远端目标节点                             |
 | version             | 记二进制版本                               |
@@ -191,7 +201,10 @@ send done 的 layer 字段记发送介质（sendfile 或 zerocopy）；批次按
 | 等待回调返回                             | info      | request_id、layer_no、wait_ms、exit、gear_blocks、wall        |
 | 层号读数更新                             | debug     | request_id、layer_no、delta_ms                                |
 | stats 采集失败                           | warn      | error、result                                                 |
+| RDMA 通道装配                            | info      | path、qp_count、mr_slots、landing、stripe_threshold_bytes、result |
+| RDMA 回执与撤读通知失败                  | warn      | request_id、blocks、reason、result                            |
 
 取回请求完成的 result 区分 ok、partial、failed 三态，在装配回执前按数据面成败记录；批量查询超时与未命中块在块状态表记为同一个失败态，超时打点单独记录；保存计划登记的 result 记 save_registered 或 cleanup；档位回路打点含越阈（降档区与恢复区，带 threshold 与 consecutive 字段）与调档三条位置，档位上报失败记 warn；基线测量异常打点对齐代价表事件字段，expected 记静态基线、observed 记窗口均值，result 记 measurement_anomaly。connector 侧特有字段：`session` 记会话标识、`action` 记决策或保留动作、`matched` 与 `external_tokens` 记命中块数与外部 token 数、`prefix_depth` 记连续前缀深度、`inflight` 记额度占用、`completed`、`failed` 与 `flipped` 记撤读与改判的块数、`est_finish_ms` 与 `deadline_ms` 记改判估计完成时刻与期限、`rate_bytes_per_ms` 记改判速率读数、`ok` 与 `failed` 记上传收尾的成功与失败块数、`layer_no` 记层序号、`block_count` 记层块数、`assembled_ms` 记层内末段装配完成时刻、`wait_ms` 记层等待时长毫秒、`delta_ms` 记距上层推进时长毫秒、`exit` 记等待出口类型（assembled、failed、deadline）、`wall` 记墙上时钟读数、`gear_blocks` 记档位块数。其余字段含义沿用存储节点节字段表。
 
 层间流水三处打点：层事件聚合打点在取回组件进程的传输调度器内产生，等待回调返回与层号读数更新打点在 worker 进程的引擎回调内产生。等待回调返回打点的 request_id 单请求记请求 id，多请求合并记 none，回调入参不含完整请求对象；层号读数更新的 request_id 恒记 none，层推进为引擎全局事件无请求归属。层号读数随步经 get_kv_connector_stats 通道回流调度进程，回流通道的口径见指标文档取回组件节（D135）。
+RDMA 数据通道打点（D185、D184、R118、R119）：RDMA 通道装配打点在装配期通道就绪时打一次，path 固定 rdma，qp_count 记每组 QP 数（rdma_qp_count 配置值），mr_slots 记对接收落点注册的 MR 数（每槽一次），landing 记接收落点档位（hbm 直落显存或 host 主机中转，装配期按拓扑与 ACS 状态判定一次，R119），stripe_threshold_bytes 记条带拆段阈值，result 固定 ready；装配期 verbs 探测或注册失败直接报错退出不回退 TCP（D121），无失败打点。读完成回执与撤读通知调用失败各打一条 warn，blocks 记回执或撤读块数，reason 记异常类型，result 固定 fallback_rkey_overdue，暂存由存储节点按 rkey 超期兜底回收（D184）。段完成按段聚合回块，不产段级打点：块完成复用数据面完成打点（直落显存档落点数据经设备内拷进 KV 块后置已装配，主机中转档 READ 直写共享 pinned 槽，R119）；块失败复用块失败打点，失败原因经 result 字段输出——crc_mismatch 记主机中转档源端 CRC 比对不符（R118）、no_slot 记落点槽缺席、post_failed 记 READ 提交失败、其余取值记段 READ 失败状态，任一段失败整块失败（D185）。QP 组按来源节点在装配衔接期建立并复用，QP 建立与逐 QP 撤读无独立打点，QP 数经装配打点 qp_count 字段输出（D185）。

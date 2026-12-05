@@ -17,6 +17,8 @@ bench 不暴露抓取端点：装置产出是数据目录里的轮次统计与�
 ## 代价表
 
 calibrate 不暴露指标端点：漂移与重标的观测走 D35 事件流，越阈窗口数、重标耗时与降级窗口时长从 expire、recalibrate、degrade 三类事件统计得出；表值与偏差的明细随版本目录的表文件与 manifest 落盘，对账按版本号与 calibrated_at 关联。接入 Prometheus 时在本节按通用约定补指标族清单与标签，候选为越阈窗口计数、重标耗时 gauge 与生效表版本信息。
+
+RDMA 行与 MR 注册记录随版本目录表文件落盘（D180、D181）：rdma-hbm 与 rdma-pinned 两行键的字节档与跨机行一致（8、64、256、1024、4096 MiB 五档），未配置远端 RDMA sink 时两行跳过不产出；t1 表文件 mr_registration 附加字段记 MR 注册耗时中位数（elapsed_s_median，秒）与注册字节量（bytes，探针固定 64 MiB），不进拟合与固定开销（D181、R115），对账按版本号与 calibrated_at 关联。
 ## 存储节点
 
 存储节点经启动参数 `--metrics-listen` 启用指标端点（D154）：取空不启用；启用时起独立 HTTP 监听挂 /metrics，Prometheus 文本格式，不复用 admin 端点。决策服务指标端点见下文决策服务节。指标基建（D153）：指标名统一 `kferry_storage_` 前缀，全部指标默认带 module=storage 标签。指标族与标签：
@@ -39,6 +41,8 @@ calibrate 不暴露指标端点：漂移与重标的观测走 D35 事件流，�
 | `failed`          | 读回失败，reason 为块不存在或段复用的计数即未命中 |
 
 写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch，下沉回收不计入（D157）。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。
+
+RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占读缓存比例上限）与回执、撤读、rkey 超期三源任一到达即释放的观测走存储节点日志的 staging_bytes 与 staging_pct 字段（docs/logging.md 存储节点节暂存释放、暂存超期释放行）。接入 Prometheus 时在本节按通用约定补暂存驻留字节 gauge。
 
 ## 决策服务
 
@@ -71,9 +75,13 @@ calibrate 不暴露指标端点：漂移与重标的观测走 D35 事件流，�
 
 指标采集只读不写业务状态：计数挂既有打点分支，耗时直方图挂处理耗时计算点，在飞 gauge 经裁决 goroutine 进出场增减、退回状态 gauge 经采集器读状态机 State() 读数；注册器未注入时指标不登记，业务行为不变（D160）。被动聚合样本登记（D167）不产指标：登记与窗口聚合的观测走决策侧日志（docs/logging.md 决策服务侧表被动聚合窗口行）。
 
+RDMA 路径行选择不产指标（D183）：行映射随装配期 transfer_path 与拓扑确定，决策查询计数与耗时指标不区分行键，行选择效果的观测走决策查询打点与日志（选中行进取回账，缺行按 D92 重算）。
+
 ## 取回组件
 
 connector 当前不暴露 /metrics 端点：档位回路的观测走 get_kv_connector_stats 统计通道（vLLM 引擎既有 stats 接口，调度器侧每步返回 decode 步时间读数喂回路窗口，读数取相邻两次调用的时钟差，单位秒，与反向子表基线行同口径，首步与时钟未推进的步无读数；worker 侧返回层号读数与装配回执集合），失败与状态迁移的观测走日志。每层等待时长按层序号逐条记录（D114，指标名 `layer_wait_ms`，单位毫秒），worker 侧落记录并在等待回调返回时打点，等待时长为零的层不计；bench 装置按轮时间窗解析后按层聚合出分布，层间流水对照的两组分开报。接入 Prometheus 时在本节按通用约定补指标族与标签，候选为取回请求计数（result 标签取 ok、partial、failed）、撤读计数、改判计数、在飞块数 gauge 与中转区槽占用 gauge。
+
+RDMA 数据通道不产指标族（D185）：通道装配读数（QP 数、MR 槽数、落点档位）走 RDMA 通道装配打点，段完成与失败按段聚合回块后走块级打点，落点选择在装配期按拓扑与 ACS 状态判定一次（R119），观测见 docs/logging.md 传输引擎接收端节。
 
 重叠执行的观测口径（D101、R71）：每请求记录三个时刻，请求到达取引擎请求入口时刻，取回发起取该请求首批块出队时刻，装配完成放行取请求级终态时刻，三点都取传输引擎单调时钟毫秒。三取点接线在 connector 调度进程侧（upstream.py）：请求到达挂命中查询入口，取回发起挂传输调度出队首发回调，装配完成放行挂 D61 终态回调；采集经 kv_connector_extra_config 的 overlap_metrics_enabled 开关装配，缺省关闭，关闭时不采集、不产三时刻行。占比计算组件在 connector 侧单点实现（metrics.py），重叠窗口取取回发起至装配完成放行，窗口内其他请求计算步推进的累计时长为重叠时长，占比为重叠时长除以窗口时长；分子由引擎逐步落盘的步时间（steps.jsonl，与钩子 step 上报同构，D88）按窗口切分求和而来。
 
