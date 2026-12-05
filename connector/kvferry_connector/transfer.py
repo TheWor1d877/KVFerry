@@ -400,7 +400,11 @@ class TransferEngine:
         self, request_id: str, block_id: str, layer_no: int
     ) -> None:
         # D109 段回执喂层聚合：第 l 层全部命中块的第 l 段装配齐才产生层 l
-        # 事件（D149 段账本记账口径）。
+        # 事件（D149 段账本记账口径）。数据帧不带请求号（接收循环传空），
+        # 按块到请求的登记映射补全，否则层账本按空请求号记账永不聚合，
+        # 等待回调只能等期限出口（实测取回块到期限失败后重算）。
+        if not request_id:
+            request_id = self._block_requests.get(block_id, "")
         if self._timing:
             self._record_segment_timing(block_id)
         scheduler = self._scheduler

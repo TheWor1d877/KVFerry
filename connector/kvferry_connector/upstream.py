@@ -3200,7 +3200,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return
         self._shared_region = region_name
-        engine = getattr(self, "_transfer_engine", None)
+        # 单进程形态 worker 侧不装配传输引擎（装配在调度侧），引擎经装配中
+        # 心接线可见；槽偏移实时来源据此补全，否则等待侧只能读本步计划快照
+        # （块在 forward 等待期间到达时计划偏移仍为 -1，段收齐后账本清空，
+        # 块永远读 pending，层等待到期后整批重算）。
+        engine = getattr(self, "_transfer_engine", None) or self._hub.fetch
         provider = getattr(engine, "received_offset", None)
         # 同进程段账本在装配中心一侧：单进程形态 worker 与调度侧共享
         # AssemblyHub，段查询走已接线的接收视图，层等待可在块收齐前放行；
@@ -3685,10 +3689,27 @@ class KVFerryConnector(KVConnectorBase_V1):
         for index, block_hash in enumerate(plan.block_hashes):
             if index >= len(plan.vllm_block_ids):
                 continue
+            vllm_block_id = plan.vllm_block_ids[index]
+            if (request_id, block_hash) in self._segment_written_blocks:
+                for layer_no in range(plan.num_layers):
+                    written.add((request_id, block_hash, layer_no))
+                continue
             state = fetch.state(request_id, block_hash)
             if state == "failed":
                 continue
-            vllm_block_id = plan.vllm_block_ids[index]
+            if state == "done":
+                # 块已收齐：段账本随块级完成清空，逐层切片会把整块字节重拷
+                # 每层一遍（28 倍拷贝，层等待逐层超期后整批重算）。整块写
+                # 一次并登记全部层段，后续层等待按防双写键直接放行。
+                whole = fetch.data(block_hash)
+                if whole is None or not self._hub.write_block(
+                    vllm_block_id, whole
+                ):
+                    return False
+                for layer_no in range(plan.num_layers):
+                    written.add((request_id, block_hash, layer_no))
+                self._segment_written_blocks.add((request_id, block_hash))
+                continue
             for layer_no in range(plan.num_layers):
                 if (request_id, block_hash, layer_no) in written:
                     continue

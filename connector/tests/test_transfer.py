@@ -68,6 +68,21 @@ def test_engine_inflight_bytes_per_ms_transfers_scheduler_window():
     assert engine.inflight_bytes_per_ms() == 0
 
 
+def test_segment_receipt_resolves_request_id_from_block_map():
+    """段回执补请求号：数据帧不带请求号，接收循环传空，按块到请求登记映射
+    补全后再喂层聚合；显式请求号不覆盖，未登记块保持空号（不误归属）。"""
+    engine = _make_engine(num_layers=1)
+    calls: list[tuple[str, str, int]] = []
+    engine._scheduler = SimpleNamespace(
+        on_segment_assembled=lambda *args: calls.append(args)
+    )
+    engine._block_requests["h1"] = "r1"
+    engine._on_segment_assembled("", "h1", 0)
+    engine._on_segment_assembled("r2", "h1", 0)
+    engine._on_segment_assembled("", "unknown", 0)
+    assert calls == [("r1", "h1", 0), ("r2", "h1", 0), ("", "unknown", 0)]
+
+
 def test_request_frame_header_layout():
     buf = encode(Frame(type=FRAME_REQUEST, block_id="abc123", segment_offset=4096))
     assert len(buf) == FRAME_HEADER_SIZE

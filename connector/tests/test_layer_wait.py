@@ -745,6 +745,33 @@ def test_layer_exit_released_by_ready_segments_without_block_tail(hub):
     assert bytes(tensor[half:].tolist()) == bytes(half)
 
 
+def test_whole_block_written_once_when_segment_ledger_flushed(hub):
+    # 块收齐后段账本清空：逐层切片会把整块字节重拷每层一遍（28 倍拷贝，
+    # 层等待逐层超期后整批重算）。按整块写一次并登记全部层段，后续层等待
+    # 按防双写键直接放行，块槽位内容仍与载荷逐字节一致。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
+    payload = bytes((index * 5 + 9) % 251 for index in range(BLOCK_SPAN))
+    fetch = FakeSegmentFetch(payload)
+    _register_layers(connector)
+    _bind_hub(hub, fetch)
+    _arm_meta(connector, _plan(num_layers=2))
+    aggregator.register("r1", 0, 2)
+    fetch.blocks["h0"] = "done"
+    fetch.blocks["h1"] = "done"
+    aggregator.record("r1", "h0", 0, clock())
+    aggregator.record("r1", "h1", 0, clock())
+
+    connector.wait_for_layer_load("layer0")
+    # 块与事件预喂齐时零时长按装配齐出口返回，零等待不计（D114）。
+    assert connector.drain_layer_waits() == []
+    assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
+    assert bytes(hub._regions[0].tensor[8].view(torch.uint8).tolist()) == payload
+    assert ("r1", "h0") in connector._segment_written_blocks
+    assert ("r1", "h1") in connector._segment_written_blocks
+
+
 def test_request_level_path_skips_rewrite_for_segment_written_blocks(hub):
     # D149 防双写：等待侧已按段写齐的块，请求级完成路径不再整块重写；
     # 装配回执照记、请求按同步放行形态落定，防双写键随请求级终态清理。
