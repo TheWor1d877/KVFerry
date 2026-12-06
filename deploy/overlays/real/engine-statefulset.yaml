@@ -2,7 +2,8 @@
 # GET /health；headless Service 与控制器配合产生 per-Pod DNS 地址，网关
 # upstreams 逐 Pod 寻址（D211）。source_node 由向下 API 的 Pod 名渲染，
 # 每副本唯一，保存块的节点标识不与其他副本冲突（D47）。GPU 声明
-# nvidia.com/gpu，仅发版验收口径的 kind 集群带设备插件（R125）。模型目录经
+# nvidia.com/gpu，仅发版验收口径的 kind 集群带设备插件（R125）。replicas 取
+# 1，按单卡宿主机显存约束（D222），加卡后改回双副本。模型目录经
 # hostPath 只读挂载，kind 节点内路径由集群 extraMounts 提供（D219）。
 apiVersion: apps/v1
 kind: StatefulSet
@@ -13,7 +14,7 @@ metadata:
     app: kvferry-replica
 spec:
   serviceName: kvferry-replica
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: kvferry-replica
@@ -23,7 +24,7 @@ spec:
         app: kvferry-replica
     spec:
       initContainers:
-        # 模型目录检查（D219）：kind_up.sh 创建集群时把宿主机模型目录经
+        # 模型目录检查（D219）：cluster.sh 创建集群时把宿主机模型目录经
         # extraMounts 只读挂进节点；目录缺失或为空时在此显式失败，不留
         # 主容器在加载期反复重启。
         - name: check-model
@@ -57,7 +58,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-replica
-          image: vllm/vllm-openai:v0.34.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.2.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:

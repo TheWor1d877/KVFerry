@@ -1,0 +1,5 @@
+# kind GPU 节点镜像（D223）：kindest/node 叠装 nvidia-container-toolkit，
+# 构建上下文为 scripts/cluster.sh 的 deb 缓存目录 ~/.cache/kvferry/kind-node-gpu/。
+FROM kindest/node:v1.37.0
+COPY nvidia-container-toolkit_1.20.2-1_amd64.deb nvidia-container-toolkit-base_1.20.2-1_amd64.deb libnvidia-container-tools_1.20.2-1_amd64.deb libnvidia-container1_1.20.2-1_amd64.deb /tmp/
+RUN dpkg -i /tmp/*.deb && rm -f /tmp/*.deb

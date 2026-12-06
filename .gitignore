@@ -9,3 +9,5 @@ MILESTONES-*.md
 docs/rdma-plan.md
 /kvferry-mock-replica
 scripts/drillload/drillload
+connector/build/
+*.egg-info/

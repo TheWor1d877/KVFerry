@@ -4,7 +4,6 @@ import argparse
 import json
 import platform
 import re
-import shutil
 import socket
 import subprocess
 from datetime import datetime
@@ -104,12 +103,12 @@ def pcie_devices():
 def nvme_info():
     txt = sh("nvme list")
     if txt:
-        rows = [l.strip() for l in txt.splitlines() if "/dev/nvme" in l]
+        rows = [line.strip() for line in txt.splitlines() if "/dev/nvme" in line]
         if rows:
             return rows
     txt = sh("lsblk -d -o NAME,MODEL,SIZE,ROTA")
     if txt:
-        return [l.strip() for l in txt.splitlines()]
+        return [line.strip() for line in txt.splitlines()]
     return []
 
 

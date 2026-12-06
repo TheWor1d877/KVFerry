@@ -78,7 +78,7 @@ def main():
         path = Path(args.nvme_path)
         if path.is_file():
             buf = memoryview(cpu_buf.numpy())
-            want = total_bytes
+
             read_total = 0
 
             def nvme_round():

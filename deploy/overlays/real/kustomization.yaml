@@ -1,7 +1,7 @@
 # 真副本 overlay 渲染入口：kubectl kustomize --load-restrictor=LoadRestrictionsNone
 # deploy/overlays/real 输出四组件加真引擎副本清单（D219）。deploy/ 为平铺结构，
 # resources 逐个引 ../../ 下五份 base 清单文件，build 时放行 root 外文件引用。
-# 真副本用官方 vLLM 镜像短名，tag 与本地引擎版本一致；不写私有镜像站前缀。
+# 真副本引擎镜像写 ghcr.io/thewor1d877/kvferry/kvferry-replica；不写私有镜像站前缀。
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -17,3 +17,6 @@ resources:
 patches:
   - path: decision-patch.yaml
   - path: gateway-config-patch.yaml
+images:
+  - name: ghcr.io/thewor1d877/kvferry/kvferry-replica
+    newTag: v0.2.0
