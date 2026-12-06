@@ -5,8 +5,8 @@ KVCacheBlock），验证命中守卫、幂等登记、块槽位映射、meta 装
 worker 装配与失败回流。不启动 GPU 之外的真实引擎，clock 与 lookup 都注入。
 """
 
-import logging
 import json
+import logging
 import pickle
 from types import SimpleNamespace
 

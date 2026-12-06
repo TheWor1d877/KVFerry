@@ -57,7 +57,7 @@ from .baseline import (
     load_static_baseline,
 )
 from .buffer import AttachedPinnedRegion, SharedPinnedAllocator
-from .config import ConfigError, TransferConfig, validate_config
+from .config import ConfigError, TransferConfig, merge_save_env, validate_config
 from .conn import StepStatsHub
 from .control import ControlLoop
 from .decision import (
@@ -697,8 +697,8 @@ _DEADLINE_CONVERGE_POLLS = 20
 @dataclass(frozen=True)
 class LayerWaitRecord:
     """单层等待读数（D114）：指标名 layer_wait_ms，单位毫秒，按层序号逐条
-    记录；等待时长为零的层不计（D114）。bench 侧聚合分布归后续里程碑
-    （11.4），connector 侧只落记录与打点。
+    记录；等待时长为零的层不计（D114）。bench 侧聚合分布归后续里程碑，
+    connector 侧只落记录与打点。
     """
 
     request_id: str
@@ -1515,7 +1515,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         super().__init__(vllm_config, role, kv_cache_config)
 
         self._hub = _ASSEMBLY_HUB
-        extra: dict[str, Any] = dict(
+        # 写块通路七键（D143、D221）：KVFERRY_* 环境变量在装配期合并进
+        # extra_config，同名键 env 优先；未设置的键保留 extra_config 原值。
+        extra: dict[str, Any] = merge_save_env(
             getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
         )
         self._clock = clock or _monotonic_ms

@@ -6,6 +6,11 @@
 # 滚动升级保留 data_dir：升级后 Pod 重挂同一数据目录，启动口径校验决定是否清空重建——
 # 文件头记录口径与节点口径一致时段区与位图原样保留，不一致时清空重建并触发一次全量
 # 清单重报（D55），因此升级不丢已写块，引擎口径变更时按新口径重建。
+# spec.json 的口径四项由 scripts/gen_model_spec.py 生成，生成命令：
+#   python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B --format spec-file
+# 与真副本 save-env ConfigMap、决策 FORM 键同口径；部署前跑
+#   python3 scripts/gen_model_spec.py --verify-deploy
+# 校验仓库清单口径一致，不一致的清单不得 apply。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,9 +19,9 @@ metadata:
 data:
   spec.json: |
     {
-      "block_bytes": 1048576,
+      "block_bytes": 7340032,
       "kv_precision": "fp16",
-      "bytes_per_token": 16384,
+      "bytes_per_token": 114688,
       "alignment_pad": 0
     }
   config.yaml: |

@@ -16,5 +16,6 @@ images:
   - name: ghcr.io/thewor1d877/kvferry/kvferry-decision
     newTag: v0.1.0
   - name: ghcr.io/thewor1d877/kvferry/kvferry-gateway
-    newTag: v0.1.0  - name: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock
+    newTag: v0.1.0
+  - name: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock
     newTag: v0.1.0

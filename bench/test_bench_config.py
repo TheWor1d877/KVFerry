@@ -1,4 +1,4 @@
-"""bench/config.py 的端点探活与代价表版本注入链单测。
+"""bench/config.py 的档位表、端点探活与代价表版本注入链单测。
 
 模块名刻意用 bench_config 经 importlib 按路径加载：bench/config.py 以别的名字进
 sys.modules，避免同进程后续收集 calibrate 测试时 `import config` 命中 bench 版
@@ -166,7 +166,44 @@ def test_cost_table_version_unreadable_root_unknown(tmp_path, monkeypatch):
     monkeypatch.setenv(config.ENV_COST_TABLE_ROOT, str(tmp_path / "nope"))
     assert config.cost_table_version() == "unknown"
 
-# ---- 写块通路七键注入（D143）：口径四项按部署 env 注入实际值 ----
+# ---- KV 口径档位表（KV_SPEC_BY_TIER）：S 档定案数字与算式自洽 ----
+
+
+def test_kv_spec_by_tier_s_matches_decision_numbers():
+    # S 档定案数字：Qwen3-1.7B，28 层、fp16、114688 B/token、64 token 块 =
+    # 7340032 块字节。
+    spec = config.KV_SPEC_BY_TIER["S"]
+    assert spec.layers == 28
+    assert spec.precision == "fp16"
+    assert spec.bytes_per_token == 114688
+    assert spec.block_tokens == 64
+    assert spec.block_bytes == 7340032
+
+
+def test_kv_spec_by_tier_block_bytes_self_consistent():
+    # 每档块字节等于每 token 字节乘块 token 数（import 期自检之外的断言）。
+    for tier, spec in config.KV_SPEC_BY_TIER.items():
+        assert spec.block_bytes == spec.bytes_per_token * spec.block_tokens, tier
+
+
+def test_kv_spec_for_tier_rejects_unknown_tier():
+    with pytest.raises(ValueError, match="未知模型档"):
+        config.kv_spec_for_tier("X")
+
+
+def test_decision_form_defaults_from_tier_table():
+    # 决策 FORM 两键缺省取当档表值，字符串形态供决策按轮启动注入。
+    assert config.decision_form_defaults("S") == {
+        "KVFERRY_DECISION_FORM_BLOCK_BYTES": "7340032",
+        "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN": "114688",
+    }
+    assert config.decision_form_defaults("M") == {
+        "KVFERRY_DECISION_FORM_BLOCK_BYTES": "9437184",
+        "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN": "147456",
+    }
+
+
+# ---- 写块通路七键注入（D143）：缺省值唯一来源档位表，显式 env 只作覆盖口 ----
 
 _PUT_KV_ENVS = (
     config.ENV_PUT_KV_ENABLED,
@@ -185,23 +222,23 @@ def _clean_put_kv_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_put_kv_extra_config_defaults_from_d143(monkeypatch):
-    # 只注入块字节实际值，其余按 D143 缺省；bytes_per_token 缺省回落
-    # connector 按块字节除以调度块大小换算，bench 无调度块大小读数不注入。
-    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
-    assert config.put_kv_extra_config() == {
+def test_put_kv_extra_config_defaults_from_tier_table(monkeypatch):
+    # 无显式 env 时七键口径取当档档位表值（缺省值唯一来源 KV_SPEC_BY_TIER）：
+    # S 档块字节 7340032、每 token 字节 114688、精度 fp16；bytes_per_token
+    # 恒带键，口径四项与 storage 节点 spec 逐项一致（D44）。
+    assert config.put_kv_extra_config("S") == {
         "put_kv_enabled": True,
-        "kv_spec_block_bytes": 2359296,
+        "kv_spec_block_bytes": 7340032,
         "kv_spec_precision": "fp16",
+        "kv_spec_bytes_per_token": 114688,
         "kv_spec_alignment_pad": 0,
         "put_kv_concurrency": 2,
         "put_kv_timeout_ms": 5000,
     }
 
 
-def test_put_kv_extra_config_env_overrides_all_keys(monkeypatch):
-    # 七个 env 全注入时逐键取 env 值；bytes_per_token 注入后带键（口径四项
-    # 与 storage 节点 spec 逐项一致，D44）。
+def test_put_kv_extra_config_env_overrides_tier_table(monkeypatch):
+    # 显式 env 是覆盖口：同名 env 已设置时优先于档位表值，逐键覆盖生效。
     monkeypatch.setenv(config.ENV_PUT_KV_ENABLED, "0")
     monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
     monkeypatch.setenv(config.ENV_KV_SPEC_PRECISION, "bf16")
@@ -209,7 +246,7 @@ def test_put_kv_extra_config_env_overrides_all_keys(monkeypatch):
     monkeypatch.setenv(config.ENV_KV_SPEC_ALIGNMENT_PAD, "8")
     monkeypatch.setenv(config.ENV_PUT_KV_CONCURRENCY, "4")
     monkeypatch.setenv(config.ENV_PUT_KV_TIMEOUT_MS, "8000")
-    assert config.put_kv_extra_config() == {
+    assert config.put_kv_extra_config("S") == {
         "put_kv_enabled": False,
         "kv_spec_block_bytes": 2359296,
         "kv_spec_precision": "bf16",
@@ -220,23 +257,23 @@ def test_put_kv_extra_config_env_overrides_all_keys(monkeypatch):
     }
 
 
-def test_put_kv_extra_config_block_bytes_required(monkeypatch):
-    # 块字节无 bench 缺省：缺省回落引擎布局推导，推导失败时写块通路静默
-    # 失效（D143 降级口径），启用即要求注入实际值，缺失报错不降级。
-    with pytest.raises(ValueError, match=config.ENV_KV_SPEC_BLOCK_BYTES):
-        config.put_kv_extra_config()
-
-
 @pytest.mark.parametrize("raw", ("0", "-1"))
-def test_put_kv_extra_config_block_bytes_positive(monkeypatch, raw):
+def test_put_kv_extra_config_env_non_positive_rejected(monkeypatch, raw):
+    # 显式 env 给 0 或负值报错不透传：写块通路静默失效的口径值不进装配
+    # （D143 降级口径），档位表值恒为正，只有覆盖口需要拦。
     monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, raw)
     with pytest.raises(ValueError, match="正整数"):
-        config.put_kv_extra_config()
+        config.put_kv_extra_config("S")
+
+
+def test_put_kv_extra_config_bytes_per_token_env_non_positive_rejected(monkeypatch):
+    monkeypatch.setenv(config.ENV_KV_SPEC_BYTES_PER_TOKEN, "0")
+    with pytest.raises(ValueError, match="正整数"):
+        config.put_kv_extra_config("S")
 
 
 def test_put_kv_extra_config_enabled_parses_bool(monkeypatch):
     # 布尔取值口径与决策形态键一致（1 或 true 为真，0 或 false 为假）。
-    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
     for raw, expected in (
         ("1", True),
         ("true", True),
@@ -245,17 +282,94 @@ def test_put_kv_extra_config_enabled_parses_bool(monkeypatch):
         ("false", False),
     ):
         monkeypatch.setenv(config.ENV_PUT_KV_ENABLED, raw)
-        assert config.put_kv_extra_config()["put_kv_enabled"] is expected
+        assert config.put_kv_extra_config("S")["put_kv_enabled"] is expected
     monkeypatch.setenv(config.ENV_PUT_KV_ENABLED, "maybe")
     with pytest.raises(ValueError, match=config.ENV_PUT_KV_ENABLED):
-        config.put_kv_extra_config()
+        config.put_kv_extra_config("S")
 
 
-def test_put_kv_extra_config_precision_blank_falls_back(monkeypatch):
-    # 空串与纯空白回落 D143 缺省 fp16；非法精度值透传，由 storage 节点
+def test_put_kv_extra_config_precision_blank_falls_back_to_table(monkeypatch):
+    # 空串与纯空白回落档位表精度（S 档 fp16）；非法精度值透传，由 storage 节点
     # 口径校验拒收（D44），bench 不重复校验集合。
-    monkeypatch.setenv(config.ENV_KV_SPEC_BLOCK_BYTES, "2359296")
     monkeypatch.setenv(config.ENV_KV_SPEC_PRECISION, "  ")
-    assert config.put_kv_extra_config()["kv_spec_precision"] == "fp16"
+    assert config.put_kv_extra_config("S")["kv_spec_precision"] == "fp16"
     monkeypatch.setenv(config.ENV_KV_SPEC_PRECISION, "bf16")
-    assert config.put_kv_extra_config()["kv_spec_precision"] == "bf16"
+    assert config.put_kv_extra_config("S")["kv_spec_precision"] == "bf16"
+
+# ---- 跑前资源快照 baseline_snapshot：字段齐全、无空值、采集失败降级 ----
+
+
+_BASELINE_KEYS = {
+    "cpu_cores",
+    "mem_total_gib",
+    "gpu_name",
+    "gpu_memory_gib",
+    "driver_version",
+    "kv_pool_gib",
+}
+
+
+def test_baseline_snapshot_fields_present_and_nonempty():
+    # 快照字段固定且无空值：数值记 0、字符串记 unknown 兜底，run_meta 不断链。
+    snapshot = config.baseline_snapshot(2)
+    assert set(snapshot) == _BASELINE_KEYS
+    for name, value in snapshot.items():
+        assert value is not None, name
+        if isinstance(value, str):
+            assert value != "", name
+    assert snapshot["kv_pool_gib"] == 2
+    assert isinstance(snapshot["cpu_cores"], int)
+    assert snapshot["mem_total_gib"] >= 0.0
+    assert snapshot["gpu_memory_gib"] >= 0.0
+
+
+def test_baseline_snapshot_default_kv_pool_zero():
+    # 未传当轮 KV 池容量时记 0，不返回空值。
+    snapshot = config.baseline_snapshot()
+    assert snapshot["kv_pool_gib"] == 0
+
+
+def test_baseline_snapshot_degrades_without_hardware(monkeypatch):
+    # 采集不到硬件时降级为数值 0 与 unknown，字段仍齐全且无空值。
+    def _raise(*_args, **_kwargs):
+        raise OSError("nvidia-smi 不可用")
+
+    monkeypatch.setattr(config.subprocess, "run", _raise)
+    monkeypatch.setattr(config.os, "cpu_count", lambda: None)
+    snapshot = config.baseline_snapshot()
+    assert set(snapshot) == _BASELINE_KEYS
+    assert snapshot["cpu_cores"] == 0
+    assert snapshot["gpu_name"] == "unknown"
+    assert snapshot["driver_version"] == "unknown"
+    assert snapshot["gpu_memory_gib"] == 0.0
+    assert snapshot["kv_pool_gib"] == 0
+    for value in snapshot.values():
+        assert value is not None
+
+# ---- 演练产物分根：drill_root ----
+
+
+def test_drill_root_splits_by_stage(tmp_path, monkeypatch):
+    # prod 与 smoke 各落各根：数据根 drills/ 下两个 stage 子目录互不相同。
+    monkeypatch.setenv(config.ENV_DATA_ROOT, str(tmp_path))
+    prod = config.drill_root(config.RECHECK_STAGE_PROD)
+    smoke = config.drill_root(config.RECHECK_STAGE_SMOKE)
+    assert prod == tmp_path / "drills" / "prod"
+    assert smoke == tmp_path / "drills" / "smoke"
+    assert prod != smoke
+
+
+def test_drill_root_default_and_env_follow_recheck_stage(tmp_path, monkeypatch):
+    # 缺省 prod；KVFERRY_BENCH_RECHECK_STAGE 声明 smoke 时缺省参数随 env 走，
+    # 取值口径与 stage_root 一致（含空白容忍）。
+    monkeypatch.setenv(config.ENV_DATA_ROOT, str(tmp_path))
+    monkeypatch.delenv(config.ENV_RECHECK_STAGE, raising=False)
+    assert config.drill_root() == tmp_path / "drills" / "prod"
+    monkeypatch.setenv(config.ENV_RECHECK_STAGE, " smoke ")
+    assert config.drill_root() == tmp_path / "drills" / "smoke"
+
+
+def test_drill_root_rejects_unknown_stage(tmp_path, monkeypatch):
+    monkeypatch.setenv(config.ENV_DATA_ROOT, str(tmp_path))
+    with pytest.raises(ValueError):
+        config.drill_root("dev")

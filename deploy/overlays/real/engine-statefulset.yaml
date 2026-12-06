@@ -1,0 +1,121 @@
+# 真副本 StatefulSet（D220）：单个 vLLM 引擎进程，服务口 8000，健康端点
+# GET /health；headless Service 与控制器配合产生 per-Pod DNS 地址，网关
+# upstreams 逐 Pod 寻址（D211）。source_node 由向下 API 的 Pod 名渲染，
+# 每副本唯一，保存块的节点标识不与其他副本冲突（D47）。GPU 声明
+# nvidia.com/gpu，仅发版验收口径的 kind 集群带设备插件（R125）。模型目录经
+# hostPath 只读挂载，kind 节点内路径由集群 extraMounts 提供（D219）。
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kvferry-replica
+  namespace: kvferry
+  labels:
+    app: kvferry-replica
+spec:
+  serviceName: kvferry-replica
+  replicas: 2
+  selector:
+    matchLabels:
+      app: kvferry-replica
+  template:
+    metadata:
+      labels:
+        app: kvferry-replica
+    spec:
+      initContainers:
+        # 模型目录检查（D219）：kind_up.sh 创建集群时把宿主机模型目录经
+        # extraMounts 只读挂进节点；目录缺失或为空时在此显式失败，不留
+        # 主容器在加载期反复重启。
+        - name: check-model
+          image: vllm/vllm-openai:v0.34.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'test -f /models/qwen3-1.7b/config.json || { echo "模型目录 /models/qwen3-1.7b 缺少 config.json，按 D219 部署前置条件预置模型" >&2; exit 1; }'
+          volumeMounts:
+            - name: model
+              mountPath: /models/qwen3-1.7b
+              readOnly: true
+        # 配置渲染（D220）：source_node 占位符替换为 Pod 名，产物供主容器
+        # 读入 --kv-transfer-config。
+        - name: render-config
+          image: vllm/vllm-openai:v0.34.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'sed "s/__SOURCE_NODE__/${POD_NAME}/" /config-src/kv-transfer-config.json > /config-out/kv-transfer-config.json'
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: config-src
+              mountPath: /config-src
+              readOnly: true
+            - name: config-out
+              mountPath: /config-out
+      containers:
+        - name: kvferry-replica
+          image: vllm/vllm-openai:v0.34.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'exec vllm serve /models/qwen3-1.7b --served-model-name Qwen/Qwen3-1.7B --host 0.0.0.0 --port 8000 --max-model-len 16384 --kv-cache-memory-bytes 2147483648 --kv-transfer-config "$(cat /config-out/kv-transfer-config.json)"'
+          envFrom:
+            - configMapRef:
+                name: kvferry-replica-save-env
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - containerPort: 8000
+              name: http
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests:
+              memory: "4Gi"
+              cpu: "2"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "16Gi"
+              cpu: "8"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: config-out
+              mountPath: /config-out
+              readOnly: true
+            - name: model
+              mountPath: /models/qwen3-1.7b
+              readOnly: true
+      volumes:
+        - name: config-src
+          configMap:
+            name: kvferry-replica-engine-config
+        - name: config-out
+          emptyDir: {}
+        - name: model
+          hostPath:
+            path: /models/qwen3-1.7b
+            # DirectoryOrCreate：节点未挂载模型时不让 kubelet 目录检查把 Pod
+            # 卡在 ContainerCreating，缺失由 check-model 显式报错（D219）。
+            type: DirectoryOrCreate

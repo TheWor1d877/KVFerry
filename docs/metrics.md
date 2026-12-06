@@ -22,7 +22,7 @@ bench 不暴露抓取端点：装置产出是数据目录里的轮次统计与�
 
 轮作废与表签名（D191）：每轮 run_meta.json 的 validity.signature 记表签名判定（ok、reason），顶层 cost_table_signature 记锁定值 locked、轮末观察值 observed 与不一致时刻 mismatch_at；作废轮计数按各格 quarantine/ 目录内的轮目录数统计，逐轮作废原因见 run_meta.json 的 validity.reasons。命中率恢复窗口判定（D192）按 run_meta.json 的 hit_recovery 出逐窗命中率与恢复请求数，恢复请求数随 collect 进 summary.csv 的 hit_recovery_requests 列，非演练轮该列留空。
 
-演练记录计数（D209、D201）：演练轮 run_meta.json 记录三类对账读数——演练记录文件与事件表逐条对账的条数（reconciliation 的记录行数、一致行数与差异条数，R126）、决策日志失联四态打点计数（decision_log_counts，按 disconnected、dead、recovered、connected 分计，D51 状态迁移打点条数）、传输失败违约事件计数（transport_failure_violations，按事件条数与涉及请求数分计，D126 违约事件 reason=storage_unreachable 的口径）。断数据面演练的核对口径：缺省断法传输失败违约事件计数非零而失联打点计数为零，`--heartbeat` 断法失联打点计数非零（失联四态迁移驱动 /healthz 翻转与命中查询调度池摘除，D87）。演练负载逐请求读数（n_input、cached_tokens）落轮目录 hits.jsonl，窗口命中率与恢复点由 D192 判定参数出数，不产生独立指标族。
+演练记录计数（D209、D201）：演练轮 run_meta.json 记录三类对账读数——负载读数与事件数交叉对账读数（M6 三量差额口径，R126：读数 readings 按总请求数与命中、失败计数核对等式，网关事件 gateway_events 与决策事件 decision_events 按事件表截断后条数对记录引用条数核对，三量差额逐项核对，差额超容差列进差异清单 diffs，对账结论 verify_ok 随 run_meta.json 的 reconciliation 段落盘）、决策日志失联四态打点计数（decision_log_counts，按 disconnected、dead、recovered、connected 分计，D51 状态迁移打点条数）、传输失败违约事件计数（transport_failure_violations，按事件条数与涉及请求数分计，D126 违约事件 reason=storage_unreachable 的口径）。断数据面演练的核对口径：缺省断法传输失败违约事件计数非零而失联打点计数为零，`--heartbeat` 断法失联打点计数非零（失联四态迁移驱动 /healthz 翻转与命中查询调度池摘除，D87）。演练负载逐请求读数（n_input、cached_tokens）落轮目录 hits.jsonl，窗口命中率与恢复点由 D192 判定参数出数，不产生独立指标族。演练产物验收结论随 run_meta.json 的 acceptance 段落盘（ok 与问题清单 problems，覆盖必填键、数值区间与读数自洽三类检查），验收不通过的轮经 blockers 带问题清单。
 
 ## 代价表
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # 演练动作脚本（D199）：kill-storage、kill-replica、cut-data-plane、
-# resume-data-plane、collect 五个子命令。动作前向 KVFERRY_DRILL_RECORD_PATH
-# 指向的 JSONL 文件追加动作行（D209）：ts_ms、node、method、events 空数组。
-# cut-data-plane 缺省在目标节点 FORWARD 链丢弃副本 Pod 出向到存储节点 :9100
-# 的数据面流量；--heartbeat 变体在 OUTPUT 链丢弃该节点存储 Pod（hostNetwork）
-# 出向到决策服务 :9200 的心跳流量；--all 同断。演练规则带 kvferry-drill 注释，
-# resume-data-plane 按注释清除该节点全部演练规则。退出码：0 成功，1 目标节点
-# 不存在或动作失败，2 参数非法（含 KVFERRY_DRILL_RECORD_PATH 未读取到）。
+# resume-data-plane、collect、restart-loop 六个子命令。动作前向
+# KVFERRY_DRILL_RECORD_PATH 指向的 JSONL 文件追加动作行（D209）：ts_ms、node、
+# method、events 空数组。cut-data-plane 缺省在目标节点 FORWARD 链丢弃副本 Pod
+# 出向到存储节点 :9100 的数据面流量；--heartbeat 变体在 OUTPUT 链丢弃该节点
+# 存储 Pod（hostNetwork）出向到决策服务 :9200 的心跳流量；--all 同断。演练规
+# 则带 kvferry-drill 注释，resume-data-plane 按注释清除该节点全部演练规则。
+# restart-loop 按次数反复重启目标节点上指定组件的 Pod 并等待重新 Ready（M9
+# 生命周期彩排），每次间隔与 Ready 超时可经 env 调整。退出码：0 成功，1 目标
+# 节点不存在或动作失败或 Pod 未回 Ready，2 参数非法（含
+# KVFERRY_DRILL_RECORD_PATH 未读取到）。
 #
 # 用法：
 #   bash scripts/drill_run.sh kill-storage <节点名>
@@ -14,6 +17,8 @@
 #   bash scripts/drill_run.sh cut-data-plane <节点名> [--heartbeat|--all]
 #   bash scripts/drill_run.sh resume-data-plane <节点名>
 #   bash scripts/drill_run.sh collect
+#   bash scripts/drill_run.sh restart-loop <节点名> <组件> <次数> [间隔秒]
+#     组件取 storage|replica|decision 短名，间隔秒缺省 5
 set -euo pipefail
 
 CLUSTER_NAME="${KVFERRY_CLUSTER_NAME:-kvferry-dev}"
@@ -21,10 +26,18 @@ NAMESPACE="kvferry"
 DRILL_COMMENT="kvferry-drill"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# restart-loop 参数（M9）：每次重启间隔、组件回 Ready 超时与就绪轮询间隔，
+# env 可调，间隔也可作 restart-loop 第 4 个位置参数显式传入。
+RESTART_INTERVAL_S="${KVFERRY_DRILL_RESTART_INTERVAL_S:-5}"
+RESTART_READY_TIMEOUT_S="${KVFERRY_DRILL_RESTART_READY_TIMEOUT_S:-150}"
+RESTART_POLL_S="${KVFERRY_DRILL_RESTART_POLL_S:-3}"
+
 usage_exit() { # usage_exit <退出码>
   cat >&2 <<'EOF'
 用法: bash scripts/drill_run.sh kill-storage|kill-replica|cut-data-plane|resume-data-plane <节点名> [--heartbeat|--all]
       bash scripts/drill_run.sh collect
+      bash scripts/drill_run.sh restart-loop <节点名> <组件> <次数> [间隔秒]
+        组件取 storage|replica|decision 短名，间隔秒缺省 5
 EOF
   exit "$1"
 }
@@ -81,6 +94,63 @@ delete_pods_on_node() { # delete_pods_on_node <节点名> <app 标签值>
   echo "drill_run: 已删除节点 $node 上的 $app Pod: $pods"
 }
 
+# component_app_label 组件短名映射 Pod app 标签（M9 restart-loop）：storage、
+# replica、decision 三个短名，其余值判参数非法。
+component_app_label() { # component_app_label <组件短名>
+  case "$1" in
+    storage) echo "kvferry-storage" ;;
+    replica) echo "kvferry-replica-mock" ;;
+    decision) echo "kvferry-decision" ;;
+    *) usage_exit 2 ;;
+  esac
+}
+
+# wait_component_ready 等待指定 app 标签的 Pod 全部回 Ready：按 deadline 轮询
+# kubectl wait，就绪返回 0，超时返回 1。
+wait_component_ready() { # wait_component_ready <app 标签> <超时秒>
+  local app="$1" timeout_s="$2"
+  local deadline
+  deadline=$(( $(date +%s) + timeout_s ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if kubectl wait --for=condition=Ready pods -n "$NAMESPACE" -l "app=$app" \
+      --timeout=10s >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep "$RESTART_POLL_S"
+  done
+  return 1
+}
+
+# restart_loop 按次数反复重启目标节点上指定组件的 Pod（M9 生命周期彩排）：
+# 每轮 delete_pods_on_node 后等待 Pod 重新 Ready，就绪后按配置间隔进入下一
+# 轮；任一轮未在超时内回 Ready 以退出码 1 结束。每轮向演练记录追加动作行。
+restart_loop() { # restart_loop <节点名> <组件短名> <次数> [间隔秒]
+  local node="$1" component="$2" times="$3"
+  local interval="${4:-$RESTART_INTERVAL_S}"
+  local app i
+  # 组件短名映射失败时 component_app_label 以退出码 2 结束，须在赋值语句上
+  # 显式接住（命令替换子 shell 的退出不会被 local 声明吞掉）。
+  app="$(component_app_label "$component")" || exit 2
+  case "$times" in
+    ''|*[!0-9]*|0) usage_exit 2 ;;
+  esac
+  case "$interval" in
+    ''|*[!0-9]*) usage_exit 2 ;;
+  esac
+  for ((i = 1; i <= times; i++)); do
+    append_action_line "$node" "restart-loop"
+    delete_pods_on_node "$node" "$app"
+    if ! wait_component_ready "$app" "$RESTART_READY_TIMEOUT_S"; then
+      echo "drill_run: 第 $i 次重启后 $app 未在 ${RESTART_READY_TIMEOUT_S}s 内回 Ready" >&2
+      return 1
+    fi
+    if [ "$i" -lt "$times" ]; then
+      sleep "$interval"
+    fi
+  done
+  echo "drill_run: 节点 $node 上的 $app 已重启 $times 次"
+}
+
 # iptables_rules_dump 输出目标节点带演练注释的全部规则（FORWARD 与 OUTPUT 链）。
 iptables_rules_dump() { # iptables_rules_dump <节点名>
   docker exec "$1" iptables -S FORWARD 2>/dev/null || true
@@ -107,6 +177,7 @@ cut_data_plane() { # cut_data_plane <节点名> <--heartbeat|--all|无>
         -d "$ip" --dport 9100 -m comment --comment "$DRILL_COMMENT" -j DROP
     done
     echo "drill_run: 节点 $node 数据面规则已插入（FORWARD 覆盖副本 Pod 流量、OUTPUT 覆盖节点内探测流量，存储节点 :9100）"
+    DRILL_RULES_NODE="$node"
   fi
   if [ "$variant" = "--heartbeat" ] || [ "$variant" = "--all" ]; then
     dip="$(decision_pod_ip)"
@@ -114,6 +185,7 @@ cut_data_plane() { # cut_data_plane <节点名> <--heartbeat|--all|无>
     docker exec "$node" iptables -I OUTPUT 1 -p tcp -m tcp \
       -d "$dip" --dport 9200 -m comment --comment "$DRILL_COMMENT" -j DROP
     echo "drill_run: 节点 $node 心跳规则已插入（决策服务 $dip:9200）"
+    DRILL_RULES_NODE="$node"
   fi
 }
 
@@ -125,6 +197,7 @@ resume_data_plane() { # resume_data_plane <节点名>
   rules="$(iptables_rules_dump "$node" | grep "$DRILL_COMMENT" || true)"
   if [ -z "$rules" ]; then
     echo "drill_run: 节点 $node 无演练规则"
+    DRILL_RULES_NODE=""
     return 0
   fi
   while IFS= read -r rule; do
@@ -140,6 +213,7 @@ resume_data_plane() { # resume_data_plane <节点名>
 $rules
 EOF
   echo "drill_run: 节点 $node 已清除 $removed 条演练规则"
+  DRILL_RULES_NODE=""
 }
 
 main() {
@@ -163,10 +237,33 @@ main() {
     collect)
       exec python3 "$SCRIPT_DIR/drill_collect.py" "$@"
       ;;
+    restart-loop)
+      require_record_path
+      [ $# -ge 3 ] || usage_exit 2
+      local node="$1" component="$2" times="$3"
+      check_node "$node"
+      restart_loop "$node" "$component" "$times" "${4:-}" || exit 1
+      ;;
     *)
       usage_exit 2
       ;;
   esac
 }
+
+# 跑后兜底清理（M8）：cut_data_plane 插入演练规则后 DRILL_RULES_NODE 记节点
+# 名，resume_data_plane 清除后清空；EXIT 时标志非空即兜底清除残留规则，
+# HUP/INT/TERM 先转为 exit 走同一兜底。清理不改变原退出码。
+DRILL_RULES_NODE=""
+cleanup_on_exit() {
+  local rc=$?
+  if [ -n "$DRILL_RULES_NODE" ]; then
+    resume_data_plane "$DRILL_RULES_NODE" >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+trap cleanup_on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 main "$@"

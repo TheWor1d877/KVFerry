@@ -128,9 +128,8 @@ def main() -> int:
 
     from multiprocessing import Manager
 
-    from vllm import LLM, SamplingParams
-
     import kvferry_connector.upstream as upstream
+    from vllm import LLM, SamplingParams
 
     logging.basicConfig(level=logging.INFO)
 

@@ -1,6 +1,6 @@
 # 组件启动与参数
 
-KVFerry 有三个服务端组件，没有独立客户端 CLI。每个组件读一份 YAML 配置或一组环境变量，部署清单在 `deploy/`。
+KVFerry 服务端无客户端 CLI。三个服务端组件读一份 YAML 配置或一组环境变量，部署清单在 `deploy/`；引擎模型与存储口径由 `scripts/gen_model_spec.py` 生成（见「接入自己的模型」节），集群部署入口是 `scripts/deploy.sh`（见「集群部署入口」节），实验装置命令见 docs/4.4-bench-manual.md。
 
 | 组件 | 二进制 | 默认监听 | 部署形态 | 配置载体 |
 |---|---|---|---|---|
@@ -153,6 +153,67 @@ gateway --config PATH [--set key=value]...
 | `probe.path` | `/health` | 探活请求路径 |
 
 `upstreams` 在 YAML 里是列表，用 `--set` 覆盖时写逗号分隔串：`--set upstreams=10.0.0.1:9100,10.0.0.2:9100`。
+
+## 接入自己的模型
+
+模型接入的口径数字由 `scripts/gen_model_spec.py` 统一推算，三处取值同源：存储节点 spec-file 的四个字段、决策服务的 FORM 两键、引擎容器的写块通路七键。存储节点与引擎两侧口径不一致时 PutBlock 校验拒收（D44），写块失败；决策 FORM 与两侧不一致时决策算术失真。
+
+生成器从模型 `config.json` 的结构字段推算口径：bytes_per_token = num_key_value_heads × head_dim × 精度字节数 × 2（K 与 V 各一份）× num_hidden_layers，block_bytes = bytes_per_token × block_tokens。输入给模型名（在 `~/models` 与 modelscope、huggingface 缓存根按名发现）、config.json 路径或模型目录路径均可；模型 config 不可得时用 `--layers/--kv-heads/--head-dim` 手工参数，无网络也能跑：
+
+```bash
+python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B
+python3 scripts/gen_model_spec.py ~/models/qwen3-1.7b
+python3 scripts/gen_model_spec.py --layers 28 --kv-heads 8 --head-dim 128 --dtype fp16
+```
+
+输出三件套。Qwen3-1.7B 算例：
+
+```
+# 存储节点 spec-file（写入文件后经 kvferry-storage --spec-file 指向）
+{"block_bytes": 7340032, "kv_precision": "fp16", "bytes_per_token": 114688, "alignment_pad": 0}
+
+# 决策 FORM 环境变量（kvferry-decision 启动环境）
+KVFERRY_DECISION_FORM_BLOCK_BYTES=7340032
+KVFERRY_DECISION_FORM_BYTES_PER_TOKEN=114688
+
+# connector 写块通路七键环境变量（引擎容器 envFrom 或 export）
+KVFERRY_PUT_KV_ENABLED=true
+KVFERRY_KV_SPEC_BLOCK_BYTES=7340032
+KVFERRY_KV_SPEC_PRECISION=fp16
+KVFERRY_KV_SPEC_BYTES_PER_TOKEN=114688
+KVFERRY_KV_SPEC_ALIGNMENT_PAD=0
+KVFERRY_PUT_KV_CONCURRENCY=2
+KVFERRY_PUT_KV_TIMEOUT_MS=5000
+```
+
+真副本集群的七键经 ConfigMap 注入引擎容器，`--format configmap` 输出可直接 `kubectl apply` 的 save-env ConfigMap：
+
+```bash
+python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B --format configmap
+```
+
+`deploy/overlays/real/save-env-configmap.yaml` 即该命令对部署引擎模型 Qwen3-1.7B 的产出；换模型或换精度时重新生成三件套并同步更新四处落点：spec-file、决策 FORM env、save-env ConfigMap 与存储节点 spec，更新后重启读取方工作负载生效。spec-file 重挂同一 `data_dir` 的数据重建语义见 kvferry-storage 的 spec-file 节。bench 实验档位的口径数字以 `bench/config.py` 的档位表为唯一写点，S 档与本算例逐值一致，一致性由 `scripts/test_gen_model_spec.py` 断言。
+
+部署前跑一致性校验，校验通过才 `kubectl apply`：
+
+```bash
+python3 scripts/gen_model_spec.py --verify-deploy
+```
+
+校验按部署引擎模型 Qwen3-1.7B 推算口径（本机无模型缓存时用 `--layers/--kv-heads/--head-dim` 手工参数），落点四处：存储节点清单内嵌 spec.json 四项、真副本决策 patch 的 FORM 四键、save-env ConfigMap 七键、引擎 ConfigMap 的 `block_bytes`。一致退出 0，差异逐条列出后退出 1，不一致的清单不得 apply。
+
+## 集群部署入口
+
+```bash
+bash scripts/deploy.sh mock   # mock 集群：模拟副本
+bash scripts/deploy.sh real   # 真副本集群：vLLM 引擎副本
+```
+
+脚本按 target 渲染 `deploy/overlays/<target>` 并 `kubectl apply`，逐工作负载等待就绪（`kubectl rollout status`），把网关 `svc/kvferry-gateway` 转发到本地 `:9000`，随后验证 `http://127.0.0.1:9000/health` 返回 200。mock 与真副本的 overlay 资源集不同，脚本按清单实际含有的资源逐个等待。转发进程 pid 落 `/tmp/kvferry-deploy-port-forward.pid`，停止转发 kill 该 pid。单资源就绪超时经 `KVFERRY_DEPLOY_WAIT_TIMEOUT_S` 调整（缺省 600 秒），健康验证超时经 `KVFERRY_DEPLOY_HEALTH_TIMEOUT_S` 调整（缺省 120 秒）。脚本不含卸载与数据清理。
+
+## 磁盘容量估算
+
+部署前按 docker 数据根估算磁盘余量，`docker info -f '{{.DockerRootDir}}'` 取实际路径，缺省 `/var/lib/docker`，可用量下限 20 GiB。估算公式：（镜像层 + 模型文件 + KV 块文件 + 日志与产物）× 余量系数，余量系数建议值 1.5。镜像层按部署清单各镜像体积合计，模型文件按各档模型目录体积合计，KV 块文件按存储节点 `capacity_bytes` 合计，日志与产物按运行周期估计。生产部署的余量系数与各项体积按实际负载估算，不取固定值。
 
 ## connector 接入参数
 

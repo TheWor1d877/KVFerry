@@ -32,7 +32,7 @@
 | 上轮编排残留引擎不清直接跑下轮 | 残留引擎占显存与 :8000 端口，下轮拉起可能 OOM 或请求打到旧引擎，现象与代码缺陷混淆不可归因 | 冒烟起跑前 `pgrep -af 'vllm serve|EngineCore'` 查残留，按 pid kill 后 `nvidia-smi` 确认归零再跑 |
 | 自建表版本只改数据文件的带宽值 | D30 拒载：文件内 version、manifest 条目 version、manifest 顶层 version 仍是旧号，决策起不来，bench 在决策健康检查处反复秒退 | 复制表目录后四处同步：各 json 文件内 version、manifest 每个 files 条目的 version 与 sha256、manifest 顶层 version；起跑前手动带 env 拉一次决策确认无「拒绝加载」 |
 | 探针吞吐把引擎构造算进取回时长 | 共享区 512MB 建立与 cudaHostRegister 是一次性 475ms 级开销，算进取回时长后读数差 5 倍，引出「传输衰减」假象，归因空转十几轮 | 计时起点放引擎构造完成之后；对照实验两侧计时口径必须逐语句一致 |
-| 作废哨兵进度信号被周期日志掩盖 | 2026-12-04 第五跑：2 个请求停在 deferred 24 分钟，gear threshold 每秒刷引擎日志，哨兵按日志增长判 progress=yes，滞留判据不触发 | 进度只认产物（runs/*.jsonl、bench console）与 vLLM token 计数增量，engine 日志增长不计入；另按 num_requests_waiting_by_reason{reason="deferred"} 持续时长单独判滞留（run/sentinel.py） |
+| 作废哨兵进度信号被周期日志掩盖 | 2026-12-04 第五跑：2 个请求停在 deferred 24 分钟，gear threshold 每秒刷引擎日志，哨兵按日志增长判 progress=yes，滞留判据不触发 | 进度只认产物（runs/*.jsonl、bench console）与 vLLM token 计数增量，engine 日志增长不计入；另按 num_requests_waiting_by_reason{reason="deferred"} 持续时长单独判滞留 |
 | 存活轮询用 `pgrep -f` 模式匹配目标进程 | 模式串出现在轮询脚本自身命令行里，永不判定目标退出，等待脚本静默空转到超时（同坑 17 的 pkill 场景，后果不同） | 检测存活用精确 pid（记录 pid 后 kill -0），或模式串用 `[x]` 字符类 |
 | 决策进程 env 沿用操作者 shell，FORM 精度与对齐键缺失 | 登记记录 spec 与决策 form.Spec 不匹配，决策索引命中全空、恒判重算且 reason 空，现象与「表带宽口径错」难区分 | 起决策（常驻或经 bench 沿用环境）带全 FORM 五键：BLOCK_BYTES、BYTES_PER_TOKEN、CHUNKED、KV_PRECISION、ALIGNMENT_PAD；恒判重算时先核对决策 spec 四项与 storage 登记的 spec 逐项相等 |
 | 起跑前不归档上一跑的轮目录产物（smoke/runs/S/） | bench 撞「轮目录已有产物，拒绝覆盖」保护异常退出（bench/loadgen.py ensure_round_dir_available），本轮未起跑 | 起跑前归档或清理上一跑的轮目录产物，确认轮目录无同名产物再开跑 |

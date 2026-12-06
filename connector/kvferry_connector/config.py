@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 # transfer_path 的合法取值；rdma 在第一版是空实现。
 VALID_PATHS = ("tcp", "rdma")
@@ -10,6 +13,83 @@ VALID_PATHS = ("tcp", "rdma")
 
 class ConfigError(ValueError):
     """配置取值非法。"""
+
+
+# 写块通路七键的环境变量注入名（D143、D221）：env 名到 kv_connector_extra_config
+# 键名一一对应，键集与 upstream 的 _SAVE_CFG_KEYS 相同。部署清单把七键写成
+# 容器环境变量，connector 解析走同一键名；两份定义键集不一致时口径漂移。
+SAVE_ENV_KEYS: dict[str, str] = {
+    "KVFERRY_PUT_KV_ENABLED": "put_kv_enabled",
+    "KVFERRY_KV_SPEC_BLOCK_BYTES": "kv_spec_block_bytes",
+    "KVFERRY_KV_SPEC_PRECISION": "kv_spec_precision",
+    "KVFERRY_KV_SPEC_BYTES_PER_TOKEN": "kv_spec_bytes_per_token",
+    "KVFERRY_KV_SPEC_ALIGNMENT_PAD": "kv_spec_alignment_pad",
+    "KVFERRY_PUT_KV_CONCURRENCY": "put_kv_concurrency",
+    "KVFERRY_PUT_KV_TIMEOUT_MS": "put_kv_timeout_ms",
+}
+
+# 七键取值类型（D143）：开关取布尔，口径四项与并发、超时取整数或字符串。
+SAVE_ENV_TYPES: dict[str, type] = {
+    "put_kv_enabled": bool,
+    "kv_spec_block_bytes": int,
+    "kv_spec_precision": str,
+    "kv_spec_bytes_per_token": int,
+    "kv_spec_alignment_pad": int,
+    "put_kv_concurrency": int,
+    "put_kv_timeout_ms": int,
+}
+
+
+def _parse_env_value(key: str, raw: str) -> object:
+    """按七键类型解析环境变量文本，非法值抛 ConfigError。"""
+    convert = SAVE_ENV_TYPES[key]
+    if convert is bool:
+        text = raw.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"{key} must be a bool, got {raw!r}")
+    if convert is int:
+        try:
+            return int(raw)
+        except ValueError:
+            raise ConfigError(f"{key} must be an integer, got {raw!r}") from None
+    return raw
+
+
+def save_config_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """从 KVFERRY_* 环境变量读写块通路七键（D143、D221）。
+
+    只返回已设置的键，缺省与必填口径留给 connector 的写块通路装配：块字节
+    未注入时按引擎缓存布局推导（D143），推导不出时写块通路不装配。值类型按
+    SAVE_ENV_TYPES 转换，非法值在装配期抛 ConfigError，与 extra_config 解析
+    同一早失败口径。
+    """
+    env = os.environ if environ is None else environ
+    parsed: dict[str, Any] = {}
+    for env_name, key in SAVE_ENV_KEYS.items():
+        raw = env.get(env_name)
+        if raw is None or raw == "":
+            continue
+        parsed[key] = _parse_env_value(key, raw)
+    return parsed
+
+
+def merge_save_env(
+    extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """把七键环境变量合并进 kv_connector_extra_config，env 同名键优先（D221）。
+
+    显式环境变量覆盖 extra_config 的同名键：部署清单以 env 为口径来源，
+    加载期改 env 即改装配口径；未设置的键保留 extra_config 原值，不注入
+    空值（空串按未设置处理）。
+    """
+    merged = dict(extra)
+    merged.update(save_config_from_env(environ))
+    return merged
 
 
 @dataclass(frozen=True)

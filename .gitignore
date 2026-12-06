@@ -8,3 +8,4 @@ docs/*.5-*.md
 MILESTONES-*.md
 docs/rdma-plan.md
 /kvferry-mock-replica
+scripts/drillload/drillload

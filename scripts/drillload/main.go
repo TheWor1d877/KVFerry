@@ -18,6 +18,10 @@
 //	          （D51 的 Skip 与 Unhealthy 同一评估），供断心跳演练观测失联
 //	          窗口的命中率回落与恢复。
 //
+// 子命令 verify-read 为已知答案探针（M5）：按 seed 写块顺序的哈希清单抽样经
+// GetBlock 读回，与期望字节逐字节比对（第 i 块整块字节为 i），供演练编排
+// --verify 通路调用。
+//
 // 输出为 JSON 行逐请求读数，供演练编排做恢复窗口判定（D192）与事件对账。
 package main
 
@@ -29,9 +33,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,19 +62,80 @@ type hitLine struct {
 	Detail       string `json:"detail,omitempty"`
 }
 
-// specOf 返回演练写入块的口径四项：与部署 spec.json 一致（D42、D198）。
-func specOf() *sapi.KVSpec {
-	return &sapi.KVSpec{
-		BlockBytes:    1048576,
-		KvPrecision:   "fp16",
-		BytesPerToken: 16384,
-		AlignmentPad:  0,
+// 演练写入块口径四项的环境变量名：与部署 save-env ConfigMap、bench 写块
+// 通路七键同名同源。
+const (
+	blockBytesEnv    = "KVFERRY_KV_SPEC_BLOCK_BYTES"
+	bytesPerTokenEnv = "KVFERRY_KV_SPEC_BYTES_PER_TOKEN"
+	precisionEnv     = "KVFERRY_KV_SPEC_PRECISION"
+	alignmentPadEnv  = "KVFERRY_KV_SPEC_ALIGNMENT_PAD"
+)
+
+// 口径精度的合法取值，与 gen_model_spec 的 DTYPE_BYTES 集合一致。
+var validPrecisions = []string{"fp16", "bf16", "fp32", "fp8"}
+
+// positiveIntEnv 读正整数环境变量：未设置（含空白）与非正值分别报错。
+func positiveIntEnv(name string) (int64, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, fmt.Errorf("未设置 %s；演练写入块口径四项必须显式注入（与部署 spec 口径一致），不回落缺省", name)
 	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s 必须为正整数，got %q", name, raw)
+	}
+	return value, nil
+}
+
+// specOf 返回演练写入块的口径四项：四个环境变量与部署 save-env ConfigMap
+// 同名同源，未设置或取值非法一律报错退出（fail fast，不回落缺省值），口径
+// 与存储节点 spec 一致（D42、D198）。
+func specOf() (*sapi.KVSpec, error) {
+	blockBytes, err := positiveIntEnv(blockBytesEnv)
+	if err != nil {
+		return nil, err
+	}
+	bytesPerToken, err := positiveIntEnv(bytesPerTokenEnv)
+	if err != nil {
+		return nil, err
+	}
+	precision := strings.TrimSpace(os.Getenv(precisionEnv))
+	if precision == "" {
+		return nil, fmt.Errorf("未设置 %s；演练写入块口径四项必须显式注入（与部署 spec 口径一致），不回落缺省", precisionEnv)
+	}
+	if !validPrecision(precision) {
+		return nil, fmt.Errorf(
+			"%s 取 %s 之一，got %q", precisionEnv, strings.Join(validPrecisions, "/"), precision,
+		)
+	}
+	padRaw := strings.TrimSpace(os.Getenv(alignmentPadEnv))
+	if padRaw == "" {
+		return nil, fmt.Errorf("未设置 %s；演练写入块口径四项必须显式注入（与部署 spec 口径一致），不回落缺省", alignmentPadEnv)
+	}
+	alignmentPad, err := strconv.ParseInt(padRaw, 10, 64)
+	if err != nil || alignmentPad < 0 {
+		return nil, fmt.Errorf("%s 必须为非负整数，got %q", alignmentPadEnv, padRaw)
+	}
+	return &sapi.KVSpec{
+		BlockBytes:    blockBytes,
+		KvPrecision:   precision,
+		BytesPerToken: bytesPerToken,
+		AlignmentPad:  alignmentPad,
+	}, nil
+}
+
+func validPrecision(value string) bool {
+	for _, item := range validPrecisions {
+		if item == value {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "用法: drillload seed|load [参数]")
+		fmt.Fprintln(os.Stderr, "用法: drillload seed|load|verify-read [参数]")
 		os.Exit(2)
 	}
 	var err error
@@ -76,6 +144,8 @@ func main() {
 		err = cmdSeed(os.Args[2:])
 	case "load":
 		err = cmdLoad(os.Args[2:])
+	case "verify-read":
+		err = cmdVerifyRead(os.Args[2:])
 	default:
 		err = fmt.Errorf("未知子命令 %q", os.Args[1])
 	}
@@ -85,8 +155,9 @@ func main() {
 	}
 }
 
-// cmdSeed 向目标存储节点写演练块：块哈希 drill-<随机十六进制>，块字节与口径
-// 四项同部署 spec.json；写完把哈希逗号串打印到 stdout 供编排传给 load。
+// cmdSeed 向目标存储节点写演练块：块哈希 drill-<随机十六进制>，块字节读
+// KVFERRY_KV_SPEC_BLOCK_BYTES，口径四项与部署 spec.json 一致；写完把哈希
+// 逗号串打印到 stdout 供编排传给 load。
 func cmdSeed(args []string) error {
 	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
 	target := fs.String("target", "", "目标存储节点地址 ip:9100")
@@ -101,6 +172,10 @@ func cmdSeed(args []string) error {
 	if *nodeID == "" {
 		return fmt.Errorf("seed 需要 -node-id（目标节点 nodeName，D210）")
 	}
+	spec, err := specOf()
+	if err != nil {
+		return err
+	}
 	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return fmt.Errorf("连接 %s: %w", *target, err)
@@ -108,7 +183,7 @@ func cmdSeed(args []string) error {
 	defer conn.Close()
 	client := sapi.NewBlockStoreClient(conn)
 	hashes := make([]string, 0, *n)
-	data := make([]byte, 1048576)
+	data := make([]byte, spec.GetBlockBytes())
 	for i := 0; i < *n; i++ {
 		suffix := make([]byte, 6)
 		if _, err := rand.Read(suffix); err != nil {
@@ -122,7 +197,7 @@ func cmdSeed(args []string) error {
 		_, err := client.PutBlock(ctx, &sapi.PutBlockRequest{
 			NodeId:    *nodeID,
 			BlockHash: hash,
-			Spec:      specOf(),
+			Spec:      spec,
 			BlockData: data,
 		})
 		cancel()
@@ -136,12 +211,12 @@ func cmdSeed(args []string) error {
 }
 
 // readHashes 读块哈希清单：优先 -hash 逗号串，其次 -hash-file 文件（一行或逗号串）。
-func readHashes(hashList, hashFile string) ([]string, error) {
+func readHashes(hashList, hashFile, context string) ([]string, error) {
 	if hashList != "" {
 		return strings.Split(hashList, ","), nil
 	}
 	if hashFile == "" {
-		return nil, fmt.Errorf("load 需要 -hash 或 -hash-file")
+		return nil, fmt.Errorf("%s 需要 -hash 或 -hash-file", context)
 	}
 	raw, err := os.ReadFile(hashFile)
 	if err != nil {
@@ -172,7 +247,7 @@ func cmdLoad(args []string) error {
 
 	var hashes []string
 	if *mode == "decision" || *mode == "lookup" || *mode == "fetch" {
-		list, err := readHashes(*hashList, *hashFile)
+		list, err := readHashes(*hashList, *hashFile, "load")
 		if err != nil {
 			return err
 		}
@@ -423,6 +498,160 @@ func loadGateway(url, session string, stop time.Time, interval time.Duration, en
 		}
 		emit(enc, line)
 		time.Sleep(interval)
+	}
+	return nil
+}
+
+// blockDiff 首个字节差异（M5）：差异偏移与两侧字节值，读回缺失一侧字节记 -1。
+type blockDiff struct {
+	Offset   int64
+	WantByte int
+	GotByte  int
+}
+
+// probeResult 单块探针读回比对结果（M5）：逐块 JSON 行输出，diff 三字段仅在
+// 不一致块有意义（读回缺失一侧字节记 -1）。
+type probeResult struct {
+	Hash       string `json:"hash"`
+	Index      int    `json:"index"`
+	OK         bool   `json:"ok"`
+	DiffOffset int64  `json:"diff_offset"`
+	WantByte   int    `json:"want_byte"`
+	GotByte    int    `json:"got_byte"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+// expectedBlockByte 第 i 块的期望整块字节：cmdSeed 写块口径 data[j]=byte(i)，
+// 块序号按字节截断（第 256 块起回绕）。
+func expectedBlockByte(index int) byte {
+	return byte(index)
+}
+
+// compareBlockData 比对读回块与期望块字节（M5）：期望第 i 块整块字节为
+// expectedBlockByte(i)；不一致返回首个差异——长度差异取最短长度为偏移，
+// 读回缺失一侧字节记 -1，读回超长侧多出字节同样记 -1 期望值；一致返回 nil。
+func compareBlockData(index int, blockBytes int64, got []byte) *blockDiff {
+	want := expectedBlockByte(index)
+	limit := int64(len(got))
+	if blockBytes < limit {
+		limit = blockBytes
+	}
+	for offset := int64(0); offset < limit; offset++ {
+		if got[offset] != want {
+			return &blockDiff{Offset: offset, WantByte: int(want), GotByte: int(got[offset])}
+		}
+	}
+	switch {
+	case int64(len(got)) < blockBytes:
+		return &blockDiff{Offset: limit, WantByte: int(want), GotByte: -1}
+	case int64(len(got)) > blockBytes:
+		return &blockDiff{Offset: blockBytes, WantByte: -1, GotByte: int(got[blockBytes])}
+	}
+	return nil
+}
+
+// sampleIndices 从 n 块中抽样（M5 探针）：sample 取 0 或不小于 n 时返回全部
+// 块序号；否则返回首块 0、末块 n-1 与中间序号抽样（shuffle 打乱中间序号后取
+// 前 sample-2 个，sample 不足 2 时中间取 0 个、首末照取），结果按序号升序。
+func sampleIndices(n, sample int, shuffle func(items []int)) []int {
+	all := make([]int, n)
+	for i := range all {
+		all[i] = i
+	}
+	if sample <= 0 || sample >= n {
+		return all
+	}
+	middle := all[1 : n-1]
+	shuffle(middle)
+	end := sample - 2
+	if end < 0 {
+		end = 0
+	}
+	if end > len(middle) {
+		end = len(middle)
+	}
+	picked := append([]int{0}, middle[:end]...)
+	picked = append(picked, n-1)
+	sort.Ints(picked)
+	return picked
+}
+
+// verifyOneBlock 读回单块并比对（M5）：GetBlock 读回失败与字节不一致都判
+// 不一致；字节不一致记录首个差异偏移与两侧字节值。
+func verifyOneBlock(
+	client sapi.BlockStoreClient, spec *sapi.KVSpec, hashes []string, index int,
+) probeResult {
+	result := probeResult{Hash: hashes[index], Index: index}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	resp, err := client.GetBlock(ctx, &sapi.GetBlockRequest{
+		BlockHash: hashes[index],
+		Spec:      spec,
+	})
+	cancel()
+	if err != nil {
+		result.Detail = "读回失败: " + err.Error()
+		return result
+	}
+	if diff := compareBlockData(index, spec.GetBlockBytes(), resp.GetBlockData()); diff != nil {
+		result.DiffOffset = diff.Offset
+		result.WantByte = diff.WantByte
+		result.GotByte = diff.GotByte
+		result.Detail = fmt.Sprintf(
+			"首个差异偏移 %d: 期望字节 %d，读回字节 %d", diff.Offset, diff.WantByte, diff.GotByte,
+		)
+		return result
+	}
+	result.OK = true
+	return result
+}
+
+// cmdVerifyRead 已知答案探针读回比对（M5）：按 seed 写块顺序的哈希清单抽样
+// 经 GetBlock 读回，与期望字节逐字节比对（第 i 块整块字节为 i，与 cmdSeed
+// 写块口径一致）；逐块结果 JSON 行输出到 stdout，末行汇总，存在不一致块时
+// 退出码非零。
+func cmdVerifyRead(args []string) error {
+	fs := flag.NewFlagSet("verify-read", flag.ContinueOnError)
+	target := fs.String("target", "", "目标存储节点地址 ip:9100")
+	hashList := fs.String("hash", "", "块哈希逗号串（seed 写块顺序）")
+	hashFile := fs.String("hash-file", "", "块哈希清单文件（seed 写块顺序）")
+	sample := fs.Int("sample", 0, "抽样块数：首块、末块与其余随机；0 或超出块数取全部")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *target == "" {
+		return fmt.Errorf("verify-read 需要 -target")
+	}
+	hashes, err := readHashes(*hashList, *hashFile, "verify-read")
+	if err != nil {
+		return err
+	}
+	spec, err := specOf()
+	if err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("连接 %s: %w", *target, err)
+	}
+	defer conn.Close()
+	client := sapi.NewBlockStoreClient(conn)
+	indices := sampleIndices(len(hashes), *sample, func(items []int) {
+		mrand.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
+	})
+	enc := json.NewEncoder(os.Stdout)
+	mismatched := 0
+	for _, index := range indices {
+		result := verifyOneBlock(client, spec, hashes, index)
+		if !result.OK {
+			mismatched++
+		}
+		if err := enc.Encode(result); err != nil {
+			return fmt.Errorf("写探针结果行: %w", err)
+		}
+	}
+	fmt.Printf("verify-read: 块数 %d，不一致 %d\n", len(indices), mismatched)
+	if mismatched > 0 {
+		return fmt.Errorf("探针读回比对失败: %d 块不一致", mismatched)
 	}
 	return nil
 }

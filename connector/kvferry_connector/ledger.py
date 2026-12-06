@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 ENV_REQUEST_LEDGER = "KVFERRY_REQUEST_LEDGER"
 
 _init_lock = threading.Lock()
-_ledger: "Ledger | _NoOpLedger | None" = None
+_ledger: Ledger | _NoOpLedger | None = None
 _ledger_path: str | None = None
 
 

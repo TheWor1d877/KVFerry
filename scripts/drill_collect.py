@@ -9,8 +9,14 @@ BACK_EVENT_PATH、KVFERRY_DECISION_PROMISE_EVENT_PATH 注入路径，D124、D126
 ``{"source": "gateway", "event": <响应原文对象>}``，决策事件记
 ``{"source": "<事件表文件名>", "line": <行号>}``。两路数据源全程只读（R124）。
 
-对账模式（--verify）重采数据源与记录文件中已转写的事件行逐条比对，输出一致
-与差异条数；差异明细进 stderr。退出码：0 成功，1 采集或对账失败，2 参数非法。
+对账模式（--verify）做负载读数与事件数交叉对账（M6）：三量为负载读数（轮
+目录 hits.jsonl 的总请求数与命中、失败计数，命中限 ok 为真且 cached_tokens
+大于零）、网关 /drill-events 事件数、决策事件表事件数；读数按命中数加失败
+数对总请求数核对（等式断言口径，计数唯一写点 count_hit_fail），网关与决策
+源事件按记录文件已引用的范围截断（R126，跨轮共享事件表）后与记录引用条数
+核对。差额绝对值超容忍阈值（KVFERRY_DRILL_RECONCILE_TOLERANCE，缺省 0）判
+不过，三量读数与差额随输出打印，差异明细进 stderr。退出码：0 成功，1 采集
+或对账失败，2 参数非法。
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 GATEWAY_ADDR_DEFAULT = "http://127.0.0.1:19000"
 NAMESPACE_DEFAULT = "kvferry"
@@ -32,17 +39,28 @@ DECISION_FILES_DEFAULT = (
 DRILL_DECISION_PATH_ENV = "KVFERRY_DRILL_DECISION_EVENT_FILES"
 
 
-def load_env() -> dict[str, str]:
+def load_env() -> dict[str, str | int]:
     """读环境变量：记录路径必填（D209），其余项带缺省。"""
     record_path = os.environ.get("KVFERRY_DRILL_RECORD_PATH", "")
     if not record_path:
         print("drill_collect: 未读取到 KVFERRY_DRILL_RECORD_PATH", file=sys.stderr)
         raise SystemExit(2)
+    raw_tolerance = os.environ.get("KVFERRY_DRILL_RECONCILE_TOLERANCE", "0")
+    try:
+        tolerance = int(raw_tolerance)
+    except ValueError:
+        print(
+            "drill_collect: KVFERRY_DRILL_RECONCILE_TOLERANCE 必须为整数，"
+            f"got {raw_tolerance!r}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from None
     return {
         "record_path": record_path,
         "gateway_addr": os.environ.get("KVFERRY_GATEWAY_ADDR", GATEWAY_ADDR_DEFAULT),
         "namespace": os.environ.get("KVFERRY_NAMESPACE", NAMESPACE_DEFAULT),
         "decision_files": os.environ.get(DRILL_DECISION_PATH_ENV, DECISION_FILES_DEFAULT),
+        "reconcile_tolerance": tolerance,
     }
 
 
@@ -170,12 +188,45 @@ def append_rows(record_path: str, rows: list[dict]) -> int:
 
 
 
+def read_hits(hits_path: str | Path) -> list[dict]:
+    """读负载逐请求读数 JSONL：文件缺失按空列表，逐行 JSON（M6 交叉对账读
+    数量，drill_bench 同一读法）。"""
+    path = Path(hits_path)
+    if not path.is_file():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            rows.append(json.loads(line))
+    return rows
+
+
+def count_hit_fail(hits: list[dict]) -> dict[str, int]:
+    """负载读数命中失败计数（等式断言口径唯一写点）：命中数取 ok 为真且
+    cached_tokens 大于零的行数，失败数取 ok 为假的行数；drill_bench 的等式
+    断言与 M6 交叉对账共用同一算法。"""
+    return {
+        "hit": sum(
+            1 for row in hits
+            if row.get("ok") and int(row.get("cached_tokens") or 0) > 0
+        ),
+        "fail": sum(1 for row in hits if not row.get("ok")),
+    }
+
+
 def verify_with_sources(
-    record_path: str, gateway_events: list[dict], decision_events: list[dict]
-) -> tuple[int, int, list[str]]:
-    """用调用方已采的两路事件做对账（R126），避免重复拉取（D22 游标口径只读
-    幂等）。决策事件表与网关事件落盘跨轮累积：对账范围截断到记录文件已引用
-    的行号与时刻，后续轮次新增的源事件不计入本记录的差异。"""
+    record_path: str,
+    gateway_events: list[dict],
+    decision_events: list[dict],
+    hits: list[dict] | None = None,
+    tolerance: int = 0,
+) -> dict:
+    """负载读数与事件数交叉对账（M6，R126）：三量为负载读数（总请求数与命中、
+    失败计数）、网关 /drill-events 事件数、决策事件表事件数，各自与演练记录
+    文件核对——读数按命中数加失败数对总请求数（count_hit_fail 同一算法），
+    网关与决策源事件按记录文件已引用的范围截断（跨轮共享事件表）后对记录引
+    用条数。差额绝对值超 tolerance（缺省 0）判不过，diffs 逐条列三量与差额。"""
     with open(record_path, encoding="utf-8") as handle:
         recorded = [json.loads(line) for line in handle if line.strip()]
     recorded = [row for row in recorded if row.get("events")]
@@ -190,25 +241,71 @@ def verify_with_sources(
                 line_no = int(ref.get("line") or 0)
                 source = str(ref.get("source") or "")
                 max_line[source] = max(max_line.get(source, 0), line_no)
-    decision_events = [
+    gateway_source = [
+        event for event in gateway_events
+        if event_ts_ms(event) <= max_gateway_ts
+    ] if max_gateway_ts else []
+    decision_source = [
         event for event in decision_events
         if event.get("line") is not None
         and int(event["line"]) <= max_line.get(str(event.get("name")), 0)
     ]
-    gateway_events = [
-        event for event in gateway_events
-        if event_ts_ms(event) <= max_gateway_ts
-    ] if max_gateway_ts else []
-    transcribed = transcribe(gateway_events, decision_events)
-    matched = sum(1 for row in recorded if row in transcribed)
+    gateway_recorded = sum(
+        1 for row in recorded for ref in row.get("events", [])
+        if ref.get("source") == "gateway"
+    )
+    decision_recorded = sum(
+        1 for row in recorded for ref in row.get("events", [])
+        if ref.get("source") != "gateway"
+    )
+    total = len(hits or [])
+    readings = count_hit_fail(hits or [])
     diffs: list[str] = []
-    for row in recorded:
-        if row not in transcribed:
-            diffs.append("记录行无源: " + json.dumps(row, ensure_ascii=False))
-    for row in transcribed:
-        if row not in recorded:
-            diffs.append("源事件未记录: " + json.dumps(row, ensure_ascii=False))
-    return len(recorded), matched, diffs
+    if not hits:
+        diffs.append("负载读数缺失（轮目录 hits.jsonl 无读数行）")
+    reading_diff = total - readings["hit"] - readings["fail"]
+    gateway_diff = len(gateway_source) - gateway_recorded
+    decision_diff = len(decision_source) - decision_recorded
+    if abs(reading_diff) > tolerance:
+        diffs.append(
+            f"读数差额 {reading_diff}（总请求数 {total}，"
+            f"命中 {readings['hit']} + 失败 {readings['fail']}）"
+        )
+    if abs(gateway_diff) > tolerance:
+        diffs.append(
+            f"网关差额 {gateway_diff}（源事件 {len(gateway_source)}，"
+            f"记录引用 {gateway_recorded}）"
+        )
+    if abs(decision_diff) > tolerance:
+        diffs.append(
+            f"决策差额 {decision_diff}（源事件 {len(decision_source)}，"
+            f"记录引用 {decision_recorded}）"
+        )
+    return {
+        "readings": {
+            "total": total, "hit": readings["hit"], "fail": readings["fail"],
+        },
+        "gateway_events": len(gateway_source),
+        "decision_events": len(decision_source),
+        "recorded_rows": len(recorded),
+        "gateway_recorded": gateway_recorded,
+        "decision_recorded": decision_recorded,
+        "diffs": diffs,
+        "ok": not diffs,
+    }
+
+
+def format_reconciliation(report: dict) -> str:
+    """交叉对账结论行（M6）：三量读数与差异条数一行汇总。"""
+    readings = report["readings"]
+    return (
+        f"负载读数 总请求数 {readings['total']}，命中 {readings['hit']}，"
+        f"失败 {readings['fail']}；网关事件 {report['gateway_events']}"
+        f"（记录引用 {report['gateway_recorded']}）；"
+        f"决策事件 {report['decision_events']}"
+        f"（记录引用 {report['decision_recorded']}）；"
+        f"记录事件行 {report['recorded_rows']}，差异 {len(report['diffs'])}"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -220,13 +317,15 @@ def main(argv: list[str] | None = None) -> int:
     gateway_events = fetch_gateway_events(env["gateway_addr"])
     decision_events = read_decision_events(env["namespace"], env["decision_files"])
     if args.verify:
-        total, matched, diffs = verify_with_sources(
-            env["record_path"], gateway_events, decision_events
+        hits = read_hits(Path(env["record_path"]).parent / "hits.jsonl")
+        report = verify_with_sources(
+            env["record_path"], gateway_events, decision_events,
+            hits=hits, tolerance=int(env["reconcile_tolerance"]),
         )
-        print(f"对账: 记录事件行 {total}，一致 {matched}，差异 {len(diffs)}")
-        for diff in diffs:
+        print(f"对账: {format_reconciliation(report)}")
+        for diff in report["diffs"]:
             print(diff, file=sys.stderr)
-        return 0 if not diffs else 1
+        return 0 if report["ok"] else 1
     rows = transcribe(gateway_events, decision_events)
     appended = append_rows(env["record_path"], rows)
     print(

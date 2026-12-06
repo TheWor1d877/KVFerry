@@ -6,6 +6,12 @@
 # 报错退出（D123）；形态五键与存储 spec.json 同源（D42），口径不一致时命中
 # 判定全空。表库经节点 hostPath 挂载，节点上由一键拉起脚本复制最新表版本
 # （D208）。
+# FORM_BLOCK_BYTES 与 FORM_BYTES_PER_TOKEN 由 scripts/gen_model_spec.py 生成
+# （生成命令：python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B，输出第二段
+# 决策 FORM 环境变量），FORM_KV_PRECISION 与 FORM_ALIGNMENT_PAD 同口径，
+# 与 save-env ConfigMap、存储节点 spec 同源；部署前跑
+#   python3 scripts/gen_model_spec.py --verify-deploy
+# 校验仓库清单口径一致，不一致的清单不得 apply。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,9 +44,9 @@ spec:
             - name: KVFERRY_COST_TABLE_ROOT
               value: /var/lib/kvferry/tables
             - name: KVFERRY_DECISION_FORM_BLOCK_BYTES
-              value: "1048576"
+              value: "7340032"
             - name: KVFERRY_DECISION_FORM_BYTES_PER_TOKEN
-              value: "16384"
+              value: "114688"
             - name: KVFERRY_DECISION_FORM_CHUNKED
               value: "1"
             - name: KVFERRY_DECISION_FORM_KV_PRECISION

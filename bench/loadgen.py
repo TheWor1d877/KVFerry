@@ -256,13 +256,13 @@ KVFERRY_CONNECTOR_GROUPS = (
 
 
 def _kvferry_connector_transfer(
-    group: str, *, kv_pool_gib: int = 2
+    group: str, *, kv_pool_gib: int = 2, tier: str = "S"
 ) -> dict[str, Any]:
     """KVFerryConnector 装配（D125、D143）：强制对照组经 force_action 旁路，
     kvferry 组不带该键走真实仲裁；extra 携带写块通路七键（D143），口径四项
-    经 bench env 注入实际值，须与 storage 节点 spec 口径一致（D44）。决策与
-    存储端点缺失、块字节口径缺失按依赖未就绪报错，不降级为无 connector 轮次
-    （与端点探活不降级口径一致）。"""
+    缺省取当档档位表值、显式 env 覆盖口，须与 storage 节点 spec 口径一致
+    （D44）。决策与存储端点缺失、口径值非法按依赖未就绪报错，不降级为无
+    connector 轮次（与端点探活不降级口径一致）。"""
     decision_addr = config.decision_endpoint()
     if not decision_addr:
         raise DependencyError(
@@ -278,7 +278,7 @@ def _kvferry_connector_transfer(
         "decision_addr": decision_addr,
     }
     try:
-        extra.update(config.put_kv_extra_config())
+        extra.update(config.put_kv_extra_config(tier))
     except ValueError as exc:
         raise DependencyError(f"依赖配置未就绪：组 {group} {exc}") from None
     force_action = config.group_force_action(group)
@@ -313,10 +313,11 @@ def _kvferry_connector_transfer(
 
 
 def _group_transfer_config(
-    group: str, *, kv_pool_gib: int = 2
+    group: str, *, kv_pool_gib: int = 2, tier: str = "S"
 ) -> dict[str, Any] | None:
     """按组装配 kv-transfer-config：connector 组用 vLLM CPU offload，强制对照组
-    与 kvferry 组用 KVFerryConnector，其余组不装配。"""
+    与 kvferry 组用 KVFerryConnector，其余组不装配。tier 随当轮模型档传入
+    connector 装配，档位表口径按该档取值。"""
     if group == "connector":
         budget = config.connector_budget_bytes()
         if budget is None:
@@ -329,7 +330,9 @@ def _group_transfer_config(
             "kv_connector_extra_config": {"cpu_bytes_to_use": budget},
         }
     if group in KVFERRY_CONNECTOR_GROUPS:
-        return _kvferry_connector_transfer(group, kv_pool_gib=kv_pool_gib)
+        return _kvferry_connector_transfer(
+            group, kv_pool_gib=kv_pool_gib, tier=tier
+        )
     return None
 
 
@@ -355,7 +358,7 @@ def build_vllm_command(
         "--kv-cache-memory-bytes",
         str(kv_bytes),
     ]
-    transfer = _group_transfer_config(group, kv_pool_gib=kv_pool_gib)
+    transfer = _group_transfer_config(group, kv_pool_gib=kv_pool_gib, tier=tier)
     if transfer is not None:
         command += [
             "--kv-transfer-config",
@@ -519,10 +522,13 @@ def start_decision_for_round(
     实例，组间与轮间切换统一由「启动前停旧」承载。端口占用显式失败（约定 2，
     不允许静默复用常驻实例）；轮目录预创建（决策侧写入器用追加模式，父目录
     必须已存在）；就绪等待失败即杀进程清理（约定 4）。表配置 env
-    （KVFERRY_COST_TABLE_*、KVFERRY_DECISION_FORM_*）沿用操作者环境原值，
-    bench 不组装。下发地址 -sink-addr 取存储节点业务 gRPC 端点
-    （config.storage_endpoint，与引擎 extra 的 storage_addr 同源），未配置时
-    省略该参数，决策服务侧未注入下发模块即不下发。"""
+    （KVFERRY_COST_TABLE_*）沿用操作者环境原值，bench 不组装；决策 FORM 形态
+    两键缺省从档位表读（decision_form_defaults，缺省值唯一来源
+    KV_SPEC_BY_TIER），操作者显式声明的同名 env 优先于缺省，未声明时按当档
+    表值注入，决策服务必填两键不依赖操作者手工携带。下发地址 -sink-addr 取
+    存储节点业务 gRPC 端点（config.storage_endpoint，与引擎 extra 的
+    storage_addr 同源），未配置时省略该参数，决策服务侧未注入下发模块即
+    不下发。"""
     global _managed_decision
     stop_managed_decision()
     port = config.DECISION_PORT
@@ -554,6 +560,11 @@ def start_decision_for_round(
         command.extend(["-sink-addr", storage_endpoint])
     env = os.environ.copy()
     env.update(env_paths)
+    # 决策 FORM 两键缺省从档位表读：操作者显式声明的键保留原值（env 覆盖口），
+    # 未声明或空白时按当档表值注入，决策服务必填两键不再依赖操作者手工携带。
+    for form_env, form_value in config.decision_form_defaults(tier).items():
+        if not env.get(form_env, "").strip():
+            env[form_env] = form_value
     log_path = config.logs_dir(tier) / f"{DECISION_LOG_PREFIX}{group}-{rep}.log"
     process = _spawn(command, log_path, env)
     _managed_decision = {"pid": process.pid}
@@ -1584,6 +1595,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         "bench_code_version": config.bench_code_version(),
 
         "machine": machine,
+        "baseline": config.baseline_snapshot(spec.kv_pool_gib),
         "gateway": gateway,
         "started_at": _iso(started_at),
         "finished_at": _iso(finished_at),

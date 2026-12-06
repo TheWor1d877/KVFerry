@@ -2,8 +2,10 @@
 # 一键拉起脚本（D193、D194）：up 按环境前置检查、kind 集群创建、镜像构建与
 # 导入、清单渲染、apply、就绪等待的顺序拉起四组件；down 删除目标集群；
 # check 渲染 deploy/overlays/mock 并校验四类资源齐备与镜像标签一致，不访问
-# 集群。退出码取三值：0 全部阶段成功，1 前置工具缺失或任一阶段失败，2 参数
-# 非法（D193）。重复执行 up 按复用处理（D194）。
+# 集群。前置检查覆盖四类硬项：三个外部命令可执行、docker 守护进程可用、目标
+# 端口空闲、docker 数据根所在盘余量达阈值、表库源存在，任一不满足即非零退出并列出失败项，
+# check 子命令同样先过这些检查。退出码取三值：0 全部阶段成功，1 前置检查或
+# 任一阶段失败，2 参数非法（D193）。重复执行 up 按复用处理（D194）。
 #
 # 用法：bash scripts/kind_up.sh up|down|check [--cluster <名称>]
 # 集群名缺省 kvferry-dev；kind 节点镜像可用环境变量 KIND_NODE_IMAGE 覆盖
@@ -20,6 +22,14 @@ RENDER_CMD=(kubectl kustomize --load-restrictor=LoadRestrictionsNone "$REPO_ROOT
 IMAGE_PREFIX="ghcr.io/thewor1d877/kvferry"
 # 四组件镜像名与构建入口文件一一对应（D193）。
 COMPONENTS=(kvferry-gateway kvferry-decision kvferry-storage kvferry-replica-mock)
+
+# 预检目标端口：网关 HTTP :9000、存储业务 gRPC :9100、决策 gRPC :9200、
+# 决策管理端点 :9201，与 deploy 清单、deploy/overlays/mock/decision-patch.yaml
+# 及 4.4 手册的端口口径一致；拉起前确认宿主机无残留进程占用（D193）。
+HOST_PORTS=(9000 9100 9200 9201)
+# docker 数据根所在盘可用空间阈值（GiB），取 4.4 手册「建议可用量不低于
+# 20 GiB」，可用 KVFERRY_DOCKER_DISK_MIN_GIB 覆盖。
+DOCKER_DISK_MIN_GIB="${KVFERRY_DOCKER_DISK_MIN_GIB:-20}"
 
 KIND_CONFIG_TMP=""
 RENDER_TMP=""
@@ -72,16 +82,111 @@ read_new_tag() { # read_new_tag <文件> <镜像全名>
   grep -A1 "name: $2\$" "$1" 2>/dev/null | awk '/newTag:/{print $2; exit}'
 }
 
-# stage_prereqs 检查 kind、kubectl、docker 可执行，任一缺失打印缺失工具名
-# 并以退出码 1 结束（D193），集群与清单不发生任何变化。
+# cost_table_src_dir 输出表库源目录：取环境变量 KVFERRY_COST_TABLE_SRC，
+# 缺省 ~/kvferry-bench/data/tables，与 seed_cost_tables 及决策装载同源（D208）。
+cost_table_src_dir() {
+  echo "${KVFERRY_COST_TABLE_SRC:-$HOME/kvferry-bench/data/tables}"
+}
+
+# latest_cost_table_version 输出表库源下字典序最新的版本目录名，无可用版本
+# 输出空串（与决策装载取最新版本的字典序口径一致，D30）。
+latest_cost_table_version() { # latest_cost_table_version <表库源目录>
+  ls -1 "$1" 2>/dev/null | sort | tail -1 || true
+}
+
+# port_listening 判断本机端口是否已有监听：优先 ss 查 LISTEN 套接字，无 ss
+# 时退回 /proc/net/tcp 与 tcp6 的状态 0A（LISTEN），返回 0 即占用。
+port_listening() { # port_listening <端口>
+  local port="$1"
+  local hex
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | awk -v p=":$port" 'NR > 1 && $4 ~ (p "$") {found = 1} END {exit !found}'
+    return $?
+  fi
+  hex="$(printf '%04X' "$port")"
+  awk -v h=":$hex" '$4 == "0A" && $2 ~ (h "$") {found = 1} END {exit !found}' \
+    /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+# docker_root_dir 输出 docker 数据根路径：优先读 docker info 的 DockerRootDir
+# 字段，命令失败或输出为空时退回解析 docker info 文本的 Docker Root Dir 行，
+# 两路都取不到输出空串。
+docker_root_dir() {
+  local root=""
+  root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+  if [ -z "$root" ]; then
+    root="$(docker info 2>/dev/null | awk '/Docker Root Dir:/ {print $4; exit}' || true)"
+  fi
+  echo "$root"
+}
+
+# free_gib_at 输出指定路径所在磁盘的可用空间（整数 GiB）：路径不存在时向上
+# 找到存在的祖先目录再取，读不到输出空串。
+free_gib_at() { # free_gib_at <路径>
+  local path="$1"
+  while [ ! -e "$path" ] && [ "$path" != "/" ]; do
+    path="$(dirname "$path")"
+  done
+  df -Pk "$path" 2>/dev/null | awk 'NR == 2 {printf "%d", $4 / 1024 / 1024}'
+}
+
+# target_cluster_exists 判断目标 kind 集群是否已存在，复用场景据此跳过端口
+# 占用检查（集群自身的 hostNetwork 存储会持有目标端口，D194）。
+target_cluster_exists() {
+  kind get clusters 2>/dev/null | grep -qx "$CLUSTER_NAME"
+}
+
+# stage_prereqs 拉起前硬检查（D193），逐项收集全部失败后一次性列出并以退出
+# 码 1 结束，集群与清单不发生任何变化。四类硬项：kind/kubectl/docker 可执行
+# 且 docker 守护进程可用（docker info）；目标端口空闲（复用已有集群时端口由
+# 集群自身持有，跳过占用检查，D194）；docker 数据根所在盘可用空间达 20 GiB
+# 阈值（4.4 手册）；表库源目录及其版本目录存在——缺表在此阻断，不让决策
+# Pod 因缺表事后退出（D123、D208）。
 stage_prereqs() {
-  local missing=()
+  local failures=()
   local tool
   for tool in kind kubectl docker; do
-    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    command -v "$tool" >/dev/null 2>&1 || failures+=("缺失命令: $tool")
   done
-  if [ "${#missing[@]}" -gt 0 ]; then
-    echo "kind_up: 缺失工具: ${missing[*]}" >&2
+  if command -v docker >/dev/null 2>&1 && ! docker info >/dev/null 2>&1; then
+    failures+=("docker 守护进程不可用（docker info 失败）")
+  fi
+  if command -v kind >/dev/null 2>&1 && target_cluster_exists; then
+    echo "kind_up: 目标集群 $CLUSTER_NAME 已存在，跳过端口占用检查（D194）" >&2
+  else
+    local port
+    for port in "${HOST_PORTS[@]}"; do
+      port_listening "$port" && failures+=("端口 :$port 已被占用")
+    done
+  fi
+  local docker_root free_gib
+  docker_root="$(docker_root_dir)"
+  if [ -z "$docker_root" ]; then
+    failures+=("无法读取 docker 数据根路径（docker info 失败）")
+  else
+    free_gib="$(free_gib_at "$docker_root")"
+    if [ -z "$free_gib" ]; then
+      failures+=("无法读取 docker 数据根 $docker_root 所在盘的可用空间")
+    elif [ "$free_gib" -lt "$DOCKER_DISK_MIN_GIB" ]; then
+      failures+=("docker 数据根 $docker_root 所在盘可用 ${free_gib} GiB，低于阈值 ${DOCKER_DISK_MIN_GIB} GiB")
+    fi
+  fi
+  local src latest
+  src="$(cost_table_src_dir)"
+  if [ ! -d "$src" ]; then
+    failures+=("表库源目录不存在: $src")
+  else
+    latest="$(latest_cost_table_version "$src")"
+    if [ -z "$latest" ] || [ ! -d "$src/$latest" ]; then
+      failures+=("表库源无可用版本目录: $src")
+    fi
+  fi
+  if [ "${#failures[@]}" -gt 0 ]; then
+    echo "kind_up: 前置检查失败：" >&2
+    local item
+    for item in "${failures[@]}"; do
+      echo "  - $item" >&2
+    done
     exit 1
   fi
 }
@@ -95,14 +200,34 @@ stage_cluster() {
     return 0
   fi
   KIND_CONFIG_TMP="$(mktemp)"
-  cat > "$KIND_CONFIG_TMP" <<'EOF'
+  # 真副本模型目录（D219）：模型由部署前置步骤在宿主机预置（modelscope
+  # 下载到 ~/models/qwen3-1.7b），创建集群时以 extraMounts 只读挂进每个
+  # kind 节点，容器内路径 /models/qwen3-1.7b。源目录缺失时不写挂载并提示；
+  # 节点内缺失由 StatefulSet 的 check-model initContainer 显式失败。
+  local model_src="${KVFERRY_MODEL_SRC:-$HOME/models}"
+  local model_dir="$model_src/qwen3-1.7b"
+  local node_role
+  {
+    cat <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
-  - role: control-plane
-  - role: worker
-  - role: worker
 EOF
+    for node_role in control-plane worker worker; do
+      echo "  - role: $node_role"
+      if [ -d "$model_dir" ]; then
+        cat <<EOF
+    extraMounts:
+      - hostPath: "$model_dir"
+        containerPath: /models/qwen3-1.7b
+        readOnly: true
+EOF
+      fi
+    done
+  } > "$KIND_CONFIG_TMP"
+  if [ ! -d "$model_dir" ]; then
+    echo "kind_up: 未找到模型目录 $model_dir，真副本 Pod 将由 check-model 显式失败（D219）" >&2
+  fi
   if [ -n "${KIND_NODE_IMAGE:-}" ]; then
     kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG_TMP" \
       --image "$KIND_NODE_IMAGE" >/dev/null \
@@ -133,15 +258,15 @@ prepare_data_dirs() {
 # seed_cost_tables 把宿主机表库源的最新版本目录复制进每个 kind 节点的
 # /var/lib/kvferry/tables，决策 Pod 经 hostPath 挂载（D208）：表源路径取环境
 # 变量 KVFERRY_COST_TABLE_SRC，缺省 ~/kvferry-bench/data/tables；版本目录取
-# 字典序最新，与决策装载口径一致（D30）。表源缺失时打印警告跳过，决策 Pod
-# 因缺表启动退出属 D123 行为。复制前清空同名版本目录，重复执行幂等（D194）。
+# 字典序最新，与决策装载口径一致（D30）。表源存在性已在 stage_prereqs 拉起
+# 前阻断，这里再取到空版本即按异常处理，不静默跳过。复制前清空同名版本目录，
+# 重复执行幂等（D194）。
 seed_cost_tables() {
-  local src="${KVFERRY_COST_TABLE_SRC:-$HOME/kvferry-bench/data/tables}"
-  local latest
-  latest="$(ls -1 "$src" 2>/dev/null | sort | tail -1)"
+  local src latest
+  src="$(cost_table_src_dir)"
+  latest="$(latest_cost_table_version "$src")"
   if [ -z "$latest" ] || [ ! -d "$src/$latest" ]; then
-    echo "kind_up: 警告：表库源 $src 无可用版本目录，跳过表库种子，决策 Pod 将因缺表退出（D123）" >&2
-    return 0
+    die_stage "集群创建" "表库源 $src 无可用版本目录（应已在预检阶段阻断）"
   fi
   local node
   for node in $(kind get nodes --name "$CLUSTER_NAME"); do
@@ -289,6 +414,7 @@ main() {
       stage_down
       ;;
     check)
+      stage_prereqs
       stage_check
       ;;
   esac

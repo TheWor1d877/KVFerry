@@ -1,10 +1,10 @@
 """数据通道帧与连接测试，期望值与 Go 侧 frame_test.go、conn_test.go 对齐（D58）。"""
 
+import json
 import logging
 import re
 import socket
 import struct
-import json
 import time
 from types import SimpleNamespace
 

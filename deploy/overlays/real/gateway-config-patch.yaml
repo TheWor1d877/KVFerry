@@ -1,0 +1,23 @@
+# 网关配置 overlay patch（D202、D204、D211、D220）：config.yaml 整体替换，
+# upstreams 取真副本两个 Pod 的 per-Pod DNS 地址与 vLLM 服务口 8000，两副本
+# 两地址；探针周期与失败阈值显式化，检测延迟等于周期乘阈值（D21）；摘除、
+# 恢复与改路按 upstream 地址粒度生效（D21、D20）；drill.events_path 是网关
+# 启动必填键（D204）。健康端点取 vLLM 的 /health。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvferry-gateway-config
+  namespace: kvferry
+data:
+  config.yaml: |
+    listen: :9000
+    upstreams:
+      - kvferry-replica-0.kvferry-replica.kvferry.svc.cluster.local:8000
+      - kvferry-replica-1.kvferry-replica.kvferry.svc.cluster.local:8000
+    probe:
+      interval: 500ms
+      threshold: 3
+      timeout: 1s
+      path: /health
+    drill:
+      events_path: /tmp/kvferry-gateway-drill-events.jsonl
