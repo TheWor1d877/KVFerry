@@ -373,3 +373,104 @@ def test_drill_root_rejects_unknown_stage(tmp_path, monkeypatch):
     monkeypatch.setenv(config.ENV_DATA_ROOT, str(tmp_path))
     with pytest.raises(ValueError):
         config.drill_root("dev")
+# ---- 族定义（D231）：FAMILIES 组态集与格集 ----
+
+
+def test_families_baseline_configs_and_cells():
+    assert config.FAMILIES["baseline"]["configs"] == ("native-cold", "native-warm")
+    assert config.FAMILIES["baseline"]["cells"] == (
+        "p50-lenmid-low",
+        "p50-lenmid-high",
+        "p50-lenlong-low",
+        "p50-lenlong-high",
+    )
+
+
+def test_families_compare_configs_and_cells():
+    # 对照族三基组各带冷热两态；格覆盖与基线族一致。
+    assert config.FAMILIES["compare"]["configs"] == (
+        "sticky-static-cold",
+        "sticky-static-warm",
+        "connector-cold",
+        "connector-warm",
+        "kvferry-cold",
+        "kvferry-warm",
+    )
+    assert config.FAMILIES["compare"]["cells"] == (
+        "p50-lenmid-low",
+        "p50-lenmid-high",
+        "p50-lenlong-low",
+        "p50-lenlong-high",
+    )
+
+
+def test_families_overlap_configs_and_cells():
+    # 重叠族两臂各带冷热两态，格只取 p50-lenlong-low。
+    assert config.FAMILIES["overlap"]["configs"] == (
+        "overlap-cold",
+        "overlap-warm",
+        "serial-cold",
+        "serial-warm",
+    )
+    assert config.FAMILIES["overlap"]["cells"] == ("p50-lenlong-low",)
+
+
+def test_families_layered_configs_and_cells():
+    # 层间流水族两臂各带冷热两态，格取 mid 档两格。
+    assert config.FAMILIES["layered"]["configs"] == (
+        "layered-cold",
+        "layered-warm",
+        "no-layered-cold",
+        "no-layered-warm",
+    )
+    assert config.FAMILIES["layered"]["cells"] == ("p50-lenmid-low", "p50-lenmid-high")
+
+
+def test_families_total_rounds_88():
+    # 每格每态默认跑 DEFAULT_REPS 轮：2×4 + 6×4 + 4×1 + 4×2 = 88。
+    total = sum(
+        len(spec["configs"]) * len(spec["cells"]) * config.DEFAULT_REPS
+        for spec in config.FAMILIES.values()
+    )
+    assert total == 88
+
+
+def test_families_configs_all_parse_to_known_base_groups():
+    # 族表组态名全部可解析出合法基组与态（import 期自检之外的断言）。
+    for spec in config.FAMILIES.values():
+        for config_name in spec["configs"]:
+            base, mode = config.parse_group_config(config_name)
+            assert base in config.GROUPS, config_name
+            assert mode in ("cold", "warm"), config_name
+
+
+# ---- 组态名解析（D232）：尾部切 cold/warm 后缀得基组名与态 ----
+
+
+def test_parse_group_config_all_base_groups_both_modes():
+    # 十个基组 × cold/warm 全部解析正确；含连字符的基组名按尾部切分不受影响。
+    assert config.parse_group_config("sticky-static-cold") == ("sticky-static", "cold")
+    assert config.parse_group_config("fetch-all-warm") == ("fetch-all", "warm")
+    assert config.parse_group_config("no-layered-warm") == ("no-layered", "warm")
+    for base in config.GROUPS:
+        assert config.parse_group_config(f"{base}-cold") == (base, "cold")
+        assert config.parse_group_config(f"{base}-warm") == (base, "warm")
+
+
+def test_parse_group_config_rejects_invalid_names():
+    # 未知基组、缺态、非法态、空串与只有后缀一律报错，错误信息列出合法格式。
+    for bad in ("foo-cold", "kvferry", "kvferry-hot", "", "   ", "-cold", "-warm"):
+        with pytest.raises(ValueError, match="未知组态名"):
+            config.parse_group_config(bad)
+
+
+def test_parse_group_config_rejects_hyphenated_unknown_base():
+    # 含连字符但不存在的基组同样报错：尾部切分不把它误判成合法态后缀。
+    with pytest.raises(ValueError, match="未知组态名"):
+        config.parse_group_config("sticky-bogus-cold")
+
+
+def test_default_group_is_valid_config_name():
+    # DEFAULT_GROUP 取组态名；副本装配按基组名执行，与冷热无关（D232）。
+    assert config.DEFAULT_GROUP == "native-cold"
+    assert config.parse_group_config(config.DEFAULT_GROUP) == ("native", "cold")

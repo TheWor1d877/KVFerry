@@ -75,7 +75,7 @@ func (s *Sink) appendLine(line []byte) error {
 
 // ReadFrom 从字节偏移 cursor 起读完整事件行，返回增量事件与新游标；文件只读取不改动（D22）。
 // 新游标取本次返回的最后一个完整事件行的结束偏移；无完整行时返回空切片并保持 cursor 不变；
-// 不完整尾行不返回也不越过，留待该行补全后读取。
+// 不完整尾行不返回也不越过，等该行补全后读取。
 func (s *Sink) ReadFrom(cursor int64) ([]Event, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

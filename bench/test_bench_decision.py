@@ -319,7 +319,7 @@ def test_engine_hook_starts_decision_per_round(bench, loadgen, monkeypatch, tmp_
     assert [call["group"] for call in started] == ["kvferry", "kvferry", "fetch-all"]
     assert [call["rep"] for call in started] == [1, 2, 1]
     assert all(call["cell_id"] == "p0-lenshort-low" for call in started)
-    assert all(call["mode"] == "hot" for call in started)
+    assert all(call["mode"] == "warm" for call in started)
 
 
 def test_engine_hook_skips_decision_for_group_without_dependency(

@@ -83,7 +83,8 @@ def decision_round_env(
 def _probe_component_endpoints(group: str) -> None:
     # TODO B 类条目一：每轮发请求前对依赖组件端点做连接前探活，就绪才继续；
     # 未配置或不可达报 DependencyError，不降级为无依据轮次（与网关端点不降级
-    # 口径一致）。协议选型理由见 config.probe_grpc_endpoint。
+    # 口径一致）。协议选型理由见 config.probe_grpc_endpoint。group 取基组名
+    # （D232：组态名经 base_group_of 解析后传入），依赖表按基组名查。
     try:
         if config.group_needs_kvferry_storage(group):
             config.probe_grpc_endpoint(
@@ -145,6 +146,18 @@ class RoundSpec:
     request_timeout_s: float = config.DEFAULT_REQUEST_TIMEOUT_S
     # 切片轨迹覆盖（临时冒烟开关）：非空时替代按格推导的轨迹文件。
     trace_file: Path | None = None
+
+
+def base_group_of(group: str) -> str:
+    """组态名或基组名统一解析出基组名（D232）：组态名 `<基组名>-cold/-warm`
+    经 parse_group_config 切尾部态后缀；基组名直传（recheck/layered_check
+    编排）经 resolve_group 校验后原样返回。依赖表、存储组表与组配置的查表
+    口径一律按基组名，与冷热无关。"""
+    try:
+        base, _ = config.parse_group_config(group)
+        return base
+    except ValueError:
+        return config.resolve_group(group)
 
 
 def _iso(timestamp: float | None = None) -> str:
@@ -847,6 +860,7 @@ async def _send_one(
         "error": None,
     }
     try:
+        # 组别头（D232）：发组态名标识轮次组态；网关不消费该头，不参与路由。
         headers = {
             "X-Request-Id": request_id,
             "X-KVFerry-Session": str(request["session"]),
@@ -1232,6 +1246,7 @@ def _summarize(
     )
     fetch_bytes = None
     fetch_collected = False
+    # group 取基组名（D232：调用方经 base_group_of 解析），存储挂载按基组判。
     if group not in config.STORAGE_GROUPS:
         fetch_note: str | None = "该组不计取回字节"
     else:
@@ -1472,9 +1487,12 @@ def judge_reconciliation(
 
 
 def run_round(spec: RoundSpec) -> dict[str, Any]:
+    # 组态名解析一次（D232）：依赖探活与取回字节采集按基组名查表；轮目录、
+    # 对账、隔离与 run_meta 保持组态名（runs 层目录段与 meta group 字段）。
+    base_group = base_group_of(spec.group)
     gateway = check_gateway(spec.gateway)
     wait_gateway_ready(spec.gateway)
-    _probe_component_endpoints(spec.group)
+    _probe_component_endpoints(base_group)
     trace_file = spec.trace_file or config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:
@@ -1526,7 +1544,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         meta,
         requests,
         results,
-        spec.group,
+        base_group,
         _round_ledger_path(run_dir),
         (int(t0 * 1000), int(round_end_mono * 1000) + 1000),
     )
@@ -1645,9 +1663,11 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
 
 
 def warmup_round(spec: RoundSpec) -> int:
+    # 组态名解析一次（D232）：预热轮的依赖探活按基组名查表，与正式轮同口径。
+    base_group = base_group_of(spec.group)
     check_gateway(spec.gateway)
     wait_gateway_ready(spec.gateway)
-    _probe_component_endpoints(spec.group)
+    _probe_component_endpoints(base_group)
     trace_file = spec.trace_file or config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:

@@ -8,11 +8,11 @@
 |---|---|---|
 | 存储节点 | `ghcr.io/thewor1d877/kvferry/kvferry-storage` | `deploy/Dockerfile.storage` |
 | 决策服务 | `ghcr.io/thewor1d877/kvferry/kvferry-decision` | `deploy/Dockerfile.decision` |
-| 网关 | `ghcr.io/thewor1d877/kvferry/kvferry-gateway` | 待补：`deploy/Dockerfile.gateway` |
+| 网关 | `ghcr.io/thewor1d877/kvferry/kvferry-gateway` | `deploy/Dockerfile.gateway` |
 
 - 镜像名固定，仓库内任何文件不写私有镜像站域名；Dockerfile 基础镜像写官方短名，拉取加速由宿主 docker daemon 的 `registry-mirrors` 处理。
 - 开发镜像用与仓库清单一致的版本标签；候选镜像打 `sha-<7 位短 sha>` 标签供人工复现；发布清单只用 `@sha256`。
-- 网关纳入发布前先补 `deploy/Dockerfile.gateway`，三组件镜像同版本发布，不允许清单内镜像版本不一致。
+- 网关镜像由 `deploy/Dockerfile.gateway` 构建，三组件镜像同版本发布，不允许清单内镜像版本不一致。
 
 ## 构建与候选
 
@@ -34,7 +34,7 @@ docker build -f deploy/Dockerfile.storage \
 | `SHA256SUMS` | install.yaml 的校验和 |
 | `CHANGELOG.md` | 版本条目随 Release 发布 |
 
-- `install.yaml` 由 kustomize 渲染产出：`deploy/` 下建 kustomization，`images:` 覆盖三组件镜像引用为对应 digest（待补：kustomization.yaml，deploy/ 现为裸清单）。组件 YAML 里的镜像标签不手改。
+- `install.yaml` 由 kustomize 渲染产出：`deploy/kustomization.yaml` 的 `images:` 覆盖三组件镜像引用为对应 digest。组件 YAML 里的镜像标签不手改。
 - 发布物不含 `survey/`、`bench/`、`docs/` 与调研脚本。
 - 发版装机验证：临时集群导入镜像后 apply `install.yaml`，探活三组件健康端点通过才算候选可用。
 

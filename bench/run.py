@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config
 import record
 
-# 逐格验收落盘文件名：每格全部轮跑完后写一份，含有效/作废结论与作废归因。
+# 逐格验收落盘文件名：每格乘组态的全部轮跑完后写一份，含有效/作废结论
+# 与作废归因。
 CELL_ACCEPT_FILE = "accept.json"
 
 # 作废归因类别（D 号/R 号）：把 loadgen 透传的 validity.reasons 判据文本归到
@@ -51,14 +52,9 @@ def _add_tier(parser: argparse.ArgumentParser, required: bool = True) -> None:
 
 
 def _add_run_knobs(parser: argparse.ArgumentParser) -> None:
+    # up 与 run 共用的容量与轮次旋钮：KV 池容量与副本数全族同值（R3）。
     parser.add_argument(
-        "--cell", default=config.DEFAULT_CELL, help="格 ID，或 all 表示全族串行"
-    )
-    parser.add_argument(
-        "--mode", default=config.DEFAULT_MODE, help="cold / hot，或 all 表示两种各跑"
-    )
-    parser.add_argument(
-        "--group", default=config.DEFAULT_GROUP, help="对照族组 ID：" + " / ".join(config.GROUPS)
+        "--cell", default=config.DEFAULT_CELL, help="格 ID，或 all 表示该族格集串行"
     )
     parser.add_argument("--kv-pool-gib", type=int, default=None, help="KV 池容量（GiB），全族同值")
     parser.add_argument("--replicas", type=int, default=None, help="引擎副本数，全族同值")
@@ -94,14 +90,27 @@ def build_parser() -> argparse.ArgumentParser:
     up = subparsers.add_parser("up", help="拉起网关检查与引擎副本")
     _add_tier(up)
     _add_run_knobs(up)
+    up.add_argument(
+        "--group", default="native", help="基组名：" + " / ".join(config.GROUPS)
+    )
     _add_model_runtime(up)
     up.add_argument("--dry-run", action="store_true", help="只打印计划，不启动进程")
     up.set_defaults(handler=cmd_up)
 
-    run = subparsers.add_parser("run", help="跑一轮或全族")
+    run = subparsers.add_parser("run", help="跑单格组态或整族")
     _add_tier(run)
     _add_run_knobs(run)
-    _add_model_runtime(run)
+    run.add_argument(
+        "--family",
+        default=None,
+        choices=tuple(config.FAMILIES),
+        help="族编排，决定该轮跑的组态集与格集（D231）",
+    )
+    run.add_argument(
+        "--group",
+        default=None,
+        help="组态名 <基组名>-cold / <基组名>-warm（D232）；--family 给定时不参与编排",
+    )
     run.add_argument(
         "--max-output-tokens",
         type=int,
@@ -123,13 +132,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     reset = subparsers.add_parser("reset", help="手动重启副本并清空 KV 池与存储层")
     _add_tier(reset)
-    reset.add_argument("--group", default=config.DEFAULT_GROUP, help="组 ID")
+    reset.add_argument(
+        "--group", default="native", help="基组名：" + " / ".join(config.GROUPS)
+    )
     reset.add_argument("--dry-run", action="store_true", help="只打印计划，不执行复位")
     reset.set_defaults(handler=cmd_reset)
 
     collect = subparsers.add_parser("collect", help="汇总每轮有效结果")
     _add_tier(collect)
-    collect.add_argument("--group", default="all", help="组 ID，或 all")
+    collect.add_argument(
+        "--group", default="all", help="组态名（D232）或基组名，或 all"
+    )
     collect.add_argument(
         "--stage", default=None, help="产物根阶段 smoke / prod，缺省读环境变量"
     )
@@ -202,13 +215,10 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 
 def _registry_values(
-    args: argparse.Namespace, registry: dict[str, Any], group: str
+    args: argparse.Namespace, registry: dict[str, Any]
 ) -> tuple[int, int, list[int]]:
-    registered_group = registry.get("group")
-    if registered_group is not None and registered_group != group:
-        raise ValueError(
-            f"--group={group} 与 up 登记的组 {registered_group} 不一致，重新执行 up"
-        )
+    # KV 池容量与副本数全族同值（R3）；装配与登记组的核对在轮次循环内按
+    # 当轮基组名执行（D232：冷态轮经复位按基组重建装配，热态轮复用装配）。
     kv_pool_gib = int(registry["kv_pool_gib"])
     replicas = int(registry["replicas"])
     if args.kv_pool_gib is not None and args.kv_pool_gib != kv_pool_gib:
@@ -264,7 +274,8 @@ def build_cell_acceptance(
     cell_id: str,
     rounds: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """把一格全部轮结果汇总成验收结论：有效/作废计数、按类别细分与逐轮明细。"""
+    """把一格一个组态的全部轮结果汇总成验收结论：有效/作废计数、按类别
+    细分与逐轮明细。"""
     total = len(rounds)
     valid_rounds = sum(1 for item in rounds if item.get("valid"))
     invalid = total - valid_rounds
@@ -335,14 +346,44 @@ def _row_valid_reps(row: dict[str, str]) -> int:
         return 0
 
 
+def _resolve_run_plan(
+    args: argparse.Namespace,
+) -> tuple[tuple[str, ...], tuple[config.Cell, ...]]:
+    """run 的编排仲裁（D235）：--family 给定时组态集取族表（D231），--cell
+    all 表示该族格集串行，--group 不参与编排（显式同时给出报错）；单格跑
+    取 --cell 单个格 ID 与 --group 单个组态名。"""
+    cell_arg = (args.cell or "").strip()
+    if getattr(args, "family", None) is not None:
+        if args.group is not None:
+            raise ValueError(
+                "--family 与 --group 不应同时给：族跑法的组态集由族表决定"
+                "（D231），单格跑用 --cell <格 ID> --group <组态名>"
+            )
+        family = config.FAMILIES[args.family]
+        configs = family["configs"]
+        cells = (
+            tuple(config.parse_cell(cell_id) for cell_id in family["cells"])
+            if cell_arg == "all"
+            else (config.parse_cell(cell_arg),)
+        )
+        return configs, cells
+    if cell_arg == "all":
+        raise ValueError(
+            "--cell all 需要 --family：该族格集串行按族跑法执行（D235），"
+            "单格跑用 --cell <格 ID> --group <组态名>"
+        )
+    configs = (args.group if args.group is not None else config.DEFAULT_GROUP,)
+    return configs, (config.parse_cell(cell_arg),)
+
+
 def find_missing_smoke_rows(
     tier: str,
-    group: str,
+    configs: tuple[str, ...],
     cells: tuple[config.Cell, ...],
-    modes: tuple[str, ...],
 ) -> list[tuple[str, str]]:
-    """正式跑前核对冒烟根：每个格乘跑法都要有一条有效轮数大于 0 的汇总
-    行，缺行返回清单供阻断（D 号/R 号：冒烟通过才进正式根）。"""
+    """正式跑前核对冒烟根：每个格乘组态都要有一条有效轮数大于 0 的汇总
+    行（D235），核对键为汇总行的 group 列（组态名，D232）与 mode 列（态
+    值），缺行返回清单供阻断，冒烟通过才进正式根。"""
     rows = read_summary_rows(tier, config.RECHECK_STAGE_SMOKE)
     passed = {
         (row.get("group"), row.get("cell"), row.get("mode"))
@@ -350,10 +391,11 @@ def find_missing_smoke_rows(
         if _row_valid_reps(row) > 0
     }
     missing: list[tuple[str, str]] = []
-    for cell in cells:
-        for mode in modes:
-            if (group, cell.cell_id, mode) not in passed:
-                missing.append((cell.cell_id, mode))
+    for config_name in configs:
+        _, state = config.parse_group_config(config_name)
+        for cell in cells:
+            if (config_name, cell.cell_id, state) not in passed:
+                missing.append((cell.cell_id, config_name))
     return missing
 
 
@@ -361,15 +403,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     import loadgen
 
     tier = config.normalize_tier(args.tier)
-    group = config.resolve_group(args.group)
-    if group == "all":
-        raise ValueError("run 的 --group 只能取单个组；各组请分别执行")
-    dependency_error = config.group_dependency_error(group)
-    if dependency_error:
-        _print_error(dependency_error)
-        return 2
-    cells = config.resolve_cells(args.cell)
-    modes = config.resolve_modes(args.mode)
+    configs, cells = _resolve_run_plan(args)
+    parsed_configs: list[tuple[str, str, str]] = []
+    for config_name in configs:
+        # 组态名解析（D232）：基组名承载副本装配，态承载冷热规程。
+        base, state = config.parse_group_config(config_name)
+        parsed_configs.append((config_name, base, state))
+
     if args.reps <= 0:
         raise ValueError("--reps 必须为正整数")
     if getattr(args, "stage", None) is not None:
@@ -378,11 +418,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         os.environ[config.ENV_RECHECK_STAGE] = args.stage.strip().lower()
     stage = config.stage_root().name
     if not args.dry_run and stage == config.RECHECK_STAGE_PROD:
-        missing = find_missing_smoke_rows(tier, group, cells, modes)
+        missing = find_missing_smoke_rows(
+            tier, tuple(name for name, _, _ in parsed_configs), cells
+        )
         if missing:
-            for cell_id, mode in missing:
+            for cell_id, config_name in missing:
                 _print_error(
-                    f"冒烟根缺 {tier}/{group}/{cell_id}/{mode} 的通过行，正式跑阻断"
+                    f"冒烟根缺 {tier}/{config_name}/{cell_id} 的通过行，正式跑阻断"
                 )
             _print_error(
                 "正式跑前须先在 smoke 根跑通对应格并执行 collect 产出汇总，缺行不进 prod"
@@ -392,21 +434,33 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.dry_run:
         kv_pool_gib = args.kv_pool_gib or (registry["kv_pool_gib"] if registry else "未定")
         replicas = args.replicas or (registry["replicas"] if registry else "未定")
+        family_text = (
+            f" family={args.family}" if getattr(args, "family", None) else ""
+        )
         print(
-            f"run stage={stage} tier={tier} group={group} cells={len(cells)}"
-            f" modes={','.join(modes)} reps={args.reps}"
+            f"run stage={stage} tier={tier}{family_text}"
+            f" configs={','.join(name for name, _, _ in parsed_configs)}"
+            f" cells={len(cells)}"
+            f" reps={args.reps}"
             f" kv_pool_gib={kv_pool_gib} replicas={replicas}"
         )
         for cell in cells:
-            for mode in modes:
+            for config_name, _, _ in parsed_configs:
                 for rep in range(1, args.reps + 1):
-                    print(f"{cell.cell_id}\t{mode}\t{rep}")
+                    print(f"{cell.cell_id}\t{config_name}-{rep}")
         return 0
     if registry is None:
         raise loadgen.EngineError(
             f"{tier} 档没有副本登记，先执行 up（{config.procs_path(tier)}）"
         )
-    kv_pool_gib, replicas, ports = _registry_values(args, registry, group)
+    # 依赖就绪校验在 dry-run 之后：dry-run 只打印计划，不起引擎不发请求，
+    # 依赖组件未就绪不阻断计划核对。
+    for base in dict.fromkeys(base for _, base, _ in parsed_configs):
+        dependency_error = config.group_dependency_error(base)
+        if dependency_error:
+            _print_error(dependency_error)
+            return 2
+    kv_pool_gib, replicas, ports = _registry_values(args, registry)
     gateway = config.gateway_endpoint()
     if not gateway:
         raise loadgen.GatewayError(
@@ -416,19 +470,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     model_path = (
         Path(args.model_path).expanduser() if args.model_path else Path(registry["model_path"])
     )
-    group_params = config.group_launch_params(group)
 
     failures = 0
     all_rounds: list[dict[str, Any]] = []
     for cell in cells:
-        cell_rounds: list[dict[str, Any]] = []
-        for mode in modes:
+        for config_name, base, state in parsed_configs:
+            group_params = config.group_launch_params(base)
+            cell_config_rounds: list[dict[str, Any]] = []
             for rep in range(1, args.reps + 1):
                 spec = loadgen.RoundSpec(
                     tier=tier,
                     cell=cell,
-                    mode=mode,
-                    group=group,
+                    mode=state,
+                    group=config_name,
                     rep=rep,
                     kv_pool_gib=kv_pool_gib,
                     replicas=replicas,
@@ -441,30 +495,43 @@ def cmd_run(args: argparse.Namespace) -> int:
                     max_inflight=args.max_inflight,
                     request_timeout_s=args.request_timeout_s,
                 )
-                if mode == "cold":
-                    loadgen.reset_engine(tier, group)
+                if state == "cold":
+                    # 冷态组态规程（D232）：轮跑前重启副本、清 KV 池与存储层，
+                    # 复用复位清态路径；副本装配按基组名重建，与冷热无关，
+                    # 登记组随之更新为当轮基组。
+                    registry = loadgen.reset_engine(tier, base)
                 else:
+                    # 热态组态规程（D232）：先按该格共享前缀比例打预热请求，
+                    # 稳态后开始计数，预热轮不计入结果，复用现有预热路径。
+                    # 热态轮复用上一轮装配，登记组与当轮基组不一致即阻断。
+                    registered = (registry or {}).get("group")
+                    if registered is not None and registered != base:
+                        _print_error(
+                            f"组态 {config_name} 的装配与登记组 {registered} 不一致，"
+                            "先跑该组态的冷态轮或重新执行 up"
+                        )
+                        return 2
                     loadgen.warmup_round(spec)
                 result = loadgen.run_round(spec)
                 metrics = result["metrics"]
                 ttft = metrics["ttft_p50_ms"]
                 ttft_text = "未采集" if ttft is None else f"{ttft:.3f} ms"
-                state = "有效" if result["valid"] else "作废"
+                state_text = "有效" if result["valid"] else "作废"
                 attribution = classify_round_attribution(
                     bool(result["valid"]), result["reasons"]
                 )
                 entry = {
-                    "mode": mode,
+                    "mode": state,
                     "rep": rep,
                     "valid": bool(result["valid"]),
                     "reasons": list(result["reasons"]),
                     "run_dir": str(result["run_dir"]),
                     "attribution": attribution,
                 }
-                cell_rounds.append(entry)
+                cell_config_rounds.append(entry)
                 all_rounds.append(entry)
                 print(
-                    f"{cell.cell_id}\t{mode}-{rep}\t{state}"
+                    f"{cell.cell_id}\t{config_name}-{rep}\t{state_text}"
                     f"\tcompleted={metrics['n_completed']}/{metrics['n_planned']}"
                     f"\tttft_p50={ttft_text}\t{result['run_dir']}"
                 )
@@ -475,25 +542,26 @@ def cmd_run(args: argparse.Namespace) -> int:
                         f"（{attribution.get('action')}）: "
                         + "；".join(result["reasons"])
                     )
-        acceptance = build_cell_acceptance(
-            tier, group, stage, cell.cell_id, cell_rounds
-        )
-        accept_path = write_cell_acceptance(
-            config.cell_dir(tier, group, cell.cell_id), acceptance
-        )
-        by_category = acceptance["invalid_by_category"]
-        extras = (
-            f" / 混合 {by_category[_INVALID_CATEGORY_MIXED]}"
-            if by_category[_INVALID_CATEGORY_MIXED]
-            else ""
-        )
-        print(
-            f"格 {cell.cell_id} 验收：有效 {acceptance['valid_rounds']}"
-            f"/{acceptance['total_rounds']}，作废 {acceptance['invalid_rounds']}"
-            f"（被测系统 {by_category[_INVALID_CATEGORY_SUT]}"
-            f" / 装置 {by_category[_INVALID_CATEGORY_HARNESS]}{extras}）"
-            f" → {accept_path}"
-        )
+            acceptance = build_cell_acceptance(
+                tier, config_name, stage, cell.cell_id, cell_config_rounds
+            )
+            accept_path = write_cell_acceptance(
+                config.cell_dir(tier, config_name, cell.cell_id), acceptance
+            )
+            by_category = acceptance["invalid_by_category"]
+            extras = (
+                f" / 混合 {by_category[_INVALID_CATEGORY_MIXED]}"
+                if by_category[_INVALID_CATEGORY_MIXED]
+                else ""
+            )
+            print(
+                f"格 {cell.cell_id} 组态 {config_name} 验收：有效"
+                f" {acceptance['valid_rounds']}"
+                f"/{acceptance['total_rounds']}，作废 {acceptance['invalid_rounds']}"
+                f"（被测系统 {by_category[_INVALID_CATEGORY_SUT]}"
+                f" / 装置 {by_category[_INVALID_CATEGORY_HARNESS]}{extras}）"
+                f" → {accept_path}"
+            )
     if failures:
         sut = len(filter_invalid_rounds(all_rounds, _INVALID_CATEGORY_SUT))
         harness = len(filter_invalid_rounds(all_rounds, _INVALID_CATEGORY_HARNESS))
@@ -531,15 +599,17 @@ def _fmt(value: Any, digits: int = 6) -> str:
     return str(value)
 
 
-def _group_index(name: str) -> int:
+def _config_sort_key(name: str) -> tuple[int, int]:
+    """汇总行分组排序键（D232）：组态名按基组序与冷前热后排序；基组名
+    目录段（recheck 轮）按基组序；未知名排最后，不阻断汇总。"""
     try:
-        return config.GROUPS.index(name)
+        base, state = config.parse_group_config(name)
     except ValueError:
-        return len(config.GROUPS)
-
-
-def _mode_index(name: str) -> int:
-    return 0 if name == "cold" else 1
+        try:
+            return (config.GROUPS.index(name), 0)
+        except ValueError:
+            return (len(config.GROUPS), 2)
+    return (config.GROUPS.index(base), 0 if state == "cold" else 1)
 
 
 def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
@@ -549,6 +619,8 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
         if validity.get("valid") is not True:
             continue
         metrics = meta.get("metrics") or {}
+        # 聚合键（D232/D233）：group 列存组态名、mode 列存态值，汇总行按
+        # 格 × 组态聚合，schema 列名不破坏性变更。
         key = (
             str(meta.get("group")),
             str(meta.get("cell")),
@@ -613,11 +685,7 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for (group_name, cell_id, mode), bucket in sorted(
         buckets.items(),
-        key=lambda item: (
-            _group_index(item[0][0]),
-            item[0][1],
-            _mode_index(item[0][2]),
-        ),
+        key=lambda item: (_config_sort_key(item[0][0]), item[0][1]),
     ):
         ttft = bucket["ttft"]
         hit_rate = (
@@ -672,13 +740,28 @@ def _percentile(values: list[float], percent: float) -> float | None:
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
+def _resolve_collect_group(value: str) -> str:
+    """collect 的 --group 取值（D232）：runs 层目录段为组态名，过滤值优先
+    按组态名校验；recheck 轮目录段为基组名，按基组名兜底放行；非法名报错
+    不静默空汇总。"""
+    name = value.strip()
+    if name == "all":
+        return "all"
+    try:
+        config.parse_group_config(name)
+        return name
+    except ValueError:
+        config.resolve_group(name)
+        return name
+
+
 def cmd_collect(args: argparse.Namespace) -> int:
     if getattr(args, "stage", None) is not None:
         # 与 run 同口径：显式声明阶段时写回环境变量，汇总读对应产物根
         # （D 号/R 号：冒烟与正式汇总不串根）。
         os.environ[config.ENV_RECHECK_STAGE] = args.stage.strip().lower()
     tier = config.normalize_tier(args.tier)
-    group = config.resolve_group(args.group)
+    group = _resolve_collect_group(args.group)
     rows = aggregate(tier, None if group == "all" else group)
     path = config.summary_path(tier)
     path.parent.mkdir(parents=True, exist_ok=True)

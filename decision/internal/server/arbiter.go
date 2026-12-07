@@ -137,3 +137,9 @@ func (s *ArbiterService) LastGear() (gearBlocks, fullBlocks int64) {
 func (s *ArbiterService) pathOfLayer(l storageapi.BlockLayer) arbitrate.Path {
 	return arbitrate.PathOfLayer(l == storageapi.BlockLayer_BLOCK_LAYER_REMOTE, s.tp, s.topo)
 }
+// PathRowOf 把响应来源层位映射成表行路径键（D84、D183）：决策记录行的 path_row
+// 经本映射取值，与仲裁算账取同一装配期路径行映射（D183），本机层取 tcp-loopback，
+// 跨机层按装配期 transfer_path 与拓扑取 rdma-hbm、rdma-pinned 或 tcp-remote。
+func (s *ArbiterService) PathRowOf(l storageapi.BlockLayer) string {
+	return string(s.pathOfLayer(l))
+}
