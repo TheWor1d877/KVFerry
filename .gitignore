@@ -5,6 +5,7 @@ survey/results/
 issue/
 docs/*.4-*.md
 docs/*.5-*.md
+docs/4.6-*.md
 MILESTONES-*.md
 docs/rdma-plan.md
 /kvferry-mock-replica
