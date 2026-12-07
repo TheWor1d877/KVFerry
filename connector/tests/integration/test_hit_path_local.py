@@ -50,7 +50,10 @@ class DemoEngine:
 
     send_request 后按延迟把块置完成（真实时间线程），期限到期由 tick 撤读；
     state/data 查 BlockTable 与预置数据。块字节数在引擎构造后从装配中心读，
-    之前保持未初始化，登记回调会先 ensure_scheduler。
+    之前保持未初始化，登记回调会先 ensure_scheduler。ensure_scheduler 起
+    周期 tick 线程（5ms 粒度）：到期撤读与提前改判靠 Scheduler.tick() 驱动，
+    e2e 装置里没有周期调用者（生产由传输引擎线程驱动），300ms 期限的撤读
+    永远不发生。close 停线程并取消在飞完成定时器。
     """
 
     def __init__(self, send_delay_s: float = 0.0) -> None:
@@ -63,6 +66,7 @@ class DemoEngine:
         self._buffer = None
         self._scheduler = None
         self._timers: list[threading.Timer] = []
+        self._stopped = threading.Event()
 
     def ensure_scheduler(self, block_bytes: int) -> None:
         if self._scheduler is not None:
@@ -76,12 +80,19 @@ class DemoEngine:
         self._block_bytes = block_bytes
         self.table = BlockTable()
         self._buffer = PinnedPool(4 * block_bytes, block_bytes)
+        hub = _ASSEMBLY_HUB
 
         def on_done(event) -> None:
             self.dones.append(event)
-            connector = _ASSEMBLY_HUB.scheduler_connector
+            connector = hub.scheduler_connector
             if connector is not None:
                 connector.on_request_done(event)
+
+        def on_abort(event) -> None:
+            # D112 撤读收尾转发：connector 侧清层号读数与层事件账本。
+            connector = hub.scheduler_connector
+            if connector is not None:
+                connector.on_request_abort(event)
 
         self._scheduler = Scheduler(
             TransferConfig(inflight_blocks_cap=8),
@@ -89,19 +100,36 @@ class DemoEngine:
             self._buffer,
             lambda: time.monotonic_ns() // 1_000_000,
             self._send,
-            lambda abort: None,
+            on_abort,
             on_done,
             8,
+            layer_aggregator=hub.layer_aggregator,
         )
+        # 周期 tick 线程：调度器 tick() 是被动驱动模型，装置侧补周期驱动者。
+        self._tick_thread = threading.Thread(target=self._tick_loop, daemon=True)
+        self._tick_thread.start()
 
-    def _send(self, block) -> None:
-        self.sent.append(block.block_id)
-        if self.send_delay_s <= 0:
-            self._complete(block)
-        else:
-            timer = threading.Timer(self.send_delay_s, self._complete, args=(block,))
-            timer.daemon = True
-            timer.start()
+    def _tick_loop(self) -> None:
+        while not self._stopped.wait(0.005):
+            self._scheduler.tick()
+
+    def close(self) -> None:
+        self._stopped.set()
+        for timer in self._timers:
+            timer.cancel()
+
+    def _send(self, batch) -> None:
+        # 发送回调按批交付（R129）：逐块记账并按延迟排完成。
+        for block in batch:
+            self.sent.append(block.block_id)
+            if self.send_delay_s <= 0:
+                self._complete(block)
+            else:
+                timer = threading.Timer(
+                    self.send_delay_s, self._complete, args=(block,)
+                )
+                timer.daemon = True
+                timer.start()
             self._timers.append(timer)
 
     def _complete(self, block) -> None:
@@ -138,7 +166,10 @@ class DemoEngine:
 
 
 class DemoRegistrar:
-    """命中登记回调：块字节数就绪后惰性建立调度器再登记。"""
+    """命中登记回调：块字节数就绪后惰性建立调度器再登记。
+
+    层段化后指令不携带逐块层号（指令层序字段已作废），统一按 (块哈希, 块序, 期限)
+    三元组下发，段寻址由传输侧本地推导（D146/D148）。"""
 
     def __init__(self, engine: DemoEngine, source_node: str = "nodeA") -> None:
         self.engine = engine
@@ -148,13 +179,16 @@ class DemoRegistrar:
         from kvferry_connector.upstream import _ASSEMBLY_HUB
 
         self.engine.ensure_scheduler(_ASSEMBLY_HUB.block_bytes)
-        blocks = [
-            (binding.block_hashes[seq], seq, binding.deadline_ms)
-            for seq in range(
-                binding.start_block,
-                binding.start_block + binding.matched_blocks,
+        blocks = []
+        for offset, seq in enumerate(
+            range(binding.start_block, binding.start_block + binding.matched_blocks)
+        ):
+            deadline = (
+                binding.block_deadlines[offset]
+                if offset < len(binding.block_deadlines)
+                else binding.deadline_ms
             )
-        ]
+            blocks.append((binding.block_hashes[seq], seq, deadline))
         self.engine._scheduler.enqueue(binding.request_id, blocks, self.source_node)
         self.engine._scheduler.tick()
 
@@ -242,22 +276,25 @@ def test_hit_request_assembles_external_blocks(monkeypatch):
     params = SamplingParams(max_tokens=8, temperature=0.0)
     prompt = [{"prompt_token_ids": PROMPT_TOKEN_IDS}]
 
-    out1 = llm.generate(prompt, params)
-    assert out1[0].outputs[0].text != ""
-    assert lookup.seen and not lookup.hit_prefixes
+    try:
+        out1 = llm.generate(prompt, params)
+        assert out1[0].outputs[0].text != ""
+        assert lookup.seen and not lookup.hit_prefixes
 
-    _arm_blocks(lookup, engine, hub)
+        _arm_blocks(lookup, engine, hub)
 
-    out2 = llm.generate(prompt, params)
+        out2 = llm.generate(prompt, params)
 
-    # 命中确实发生：arm 后查询返回的连续命中块数大于 0。
-    assert lookup.hit_prefixes and max(lookup.hit_prefixes) > 0
-    # 命中块真的走了传输：调度器登记并全部完成。
-    assert engine.sent, "命中块未登记传输"
-    assert engine.dones, "D61 事件未产出"
-    # 失败集合为空，请求完成（generate 返回即代表请求收尾）。
-    assert all(not event.failed_block_ids for event in engine.dones)
-    assert out2[0].outputs[0].text != ""
+        # 命中确实发生：arm 后查询返回的连续命中块数大于 0。
+        assert lookup.hit_prefixes and max(lookup.hit_prefixes) > 0
+        # 命中块真的走了传输：调度器登记并全部完成。
+        assert engine.sent, "命中块未登记传输"
+        assert engine.dones, "D61 事件未产出"
+        # 失败集合为空，请求完成（generate 返回即代表请求收尾）。
+        assert all(not event.failed_block_ids for event in engine.dones)
+        assert out2[0].outputs[0].text != ""
+    finally:
+        engine.close()
 
 
 @pytest.mark.skipif(not _cuda_ready(), reason="无可用 CUDA 显存")
@@ -267,6 +304,7 @@ def test_deadline_retract_recomputes_and_matches_prefill(monkeypatch):
 
     from vllm import SamplingParams
 
+    from kvferry_connector.layer import LayerAggregator
     from kvferry_connector.upstream import _ASSEMBLY_HUB, reset_assembly_hub
 
     reset_assembly_hub()
@@ -274,22 +312,35 @@ def test_deadline_retract_recomputes_and_matches_prefill(monkeypatch):
     # 取回耗时 2 秒，期限压到 300 毫秒以下：必然撤读。
     engine = DemoEngine(send_delay_s=2.0)
     lookup = DemoLookup()
-    hub.bind_transfer(registrar=DemoRegistrar(engine), fetch=engine, lookup=lookup)
+    # 层间流水接线（参照 test_layered_prefill_e2e 的 _wire_hub）：命中是
+    # 同步放行，等待回调（wait_for_layer_load → _await_layer）把 prefill
+    # 挂住等块终态；聚合器缺席时等待直接返回，撤读时序缺口不闭合。
+    hub.bind_transfer(
+        registrar=DemoRegistrar(engine),
+        fetch=engine,
+        lookup=lookup,
+        layer_aggregator=LayerAggregator(),
+        block_states=engine,
 
-    llm = _build_llm({"deadline_ms": 300})
+    )
+
+    llm = _build_llm({"deadline_ms": 300, "layered_prefill_enabled": False})
     params = SamplingParams(max_tokens=8, temperature=0.0)
     prompt = [{"prompt_token_ids": PROMPT_TOKEN_IDS}]
 
-    out1 = llm.generate(prompt, params)
-    assert out1[0].outputs[0].text != ""
+    try:
+        out1 = llm.generate(prompt, params)
+        assert out1[0].outputs[0].text != ""
 
-    _arm_blocks(lookup, engine, hub)
-    out2 = llm.generate(prompt, params)
+        _arm_blocks(lookup, engine, hub)
+        out2 = llm.generate(prompt, params)
 
-    # 撤读发生：D61 失败集合非空，前缀深度 0（截断点 = 第一个失败块）。
-    assert engine.dones, "撤读路径没有产出 D61 事件"
-    event = engine.dones[-1]
-    assert event.failed_block_ids, "撤读未把在飞块置失败"
-    assert event.prefix_depth == 0
-    # recompute 全量重算：输出与直接 prefill 语义一致。
-    assert out2[0].outputs[0].text == out1[0].outputs[0].text
+        # 撤读发生：D61 失败集合非空，前缀深度 0（截断点 = 第一个失败块）。
+        assert engine.dones, "撤读路径没有产出 D61 事件"
+        event = engine.dones[-1]
+        assert event.failed_block_ids, "撤读未把在飞块置失败"
+        assert event.prefix_depth == 0
+        # recompute 全量重算：输出与直接 prefill 语义一致。
+        assert out2[0].outputs[0].text == out1[0].outputs[0].text
+    finally:
+        engine.close()

@@ -4,13 +4,17 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 
 	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
@@ -18,6 +22,8 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
+	"github.com/TheWor1d877/KVFerry/decision/internal/passive"
+	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
@@ -38,6 +44,7 @@ const (
 	envDecisionRecordPath         = "KVFERRY_DECISION_RECORD_PATH"               // 决策记录落盘路径（D93），必填
 	envDecisionFallbackEventPath  = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"       // 退回事件表落盘路径（D124），可选
 	envDecisionRetentionEventPath = "KVFERRY_DECISION_RETENTION_EVENT_PATH"      // 驱逐事件表落盘路径（D129、D86），可选
+	envDecisionPromiseEventPath   = "KVFERRY_DECISION_PROMISE_EVENT_PATH"        // 违约事件清单落盘路径（D126、D206），可选
 	envFormKVShape                = "KVFERRY_DECISION_FORM_KV_SHAPE"             // KV 形态（D122），可空
 	envFormBlockBytes             = "KVFERRY_DECISION_FORM_BLOCK_BYTES"          // 块字节（D122），正数必填
 	envFormBytesPerToken          = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"      // 每 token 字节数（D122），正数必填
@@ -45,10 +52,24 @@ const (
 	envFormKVPrecision            = "KVFERRY_DECISION_FORM_KV_PRECISION"         // KV 精度（D122），可空
 	envFormMigrationUnit          = "KVFERRY_DECISION_FORM_MIGRATION_UNIT_BYTES" // 搬迁单位字节（D122），可空
 	envFormAlignmentPad           = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"        // 对齐修正字节（D122），可空
+
+	envDecisionPassiveEnabled = "KVFERRY_DECISION_PASSIVE_ENABLED" // 被动聚合样本登记开关（D167），1 或 true 开启，缺省关闭
+
+	envDecisionTransferPath = "KVFERRY_DECISION_TRANSFER_PATH" // 装配期路径（D183），tcp 或 rdma，缺省 tcp
+	envDecisionRDMATopology = "KVFERRY_DECISION_RDMA_TOPOLOGY" // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
+
+	// 决策 gRPC 服务端 keepalive 缺省参数（D227）：ping 间隔与 ack 等待合计不超
+	// 过 30 秒，静默失联的连接在此窗口内被探测断开并进入失联判定（D51）。
+	keepaliveDefaultTimeS    = 15 // grpc_keepalive_time_s 缺省值
+	keepaliveDefaultTimeoutS = 10 // grpc_keepalive_timeout_s 缺省值
 )
 
 // 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
 var _ fallback.TableStatusSource = (*costtable.Reloader)(nil)
+
+// 编译期断言（D186）：表持有 Provider 满足决策侧表快照源，仲裁、升温 Costs 与
+// 开销基准三处装配自同一 Provider。
+var _ server.CostSnapshotSource = (*costtable.Provider)(nil)
 
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
@@ -61,13 +82,21 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("kvferry-decision", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	listen := fs.String("listen", ":9200", "gRPC 监听地址")
+	adminListen := fs.String("admin-listen", "", "HTTP 健康端点监听地址（/healthz 按 D87 判据），空为不监听")
 	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
+	sinkAddr := fs.String("sink-addr", "", "存储节点 SinkBlock 下发地址，逗号分隔多节点（D76），空为不下发")
 	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
+	keepaliveTimeS := fs.Int64("grpc_keepalive_time_s", keepaliveDefaultTimeS, "服务端 keepalive ping 间隔秒数（D227）")
+	keepaliveTimeoutS := fs.Int64("grpc_keepalive_timeout_s", keepaliveDefaultTimeoutS, "服务端 keepalive ping ack 等待秒数（D227）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *queryTimeout < 0 {
 		fmt.Fprintln(os.Stderr, "decision_rpc_timeout_ms must not be negative")
+		return 2
+	}
+	if *keepaliveTimeS <= 0 || *keepaliveTimeoutS <= 0 {
+		fmt.Fprintln(os.Stderr, "grpc_keepalive_time_s and grpc_keepalive_timeout_s must be positive")
 		return 2
 	}
 
@@ -93,11 +122,9 @@ func run(args []string) int {
 		return 1
 	}
 
-	// 表版本运行期重读判据源（D132）：以启动装载结果为初始状态，判据读取点经
-	// 表库签名变化触发重读，装载失败判表版本漂移退回、装载成功恢复；重读结果
-	// 只服务退回判据与记录行表版本（D84），仲裁、升温与开销基准维持启动装载表
-	// （R88）。
-	reloader := costtable.StartReloader(tables, tableCfg.Root, tableCfg.DeclaredVersion, costtable.WithReloadLog(log))
+	// 表持有 Provider（D186）：以启动装载结果为初始状态，仲裁、升温 Costs 与
+	// 开销基准三处装配自同一 Provider，换引用由重读执行体单点写入（D186）。
+	provider := costtable.NewProvider(tables)
 
 	// 形态索引装配（D53、D122）：经 KVFERRY_DECISION_FORM_* 环境变量在启动时
 	// 重建，块字节与每 token 字节数必填，缺项或非法报错退出（D122）。
@@ -107,6 +134,15 @@ func run(args []string) int {
 		return 1
 	}
 	form := index.BuildForm(formCfg)
+
+	// 装配期路径与拓扑（D183）：跨机登记块的取回表行按它选 rdma-hbm、rdma-pinned
+	// 或 tcp-remote，本机登记块固定 tcp-loopback；映射随装配期确定，决策查询期间
+	// 不重读配置（D183）。非法取值报错退出。
+	tp, topo, err := loadTransferPath(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 
 	// 决策记录写入器（D93）：落盘路径必填，缺失报错退出；记录与三张事件表分开
 	// 写入（D86）。
@@ -125,7 +161,9 @@ func run(args []string) int {
 	querier := index.NewQuerier(ix, form, rb.Open, tracker, log)
 
 	// 升温判定装配（R59、D104）：间隔统计经 retention Tracker 注入（D77、D78），
-	// 取回耗时查询经 WarmupCosts 适配代价表远端与本机路径行（D81、D89、D92）。
+	// 取回耗时查询经 WarmupCosts 适配代价表路径行（D81、D89、D92）：收益里的远
+	// 层取回耗时按装配期 transfer_path 行取值，搬运耗时按升温所走 TCP 路径行取
+	// 值，两处取值分离（R117）。
 	// 组级配置当前装配单组缺省形态（D104）：warmup_enabled 缺省 true，取 false
 	// 整组关闭（D80）；warmup_bandwidth_mbps 显式配置优先（D82），未配置按路径
 	// 上限的 10% 折算，路径上限不可得时不升温（D104）。单块字节按装置口径注入
@@ -141,7 +179,7 @@ func run(args []string) int {
 			return warmup.GroupConfig{Enabled: warmupEnabled, BandwidthMbps: warmupBandwidth}
 		},
 		StatsOf:       intervals.Stats,
-		Costs:         server.WarmupCosts(tables),
+		Costs:         server.WarmupCosts(provider, tp, topo),
 		PathLimitMbps: func() int64 { return pathLimit },
 		BlockBytes:    blockBytes,
 		Log:           log,
@@ -155,25 +193,35 @@ func run(args []string) int {
 	steps := server.NewStepTimeCache()
 	probes := server.NewProbeSlots()
 
-	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，档位读数源注入后按
-	// 请求副本标识取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位
-	// 映射由 ArbiterService 承载（D67、D89、D91）。
-	arb := arbitrate.New(tables, arbitrate.WithGearSource(gears))
-	arbSvc := server.NewArbiterService(querier, formCfg, arb)
+	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，表值经表持有 Provider
+	// 注入（D186），换引用后下一条决策按新表算；档位读数源注入后按请求副本标识
+	// 取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位映射由
+	// ArbiterService 承载（D67、D89、D91），装配期路径与拓扑经 Option 注入（D183）。
+	arb := arbitrate.New(provider, arbitrate.WithGearSource(gears))
+	arbSvc := server.NewArbiterService(querier, formCfg, arb, server.WithTransferPath(tp, topo))
 
-	// 退回状态机装配（D74、D123、D132）：表可用性判据经运行期重读判据源注入
-	// （D132）；开销判据经 T4 lookup_s 与 rpc_s 基准（D28、D90）与步时间缓存
-	// （D88）注入；探针偏差判据的信号源经探针偏差读数槽组注入（D130、D131），
-	// 未收到路径上报时聚合按无偏差处理，判据自然跳过。事件表路径可选注入
-	// （D124），未设置时事件只打点不落盘。
+	// 指标注册器（D160）：决策查询计数、耗时分布与在飞裁决 gauge 经服务侧
+	// WithMetrics 登记（D162、D163、D164），退回进入计数与状态 gauge 经退回
+	// 状态机侧登记（D165、D166），表版本切换计数经重读执行体侧登记（D205），
+	// /metrics 端点输出注册器读数（D161）。
+	metrics := telemetry.NewMetrics()
+
+	// 退回状态机装配（D74、D123、D132）：开销判据经 T4 lookup_s 与 rpc_s 基准
+	// （D28、D90）与步时间缓存（D88）注入，基准值经表持有 Provider 取当前快照表
+	// （D186）；探针偏差判据的信号源经探针偏差读数槽组注入（D130、D131），未收
+	// 到路径上报时聚合按无偏差处理，判据自然跳过。事件表路径可选注入（D124），
+	// 未设置时事件只打点不落盘；表版本切换事件落同一退回与降级事件表（D188），
+	// 与退回事件共用同一文件写入器与落盘路径。
 	fbOpts := []fallback.Option{
-		fallback.WithTables(reloader),
-		fallback.WithOverhead(server.OverheadOf(tables, steps)),
+		fallback.WithOverhead(server.OverheadOf(provider, steps)),
 		fallback.WithProbes(probes),
 		fallback.WithLog(log),
 	}
+	var swapEvents costtable.SwapEventWriter
 	if eventPath := os.Getenv(envDecisionFallbackEventPath); eventPath != "" {
-		fbOpts = append(fbOpts, fallback.WithEvents(fallback.NewFileWriter(eventPath)))
+		w := fallback.NewFileWriter(eventPath)
+		fbOpts = append(fbOpts, fallback.WithEvents(w))
+		swapEvents = swapEventWriter{w: w}
 	}
 	// 开销闸门绝对下限（D75）：整毫秒上报粒度的补偿，经 KVFERRY_OVERHEAD_FLOOR_MS
 	// 覆盖；未设置时零值由 New 落缺省 2.0ms。
@@ -184,7 +232,44 @@ func run(args []string) int {
 	} else if set {
 		fbCfg.OverheadFloorMs = v
 	}
+
+	// 表版本运行期重读判据源（D132）：以启动装载结果为初始状态，判据读取点经
+	// 表库签名变化触发重读，装载失败判表版本漂移退回、装载成功恢复；装载成功
+	// 经表持有 Provider 原子换引用（D186），下一条决策按新表算，决策记录行表版
+	// 本取决策请求进入时快照版本（D187），换引用成功记表版本切换事件（D188），
+	// 切换事件落退回与降级事件表（D124 路径注入），切换计数经同一注册器登记
+	// （D205）。
+	reloader := costtable.StartReloader(tables, tableCfg.Root, tableCfg.DeclaredVersion,
+		costtable.WithReloadLog(log),
+		costtable.WithSwapTarget(provider),
+		costtable.WithSwapEvents(swapEvents),
+		costtable.WithReloadMetrics(metrics),
+	)
+	fbOpts = append(fbOpts, fallback.WithTables(reloader), fallback.WithMetrics(metrics))
 	fb := fallback.New(fbCfg, fbOpts...)
+	// 退回状态 gauge（D165）：采集器每次抓取读状态机 State()，0 正常 1 退回，
+	// 采集只读不写业务状态。
+	metrics.NewGaugeFunc("fallback_state",
+		"退回状态机当前状态（D74）：0 正常 1 退回", func() float64 {
+			if fb.State() == fallback.StateFallback {
+				return 1
+			}
+			return 0
+		})
+
+	// 被动聚合样本登记装配（D34、D167）：聚合器嵌决策进程，经环境变量开关按
+	// 配置装载，开启时构造内置窗口聚合器（窗口纪律参数取 D32 六键中的窗口三
+	// 项，与表库配置同源）；缺省关闭不装载，决策查询处理不登记样本，现有行为
+	// 不变。T2 漂移判定与重标定链路归装置侧聚合器（装置侧待接），装置侧实现
+	// 经 WithPassive 注入替换。
+	var passiveAgg passive.Aggregator
+	if passiveEnabled(os.Getenv(envDecisionPassiveEnabled)) {
+		passiveAgg = passive.NewWindowAggregator(passive.WindowConfig{
+			SampleMin:    tableCfg.DriftSampleMin,
+			WindowMinSec: tableCfg.DriftWindowMinSec,
+			WindowMaxSec: tableCfg.DriftWindowMaxSec,
+		}, log)
+	}
 
 	// 保留决策装配（D129、D76）：间隔统计复用升温侧同一 Tracker（D77），决策
 	// 查询处理对请求会话累计样本（D76 请求到达即再活跃信号），保留查询按同一组
@@ -196,6 +281,28 @@ func run(args []string) int {
 		retEvents = retention.NewFileWriter(eventPath)
 	}
 
+	// 违约事件清单装配（D126、D206）：清单路径经 KVFERRY_DECISION_PROMISE_EVENT_PATH
+	// 可选注入，值为当轮 promise.jsonl 完整文件路径；设置时装载违约事件清单写入器
+	// 与拉取口，两者读同一文件，写入器注入后违约事件落盘留存（D126），拉取口按文
+	// 件字节偏移游标只读增量采集（D189）。键未设置时两者都不装配，事件只打点不落
+	// 盘（D126），拉取端点不挂载（D206）。
+	promiseWriter, promiseFetch := assemblePromise(os.Getenv(envDecisionPromiseEventPath), log, metrics)
+
+	// sink_remote 下发装配（D76、D129）：保留查询对沉远层指令经下发模块把块
+	// 哈希发到存储节点 SinkBlock 端点（D50 受理即执行下沉），地址经 -sink-addr
+	// 注入，逗号分隔多节点，地址串作目标标识；未配置时返回 nil 不注入，服务侧
+	// 未注入即不下发（D76）。连接随进程退出关闭。
+	sinkDisp, sinkConns, err := buildSinkDispatcher("decision", *sinkAddr, log)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() {
+		for _, conn := range sinkConns {
+			_ = conn.Close()
+		}
+	}()
+
 	rep := server.NewReporter(rb,
 		server.WithIndex(ix),
 		server.WithApplier(applier),
@@ -203,7 +310,10 @@ func run(args []string) int {
 		server.WithLog(log),
 	)
 
-	gsrv := grpc.NewServer()
+	// 决策 gRPC 服务端（D227）：携带 keepalive 参数，ping 走决策到存储方向，
+	// 存储侧 ack 不到使服务端按 ack 等待断开静默失联的连接，断开经 StorageReporter
+	// 流的 Recv 报错进入失联判定（D51）。
+	gsrv := newDecisionGRPCServer(time.Duration(*keepaliveTimeS)*time.Second, time.Duration(*keepaliveTimeoutS)*time.Second)
 	api.RegisterStorageReporterServer(gsrv, rep)
 
 	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。升温判定经
@@ -211,10 +321,15 @@ func run(args []string) int {
 	// 档位读数槽组经 WithGearSlots 注入（D117），探针偏差读数槽组经 WithProbeSlots
 	// 注入（D131），决策记录经 WithRecorder 注入（D84、D93），退回状态机经
 	// WithFallback 注入（D74），步时间缓存经 WithStepTimeCache 注入（D88）。表
-	// 版本来源经 WithTableStatus 注入运行期重读判据源（D84、D132）。保留
+	// 版本来源经 WithTableStatus 注入运行期重读判据源（D84、D132），表快照源经
+	// WithCostTable 注入表持有 Provider（D186），决策记录行表版本取进入时快照
+	// 版本（D187）。保留
 	// 决策入口经 WithRetention 注入、间隔统计经 WithRetentionTracker 注入供决策
 	// 查询处理累计样本（D129、D77），驱逐事件表写入器经 WithRetentionEvents 注入
-	// （D86）。
+	// （D86）。sink_remote 指令下发模块经 WithSinkDispatcher 注入（D76），未配置
+	// 下发地址时注入 nil，服务侧未注入即不下发。指标注册器经 WithMetrics 注入
+	// （D160、D162、D163、D164），被动聚合样本登记入口经 WithPassive 注入
+	// （D167），配置关闭时注入 nil，服务侧未注入即不登记样本。
 	svc := server.NewDecisionService(
 		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
 		server.WithGearSlots(gears),
@@ -223,21 +338,49 @@ func run(args []string) int {
 		server.WithFallback(fb),
 		server.WithRecorder(rec),
 		server.WithTableStatus(reloader),
+		server.WithCostTable(provider),
 		server.WithStepTimeCache(steps),
 		server.WithWarmup(decider),
 		server.WithRetention(retDecider),
 		server.WithRetentionTracker(intervals),
 		server.WithRetentionEvents(retEvents),
+		server.WithPromiseEvents(promiseWriter),
+		server.WithSinkDispatcher(sinkDisp),
 		server.WithDecisionLog(log),
+		server.WithMetrics(metrics),
+		server.WithPassive(passiveAgg),
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
 
 	// 健康端点（D87）：就绪判据挂重建窗口关闭，窗口开着对外报不健康；失联四态
 	// 并存（D51），存在失联节点同样不健康。复用既有 gRPC server 同监听（D73）。
-	hs := health.NewGrpcServer(func() bool {
+	// gRPC health 与 HTTP /healthz 共用同一判据闭包，后者供不引 gRPC 客户端的
+	// 装置侧（bench）就绪门禁轮询。
+	ready := func() bool {
 		return !rb.Open() && !tracker.Unhealthy()
-	})
+	}
+	hs := health.NewGrpcServer(ready)
 	grpc_health_v1.RegisterHealthServer(gsrv, hs)
+
+	if *adminListen != "" {
+		adminLis, err := net.Listen("tcp", *adminListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("listen admin %s: %w", *adminListen, err))
+			return 1
+		}
+		// 管理端点（D161、D189）：-admin-listen 的 HTTP 服务挂 ServeMux，/healthz
+		// 判据不变（D87），/metrics 输出决策服务指标注册器读数（D160），违约事件
+		// 拉取端点 /promise-events 复用同一 admin 开关（D189），-admin-listen 为
+		// 空时三者都不暴露。拉取端点按字节偏移游标返回违约事件清单增量：游标为
+		// 文件字节偏移，响应携带新游标（D189、D206），事件清单路径未注入时拉取
+		// 端点不挂载（D206）。
+		adminSrv := &http.Server{
+			Handler:           buildAdminMux(ready, metrics, promiseFetch),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() { _ = adminSrv.Serve(adminLis) }()
+		defer adminSrv.Close()
+	}
 
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -256,6 +399,78 @@ func run(args []string) int {
 	return 0
 }
 
+// serverKeepaliveParams 返回决策 gRPC 服务端 keepalive 参数（D227）：ping 间隔
+// 与 ack 等待经 flag 注入，服务端对空闲连接即发 ping 探测。
+func serverKeepaliveParams(kaTime, kaTimeout time.Duration) keepalive.ServerParameters {
+	return keepalive.ServerParameters{
+		Time:    kaTime,
+		Timeout: kaTimeout,
+	}
+}
+
+// newDecisionGRPCServer 组装决策 gRPC 服务端（D227）：服务端携带 keepalive 参数，
+// 全部服务方法共用同一 server 同一监听（D73）。
+func newDecisionGRPCServer(kaTime, kaTimeout time.Duration) *grpc.Server {
+	return grpc.NewServer(grpc.KeepaliveParams(serverKeepaliveParams(kaTime, kaTimeout)))
+}
+
+// healthzHandler 把 D87 就绪判据接到 HTTP 探针：就绪 200，未就绪 503。装置
+// 侧就绪门禁（bench）不引 gRPC 客户端，经本探针等窗口关闭（D93 约定 4）。
+func healthzHandler(ready func() bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if ready() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("serving\n"))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("not_serving\n"))
+	}
+}
+
+// buildAdminMux 组装 admin HTTP 管理端点（D161、D189）：/healthz 按 D87 判据、
+// /metrics 输出指标注册器读数（D160），违约事件拉取端点 /promise-events 复用
+// 同一 admin 开关（D189）。违约事件清单路径未注入（fetcher 为 nil）时拉取端点
+// 不挂载（D206）。
+func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", healthzHandler(ready))
+	mux.Handle("/metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
+	if promiseFetch != nil {
+		mux.Handle("/promise-events", promiseFetch)
+	}
+	return mux
+}
+
+// assemblePromise 按清单路径装配违约事件清单写入器与拉取口（D126、D206）：路
+// 径非空时两者读同一文件（D189），路径为空返回双 nil，事件只打点不落盘（D126），
+// 拉取端点不挂载（D206）。
+func assemblePromise(path string, log *telemetry.Logger, metrics *telemetry.Metrics) (promise.Writer, *promise.Fetcher) {
+	if path == "" {
+		return nil, nil
+	}
+	w := promise.NewFileWriter(path)
+	return w, promise.NewFetcher(path, promise.WithFetchLog(log), promise.WithFetchMetrics(metrics))
+}
+
+// swapEventWriter 把表版本切换事件写进退回与降级事件表（D188）：切换事件复用
+// 退回事件表的文件写入器与落盘路径（D124），行 kind 取表版本切换（D188），携
+// 切换前后版本号与切换时刻。
+type swapEventWriter struct {
+	w *fallback.FileWriter
+}
+
+// AppendSwap 把切换事件转成退回与降级事件表切换行追加写（D188），写失败返回
+// 错误由重读执行体打点不回错。
+func (s swapEventWriter) AppendSwap(e costtable.SwapEvent) error {
+	return s.w.Append(fallback.Event{
+		TimestampMs: e.TimestampMs,
+		Kind:        costtable.EventTableSwitch,
+		FromVersion: e.FromVersion,
+		ToVersion:   e.ToVersion,
+	})
+}
+
 // parseNodes 把逗号分隔的节点名单拆成集合入参，空白段忽略。
 func parseNodes(s string) []string {
 	if s == "" {
@@ -268,6 +483,29 @@ func parseNodes(s string) []string {
 		}
 	}
 	return out
+}
+
+// buildSinkDispatcher 从逗号分隔地址名单构造 sink_remote 下发模块（D76、D129）：
+// 名单按 parseNodes 同口径拆分，地址串作目标标识建 SinkBlock 客户端注册表，
+// nodeID 取决策服务自身标识随下发请求携带供链路排查（storage.proto
+// SinkBlockRequest 口径）；名单为空返回 nil 与 nil 连接，服务侧未注入即不下发
+// （D76）。连接为惰性建连，进程退出时由调用方关闭。
+func buildSinkDispatcher(nodeID, addrs string, log *telemetry.Logger) (*server.SinkDispatcher, []*grpc.ClientConn, error) {
+	list := parseNodes(addrs)
+	if len(list) == 0 {
+		return nil, nil, nil
+	}
+	clients := make(map[string]server.SinkClient, len(list))
+	var conns []*grpc.ClientConn
+	for _, addr := range list {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return nil, nil, fmt.Errorf("sink addr %s: %w", addr, err)
+		}
+		conns = append(conns, conn)
+		clients[addr] = api.NewBlockStoreClient(conn)
+	}
+	return server.NewSinkDispatcher(nodeID, clients, server.WithSinkLog(log)), conns, nil
 }
 
 // loadTables 装载代价表（D30、D36）：表库定位与 D32 九键经环境变量读入，装载
@@ -300,6 +538,43 @@ func getenvInt64(v string) int64 {
 		return 0
 	}
 	return n
+}
+
+// loadTransferPath 读装配期路径与拓扑（D183）：路径取 tcp 或 rdma，缺省 tcp；
+// 拓扑取 hbm 或 pinned，缺省 pinned（主机中转口径保守，直落显存需显式声明），
+// tcp 路径下拓扑不消费但非法取值仍报错——写错即错，不静默吞配置。映射随装配
+// 期确定，决策查询期间不重读配置（D183）。
+func loadTransferPath(getenv func(string) string) (arbitrate.TransferPath, arbitrate.Topology, error) {
+	tp := arbitrate.TransferTCP
+	switch v := strings.ToLower(strings.TrimSpace(getenv(envDecisionTransferPath))); v {
+	case "", "tcp":
+		tp = arbitrate.TransferTCP
+	case "rdma":
+		tp = arbitrate.TransferRDMA
+	default:
+		return "", "", fmt.Errorf("%s must be tcp or rdma, got %q", envDecisionTransferPath, v)
+	}
+	topo := arbitrate.TopologyPinned
+	switch v := strings.ToLower(strings.TrimSpace(getenv(envDecisionRDMATopology))); v {
+	case "", "pinned":
+		topo = arbitrate.TopologyPinned
+	case "hbm":
+		topo = arbitrate.TopologyHBM
+	default:
+		return "", "", fmt.Errorf("%s must be hbm or pinned, got %q", envDecisionRDMATopology, v)
+	}
+	return tp, topo, nil
+}
+
+// passiveEnabled 读被动聚合样本登记开关（D167）：取 1 或 true 开启，其余取值
+// 缺省关闭，关闭时聚合器不装载、决策查询处理不登记样本。
+func passiveEnabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true":
+		return true
+	default:
+		return false
+	}
 }
 
 // loadForm 从环境变量重建形态配置（D53、D122）：块字节与每 token 字节数为正数

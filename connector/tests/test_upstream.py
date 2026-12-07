@@ -5,6 +5,7 @@ KVCacheBlock），验证命中守卫、幂等登记、块槽位映射、meta 装
 worker 装配与失败回流。不启动 GPU 之外的真实引擎，clock 与 lookup 都注入。
 """
 
+import json
 import logging
 import pickle
 from types import SimpleNamespace
@@ -32,7 +33,7 @@ from kvferry_connector.report import (
     FETCH_FAILURE_KIND_WORKER_REPORT_FAILED,
     FETCH_STATUS_FAILED,
 )
-from kvferry_connector.scheduler import RequestDoneEvent
+from kvferry_connector.scheduler import AbortEvent, RequestDoneEvent
 from kvferry_connector.upstream import (
     AssemblyHub,
     Binding,
@@ -75,10 +76,15 @@ def _hashes(count: int) -> list[bytes]:
 
 
 def _real_request(request_id: str, hashes: list[bytes]) -> Request:
-    """构造真实 vLLM Request：prompt 与 hash 数量按 BLOCK_SIZE 对齐。"""
+    """构造真实 vLLM Request：prompt 覆盖全部哈希块并带一个尾 token。
+
+    D139 留尾按 (remaining - 1) // block_size 截断，尾块交本地 prefill；
+    prompt 恰好整块对齐时会把命中截短一块（单块命中截成全 miss），真实
+    请求几乎总带非对齐尾部，构造带一个尾 token 保持全命中语义。
+    """
     return Request(
         request_id=request_id,
-        prompt_token_ids=list(range(len(hashes) * BLOCK_SIZE)),
+        prompt_token_ids=list(range(len(hashes) * BLOCK_SIZE + 1)),
         sampling_params=SamplingParams(max_tokens=2),
         pooling_params=None,
         block_hashes=list(hashes),
@@ -195,6 +201,94 @@ def _make_connector(
 # --------------------------------------------------------------- 命中守卫
 
 
+def test_step_interval_only_counts_consecutive_decode_steps(hub):
+    """步时间只取连续纯 decode 步（D212）：prefill 步或混批步不喂窗，跨越
+    prefill 步后的第一个 decode 步也不出读数，避免把 prefill 计算时间算成
+    decode 变慢。"""
+    clock = FakeClock(1000)
+    connector, _ = _make_connector(
+        set(), clock=clock, extra={"step_stats_enabled": False}
+    )
+    reporter = connector._hook_reporter
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() is None  # 首拍无前值
+    clock.advance(10)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() == pytest.approx(0.01)
+
+    clock.advance(100)
+    reporter.on_step(decode_batch=0, prefill_tokens=512)
+    assert connector._step_interval_s() is None  # 本拍是 prefill 步
+    clock.advance(10)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() is None  # 上一拍不是 decode
+    clock.advance(10)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
+    assert connector._step_interval_s() == pytest.approx(0.01)
+
+
+def test_num_layers_uses_block_bytes_divisibility(hub):
+    """层数推导的整除判据用块字节（D148）：hash_block_size 是命中粒度（令牌
+    数），与层数不整除时不降级整块交付。"""
+    layers = [f"layer{i}" for i in range(28)]
+    kv_cache_config = SimpleNamespace(
+        num_blocks=8,
+        hash_block_size=BLOCK_SIZE,
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=layers,
+                offset=0,
+                layer_stride=8 * 64,
+                block_stride=64,
+            )
+        ],
+    )
+    connector, _ = _make_connector(
+        set(),
+        kv_cache_config=kv_cache_config,
+        extra={"layered_prefill_enabled": True},
+    )
+
+    assert connector._num_layers == 28
+
+
+def test_block_offsets_fall_back_to_transfer_engine(hub):
+    """单进程引擎把接收视图换成共享区视图后，调度侧槽偏移仍从传输引擎读。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    block_hash = _hashes(1)[0].hex()
+    connector._fetch = _DummyFetch()
+    connector._transfer_engine = SimpleNamespace(
+        received_offset=lambda key: 128 if key == block_hash else None
+    )
+
+    assert connector._block_offsets_of((block_hash, "missing")) == (128, -1)
+
+
+def test_inflight_bytes_falls_back_to_transfer_engine(hub):
+    """接收视图无速率出口时，在途速率从同进程传输引擎读，决策侧不再恒收 0。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    connector._fetch = _DummyFetch()
+    connector._transfer_engine = SimpleNamespace(inflight_bytes_per_ms=lambda: 42)
+
+    assert connector._inflight_bytes_per_ms() == 42
+
+
+def test_queue_length_defaults_to_scheduler_backlog_blocks(hub):
+    """期限等待项的队列长度取调度器积压块数（待发块数加在飞块数，D212）：
+    传输未装配返回 0，登记调度器后随积压块数变化；档位回路的在飞块数走
+    同一延迟解析。"""
+    connector, _ = _make_connector(set(), kv_cache_config=None)
+    assert connector._queue_length() == 0
+    scheduler = SimpleNamespace(
+        pending_block_count=lambda: 7,
+        inflight_block_count=lambda: 3,
+        full_cap=lambda: 73,
+    )
+    hub.note_transfer_scheduler(scheduler)
+    assert connector._queue_length() == 10
+    assert upstream._DeferredGearScheduler(hub).inflight_blocks() == 3
+
+
 def test_guard_blocks_hit_without_registrar(hub):
     request = _real_request("r1", _hashes(2))
     connector, _ = _make_connector(set(), kv_cache_config=None)
@@ -261,6 +355,56 @@ def test_lookup_is_idempotent_per_request(hub):
     assert second == first
     # 重复查询不重复发 lookup（D57 一次请求一次批量查询）。
     assert len(lookup.calls) == 1
+
+
+class _TickRecordingFetch(_DummyFetch):
+    """记录 tick 驱动次数的接收侧视图。"""
+
+    def __init__(self) -> None:
+        self.ticks: list[int] = []
+
+    def tick(self) -> None:
+        self.ticks.append(1)
+
+
+def test_gate_async_query_drives_scheduler_tick(hub):
+    """门禁形态（D137 async 口径）命中请求停在 WAITING_FOR_REMOTE_KVS，
+    不进 prefill 批次，worker 侧 start_load_kv 的每步 tick 驱动不会发生；
+    调度器每步扫描 WAITING 请求必经 get_num_new_matched_tokens，在此驱动
+    传输调度器 tick（出队与期限判定不因门禁停滞，R41）。"""
+    fetch = _TickRecordingFetch()
+    _arm_hub(hub, registrar=lambda binding: None, fetch=fetch)
+    hashes = _hashes(3)
+    keys = [h.hex() for h in hashes]
+    connector, _ = _make_connector(
+        set(keys),
+        kv_cache_config=None,
+        extra={"layered_prefill_enabled": False},
+    )
+    request = _real_request("r1", hashes)
+
+    tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
+
+    assert (tokens, is_async) == (12, True)
+    assert len(fetch.ticks) == 1
+    # 门禁期每步重复查询（幂等回放）同样驱动。
+    connector.get_num_new_matched_tokens(request, 0)
+    assert len(fetch.ticks) == 2
+
+
+def test_gate_query_without_tick_view_noop(hub):
+    """接收侧视图无 tick（主干形态占位视图）时驱动静默跳过，查询口径不变。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    connector, _ = _make_connector(
+        set(keys),
+        kv_cache_config=None,
+        extra={"layered_prefill_enabled": False},
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (8, True)
 
 
 def test_transfer_registration_happens_in_update_state(hub):
@@ -486,8 +630,9 @@ def test_worker_assembles_blocks_into_kv_caches(hub):
     sending, recving = connector.get_finished(set())
     assert sending == set()
     assert recving == {"r1"}
-    # 每 step 驱动一次传输引擎 tick（R41）。
-    assert fetch.ticks == 1
+    # 每 step 驱动一次传输引擎 tick（R41）：start_load_kv 一次 + get_finished
+    # 一次（调度器每步经 KVOutputAggregator 调用，取回中请求的每步驱动口）。
+    assert fetch.ticks == 2
 
 
 def test_worker_does_not_report_until_all_blocks_terminal(hub):
@@ -987,15 +1132,18 @@ def test_production_assembly_wires_step_stats_hub(hub):
 
     vLLM 加载路径只传 vllm_config/role/kv_cache_config 三个位置参数：调度
     进程侧构造期按缺省开关注册 StepStatsHub，stats 参数保持 None；引擎每步
-    调钩子，首步无前值返回 None，之后每步返回相邻调用的时钟差（秒口径）。
+    先经 build_connector_meta 上报本步批组成，再调钩子取步时间，首步无前值
+    返回 None，之后连续两个纯 decode 步的时钟差按秒口径返回（D212）。
     """
     _arm_hub(hub)
     clock = FakeClock()
     connector, _ = _make_connector(set(), clock=clock)
 
     assert connector._stats is not None
+    connector._hook_reporter.on_step(decode_batch=4, prefill_tokens=0)
     assert connector.get_kv_connector_stats() is None
     clock.advance(20)
+    connector._hook_reporter.on_step(decode_batch=4, prefill_tokens=0)
     st = connector.get_kv_connector_stats()
     assert st.data == {"decode_step_time_seconds_sum": 0.02, "decode_step_count": 1}
 
@@ -1033,16 +1181,22 @@ def test_production_stats_window_matches_stats_call_frequency(hub):
         set(), clock=clock, extra={"control_window_steps": 3}
     )
     loop = connector._stats._loop
+    reporter = connector._hook_reporter
 
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     assert connector.get_kv_connector_stats() is None  # 首步无前值不喂窗
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 窗第 1 步
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 窗第 2 步
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 窗第 3 步：凑满判定一次
     assert loop._baseline.estimate_s == pytest.approx(0.02)
     clock.advance(20)
+    reporter.on_step(decode_batch=4, prefill_tokens=0)
     connector.get_kv_connector_stats()  # 新窗第 1 步
     assert loop._steps == [0.02]
 
@@ -1077,17 +1231,6 @@ def test_get_kv_connector_stats_no_reading_returns_none(hub):
 # --------------------------------------------------------------- 决策挂接（9.3 计划 test_upstream 行）
 
 
-class FakeDecisionCall:
-    """注入的决策调用：回放预设响应，记录请求。"""
-
-    def __init__(self, response=None) -> None:
-        self.response = response
-        self.requests: list = []
-
-    def __call__(self, request, timeout):
-        self.requests.append(request)
-        return self.response
-
 
 def _decision_response(action, groups=()):
     resp = decision_pb2.DecisionQueryResponse(action=action)
@@ -1116,6 +1259,7 @@ def test_hit_query_goes_through_decision_client(hub):
         set(),
         lookup=lookup,
         decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
     request = _real_request("r1", hashes)
@@ -1141,6 +1285,7 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
         set(),
         lookup=FakeLookup(set()),
         decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
     request = _real_request("r1", hashes)
@@ -1150,7 +1295,599 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
     assert call.requests[0].prefix_hashes == keys[1:]
 
 
+def test_admission_rejects_retrieve_when_own_blocks_cannot_drain(hub):
+    """准入分子只算本请求块数，积压块数只作观测（P15）。
+
+    积压 10 块不再计入分子；本请求 40 块、块字节 64、速率 1 B/ms 折
+    3200ms，超过剩余 100ms，取回不划算；拒绝后同请求后续调度步不再
+    查询（D67）。积压块数仍写进读数与账本。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 10,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(40)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            (
+                (
+                    storage_pb2.BLOCK_LAYER_LOCAL,
+                    tuple((k, 1100) for k in keys),
+                ),
+            ),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", _hashes(40))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert len(call.requests) == 1
+    queue_blocks, est_ms, remaining_ms, rate = connector._admission_overrun(
+        40, tuple(1100 for _ in range(40))
+    )
+    assert (queue_blocks, est_ms, remaining_ms, rate) == (10, 3200, 100, 1)
+
+
+def test_admission_allows_retrieve_when_queue_fits_deadline(hub):
+    """准入排队校验放行：积压为空、本请求 64ms 折时低于剩余 4000ms，正常取回。"""
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 0,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(2)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", _hashes(2))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)
+
+
+def test_admission_uses_configured_block_bytes_without_worker_binding(hub):
+    """多进程形态：调度进程装配中心无 worker 绑定，块字节按配置键取。
+
+    引擎侧 extra_config 携带 block_bytes 时准入校验仍能折算排空时间，
+    不因 hub.block_bytes 为空而放行超期取回（D212）。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    hub.bind_transfer(registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 10,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(2)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 1500),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+        extra={"block_bytes": 64},
+    )
+    request = _real_request("r1", _hashes(2))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+
+
+def test_admission_counts_sibling_reservation_in_rate_demand(hub):
+    """准入速率分母计入同一步已放行未登记的兄弟请求（D212、P15）。
+
+    表值能力 10 B/ms、块字节 64、期限剩 500ms：首个 40 块请求折需 6 B/ms，
+    按 10 B/ms 放行；其块尚未登记时第二个 40 块请求的可用能力只剩 4 B/ms，
+    排空 800ms 超过 500ms，改走重算。预留块只压分母，不再计排队分子。
+    """
+
+    class _ZeroRateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 0
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
+    keys = [h.hex() for h in _hashes(40)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, tuple((k, 1500) for k in keys)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    connector._fetch_capacity_bytes_per_ms = 10
+    first = _real_request("r1", _hashes(40))
+    second = _real_request("r2", _hashes(40))
+
+    assert connector.get_num_new_matched_tokens(first, 0) == (160, False)
+    assert connector._admission_reserved["r1"][0] == 40
+    # 首个请求的块尚未登记，第二个请求的可用能力必须扣掉它的需求份额。
+    assert connector.get_num_new_matched_tokens(second, 0) == (0, False)
+    assert "r2" not in connector._admission_reserved
+
+
+def test_registration_reanchors_deadline_to_register_time(hub):
+    """登记时刻按查询锚点取出预算后重锚（D214）。
+
+    查询时刻 1000、期限 5000（预算 4000）；登记时刻 7000，期限重锚为
+    11000（now+4000），查询到登记的 6 秒调度等待不消耗取回预算。
+    """
+    clock = FakeClock(1000)
+    _arm_hub(hub, registrar=lambda binding: None)
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=clock,
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)
+
+    clock.advance(6000)
+    connector.update_state_after_alloc(request, _real_blocks([5]), 4)
+
+    binding = connector._bindings["r1"]
+    assert binding.deadline_ms == 11000
+    assert binding.block_deadlines == (11000,)
+
+
+def test_registration_rejects_budget_above_cap(hub):
+    """重锚预算超过绝对上限时不放行（D214）：释放预留、保留失败登记。"""
+    clock = FakeClock(1000)
+    registered = []
+    _arm_hub(hub, registrar=registered.append)
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 32000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=clock,
+        registrar=registered.append,
+    )
+    request = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)
+    binding = connector._bindings["r1"]
+    assert connector._admission_reserved
+
+    # 查询时刻 1000、期限 32000：预算 31000 超过 30 秒绝对上限。
+    clock.advance(1000)
+    connector.update_state_after_alloc(request, _real_blocks([5]), 4)
+
+    # 失败登记必须留在账上，失败计划才能经 meta 下发触发重算。
+    assert connector._bindings["r1"] is binding
+    assert connector._admission_reserved == {}
+    assert binding.phase is BindingPhase.FAILED
+    plan = connector._plan_of(binding)
+    assert plan.done is True
+    assert plan.failed_hashes == (keys[0],)
+    assert registered == []
+
+
+def test_admission_reading_excludes_enqueue_interval(hub):
+    """准入读数只按积压块与窗口速率折算，不含放行到登记间隔（D215）。
+
+    首请求登记前时钟推进 5 秒；第二个请求的 est_ms 仍只是本请求块字节
+    折算值 80ms，不叠加调度等待，EWMA 状态字段也不存在。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    clock = FakeClock(1000)
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 0,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 31000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=clock,
+        registrar=lambda binding: None,
+    )
+    first = _real_request("r1", _hashes(1))
+    # 查询时刻 1000、期限 31000：预算恰好 30000，不超过绝对上限。
+    assert connector.get_num_new_matched_tokens(first, 0) == (4, False)
+    clock.advance(5000)
+    connector.update_state_after_alloc(first, _real_blocks([5]), 4)
+    assert "r1" in connector._bindings
+    # 登记只刷新预留，不释放：预留覆盖整个请求生命周期（P15）。
+    assert "r1" in connector._admission_reserved
+
+    call.response = _decision_response(
+        decision_pb2.DECISION_ACTION_RETRIEVE,
+        ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 65000),)),),
+    )
+    second = _real_request("r2", _hashes(1))
+    assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
+    assert not hasattr(connector, "_enqueue_lag_ms")
+    queue_blocks, est_ms, remaining_ms, rate = connector._admission_reading(
+        1, (65000,)
+    )
+    assert (remaining_ms, rate) == (59000, 1)
+    # 折算只含本请求块字节；积压块数只作观测，放行到登记间隔不叠加。
+    assert est_ms == 1 * 64 * upstream._ADMISSION_SAFETY_NUM // (
+        upstream._ADMISSION_SAFETY_DEN
+    )
+    assert est_ms < 5000
+
+
+def test_admission_rejects_expired_deadline_without_rate_sample(hub):
+    """期限已过期时无条件拒绝，不受速率窗口缺样本影响（D212）。
+
+    拥塞期传输窗口可能读零，旧逻辑在缺速率样本时直接放行，已过期的取回
+    仍会进入层等待，把引擎主循环拖到分钟级。
+    """
+    _arm_hub(hub, registrar=lambda binding: None)
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 900),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+
+    request = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert connector._admission_reserved == {}
+
+
+def test_admission_reservation_released_on_finish_get_finished_and_abort(hub):
+    """准入预留随请求结束、终态回报与 abort 释放（D212）。
+
+    槽位未分配的放行不经登记，收尾路径不释放会把预留块永久留在账上，
+    后续请求的准入被持续压低。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    keys = [h.hex() for h in _hashes(4)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, tuple((k, 1500) for k in keys)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+
+    finished = _real_request("r1", _hashes(4))
+    assert connector.get_num_new_matched_tokens(finished, 0) == (16, False)
+    assert connector._admission_reserved
+    connector.request_finished(finished, [])
+    assert connector._admission_reserved == {}
+
+    recving = _real_request("r2", _hashes(4))
+    assert connector.get_num_new_matched_tokens(recving, 0) == (16, False)
+    connector.get_finished({"r2"})
+    assert connector._admission_reserved == {}
+
+    aborted = _real_request("r3", _hashes(4))
+    assert connector.get_num_new_matched_tokens(aborted, 0) == (16, False)
+    connector.on_request_abort(
+        AbortEvent(
+            request_id="r3",
+            completed_block_ids=frozenset(),
+            prefix_depth=0,
+            transferred_bytes=0,
+        )
+    )
+    assert connector._admission_reserved == {}
+
+
+def test_registered_request_keeps_reserved_rate_for_later_admission(
+    hub, tmp_path, monkeypatch
+):
+    """P15：A 登记后预留不释放，B 准入按 table_reserved 扣减能力。
+
+    表能力 966367 B/ms；A 登记 1 块、重锚期限剩 4000ms，折算需求 1 B/ms。
+    B 准入来源记 table_reserved，速率低于空载表值。
+    """
+
+    class _ZeroRateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 0
+
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    connector._fetch_capacity_bytes_per_ms = 966367
+    first = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(first, 0) == (4, False)
+    connector.update_state_after_alloc(first, _real_blocks([5]), 4)
+    assert "r1" in connector._admission_reserved
+
+    second = _real_request("r2", _hashes(1))
+    assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
+
+    admission = [
+        event
+        for event in _ledger_events(ledger_path)
+        if event["event"] == "admission"
+    ]
+    assert [event["request_id"] for event in admission] == ["r1", "r2"]
+    assert admission[0]["rate_source"] == "table_capacity"
+    assert admission[1]["rate_source"] == "table_reserved"
+    assert admission[1]["rate_bytes_per_ms"] < 966367
+
+
+def test_reserved_rate_returns_to_capacity_after_request_finishes(
+    hub, tmp_path, monkeypatch
+):
+    """P15：A 完成后预留释放，B 准入恢复 table_capacity。"""
+
+    class _ZeroRateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 0
+
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    connector._fetch_capacity_bytes_per_ms = 966367
+    first = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(first, 0) == (4, False)
+    connector.update_state_after_alloc(first, _real_blocks([5]), 4)
+    assert connector._admission_rate() < 966367
+    assert connector._admission_rate_source() == "table_reserved"
+
+    connector.request_finished(first, [])
+    assert connector._admission_reserved == {}
+    assert connector._admission_rate() == 966367
+    assert connector._admission_rate_source() == "table_capacity"
+
+    second = _real_request("r2", _hashes(1))
+    assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
+    admission = [
+        event
+        for event in _ledger_events(ledger_path)
+        if event["event"] == "admission"
+    ]
+    assert admission[-1]["request_id"] == "r2"
+    assert admission[-1]["rate_source"] == "table_capacity"
+    assert admission[-1]["rate_bytes_per_ms"] == 966367
+
+
+def test_registration_refreshes_reservation_without_releasing(hub):
+    """P15：登记只刷新预留块数与重锚期限，done/abort 才释放。"""
+
+    clock = FakeClock(1000)
+    _arm_hub(hub, registrar=lambda binding: None)
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=clock,
+        registrar=lambda binding: None,
+    )
+    first = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(first, 0) == (4, False)
+    assert connector._admission_reserved["r1"] == (1, 1000, 5000)
+
+    clock.advance(500)
+    connector.update_state_after_alloc(first, _real_blocks([5]), 4)
+    assert connector._admission_reserved["r1"] == (1, 1500, 5500)
+    connector.request_finished(first, [])
+    assert "r1" not in connector._admission_reserved
+
+    second = _real_request("r2", _hashes(1))
+    assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
+    connector.update_state_after_alloc(second, _real_blocks([6]), 4)
+    assert "r2" in connector._admission_reserved
+    connector.on_request_abort(
+        AbortEvent(
+            request_id="r2",
+            completed_block_ids=frozenset(),
+            prefix_depth=0,
+            transferred_bytes=0,
+        )
+    )
+    assert "r2" not in connector._admission_reserved
+
+
+def test_recompute_decision_queried_once_per_request(hub):
+    """重算结论按请求登记一次，后续调度步不再查询决策服务（D67）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    call = FakeDecisionCall(
+        _decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE)
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert connector.get_num_new_matched_tokens(request, BLOCK_SIZE) == (0, False)
+
+    assert len(call.requests) == 1
+
+
+def test_recompute_decision_cleared_after_request_finished(hub):
+    """请求结束清除重算登记：同一请求号再次进入查询口重新查询（D67）。
+
+    登记只约束本请求的后续调度步；请求号在下一轮复用时，上一轮结论不得
+    吞掉下一轮的决策查询。
+    """
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    call = FakeDecisionCall(
+        _decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE)
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", hashes)
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    connector.request_finished(request, [])
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert len(call.requests) == 2
+
+    # 终态回报路径同样清除登记：request_finished 未覆盖的收尾也能重新查询。
+    connector.get_finished({"r1"})
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert len(call.requests) == 3
+
+
 # --------------------------------------------------------------- 期限撤读改重算（D71/D59/D61）
+
+
+def test_deadline_reattaches_to_alloc_clock_placeholder_path(hub):
+    """占位路径（未配置决策地址）期限同样重锚到登记时刻（D214）。
+
+    deadline_provider 以查询时刻生成期限；登记时以查询锚点取出相对预算
+    再重锚到登记时刻，命中查询与传输登记之间的调度等待不消耗取回预算。
+    """
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(2000)
+    connector, _ = _make_connector(
+        set(keys), clock=clock, deadline_ms=500, registrar=lambda binding: None
+    )
+
+    request = _real_request("r1", hashes)
+    tokens, _ = connector.get_num_new_matched_tokens(request, 0)
+    assert tokens == 8
+
+    clock.advance(1000)
+    connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
+
+    binding = connector._bindings["r1"]
+    # 查询时刻 2000 的期限 2500 即预算 500，登记时刻 3000 重锚为 3500。
+    assert binding.deadline_ms == 3500
 
 
 def test_deadline_expiry_retract_flows_to_recompute(hub):
@@ -1188,7 +1925,7 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
         table,
         pool,
         clock,
-        lambda block: sent.append(block.block_id),
+        lambda batch: sent.extend(block.block_id for block in batch),
         lambda abort: None,
         connector.on_request_done,
         8,
@@ -1231,6 +1968,99 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
     assert results.finished_recving == {"r1"}
     assert results.failed_recving == {"r1"}
     assert worker.get_block_ids_with_load_errors() == {7, 8}
+
+
+class FakeDecisionCall:
+    """注入的决策调用桩：回放预设响应，记录请求（对齐 test_decision 桩语义）。"""
+
+    def __init__(self, response=None, error=None) -> None:
+        self.response = response
+        self.error = error
+        self.requests: list = []
+
+    def __call__(self, request, timeout):
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+def test_deadline_abort_waits_at_least_one_transfer_step(hub):
+    """期限重锚后取回批次至少推进一步再撤读（D71 锚点口径回归）。
+
+    现场回归锚点：重锚版 D71 期限是绝对时刻平移，锚点差值只补调度等待，
+    相对预算（等待项加重算项）恒为正；调度器 tick 首轮必须先出队发送，
+    不能在发送前就按期限撤读。按现场形态注入决策逐块期限（期限远大于
+    锚点差值，平移后期限仍在时钟之后），真调度器接登记回调，首轮 tick
+    出队发送，时钟越期后 tick 撤读，块必须真发出去过。
+    """
+    from kvferry_connector.buffer import PinnedPool
+    from kvferry_connector.config import TransferConfig
+    from kvferry_connector.scheduler import Scheduler
+    from kvferry_connector.state import BlockTable
+
+    hashes = _hashes(3)
+    keys = [h.hex() for h in hashes]
+    clock = FakeClock(1000)
+    # 决策期限 9900：锚点差值 3000 平移后为 12900，相对预算 8900ms，恒为正。
+    response = decision_pb2.DecisionQueryResponse(action=decision_pb2.DECISION_ACTION_RETRIEVE)
+    group = response.layer_blocks.add(layer=storage_pb2.BLOCK_LAYER_LOCAL)
+    for key in keys:
+        entry = group.blocks.add()
+        entry.block_hash = key
+        entry.deadline_ms = 9900
+    report = FakeReport()
+    connector, _ = _make_connector(
+        set(),
+        clock=clock,
+        decision=DecisionClient(FakeDecisionCall(response), clock=FakeClock(1000)),
+        report=report,
+        deadline_ms=500,
+    )
+
+    table = BlockTable()
+    block_bytes = 64
+    pool = PinnedPool(4 * block_bytes, block_bytes)
+    sent: list[str] = []
+    sched = Scheduler(
+        TransferConfig(inflight_blocks_cap=8),
+        table,
+        pool,
+        clock,
+        lambda batch: sent.extend(block.block_id for block in batch),
+        lambda abort: None,
+        connector.on_request_done,
+        8,
+    )
+    _arm_hub(hub, lookup=FakeLookup(set(keys)))
+    connector.set_registrar(SchedulerRegistrar(sched, source_node="nodeA"))
+
+    # 该用例验证 D139 留尾本身：12 token（3 块整对齐）放行前 2 块，尾块
+    # 本地算；不走带尾 token 的 _real_request（那样 3 块全命中）。
+    request = Request(
+        request_id="r1",
+        prompt_token_ids=list(range(3 * BLOCK_SIZE)),
+        sampling_params=SamplingParams(max_tokens=2),
+        pooling_params=None,
+        block_hashes=hashes,
+    )
+    _hit_and_register(connector, request, [7, 8])
+    fetch_keys = keys[:2]
+
+    # 入队即首轮 tick（SchedulerRegistrar 语义）：期限未到，块必须已出队
+    # 发送，而不是入队即过期直接撤读。
+    assert sent == fetch_keys
+    sched.tick()
+    assert sent == fetch_keys
+
+    clock.advance(9000)
+    sched.tick()
+    binding = connector._bindings["r1"]
+    assert binding.phase is BindingPhase.DONE
+    assert binding.done_event.failed_block_ids == frozenset(fetch_keys)
+    assert report.calls == [
+        ("r1", 10000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_DEADLINE_MISSED)
+    ]
 
 # --------------------------------------------------------------- 路径装配
 
@@ -1345,3 +2175,263 @@ def test_no_block_tracker_bounded(hub):
     assert len(connector._no_block_seen) == upstream._NO_BLOCK_TRACE_LIMIT
     assert "r0" not in connector._no_block_seen
     assert f"r{total - 1}" in connector._no_block_seen
+
+def _ledger_events(path):
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def test_admission_reject_writes_ledger(hub, tmp_path, monkeypatch):
+    """准入拒绝分支落 admission 账本（M1）：字段取 _admission_overrun 读数。"""
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 10,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(40)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            (
+                (
+                    storage_pb2.BLOCK_LAYER_LOCAL,
+                    tuple((k, 1100) for k in keys),
+                ),
+            ),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", _hashes(40))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    events = _ledger_events(ledger_path)
+    admission = [event for event in events if event["event"] == "admission"]
+    assert len(admission) == 1
+    assert admission[0]["request_id"] == "r1"
+    assert admission[0]["result"] == "reject"
+    assert admission[0]["reason"] == "queue_overrun"
+    assert admission[0]["queue_blocks"] == 10
+    # 分子只算本请求 40 块：40×64×5/4/1 = 3200ms。
+    assert admission[0]["est_ms"] == 3200
+    assert admission[0]["remaining_ms"] == 100
+    assert admission[0]["rate_bytes_per_ms"] == 1
+
+
+def test_admission_admit_and_register_write_ledger(hub, tmp_path, monkeypatch):
+    """准入放行与登记分支落账本（M1）：放行记 rate/queue/est/remaining，登记
+    记期限平移读数。"""
+
+    class _RateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 1
+
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
+    hub.note_transfer_scheduler(
+        SimpleNamespace(
+            pending_block_count=lambda: 0,
+            inflight_block_count=lambda: 0,
+            full_cap=lambda: 73,
+        )
+    )
+    keys = [h.hex() for h in _hashes(2)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    request = _real_request("r1", _hashes(2))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)
+    connector.update_state_after_alloc(request, _real_blocks([50, 51]), 8)
+    events = _ledger_events(ledger_path)
+    admission = [event for event in events if event["event"] == "admission"]
+    assert len(admission) == 1
+    assert admission[0]["result"] == "admit"
+    assert admission[0]["queue_blocks"] == 0
+    assert admission[0]["rate_bytes_per_ms"] == 1
+    assert admission[0]["est_ms"] == 80
+    assert admission[0]["remaining_ms"] == 4000
+    assert "lag_ms" not in admission[0]
+    register = [event for event in events if event["event"] == "register"]
+    assert len(register) == 1
+    assert register[0]["request_id"] == "r1"
+    assert register[0]["blocks"] == 1
+    assert register[0]["deadline_ms"] == 5000
+    assert register[0]["remaining_ms"] == 4000
+    assert register[0]["budget_ms"] == 4000
+    assert register[0]["reanchored"] is True
+
+
+def test_admission_rate_uses_table_capacity_minus_occupancy(hub):
+    """P13 口径：准入速率取静态能力上限减窗口实际占用。
+
+    有表值时，窗口无样本按空载能力（table_capacity），有样本按差值
+    （table_remaining）；占用超过能力按 0.9 上限钳住，剩余保留一成。
+    表不可用时保持既有窗口/兜底降级。
+    """
+
+    class _RateFetch(_DummyFetch):
+        def __init__(self, rate: int) -> None:
+            self._rate = rate
+
+        def inflight_bytes_per_ms(self) -> int:
+            return self._rate
+
+    def _rate_for(capacity, occupancy):
+        fetch = _RateFetch(occupancy)
+        _arm_hub(hub, registrar=lambda binding: None, fetch=fetch)
+        connector, _ = _make_connector(set(), lookup=FakeLookup(set()))
+        connector._fetch_capacity_bytes_per_ms = capacity
+        return connector._admission_rate(), connector._admission_rate_source()
+
+    assert _rate_for(1000, 0) == (1000, "table_capacity")
+    assert _rate_for(1000, 400) == (600, "table_remaining")
+    # 占用超过能力时钳到 0.9，剩余至少一成。
+    assert _rate_for(1000, 1500) == (99, "table_remaining")
+    # 表不可用：窗口有样本用窗口，无样本用低端兜底。
+    assert _rate_for(None, 400) == (400, "window")
+    assert _rate_for(None, 0) == (
+        upstream._ADMISSION_RATE_FLOOR_BYTES_PER_MS,
+        "floor",
+    )
+
+
+def test_admission_rate_counts_reserved_demand_when_window_empty(hub):
+    """P15 口径：窗口无完成样本但在途预留存在时，准入速率低于空载能力。
+
+    124 块 × 64B、期限剩 1000ms 折算需求 8 B/ms；表值 1000 B/ms 的剩余能力
+    按 992 B/ms 计，不再按空载 1000 B/ms 放行。预留释放后恢复空载读数。
+    """
+
+    class _ZeroRateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 0
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
+    connector, _ = _make_connector(
+        set(), lookup=FakeLookup(set()), clock=FakeClock(1000)
+    )
+    connector._fetch_capacity_bytes_per_ms = 1000
+
+    # 无在途：空载表值。
+    assert connector._admission_rate() == 1000
+    assert connector._admission_rate_source() == "table_capacity"
+
+    connector._note_admission_grant("r1", 124, 2000)
+    rate = connector._admission_rate()
+    assert rate < 1000
+    assert rate == 992
+    assert connector._admission_rate_source() == "table_reserved"
+
+    # 在途请求结束（登记或收尾释放）后速率恢复空载能力。
+    connector._release_admission_grant("r1")
+    assert connector._admission_rate() == 1000
+    assert connector._admission_rate_source() == "table_capacity"
+
+
+def test_admission_ledger_marks_reserved_rate_source(hub, tmp_path, monkeypatch):
+    """P15：预留需求参与估算时，准入账本的 rate_source 记 table_reserved。"""
+
+    class _ZeroRateFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 0
+
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
+    keys = [h.hex() for h in _hashes(1)]
+    call = FakeDecisionCall(
+        _decision_response(
+            decision_pb2.DECISION_ACTION_RETRIEVE,
+            ((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
+        )
+    )
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set()),
+        decision=DecisionClient(call, clock=FakeClock(1000)),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
+    )
+    connector._fetch_capacity_bytes_per_ms = 1000
+
+    first = _real_request("r1", _hashes(1))
+    assert connector.get_num_new_matched_tokens(first, 0) == (4, False)
+    second = _real_request("r2", _hashes(1))
+    assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
+
+    admission = [
+        event
+        for event in _ledger_events(ledger_path)
+        if event["event"] == "admission"
+    ]
+    assert [event["request_id"] for event in admission] == ["r1", "r2"]
+    assert admission[0]["rate_source"] == "table_capacity"
+    # 首个请求尚未登记，第二个请求的估算扣掉它的需求份额。
+    assert admission[1]["rate_source"] == "table_reserved"
+    assert admission[1]["rate_bytes_per_ms"] == 999
+
+
+def _kv_pool_config(num_blocks: int, block_bytes: int):
+    """构造只供块字节与池容量推导用的缓存布局（P14）。"""
+    return SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=["layer0"],
+                offset=0,
+                layer_stride=num_blocks * block_bytes,
+                block_stride=block_bytes,
+            )
+        ],
+    )
+
+
+def test_recv_buffer_default_derived_from_kv_pool():
+    """P14：接收中转区缺省容量按引擎 KV 池容量推导，大于旧缺省 64MiB。"""
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+
+    cfg = upstream._build_transfer_config({}, kv_cache_config)
+
+    assert cfg.recv_buffer_mib == 256
+    assert cfg.recv_buffer_mib > 64
+
+
+def test_recv_buffer_explicit_config_wins_over_kv_pool():
+    """P14：显式配置 recv_buffer_mib 时以显式值为准，不按池容量覆盖。"""
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+
+    cfg = upstream._build_transfer_config(
+        {"recv_buffer_mib": 7}, kv_cache_config
+    )
+
+    assert cfg.recv_buffer_mib == 7

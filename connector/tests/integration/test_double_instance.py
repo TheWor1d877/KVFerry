@@ -25,6 +25,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import grpc
 import pytest
@@ -35,12 +36,21 @@ from kvferry_connector.buffer import PinnedPool
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.conn import connect, send_frame
 from kvferry_connector.frame import FRAME_REQUEST, Frame
+from kvferry_connector.lookup import GrpcLookupClient
+from kvferry_connector.rdma import (
+    LANDING_HOST,
+    LoopbackVerbs,
+    RdmaTransferEngine,
+    StagingReceiptClient,
+)
 from kvferry_connector.scheduler import AbortEvent, RequestDoneEvent, Scheduler
 from kvferry_connector.state import BlockTable
 
 REPO = Path(__file__).resolve().parents[3]
 RECORDS_PATH = os.environ.get("KVFERRY_DEMO_RECORDS", "")
 RATE_LIMIT_MBPS = int(os.environ.get("KVFERRY_DEMO_RATE", "20"))
+# 数据通道路径（D60）：tcp 或 rdma，由装置脚本注入；缺省 tcp 保持既有形态。
+TRANSFER_PATH = os.environ.get("KVFERRY_DEMO_TRANSFER_PATH", "tcp")
 GRPC_TIMEOUT_S = 20.0
 PORT_WAIT_S = 30.0
 
@@ -136,12 +146,14 @@ class StorageHandle:
         transfer_addr: str,
         block_bytes: int,
         proc: subprocess.Popen | None = None,
+        log_path: str = "",
     ) -> None:
         self.node_id = node_id
         self.grpc_addr = grpc_addr
         self.transfer_addr = transfer_addr
         self.block_bytes = block_bytes
         self.proc = proc
+        self.log_path = log_path
 
 
 def _seed_blocks(handle: StorageHandle, channel, count: int) -> list[str]:
@@ -199,6 +211,8 @@ class Pipeline:
         self.late_writes: list[str] = []
         self.aborts: list[AbortEvent] = []
         self.dones: list[RequestDoneEvent] = []
+        # 发出的取回指令条数（D56）：路径切换对账按指令与完成事件条数对账。
+        self.sent = 0
         self.sock = connect(handle.transfer_addr)
         self.assembly = Assembly(self.pool, self._copy_to_hbm, self._on_complete)
         self.sched = Scheduler(
@@ -212,15 +226,18 @@ class Pipeline:
             cap,
         )
 
-    def _send_request(self, block) -> None:
-        send_frame(
-            self.sock,
-            Frame(
-                type=FRAME_REQUEST,
-                block_id=block.block_id,
-                segment_offset=self.offset_of[block.block_id],
-            ),
-        )
+    def _send_request(self, batch) -> None:
+        # 发送回调按批交付（R129）：测试桩逐块发整块请求帧，逐块计数对账。
+        for block in batch:
+            self.sent += 1
+            send_frame(
+                self.sock,
+                Frame(
+                    type=FRAME_REQUEST,
+                    block_id=block.block_id,
+                    segment_offset=self.offset_of[block.block_id],
+                ),
+            )
 
     def _copy_to_hbm(self, payload: memoryview, block_id: str, _offset: int) -> None:
         if self.aborted:
@@ -277,6 +294,8 @@ def _spawn_storage(
     grpc_port, transfer_port = _free_port(), _free_port()
     config_path = workdir / f"config-{node_id}.yaml"
     spec_path = workdir / f"spec-{node_id}.json"
+    # rdma 路径下 LookupBlocks 命中先暂存进读缓存并回注册地址（D184），读缓存须开启。
+    read_cache_bytes = 268435456 if TRANSFER_PATH == "rdma" else 0
     config_path.write_text(
         "\n".join(
             [
@@ -288,9 +307,10 @@ def _spawn_storage(
                 "engine_endpoint: 127.0.0.1:0",
                 f"listen: 127.0.0.1:{grpc_port}",
                 f"transfer_listen: 127.0.0.1:{transfer_port}",
+                f"transfer_path: {TRANSFER_PATH}",
                 f"rate_limit_mbps: {rate_mbps}",
                 "heartbeat_interval_s: 30",
-                "read_cache_bytes: 0",
+                f"read_cache_bytes: {read_cache_bytes}",
             ]
         )
         + "\n",
@@ -308,7 +328,8 @@ def _spawn_storage(
         + "\n",
         encoding="utf-8",
     )
-    with (workdir / f"storage-{node_id}.log").open("wb") as logf:
+    log_path = workdir / f"storage-{node_id}.log"
+    with log_path.open("wb") as logf:
         proc = subprocess.Popen(
             [str(bin_path), "--config", str(config_path), "--spec-file", str(spec_path)],
             stdout=logf,
@@ -322,7 +343,12 @@ def _spawn_storage(
         proc.wait(timeout=10)
         raise
     return StorageHandle(
-        node_id, f"127.0.0.1:{grpc_port}", f"127.0.0.1:{transfer_port}", block_bytes, proc
+        node_id,
+        f"127.0.0.1:{grpc_port}",
+        f"127.0.0.1:{transfer_port}",
+        block_bytes,
+        proc,
+        log_path=str(log_path),
     )
 
 
@@ -342,12 +368,14 @@ def _reuse_cluster() -> Cluster:
         grpc_addr=os.environ["KVFERRY_DEMO_A_GRPC"],
         transfer_addr=os.environ["KVFERRY_DEMO_A_TRANSFER"],
         block_bytes=int(os.environ.get("KVFERRY_DEMO_A_BLOCK_BYTES", "262144")),
+        log_path=os.environ.get("KVFERRY_DEMO_A_LOG", ""),
     )
     b = StorageHandle(
         node_id=os.environ.get("KVFERRY_DEMO_B_NODE_ID", "storage-node-b"),
         grpc_addr=os.environ["KVFERRY_DEMO_B_GRPC"],
         transfer_addr=os.environ["KVFERRY_DEMO_B_TRANSFER"],
         block_bytes=int(os.environ.get("KVFERRY_DEMO_B_BLOCK_BYTES", "65536")),
+        log_path=os.environ.get("KVFERRY_DEMO_B_LOG", ""),
     )
     return Cluster(a, b)
 
@@ -572,3 +600,188 @@ def test_rate_limit_bandwidth(cluster):
         )
     finally:
         pipe.close()
+
+def _get_block(channel, spec, block_hash: str) -> bytes:
+    stub = _unary(channel, "GetBlock", storage_pb2.GetBlockRequest, storage_pb2.GetBlockResponse)
+    resp = stub(
+        storage_pb2.GetBlockRequest(block_hash=block_hash, spec=spec),
+        timeout=GRPC_TIMEOUT_S,
+    )
+    return resp.block_data
+
+
+class _AddrLedger:
+    """lookup 包装账本（D184）：登记命中项的注册地址到块哈希映射，供回环
+    READ 按 (地址, rkey, 长度) 寻址定位块字节；登记只经 engine.register 的
+    一次批量查询，避免重复暂存抬高引用计数。"""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.addr_of: dict[int, str] = {}
+
+    def lookup(self, hashes):
+        results = self._inner.lookup(hashes)
+        for result in results:
+            if result.found:
+                self.addr_of[result.mem_addr] = result.block_hash
+        return results
+
+
+def _staging_release_probe(log_path: str, request_id: str) -> tuple[dict | None, int]:
+    """从实例日志取该请求的暂存释放行与最后一次批量查询的暂存水位（D184）。
+
+    水位取释放前最后一条 lookupblocks returned 的 staging_bytes：装置顺序执行，
+    该行即取回批量查询的水位，与释放行的差值即取回块的暂存字节。
+    """
+    released = None
+    staged_before = 0
+    if log_path and os.path.exists(log_path):
+        with open(log_path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("msg") == "lookupblocks returned":
+                    staged_before = int(entry.get("staging_bytes") or 0)
+                elif (
+                    entry.get("msg") == "rdma staging released"
+                    and entry.get("request_id") == request_id
+                ):
+                    released = entry
+    return released, staged_before
+
+
+def _run_rdma_round(handle, channel, request_id: str, count: int) -> dict:
+    """rdma 路径取回一轮（D121 回环形态）：LookupBlocks 暂存回地址 → 回环
+    READ 直读进主机中转落点（本机无 GPUDirect，落点固定主机中转档，R119）→
+    读完成回执触发暂存释放（D184）。返回对账读数。"""
+    bb = handle.block_bytes
+    hashes = _seed_blocks(handle, channel, count)
+    ledger = _AddrLedger(GrpcLookupClient(channel, timeout_ms=GRPC_TIMEOUT_S * 1000))
+    spec = storage_pb2.KVSpec(
+        block_bytes=bb, kv_precision="fp16", bytes_per_token=64, alignment_pad=0
+    )
+
+    def reader(addr: int, _rkey: int, length: int) -> bytes | None:
+        block_hash = ledger.addr_of.get(addr)
+        if block_hash is None:
+            return None
+        return _get_block(channel, spec, block_hash)[:length]
+
+    done_events: list[RequestDoneEvent] = []
+    device = LoopbackVerbs(reader)
+    engine = RdmaTransferEngine(
+        storage_addr=handle.grpc_addr,
+        transfer_addr=handle.transfer_addr,
+        lookup=ledger,
+        cfg=TransferConfig(
+            transfer_path="rdma",
+            recv_buffer_mib=2,
+            rdma_qp_count=2,
+            rdma_ack_timeout_ms=2000,
+        ),
+        block_bytes=bb,
+        device=device,
+        receipt=StagingReceiptClient.with_addr(handle.grpc_addr, timeout_ms=2000),
+        on_request_done=done_events.append,
+    )
+    try:
+        # 无 GPUDirect 时按主机中转跑通：回环装置落点为主机中转档（R119）。
+        assert engine.landing_mode == LANDING_HOST
+        binding = SimpleNamespace(
+            request_id=request_id,
+            block_hashes=tuple(hashes),
+            block_size=16,
+            start_block=0,
+            matched_blocks=len(hashes),
+            # 占位路径替身（D56）：无逐块期限与逐块来源，期限回退 deadline_ms。
+            block_deadlines=(),
+            block_nodes=(),
+            source_node=handle.node_id,
+            deadline_ms=None,
+        )
+        engine.register(binding)
+        deadline = time.monotonic() + 30
+        while not done_events and time.monotonic() < deadline:
+            engine.tick()
+            time.sleep(0.005)
+        assert len(done_events) == 1
+        done = done_events[0]
+        assert done.request_id == request_id
+        assert done.completed_block_ids == frozenset(hashes)
+        assert done.failed_block_ids == frozenset()
+        assert done.transferred_bytes == count * bb
+        # 主机中转档落点留块字节快照（R119）：逐块与预置字节对账。
+        for seq, block_hash in enumerate(hashes):
+            assert bytes(engine.data(block_hash)) == _block_payload(bb, seq)
+        # 读完成回执触发暂存释放（D184）：实例日志出现该请求的释放行，释放后
+        # 暂存水位回落取回块字节数即暂存无残留（回执、撤读、rkey 超期三源取
+        # 回执源；tcp 路径取回的暂存由 rkey 超期源回收，不在此对账）。
+        released = None
+        staged_before = 0
+        wait_deadline = time.monotonic() + 10
+        while released is None and time.monotonic() < wait_deadline:
+            released, staged_before = _staging_release_probe(handle.log_path, request_id)
+            if released is None:
+                time.sleep(0.05)
+        assert released is not None, (
+            "read completion receipt must release staging (D184)"
+        )
+        assert released.get("blocks") == count
+        assert released.get("staging_bytes") == staged_before - count * bb
+        return {
+            "instructions": len(device.read_log),
+            "completed_events": len(done_events),
+            "completed_blocks": len(done.completed_block_ids),
+            "landing": engine.landing_mode,
+        }
+    finally:
+        engine.close()
+
+
+def test_path_switch_parity(cluster):
+    """路径切换对账（D56）：tcp 与 rdma 各跑一轮取回，对账指令与完成事件条数。
+
+    tcp 装置只跑 tcp 轮；rdma 装置（transfer_path=rdma，D121）两轮都跑，rdma
+    轮按回环口径完成取回与暂存释放，两轮条数一致即切换前后行为一致。
+    """
+    handle, channel = cluster.b, cluster.b_channel
+    count = 3
+    rdma_round: dict | None = None
+    if TRANSFER_PATH == "rdma":
+        rdma_round = _run_rdma_round(handle, channel, "req-parity-rdma", count)
+
+    # tcp 轮：同一装置按既有帧形态取回，指令条数经请求帧计数。
+    hashes = _seed_blocks(handle, channel, count)
+    deadline = _now_ms() + 600_000
+    pipe = Pipeline(handle, channel, "req-parity-tcp", hashes, deadline, _now_ms, cap=2, slots=3)
+    try:
+        pipe.sched.enqueue(
+            "req-parity-tcp",
+            [(h, seq, deadline) for seq, h in enumerate(hashes)],
+            handle.node_id,
+        )
+        pipe.sched.tick()
+        assert pipe.receive_one() and pipe.receive_one()
+        pipe.sched.tick()
+        assert pipe.receive_one()
+        assert len(pipe.dones) == 1
+        tcp_round = {
+            "instructions": pipe.sent,
+            "completed_events": len(pipe.dones),
+            "completed_blocks": len(pipe.dones[0].completed_block_ids),
+        }
+    finally:
+        pipe.close()
+
+    record: dict = {"status": "ok", "rounds": {"tcp": tcp_round}}
+    if rdma_round is not None:
+        landing = rdma_round.pop("landing")
+        assert tcp_round["instructions"] == rdma_round["instructions"] == count
+        assert tcp_round["completed_events"] == rdma_round["completed_events"] == 1
+        assert tcp_round["completed_blocks"] == rdma_round["completed_blocks"] == count
+        record["rounds"]["rdma"] = rdma_round
+        record["parity"] = True
+        record["landing"] = landing
+    _record("path_switch_parity", record)

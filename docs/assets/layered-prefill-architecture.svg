@@ -47,7 +47,7 @@
   <!-- ① 传输调度器侧 -->
   <rect x="52" y="158" width="348" height="70" rx="9" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
   <text x="68" y="180" class="t">取回指令</text>
-  <text x="68" y="198" class="b">每块携层序号与层号基线（D108）</text>
+  <text x="68" y="198" class="b">块内层段由传输寻址本地推导</text>
   <text x="68" y="214" class="s">层序交付的入口字段，随批次下发</text>
 
   <rect x="52" y="244" width="348" height="70" rx="9" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>

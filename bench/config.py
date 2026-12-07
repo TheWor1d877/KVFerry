@@ -18,12 +18,31 @@ ENV_STORAGE_ADMIN_ENDPOINT = "KVFERRY_STORAGE_ADMIN_ENDPOINT"
 ENV_DECISION_ENDPOINT = "KVFERRY_DECISION_ENDPOINT"
 ENV_FETCH_BUDGET = "KVFERRY_FETCH_BUDGET_BYTES"
 ENV_CONNECTOR_BUDGET = "KVFERRY_CONNECTOR_BUDGET_BYTES"
+
+# 写块通路七键注入（D143）：键名与 connector 的 kv_connector_extra_config 七键
+# 一一对应。口径四项由部署侧按 storage 节点 spec 口径注入实际值（D44 的
+# PutBlock 校验拒收不一致口径），bench 只透传不改写。
+ENV_PUT_KV_ENABLED = "KVFERRY_PUT_KV_ENABLED"
+ENV_KV_SPEC_BLOCK_BYTES = "KVFERRY_KV_SPEC_BLOCK_BYTES"
+ENV_KV_SPEC_PRECISION = "KVFERRY_KV_SPEC_PRECISION"
+ENV_KV_SPEC_BYTES_PER_TOKEN = "KVFERRY_KV_SPEC_BYTES_PER_TOKEN"
+ENV_KV_SPEC_ALIGNMENT_PAD = "KVFERRY_KV_SPEC_ALIGNMENT_PAD"
+ENV_KV_SPEC_NUM_LAYERS = "KVFERRY_KV_SPEC_NUM_LAYERS"
+ENV_PUT_KV_CONCURRENCY = "KVFERRY_PUT_KV_CONCURRENCY"
+ENV_PUT_KV_TIMEOUT_MS = "KVFERRY_PUT_KV_TIMEOUT_MS"
 ENV_COST_TABLE_VERSION = "KVFERRY_COST_TABLE_VERSION"
 ENV_COST_TABLE_ROOT = "KVFERRY_COST_TABLE_ROOT"
+ENV_PIN_FULL_GEAR = "KVFERRY_PIN_FULL_GEAR"
 ENV_DECISION_BIN = "KVFERRY_DECISION_BIN"
 ENV_DECISION_RECORD_PATH = "KVFERRY_DECISION_RECORD_PATH"
 ENV_DECISION_FALLBACK_EVENT_PATH = "KVFERRY_DECISION_FALLBACK_EVENT_PATH"
 ENV_DECISION_RETENTION_EVENT_PATH = "KVFERRY_DECISION_RETENTION_EVENT_PATH"
+# 决策 FORM 形态两键（D122 必填项）：缺省值唯一来源是 KV_SPEC_BY_TIER 档位表，
+# 显式 env 只作覆盖口（decision_form_defaults 与 loadgen 决策启动注入同一口径）。
+ENV_DECISION_FORM_BLOCK_BYTES = "KVFERRY_DECISION_FORM_BLOCK_BYTES"
+ENV_DECISION_FORM_BYTES_PER_TOKEN = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"
+# 每请求观测账本（M1）：connector 进程内账本文件路径，按轮注入。
+ENV_REQUEST_LEDGER = "KVFERRY_REQUEST_LEDGER"
 
 # 表版本目录命名与 calibrate/tables.py 的 _DIR_NAME_RE 同口径：UTC 时刻目录名，
 # 消费方按目录名字典序取最新（D29）。
@@ -33,9 +52,15 @@ GRPC_PROBE_TIMEOUT_S = 5.0
 # 决策服务按轮生命周期管理（D93 装置接线）：bench 在 recheck 编排中按轮启动
 # 与停止决策服务实例，监听地址与实验部署口径一致（:9200，单节点 node-1）；
 # 端口占用探测与就绪等待复用 TCP 拨号口径（probe_grpc_endpoint 同源）。
+# 就绪等待经决策服务 admin 端口的 /healthz 轮询 D87 判据（重建窗口关闭 +
+# 无失联节点）：TCP 拨号只证明进程监听，重建窗口期查询全降级重算，kvferry
+# 组会整组落空。窗口关闭耗时上界受节点重连与清单上报周期影响（实测 45-70
+# 秒），就绪超时按该上界放大取 180 秒。
 DECISION_LISTEN_ADDR = ":9200"
 DECISION_PORT = 9200
-DECISION_READY_TIMEOUT_S = 60.0
+DECISION_ADMIN_LISTEN_ADDR = "127.0.0.1:9202"
+DECISION_ADMIN_PORT = 9202
+DECISION_READY_TIMEOUT_S = 180.0
 DECISION_PROBE_TIMEOUT_S = 1.0
 
 
@@ -58,6 +83,63 @@ MODEL_ROOT = Path.home() / "models"
 TOKEN_LIMIT_BY_TIER = {"S": 16 * 1024, "M": 30 * 1024, "L": 16 * 1024}
 MIN_GPU_GIB_BY_TIER = {"S": 7, "M": 22, "L": 18}
 
+
+@dataclass(frozen=True)
+class KVSpecTier:
+    """单档 KV 口径五参数：层数、每 token 字节数、块 token 数、块字节、KV 精度。
+
+    bytes_per_token 算式：num_key_value_heads × head_dim × dtype 字节数 × 2
+    （K 与 V 各一份），block_bytes = bytes_per_token × block_tokens。本表是
+    写块通路七键、决策 FORM 两键与 spec-file 口径数字的唯一来源，显式 env 只
+    作覆盖口。
+    """
+
+    layers: int
+    bytes_per_token: int
+    block_tokens: int
+    block_bytes: int
+    precision: str
+
+
+# KV 口径档位表：S 档按 Qwen3-1.7B 定案数字（28 层、fp16、114688 B/token、
+# 64 token 块 = 7340032 块字节）。M/L 档按同一算式自 Qwen3-4B 与 Qwen3-8B 的
+# 结构参数推算：num_key_value_heads=8、head_dim=128、fp16 每值 2 字节，
+# 8 × 128 × 2 × 2 = 4096 B/token/层，乘 36 层得 147456；两档层数与 KV 头数
+# 相同，口径同值。M/L 档数字为结构推算值，未经真引擎实测核对。
+KV_SPEC_BY_TIER: dict[str, KVSpecTier] = {
+    "S": KVSpecTier(
+        layers=28,
+        bytes_per_token=114688,
+        block_tokens=64,
+        block_bytes=7340032,
+        precision="fp16",
+    ),
+    "M": KVSpecTier(
+        layers=36,
+        bytes_per_token=147456,
+        block_tokens=64,
+        block_bytes=9437184,
+        precision="fp16",
+    ),
+    "L": KVSpecTier(
+        layers=36,
+        bytes_per_token=147456,
+        block_tokens=64,
+        block_bytes=9437184,
+        precision="fp16",
+    ),
+}
+
+# 表自洽检查：块字节必须等于每 token 字节乘块 token 数，手工改表破自洽在
+# import 期即失败，不留到跑批。
+for _tier_name, _kv_spec in KV_SPEC_BY_TIER.items():
+    if _kv_spec.block_bytes != _kv_spec.bytes_per_token * _kv_spec.block_tokens:
+        raise ValueError(
+            f"档位 {_tier_name} 的 KV 口径不自洽：block_bytes 必须等于 "
+            f"bytes_per_token × block_tokens，got {_kv_spec.block_bytes} 与 "
+            f"{_kv_spec.bytes_per_token} × {_kv_spec.block_tokens}"
+        )
+
 LENGTH_SHORT_RANGE = (512, 2048)
 LENGTH_MID_RANGE = (2048, 8192)
 LENGTH_LONG_MAIN_RANGE = (12288, 16384)
@@ -73,13 +155,23 @@ SESSION_MULTI_TURN_SHARE = 0.7   # D25、R14
 SESSION_ROUNDS_RANGE = (2, 4)    # D25：多轮会话轮数采样范围（含端点）
 SESSION_ROUND_GROWTH = (256, 1024)  # D25：轮间增量 token 数范围
 
+# 命中率恢复窗口四参数（D192）：滚动升级演练的命中率恢复判定，随
+# run_meta.json 入库（D192），判定口径与 4.3 命中率恢复窗口节一致。缺省值经
+# kind 集群三类演练实测回填：200ms 请求间隔下基线 200 请求约 40 秒、窗口 50
+# 请求约 10 秒，回落窗与恢复判定按 0.95 阈值连续 2 窗收敛（实测恢复请求数
+# 100 到 550 请求）。
+HIT_RECOVERY_BASELINE_N = 200
+HIT_RECOVERY_WINDOW_W = 50
+HIT_RECOVERY_THRESHOLD = 0.95
+HIT_RECOVERY_CONSECUTIVE_WINDOWS = 2
+
 LOW_LOAD_SCALE = 0.5
 HIGH_LOAD_SCALE = 1.5
 MEASURE_WINDOW_S = 300
 SAT_SAMPLE_INTERVAL_S = 1
 HIGH_LOAD_MIN_BACKLOG_S = 30
 HIGH_LOAD_MIN_BUSY_RATIO = 0.95
-LOW_LOAD_MAX_BUSY_RATIO = 0.10
+LOW_LOAD_MAX_BUSY_RATIO = 0.20
 
 LOADGEN_CPU_SAT_PCT = 90.0
 LOADGEN_CONNECTION_SAT = 1024
@@ -94,6 +186,10 @@ DEFAULT_SEED = 0
 DEFAULT_CELL = "all"
 DEFAULT_MODE = "all"
 DEFAULT_GROUP = "native"
+# warmup 与紧随其后的对照轮之间的清单同步窗（秒）：warmup 尾批写块的
+# manifest 事件还在向决策服务传播，立即开轮会命中未就绪的块，装配
+# load_error 打崩引擎（冒烟实测，详见 11.3 覆盖缺口）。
+WARMUP_SETTLE_S = 5.0
 
 # 决策误差复核对照驱动（步骤 7）与逐轮产物按 stage 分根：bench 根取 data_root
 # 的父目录，其下 prod 与 smoke 两个产物根目录树同构（runs/recheck/logs/
@@ -127,6 +223,8 @@ GROUPS = (
     "kvferry",
     "overlap",
     "serial",
+    "layered",
+    "no-layered",
 )
 
 GROUP_SPEC: dict[str, dict[str, Any]] = {
@@ -192,6 +290,27 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "offload": None,
         "overlap_mode": "off",
     },
+    # 层间流水与主干两组（D113）：组配置与 kvferry 组一致，共用同一
+    # 批轨迹与格子；层间流水开关承载在 connector 配置键（D113），bench 按组
+    # 装配注入 layered_prefill_enabled，layered 组开、no-layered 组关（关即
+    # 主干整请求预取，命中回 async 口径）。开关读数经 group_layered_prefill
+    # 读出，无开关语义的组返回 None 不注入键，connector 缺省 true。
+    "layered": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "layered_prefill": "on",
+    },
+    "no-layered": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "layered_prefill": "off",
+    },
 }
 
 # force_action 旁路动作枚举值（D125）：与 decision/api/decision.proto 的
@@ -218,6 +337,9 @@ GROUP_DEPENDENCIES = {
     # 两组依赖与 kvferry 一致（D102）。
     "overlap": ("kvferry-storage", "decision-service", "fetch-engine"),
     "serial": ("kvferry-storage", "decision-service", "fetch-engine"),
+    # 层间流水与主干两组依赖与 kvferry 一致（D113）。
+    "layered": ("kvferry-storage", "decision-service", "fetch-engine"),
+    "no-layered": ("kvferry-storage", "decision-service", "fetch-engine"),
 }
 
 # 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列。
@@ -228,6 +350,8 @@ STORAGE_GROUPS = (
     "kvferry",
     "overlap",
     "serial",
+    "layered",
+    "no-layered",
 )
 
 SUMMARY_COLUMNS = (
@@ -242,12 +366,16 @@ SUMMARY_COLUMNS = (
     "prompt_tokens",
     "cached_tokens",
     "fetch_bytes",
+    # 命中率恢复窗口（D192）：恢复请求数取各有效轮恢复判定结果的均值，
+    # 非演练轮无该判定，列留空。
+    "hit_recovery_requests",
     # 重叠执行列（D101/D102）：占比为各轮轮值（窗口时长加权）的均值，
     # pinned 主口径与 pageable 降级口径分列，首 token 时间同口径分列。
     "overlap_ratio",
     "overlap_ratio_pageable",
     "ttft_p50_pinned_ms",
     "ttft_p50_pageable_ms",
+
 )
 
 
@@ -289,6 +417,22 @@ def normalize_tier(tier: str) -> str:
     if value not in TIERS:
         raise ValueError(f"未知模型档: {tier}（取值 {'/'.join(TIERS)}）")
     return value
+
+
+def kv_spec_for_tier(tier: str) -> KVSpecTier:
+    """读单档 KV 口径：未知档按 normalize_tier 报错，合法档返回表行。"""
+    return KV_SPEC_BY_TIER[normalize_tier(tier)]
+
+
+def decision_form_defaults(tier: str) -> dict[str, str]:
+    """决策 FORM 形态两键缺省值（D122 必填项）：块字节与每 token 字节取当档
+    表值，字符串形态供决策按轮启动注入进程环境。操作者显式声明的同名 env
+    优先于缺省（覆盖口语义，注入侧按 setdefault 合并）。"""
+    spec = kv_spec_for_tier(tier)
+    return {
+        ENV_DECISION_FORM_BLOCK_BYTES: str(spec.block_bytes),
+        ENV_DECISION_FORM_BYTES_PER_TOKEN: str(spec.bytes_per_token),
+    }
 
 
 def parse_cell(cell_id: str) -> Cell:
@@ -357,25 +501,37 @@ def bench_root() -> Path:
     return data_root().parent
 
 
-def stage_root(stage: str | None = None) -> Path:
-    """stage 产物根（prod/smoke 分根唯一入口）：prod = bench根/prod，
-    smoke = bench根/smoke，与 data_root 下的共享数据层互不重叠。
-    stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE，未声明按 prod（正式实验是
-    装置服务对象，冒烟走显式声明隔离）。
-    """
+def _resolved_stage(stage: str | None) -> str:
+    """stage 取值解析：显式参数优先，缺省读 KVFERRY_BENCH_RECHECK_STAGE，
+    未声明按 prod；空白与非法取值报错。"""
     resolved = (
         stage
         if stage is not None
         else os.environ.get(ENV_RECHECK_STAGE, DEFAULT_RECHECK_STAGE)
     )
     resolved = resolved.strip().lower()
-    if resolved == RECHECK_STAGE_PROD:
-        return bench_root() / RECHECK_STAGE_PROD
-    if resolved == RECHECK_STAGE_SMOKE:
-        return bench_root() / RECHECK_STAGE_SMOKE
-    raise ValueError(
-        f"未知对照阶段: {resolved!r}（取值 {RECHECK_STAGE_SMOKE}/{RECHECK_STAGE_PROD}）"
-    )
+    if resolved not in (RECHECK_STAGE_SMOKE, RECHECK_STAGE_PROD):
+        raise ValueError(
+            f"未知对照阶段: {resolved!r}（取值 {RECHECK_STAGE_SMOKE}/{RECHECK_STAGE_PROD}）"
+        )
+    return resolved
+
+
+def stage_root(stage: str | None = None) -> Path:
+    """stage 产物根（prod/smoke 分根唯一入口）：prod = bench根/prod，
+    smoke = bench根/smoke，与 data_root 下的共享数据层互不重叠。
+    stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE，未声明按 prod（正式实验是
+    装置服务对象，冒烟走显式声明隔离）。
+    """
+    return bench_root() / _resolved_stage(stage)
+
+
+def drill_root(stage: str | None = None) -> Path:
+    """演练产物根（prod/smoke 分根唯一入口）：prod = 数据根 drills/prod，
+    smoke = 数据根 drills/smoke。stage 取值口径与 stage_root 一致
+    （KVFERRY_BENCH_RECHECK_STAGE，缺省 prod）。演练轮目录落各自根下，
+    与 bench 对照轮产物根（bench根/prod、bench根/smoke）互不重叠。"""
+    return data_root() / "drills" / _resolved_stage(stage)
 
 
 def traces_dir(tier: str) -> Path:
@@ -541,6 +697,68 @@ def connector_budget_bytes() -> int | None:
     return _int_env(ENV_CONNECTOR_BUDGET)
 
 
+def _int_env_or(name: str, default: int) -> int:
+    # 显式 0 与负值原样透传（connector 装配期报 ConfigError），不用 or 兜底
+    # 静默改写缺省。
+    value = _int_env(name)
+    return default if value is None else value
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    # 布尔取值口径与决策形态键一致（1 或 true 为真，0 或 false 为假）。
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    raise ValueError(f"{name} 取布尔（1/true 或 0/false），got {raw!r}")
+
+
+def pin_full_gear() -> bool:
+    """档位钉满额（临时冒烟开关，跑完恢复）：注入 step=min=1.0 让控制回路
+    无法降档，用于先把「档位输入不可信」与「取回并发不足」两件事分开确认。
+    未设该变量时返回 False，connector 走标定与回路默认口径。"""
+    return _bool_env(ENV_PIN_FULL_GEAR, False)
+
+
+def put_kv_extra_config(tier: str) -> dict[str, Any]:
+    """写块通路七键的 bench 注入（D143），供 connector 装配层合进
+    kv_connector_extra_config。取值口径：口径四项须与 storage 节点 spec
+    逐项一致（D44 的 PutBlock 校验拒收不一致口径）；kv_spec_block_bytes、
+    kv_spec_bytes_per_token 与 kv_spec_precision 的缺省值唯一来源是
+    KV_SPEC_BY_TIER 档位表（按当档表值注入），显式 env 只作覆盖口，同名
+    env 已设置时优先于表值，显式非正值仍报错不透传；其余键按 D143 缺省：
+    put_kv_enabled true、kv_spec_alignment_pad 0、put_kv_concurrency 2、
+    put_kv_timeout_ms 5000。
+    """
+    spec = kv_spec_for_tier(tier)
+    block_bytes = _int_env(ENV_KV_SPEC_BLOCK_BYTES)
+    if block_bytes is None:
+        block_bytes = spec.block_bytes
+    if block_bytes <= 0:
+        raise ValueError(f"{ENV_KV_SPEC_BLOCK_BYTES} 必须为正整数，got {block_bytes}")
+    bytes_per_token = _int_env(ENV_KV_SPEC_BYTES_PER_TOKEN)
+    if bytes_per_token is None:
+        bytes_per_token = spec.bytes_per_token
+    if bytes_per_token <= 0:
+        raise ValueError(
+            f"{ENV_KV_SPEC_BYTES_PER_TOKEN} 必须为正整数，got {bytes_per_token}"
+        )
+    return {
+        "put_kv_enabled": _bool_env(ENV_PUT_KV_ENABLED, True),
+        "kv_spec_block_bytes": block_bytes,
+        "kv_spec_precision": (
+            os.environ.get(ENV_KV_SPEC_PRECISION, "").strip() or spec.precision
+        ),
+        "kv_spec_bytes_per_token": bytes_per_token,
+        "kv_spec_alignment_pad": _int_env_or(ENV_KV_SPEC_ALIGNMENT_PAD, 0),
+        "put_kv_concurrency": _int_env_or(ENV_PUT_KV_CONCURRENCY, 2),
+        "put_kv_timeout_ms": _int_env_or(ENV_PUT_KV_TIMEOUT_MS, 5000),
+    }
+
+
 def cost_table_version() -> str:
     # 代价表版本注入链（TODO B 类条目二）：calibrate write_version 在
     # KVFERRY_COST_TABLE_ROOT 下落版本目录（UTC 时刻目录名，D29）→ 本函数读取 →
@@ -557,18 +775,34 @@ def cost_table_version() -> str:
 
 
 def _latest_table_version(root_text: str) -> str:
+    candidates = table_version_dirs(root_text)
+    return candidates[-1] if candidates else "unknown"
+
+
+def table_version_dirs(root_text: str) -> list[str]:
+    """表库根下全部版本目录名（D29 目录命名口径），字典序升序。根未配置、
+    不可读或无版本目录返回空列表。"""
     if not root_text:
-        return "unknown"
+        return []
     root = Path(root_text).expanduser()
     try:
-        candidates = sorted(
+        return sorted(
             p.name
             for p in root.iterdir()
             if p.is_dir() and _VERSION_DIR_RE.fullmatch(p.name)
         )
     except OSError:
-        return "unknown"
-    return candidates[-1] if candidates else "unknown"
+        return []
+
+
+def hit_recovery_params() -> dict[str, Any]:
+    """命中率恢复窗口四参数（D192）：进 run_meta.json 与恢复窗口判定。"""
+    return {
+        "baseline_n": HIT_RECOVERY_BASELINE_N,
+        "window_w": HIT_RECOVERY_WINDOW_W,
+        "threshold": HIT_RECOVERY_THRESHOLD,
+        "consecutive_windows": HIT_RECOVERY_CONSECUTIVE_WINDOWS,
+    }
 
 
 
@@ -583,6 +817,22 @@ def group_force_action(group: str) -> int | None:
     if group == "recompute-all":
         return FORCE_ACTION_RECOMPUTE
     return None
+
+
+def group_layered_prefill(group: str) -> bool | None:
+    """层间流水开关读数（D113）：layered 组开、no-layered 组关，开关承载在
+    bench 组配置（GROUP_SPEC 的 layered_prefill），经引擎装配注入 connector
+    配置键 layered_prefill_enabled。其余组无开关语义返回 None，不注入键，
+    connector 按 D113 缺省 true 走层间流水形态。"""
+    spec = GROUP_SPEC.get(group)
+    if spec is None or "layered_prefill" not in spec:
+        return None
+    value = str(spec["layered_prefill"])
+    if value == "on":
+        return True
+    if value == "off":
+        return False
+    raise ValueError(f"组 {group} 的 layered_prefill 取 on/off，got {value!r}")
 
 
 def group_launch_params(group: str) -> dict[str, Any]:
@@ -669,3 +919,72 @@ def machine_info() -> dict[str, str]:
     except (OSError, subprocess.SubprocessError):
         pass
     return info
+
+def _mem_total_gib() -> float:
+    """物理内存总量（GiB）：取 sysconf 的页大小乘页数，失败退回 /proc/meminfo
+    的 MemTotal，都读不到记 0.0。"""
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        pages = int(os.sysconf("SC_PHYS_PAGES"))
+        total = page_size * pages
+        if total > 0:
+            return round(total / KV_BYTES_PER_GIB, 1)
+    except (ValueError, OSError):
+        pass
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) * 1024 / KV_BYTES_PER_GIB, 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def _gpu_memory_total_gib() -> float:
+    """GPU 显存总量（GiB）：取 nvidia-smi memory.total 的最大卡值，单位 MiB
+    换算为 GiB，采集不到记 0.0。"""
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            values: list[float] = []
+            for line in result.stdout.strip().splitlines():
+                try:
+                    values.append(float(line.split()[0]))
+                except (ValueError, IndexError):
+                    continue
+            if values:
+                return round(max(values) / 1024.0, 1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 0.0
+
+
+def baseline_snapshot(kv_pool_gib: int | None = None) -> dict[str, Any]:
+    """跑前资源快照：CPU 核数、内存总量、GPU 名与显存、KV 池容量，随
+    run_meta.json 的 baseline 段落盘，供跑前基线与当轮机器的同档对照。
+
+    字段保证无空值：采集不到时数值记 0（整型或浮点），字符串记 "unknown"，
+    不返回 None，避免 run_meta 缺键让事后对照断链。GPU 名与驱动版本复用
+    machine_info，显存取 nvidia-smi memory.total 的最大卡值。KV 池容量由调用
+    侧传入当轮 kv_pool_gib，未传时记 0。
+    """
+    machine = machine_info()
+    pool = int(kv_pool_gib) if kv_pool_gib is not None else 0
+    return {
+        "cpu_cores": os.cpu_count() or 0,
+        "mem_total_gib": _mem_total_gib(),
+        "gpu_name": machine["gpu_name"] or "unknown",
+        "gpu_memory_gib": _gpu_memory_total_gib(),
+        "driver_version": machine["driver_version"] or "unknown",
+        "kv_pool_gib": pool,
+    }

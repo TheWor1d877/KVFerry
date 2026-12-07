@@ -44,9 +44,35 @@ docker build -f deploy/Dockerfile.storage \
 
 | 层 | 触发 | 内容 |
 |---|---|---|
-| L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate），已实现 |
-| L2 | push 到 main | L1 + 全量 e2e/smoke，红则 revert |
+| L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate + connector 单进程回归），已实现 |
+| L2 | push 到 main | L1 + 全量 e2e/smoke + kind mock 副本 overlay 全流程，红则 revert |
 | L3 | push tag `v*` | 对 tag commit 重跑 L2 全量验证，通过后构建并发布 |
+
+## 手动验证通道
+
+本节收两类手动验证：真实 vLLM 多进程数据面验证与 GPU 集群全流程发版验收，两者共用有 GPU 才跑、无卡优雅跳过的口径。
+
+真实 vLLM 多进程形态的数据面链路验证走手动通道，不进自动门禁：
+
+- 入口：GitHub Actions → `E2E Multi-Process` → Run workflow。
+- Runner：`runner_labels` 填 JSON 数组。默认 `["ubuntu-latest"]`（无 GPU）；有 GPU 的自建 runner 填如 `["self-hosted","gpu"]`。
+- 硬件探测：`nvidia-smi -L` 无卡时输出说明并优雅退出（exit 0，workflow 显示成功），e2e job 自动跳过，不报错。
+- 有卡时执行 `scripts/verify_multiproc_datapath.py`，模型 `Qwen/Qwen2.5-0.5B-Instruct` 由 vLLM 自动下载，验证共享中转区 attach、数据面装配与装配回执回流。
+- 本地一键复跑：`source .venv/bin/activate && python scripts/verify_multiproc_datapath.py`。
+
+GPU kind 全流程属发版验收。kind 集群按顺序配 GPU 透传：节点容器挂 /dev/nvidia* 与驱动库，装 nvidia device plugin，副本 Pod 声明 nvidia.com/gpu 资源，节点挂载传播用 rslave；配完 apply `install.yaml`，跑四组件 TCP/RDMA 全流程。kind 集群 mock 副本 overlay 的四组件全流程为日常验证口径，不占发版门禁。
+
+## 重号检查（DR）
+
+每次 push 任意分支触发 `.github/workflows/check-dr.yml`，独立于三层流水线，不进 `CI / gate` 汇总；检查实体是 `scripts/check_dr.py`，检查不通过则 workflow 失败。
+
+| 检查 | 规则 |
+|---|---|
+| 文档编号重号 | `docs/` 下 `x.N-*.md` 编号全仓唯一，同号出现第二个文件即失败 |
+| CHANGELOG 版本标题 | `## [vX.Y.Z] - YYYY-MM-DD` 格式合法、版本号不重号、按版本号降序、`## 未发布` 至多一个且排在最前 |
+| 镜像版本一致 | `deploy/kustomization.yaml` 三组件 `newTag` 逐字一致，组件清单镜像 tag 与对应 `newTag` 一致，仓库内清单不出现 `@sha256` digest 引用 |
+
+git tag、镜像 tag、CHANGELOG 标题、二进制注入版本四处的逐字一致由 L3 发布时校验（见「流水线」与 `.github/PIPELINE.md`）；本检查覆盖 push 阶段可静态判定的重号与不一致。
 
 L3 流程：
 

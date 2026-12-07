@@ -1,8 +1,9 @@
-"""提前一层出队与层号上报测试（D108/D110、R73）。
+"""出队排序与层号读数上报测试（D152/D110/D135/D149）。
 
-出队判定按层号不超过基线加一提前交付，其余层照块期限排序；层号读数经非核心
-钩子聚合随决策查询上报，指令基线取下发时刻最新读数。时钟、决策调用、回执与
-装配链路全部注入，不 sleep、不连网络。
+出队统一按 (期限, 块序) 排序（D152，指令层序字段作废后块粒度指令不带层号）；
+层号读数经非核心钩子聚合随决策查询上报（D110）；层事件聚合改段回执驱动
+（D149），块级装配回执不再喂层聚合。时钟、决策调用、回执与装配链路全部
+注入，不 sleep、不连网络。
 """
 
 import logging
@@ -34,7 +35,6 @@ from kvferry_connector.state import BlockTable
 from kvferry_connector.upstream import (
     LAYER_NO_STAT_KEY,
     AssemblyHub,
-    Binding,
     KVFerryConnector,
     KVFerryConnectorStats,
     SchedulerRegistrar,
@@ -62,6 +62,7 @@ def _make(
     slots: int = 8,
     block_bytes: int = 64,
     clock: FakeClock | None = None,
+    num_layers: int = 1,
 ):
     now = clock or FakeClock()
     buffer = PinnedPool(slots * block_bytes, block_bytes)
@@ -74,10 +75,11 @@ def _make(
         table,
         buffer,
         now,
-        sent.append,
+        lambda batch: sent.extend(batch),
         aborts.append,
         dones.append,
         cap,
+        num_layers=num_layers,
     )
     return sched, table, buffer, sent, aborts, dones, now
 
@@ -179,12 +181,7 @@ def _arm_hub(hub: AssemblyHub, registrar) -> None:
     hub.bind_transfer(registrar=registrar, fetch=_DummyFetch())
 
 
-def _make_connector(
-    decision_call,
-    hooks: HookAggregator,
-    *,
-    layer_provider=None,
-):
+def _make_connector(decision_call, hooks: HookAggregator):
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
@@ -208,7 +205,6 @@ def _make_connector(
         hooks=hooks,
         clock=FakeClock(0),
         block_size=BLOCK_SIZE,
-        layer_provider=layer_provider,
     )
 
 
@@ -232,87 +228,100 @@ def _worker_connector(hooks: HookAggregator):
     )
 
 
-# ------------------------------------------------------- 提前一层出队（R73）
+# ------------------------------------------------------- 出队排序（D152）
 
 
-def test_layer_within_baseline_dequeues_ahead_of_deadline():
+def test_blocks_dequeue_by_deadline_order():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=3, slots=3)
-    # R73 层号不超过基线加一的层提前出队：层 0 在基线内按层号桶先出，层 3
-    # 与层 4 超基线加一改按期限，期限更紧的层 4 先于层 3。
-    sched.enqueue(
-        "r",
-        [("l0", 0, 9000, 0), ("l3", 1, 1000, 3), ("l4", 2, 900, 4)],
-        "nodeA",
-        layer_no_baseline=1,
-    )
+    # D152 出队排序统一 (期限, 块序)：期限紧的块先出。块粒度指令不带层号
+    # 指令层序字段已作废，无层号桶与期限混排之分。
+    sched.enqueue("r", [("l0", 0, 9000), ("l3", 1, 1000), ("l4", 2, 900)], "nodeA")
     sched.tick()
-    assert [b.block_id for b in sent] == ["l0", "l4", "l3"]
+    assert [b.block_id for b in sent] == ["l4", "l3", "l0"]
 
 
-def test_layers_beyond_baseline_mix_with_trunk_by_deadline():
-    sched, table, buffer, sent, aborts, dones, clock = _make(cap=3, slots=3)
-    # R73 超基线加一的层不按层号优先：层 2 层号小于层 3 但期限更松，出队按
-    # 期限与无层号块混排。
-    sched.enqueue(
-        "r",
-        [("l2", 0, 700, 2), ("l3", 1, 500, 3), ("trunk", 2, 600)],
-        "nodeA",
-        layer_no_baseline=0,
-    )
-    sched.tick()
-    assert [b.block_id for b in sent] == ["l3", "trunk", "l2"]
-
-
-def test_layers_within_baseline_keep_layer_then_deadline_order():
+def test_blocks_same_deadline_dequeue_by_block_seq():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=4, slots=4)
-    # R73 基线内层照层号升序、同层期限升序（D108、R76）；无层号块期限再紧
-    # 也排在层号桶之后。
+    # D152 同请求同期限时块序作次级键：前缀深度小的先出（D56 块序即前缀深度
+    # 顺序）。
     sched.enqueue(
         "r",
-        [
-            ("l0", 0, 9000, 0),
-            ("l1", 1, 5000, 1),
-            ("l2", 2, 8000, 2),
-            ("trunk", 3, 1000),
-        ],
+        [("l0", 0, 5000), ("l1", 1, 5000), ("l2", 2, 5000), ("trunk", 3, 5000)],
         "nodeA",
-        layer_no_baseline=2,
     )
     sched.tick()
     assert [b.block_id for b in sent] == ["l0", "l1", "l2", "trunk"]
 
 
-def test_baseline_refresh_rebuckets_pending_blocks():
+def test_blocks_mix_across_batches_by_deadline():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=1, slots=1)
-    sched.enqueue("r", [("trunk", 0, 4000)], "nodeA")
-    sched.enqueue("r", [("l2", 1, 5000, 2)], "nodeA", layer_no_baseline=0)
-    sched.enqueue("r", [("l3", 2, 4500, 3)], "nodeA")
+    sched.enqueue("r", [("a", 0, 4000)], "nodeA")
+    sched.enqueue("r", [("b", 1, 5000)], "nodeA")
     sched.tick()
-    assert [b.block_id for b in sent] == ["trunk"]
-    # R73 基线随批次刷新：刷新后层 2 落回基线内，进层号桶，先于期限更紧的
-    # 层 3 出队。
-    sched.enqueue("r", [("l1", 3, 9000, 1)], "nodeA", layer_no_baseline=2)
-    sched.on_block_done("trunk", 64)
+    assert [b.block_id for b in sent] == ["a"]
+    # 跨批次期限统一排序：后到批次期限更紧的块先于先到批次出队，无层号桶
+    # 与基线刷新重排（指令层序字段已作废）。
+    sched.enqueue("r", [("c", 2, 3000)], "nodeA")
+    sched.on_block_done("a", 64)
     sched.tick()
-    assert [b.block_id for b in sent] == ["trunk", "l1"]
-    sched.on_block_done("l1", 64)
+    assert [b.block_id for b in sent] == ["a", "c"]
+    sched.on_block_done("c", 64)
     sched.tick()
-    assert [b.block_id for b in sent] == ["trunk", "l1", "l2"]
-    sched.on_block_done("l2", 64)
-    sched.tick()
-    assert [b.block_id for b in sent] == ["trunk", "l1", "l2", "l3"]
+    assert [b.block_id for b in sent] == ["a", "c", "b"]
 
 
-# ------------------------------------------------------- 基线读数（D108）
+def test_blocks_without_deadline_dequeue_last():
+    sched, table, buffer, sent, aborts, dones, clock = _make(cap=1, slots=1)
+    # D152 无期限块视为永不到期排在有期限块之后；无期限块也不触发到期撤读。
+    sched.enqueue("r", [("later", 0, None)], "nodeA")
+    sched.enqueue("r", [("earlier", 1, 5000)], "nodeA")
+    sched.tick()
+    assert [b.block_id for b in sent] == ["earlier"]
+    sched.on_block_done("earlier", 64)
+    sched.tick()
+    assert [b.block_id for b in sent] == ["earlier", "later"]
+    clock.advance(6000)
+    sched.tick()
+    assert aborts == []
 
 
-def test_enqueue_without_baseline_keeps_previous_baseline():
-    sched, table, buffer, sent, aborts, dones, clock = _make(cap=4, slots=4)
-    sched.enqueue("r", [("b0", 0, 5000, 0)], "nodeA", layer_no_baseline=2)
-    assert sched.request_layer_baseline("r") == 2
-    # D108 基线随指令批次刷新，批次之间不更新：不带基线的批次读数保持旧值。
-    sched.enqueue("r", [("b1", 1, 5000, 1)], "nodeA")
-    assert sched.request_layer_baseline("r") == 2
+# ------------------------------------------------- 段回执聚合（D149）
+
+
+def test_segment_receipts_drive_layer_events_per_layer():
+    sched, table, buffer, sent, aborts, dones, clock = _make(
+        cap=4, slots=4, num_layers=2
+    )
+    sched.enqueue("r", [("b0", 0, 5000), ("b1", 1, 5000)], "nodeA")
+    # D149/D109 第 l 层全部块的第 l 段装配齐才产生层 l 事件：层 0 两段齐
+    # 产生层 0 事件，单段未齐不产生。
+    sched.on_segment_assembled("r", "b0", 0)
+    assert sched.layer_aggregator.snapshot("r") == ()
+    sched.on_segment_assembled("r", "b1", 0)
+    events = sched.layer_aggregator.snapshot("r")
+    assert len(events) == 1
+    assert events[0].layer_no == 0
+    assert events[0].block_count == 2
+    # 层 1 段齐产生层 1 事件；重复段回执按块去重，不重复产事件。
+    sched.on_segment_assembled("r", "b0", 1)
+    sched.on_segment_assembled("r", "b1", 1)
+    sched.on_segment_assembled("r", "b1", 1)
+    events = sched.layer_aggregator.snapshot("r")
+    assert [e.layer_no for e in events] == [0, 1]
+    assert [e.block_count for e in events] == [2, 2]
+
+
+def test_block_done_does_not_produce_layer_event():
+    sched, table, buffer, sent, aborts, dones, clock = _make(
+        cap=4, slots=4, num_layers=2
+    )
+    sched.enqueue("r", [("b0", 0, 5000)], "nodeA")
+    # D149 块级装配回执不再喂层聚合：块完成只推进块状态，层事件只由
+    # on_segment_assembled 段回执驱动。
+    sched.on_block_done("b0", 64)
+    assert sched.layer_aggregator.snapshot("r") == ()
+    sched.on_segment_assembled("r", "b0", 0)
+    assert [e.layer_no for e in sched.layer_aggregator.snapshot("r")] == [0]
 
 
 # ------------------------------------------------------- 层号读数上报（D110）
@@ -350,83 +359,32 @@ def test_layer_reading_reported_in_decision_query(hub):
     call = FakeDecisionCall(
         response=_retrieve_response(tuple(h.hex() for h in hashes))
     )
-    connector = _make_connector(
-        call, agg, layer_provider=lambda request, matched: tuple(range(matched))
-    )
+    connector = _make_connector(call, agg)
     request = _real_request("r1", hashes)
     connector.get_num_new_matched_tokens(request, 0)
     assert call.requests[0].last_layer_no == 3
 
 
-# ------------------------------------------------------- 指令基线（D108）
+# --------------------------------------------- 命中登记往返（D56/D68）
 
 
-def test_binding_baseline_equals_latest_reading(hub):
-    bindings: list[Binding] = []
-    _arm_hub(hub, registrar=bindings.append)
-    hashes = _hashes(3)
-    agg = HookAggregator()
-    reporter = HookReporter(sink=agg.feed, clock=FakeClock(0))
-    reporter.on_layer_advance(layer_no=3)
-    call = FakeDecisionCall(
-        response=_retrieve_response(tuple(h.hex() for h in hashes))
-    )
-    connector = _make_connector(
-        call, agg, layer_provider=lambda request, matched: tuple(range(matched))
-    )
-    request1 = _real_request("r1", hashes)
-    connector.get_num_new_matched_tokens(request1, 0)
-    connector.update_state_after_alloc(request1, _real_blocks([7, 8]), 8)
-    # D108 指令基线等于下发时刻决策侧最新层号读数，随指令批次刷新。
-    reporter.on_layer_advance(layer_no=5)
-    request2 = _real_request("r2", hashes)
-    connector.get_num_new_matched_tokens(request2, 0)
-    connector.update_state_after_alloc(request2, _real_blocks([9, 10]), 8)
-    assert [b.layer_no_baseline for b in bindings] == [3, 5]
-    assert [b.block_layer_nos for b in bindings] == [(0, 1), (0, 1)]
-
-
-def test_binding_baseline_roundtrip_through_registrar(hub):
+def test_binding_roundtrip_through_registrar(hub):
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=4, slots=4)
     _arm_hub(hub, registrar=SchedulerRegistrar(sched))
     hashes = _hashes(3)
-    agg = HookAggregator()
-    reporter = HookReporter(sink=agg.feed, clock=FakeClock(0))
-    reporter.on_layer_advance(layer_no=3)
     call = FakeDecisionCall(
         response=_retrieve_response(tuple(h.hex() for h in hashes))
     )
-    connector = _make_connector(
-        call, agg, layer_provider=lambda request, matched: tuple(range(matched))
-    )
+    connector = _make_connector(call, HookAggregator())
     request = _real_request("r1", hashes)
     connector.get_num_new_matched_tokens(request, 0)
     connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
-    # 指令基线往返：connector 读数进 Binding 基线，经 SchedulerRegistrar
-    # 落成调度器请求级基线读数，逐块层号随指令下发（D108）。
-    assert sched.request_layer_baseline("r1") == 3
-    assert [b.layer_no for b in sent] == [0, 1]
-
-
-def test_layer_nos_mismatch_falls_back_without_baseline(hub):
-    bindings: list[Binding] = []
-    _arm_hub(hub, registrar=bindings.append)
-    hashes = _hashes(3)
-    agg = HookAggregator()
-    reporter = HookReporter(sink=agg.feed, clock=FakeClock(0))
-    reporter.on_layer_advance(layer_no=3)
-    call = FakeDecisionCall(
-        response=_retrieve_response(tuple(h.hex() for h in hashes))
-    )
-    connector = _make_connector(
-        call, agg, layer_provider=lambda request, matched: (0,)
-    )
-    request = _real_request("r1", hashes)
-    connector.get_num_new_matched_tokens(request, 0)
-    connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
-    # D108 层号须逐块对齐命中块，不符按未携带层号回主干（D113），基线缺席。
-    assert bindings[0].block_layer_nos == ()
-    assert bindings[0].layer_no_baseline is None
+    # 命中登记往返：Binding 经 SchedulerRegistrar 落成调度器入队，块序沿用
+    # 完整请求块序（D56），逐块期限随决策输出下发（D68）。块粒度指令不带
+    # 层号（指令层序字段已作废）。命中块数按请求满块数截断（请求 8 tokens = 2 满块）。
+    assert [b.block_seq for b in sent] == [0, 1]
+    assert [b.block_id for b in sent] == [h.hex() for h in hashes[:2]]
+    assert [b.deadline_ms for b in sent] == [5000, 5001]
 
 
 # ------------------------------------------------------- 层名换算（D110、D111）
@@ -468,13 +426,12 @@ def test_wait_for_layer_load_unknown_layer_keeps_reading(hub):
 
 def test_layer_event_log_fields(caplog):
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=2, slots=2)
-    sched.enqueue(
-        "r", [("b0", 0, 5000, 0), ("b1", 1, 5000, 0)], "nodeA", layer_no_baseline=1
-    )
+    sched.enqueue("r", [("b0", 0, 5000), ("b1", 1, 5000)], "nodeA")
     sched.tick()
     with caplog.at_level(logging.DEBUG, logger="kvferry_connector.scheduler"):
-        sched.on_block_done("b0", 64)
-        sched.on_block_done("b1", 64)
+        # 主干单层形态喂层 0 段回执（D149）：两块段齐产生层事件（D109）。
+        sched.on_segment_assembled("r", "b0", 0)
+        sched.on_segment_assembled("r", "b1", 0)
     # 层事件聚合完成打点字段齐全：请求 id、层号、层块数、聚合完成时刻与
     # 档位块数，打点不改变业务行为。
     lines = [
@@ -550,10 +507,10 @@ def test_scheduler_updates_reading_from_worker_stats():
     assert agg.last_layer_no() == 5
 
 
-def test_instruction_baseline_uses_roundtrip_reading(hub):
+def test_decision_query_uses_roundtrip_reading(hub):
     # D135 读数经 stats 通道往返闭环：worker 实例记读数 → worker stats
-    # 回流 → 调度实例 update_connector_output 回填聚合器 → 随后指令基线
-    # 取更新后的读数（模拟两份实例分居两侧、读数经 stats 往返）。
+    # 回流 → 调度实例 update_connector_output 回填聚合器 → 随后决策查询
+    # 携带更新后的读数（模拟两份实例分居两侧、读数经 stats 往返）。
     worker_agg = HookAggregator()
     worker = _worker_connector(worker_agg)
     worker.register_kv_caches(
@@ -571,18 +528,14 @@ def test_instruction_baseline_uses_roundtrip_reading(hub):
     call = FakeDecisionCall(
         response=_retrieve_response(tuple(h.hex() for h in hashes))
     )
-    bindings: list[Binding] = []
-    _arm_hub(hub, registrar=bindings.append)
-    connector = _make_connector(
-        call, agg, layer_provider=lambda request, matched: tuple(range(matched))
-    )
+    _arm_hub(hub, registrar=lambda binding: None)
+    connector = _make_connector(call, agg)
     connector.update_connector_output(output)
     request = _real_request("r1", hashes)
     connector.get_num_new_matched_tokens(request, 0)
-    connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
-    # 指令基线取回流后的读数（worker 记到 layer1 → 读数 1），而非调度侧
+    # 决策查询取回流后的读数（worker 记到 layer1 → 读数 1），而非调度侧
     # 聚合器初始零值。
-    assert bindings[0].layer_no_baseline == 1
+    assert call.requests[0].last_layer_no == 1
 
 
 def test_stats_aggregate_keeps_first_worker_reading():

@@ -13,13 +13,53 @@ import (
 // 本机回环行只用于传输机制验证，不进决策查询（D91）。
 type Path string
 
-// T1 来源路径行键（D27、D91）。
+// T1 来源路径行键（D27、D91、D180）。
 const (
-	PathDRAM       Path = "dram"
-	PathNVMeDirect Path = "nvme-direct"
-	PathNVMeStaged Path = "nvme-staged"
-	PathTCPRemote  Path = "tcp-remote"
+	PathDRAM        Path = "dram"
+	PathNVMeDirect  Path = "nvme-direct"
+	PathNVMeStaged  Path = "nvme-staged"
+	PathTCPLoopback Path = "tcp-loopback"
+	PathTCPRemote   Path = "tcp-remote"
+	PathRDMAHBM     Path = "rdma-hbm"    // 跨机 RDMA 直落显存行（D180、D183）
+	PathRDMAPinned  Path = "rdma-pinned" // 跨机 RDMA 主机中转行（D180、D183）
 )
+
+// TransferPath 是装配期路径口径（D183）：跨机取回走 tcp 或 rdma，与 connector
+// 侧 transfer_path 同名同值；映射随装配期确定，决策查询期间不重读配置（D183）。
+type TransferPath string
+
+// 装配期路径两值（D183）。
+const (
+	TransferTCP  TransferPath = "tcp"
+	TransferRDMA TransferPath = "rdma"
+)
+
+// Topology 是装配期拓扑口径（D183）：rdma 路径下接收落点直落显存或主机中转，
+// 决定跨机登记块取 rdma-hbm 还是 rdma-pinned 行。
+type Topology string
+
+// 装配期拓扑两值（D183）：hbm 直落显存，pinned 主机中转。
+const (
+	TopologyHBM    Topology = "hbm"
+	TopologyPinned Topology = "pinned"
+)
+
+// PathOfLayer 把登记层位映射成表行路径（D183）：本机登记固定取 tcp-loopback，
+// 与装配期路径无关；跨机登记按装配期 transfer_path 选行——rdma 按装配期拓扑取
+// rdma-hbm（直落显存）或 rdma-pinned（主机中转，拓扑缺省与未识别取值落主机中
+// 转），tcp 取 tcp-remote。选出的行缺表值时按缺行截断口径退回重算（D92）。
+func PathOfLayer(remote bool, tp TransferPath, topo Topology) Path {
+	if !remote {
+		return PathTCPLoopback
+	}
+	if tp == TransferRDMA {
+		if topo == TopologyHBM {
+			return PathRDMAHBM
+		}
+		return PathRDMAPinned
+	}
+	return PathTCPRemote
+}
 
 // Action 是决策动作（D68）：取回、重算、不可取回三值。
 type Action int
@@ -46,12 +86,22 @@ func (a Action) String() string {
 // 算术输出重算时的原因值（D68）：原因只在重算时有值。
 const ReasonArithmetic = "算术判重算"
 
+// inflightRatioCap 是在途占用比例的显式竞争上限（D173、R109）：比例统一钳到
+// [0, 0.9]，keep 项保有 0.1 下限，杜绝 1−ratio 数值下溢把取回账放大十几个数量级
+// 的灾难（实测曾钳到 Nextafter(1,0) 使 keep≈1e-16、账达 1e15 秒量级）；竞争幅度
+// 的经济性裁决交给两笔账比较与迟滞（D72）。
+const inflightRatioCap = 0.9
+
 // Tables 是算术所需的表值入口：由代价表装载链注入实现，查询统一 25% 分位数口径（R16）。
 // 表版本校验与装载在装载链内完成，本接口只消费装载后的表值。
 type Tables interface {
 	// FetchPath 返回 T1 路径行的稳态带宽（字节/秒）与固定开销（秒）（D27）；
 	// 未标定路径返回 false，登记在该路径的块退回重算（D92）。
 	FetchPath(path Path) (bandwidthBytesPerSec, fixedOverheadSec float64, ok bool)
+	// FetchMinBlock 返回 T1 路径行的最小档字节数与 p25 直测耗时（秒）（D27）；
+	// 块字节低于最小档时按直测值线性折算，固定开销已含在直测值内。最小档
+	// 未标定返回 false，调用方按带宽项加固定开销直算。
+	FetchMinBlock(path Path) (minBlockBytes int64, minBlockSec float64, ok bool)
 	// ForwardDiscount 返回 T3 正向折扣，坐标为 decode 批与每步 prefill 段量（D28）。
 	ForwardDiscount(decodeBatch, prefillTokens int) float64
 	// TokenTime 返回 T2 每 token 时间（秒），按命中段 token 数取档（D27）。
@@ -94,7 +144,7 @@ type Snapshot struct {
 	DecodeBatch      int     // decode 批
 	PrefillTokens    int     // 每步 prefill 段量
 	InflightBlocks   int     // 本次决策拟发的在飞块数
-	QueueLength      int     // 当前引擎等待队列长度（D67），来源：决策查询请求携带项，取回组件读引擎等待队列填入
+	QueueLength      int     // 当前引擎等待队列长度（D67），来源：决策查询请求携带项；生产装配由 connector 取调度器待发块数代理填入（D212）
 	AvgDecodeStepSec float64 // 近期平均 decode 步时间，秒；来源：决策查询请求携带的钩子聚合值（D88 聚合随查询携带），钩子关闭或无数据时零值按保守缺省计（D71、D88）
 }
 
@@ -114,13 +164,17 @@ type HitBlock struct {
 // Input 是一次决策算术的输入（D67）：前缀哈希链既定迟滞键也定块顺序，
 // 命中块由调用方定位后传入，能否分块取回取自形态索引（D70）。副本标识随请求
 // 携带（D67），仲裁按它取对应槽的档位读数（D117），空标识按满额缺省（D116）。
+// InflightBytesPerMs 是在途取回的窗口聚合搬运速率（字节/毫秒，D100 窗口实测
+// 口径），随决策查询请求携带（D88 快照随查询携带）；零值表示无数据或无在途
+// 传输，换算不生效保持现状口径（D173 的 keep 项取快照原值）。
 type Input struct {
-	PrefixHashes  []string
-	Blocks        []HitBlock
-	Snapshot      Snapshot
-	FormChunked   bool
-	BytesPerToken int64
-	ReplicaID     string
+	PrefixHashes       []string
+	Blocks             []HitBlock
+	Snapshot           Snapshot
+	FormChunked        bool
+	BytesPerToken      int64
+	ReplicaID          string
+	InflightBytesPerMs int64
 }
 
 // SourceBlocks 是来源层块列表的一个分组（D68）：按来源层路径与来源节点分组，
@@ -167,7 +221,9 @@ func New(tables Tables, opts ...Option) *Arbiter {
 // 档位折扣比例在仲裁进入时读一次，本次算术全程用同一值（D116、D117）：候选选路
 // 与层汇总两处合成用同一比例，读数之间新上报到达不改变本次账。动作是取回时按
 // D71 算式填块期限：决策时刻加等待队列长度乘近期平均 decode 步时间乘保守系数加
-// 命中段重算时间，重算时间复用本次决策的重算耗时（D71）。
+// 命中段传输估计乘保守系数，传输估计复用本次决策的传输账（D71），重算时间不进
+// 期限，经济性比较由两笔账加迟滞承担（D72）。在途占用比例由请求携带的窗口聚合
+// 速率换算填进快照（D88 快照随查询携带），经取回账的 keep 项生效（D173）。
 func (a *Arbiter) Decide(in Input) Decision {
 	start := time.Now()
 	if !in.FormChunked {
@@ -175,10 +231,11 @@ func (a *Arbiter) Decide(in Input) Decision {
 	}
 	gear := a.gearOf(in.ReplicaID)
 	a.lastGear.Store(gear)
-	retrieve, groups, ok := a.retrieveCost(in, gearRatio(gear))
-	recompute := a.recomputeCost(in)
+	in.Snapshot.InflightRatio = a.inflightRatio(in, in.Snapshot.InflightRatio)
+	retrieve, groups, usable, ok := a.retrieveCost(in, gearRatio(gear))
+	recompute := a.recomputeCost(truncateBlocks(in, usable))
 	if !ok {
-		// 登记路径全部缺行：该前缀退回重算，缺行事件由调用方记（D92）；
+		// 全部块缺行：该前缀退回重算，缺行事件由调用方记（D92）；
 		// 取回耗时无表值依据，本结果不进迟滞比较也不写迟滞表（R62）；
 		// 重算无指令，期限不填（D71）；重算账不经档位折扣（R79）。
 		return Decision{
@@ -188,6 +245,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 			LookupOverheadMs: elapsedMs(start),
 		}
 	}
+	// 两笔账同口径（D92 部分取回）：取回与重算都按截断段计，尾部缺行块
+	// 不进比较，剩余段无论如何本地算，不进决策账。
 	action := a.hyst.resolve(prefixKey(in.PrefixHashes), retrieve, recompute, a.tables.HysteresisBand())
 	d := Decision{
 		Action:           action,
@@ -200,7 +259,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 	if action == ActionRetrieve {
 		d.Layers = groups
 		// 期限只随取回指令下发（D71、D56）；同请求拆多条指令共用本值（D56）。
-		d.DeadlineMs = computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, recompute)
+		// 期限取传输账（retrieve 同源）兜取回通道故障，重算时间不进期限（D71）。
+		d.DeadlineMs = computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, retrieve)
 	} else {
 		d.Reason = ReasonArithmetic
 	}
@@ -211,28 +271,44 @@ func (a *Arbiter) Decide(in Input) Decision {
 // 旁路强制取回调用，只旁路最终动作选择这一步比较，块枚举、来源节点与逐块期限
 // 计算仍走决策服务既有链路——候选选路与层汇总复用 retrieveCost，期限复用
 // computeDeadlineMs，与正常仲裁路径（Decide）共用同一算式，不另立算式。
-// 形态不支持分块取回（D70）或任一块候选路径缺行（D92）时输出不可取回，可行时
-// 输出取回动作、来源层块列表与块期限。不做迟滞比较，不读不写迟滞表；档位读数
+// 形态不支持分块取回（D70）或全部块候选缺行（D92 既有口径）时输出不可取回；
+// 链中段缺行时按 D92 部分取回口径截断到缺行块之前，输出截断段的取回动作、
+// 来源层块列表与块期限。不做迟滞比较，不读不写迟滞表；档位读数
 // 不写回 LastGear 出口，旁路打点与记录不消费当次读数（D116 槽查询由调用方按需取）。
 func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
 	if !in.FormChunked {
 		return Decision{Action: ActionNotRetrievable}, false
 	}
 	gear := a.gearOf(in.ReplicaID)
-	totalSec, groups, ok := a.retrieveCost(in, gearRatio(gear))
+	// 在途占用比例换算与正常仲裁同口径（D88 快照随查询携带、D173 keep 项）。
+	in.Snapshot.InflightRatio = a.inflightRatio(in, in.Snapshot.InflightRatio)
+	totalSec, groups, usable, ok := a.retrieveCost(in, gearRatio(gear))
 	if !ok {
 		return Decision{Action: ActionNotRetrievable}, false
 	}
-	recompute := a.recomputeCost(in)
+	recompute := a.recomputeCost(truncateBlocks(in, usable))
 	return Decision{
-		Action:       ActionRetrieve,
-		Layers:       groups,
-		DeadlineMs:   computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, recompute),
+		Action: ActionRetrieve,
+		Layers: groups,
+		// 期限取传输账（totalSec 同源）兜取回通道故障，重算时间不进期限（D71）。
+		DeadlineMs:   computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, totalSec),
 		RetrieveSec:  totalSec,
 		RecomputeSec: recompute,
 		GearBlocks:   gear.GearBlocks,
 		FullBlocks:   gear.FullBlocks,
 	}, true
+}
+
+// truncateBlocks 把仲裁输入截到连续可用前缀段（D92 部分取回口径）：取回与重算
+// 两笔账共用同一截断口径，usable 为 retrieveCost 返回的截断段块数，usable 越界
+// 或非正时保持原输入（全量口径）。
+func truncateBlocks(in Input, usable int) Input {
+	if usable <= 0 || usable >= len(in.Blocks) {
+		return in
+	}
+	truncated := in
+	truncated.Blocks = in.Blocks[:usable]
+	return truncated
 }
 
 // gearOf 取请求副本标识对应槽的读数（D117）：读数源未注入或空标识按满额缺省，
@@ -253,6 +329,42 @@ func gearRatio(g GearReading) float64 {
 	return float64(g.GearBlocks) / float64(g.FullBlocks)
 }
 
+// inflightRatio 把请求携带的窗口聚合速率换算成在途占用比例（D88 快照随查询
+// 携带）：口径是窗口聚合搬运速率 ÷ 块候选主导路径行的稳态带宽，单位换算
+// bytes_per_ms×1000 = 字节/秒。分母取块候选里首个有表行的 Replicas[0].Layer
+// 路径行带宽（T1 p25，字节/秒）。请求字段为零值（无数据或无在途传输，D100
+// 窗口无样本）时按快照已显式携带的在途占用比例兜底（装配适配填值不被覆盖），
+// 两路都无数据时竞争项取零——表带宽本身已是共享实测口径，不按队列长度摊分，
+// bulk 并发场景不再经队列估压取回账（D173，结构性判重算的兜底分支已删，R108）。
+// 换算结果统一钳到 [0, inflightRatioCap]：上限内侧保证 keep 项不被压零或压到
+// 数值下溢（D92 候选不可用与账目放大都不发生）。
+func (a *Arbiter) inflightRatio(in Input, fallback float64) float64 {
+	ratio := 0.0
+	if in.InflightBytesPerMs > 0 {
+		for _, b := range in.Blocks {
+			if len(b.Replicas) == 0 {
+				continue
+			}
+			bw, _, ok := a.tables.FetchPath(b.Replicas[0].Layer)
+			if !ok || bw <= 0 {
+				continue
+			}
+			ratio = float64(in.InflightBytesPerMs) * 1000 / bw
+			break
+		}
+	}
+	if ratio <= 0 && fallback > 0 {
+		ratio = fallback
+	}
+	if ratio <= 0 {
+		return 0
+	}
+	if ratio >= inflightRatioCap {
+		return inflightRatioCap
+	}
+	return ratio
+}
+
 // LastGear 返回最近一次算账用的档位读数（D116）：供装配侧打点与对账取当次
 // 算账读数，并发决策下取完成时间最近一次的读数。
 func (a *Arbiter) LastGear() (gearBlocks, fullBlocks int64) {
@@ -270,24 +382,34 @@ func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs, floorMs float64) bo
 }
 
 // retrieveCost 按逐层混合口径算取回总耗时（D62）：每块从登记层位按本层路径口径计
-// 排队延迟、固定开销与字节项，固定开销按来源节点一次计，同节点的各层共用一次。
-// 同块多份副本按各候选的本层带宽项比耗时取最小者作来源层（D89）。
+// 排队延迟、固定开销与字节项，排队延迟按来源节点指令一次。块字节不低于最小档时
+// 按带宽项加固定开销计，固定开销按块请求一次；低于最小档时按最小档 p25 直测耗时
+// 线性折算，直测值已含固定开销，不再另加（D27）。
+// 同块多份副本按各候选的本层耗时项比耗时取最小者作来源层（D89）。
 // 档位折扣比例乘进取回侧有效带宽合成（R78、D116）：候选选路与层汇总两处用调用方
 // 读入的同一比例，本次算术全程一致。
-// 任一块的全部候选路径缺行时返回 false（D92）。
-func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64, groups []SourceBlocks, ok bool) {
+// 缺行截断（D92 部分取回口径）：某块的全部候选路径缺行或有效带宽被压零时，选路
+// 截断到该块之前——前缀深度顺序保证截断段仍是对齐前缀，尾部不可行块不参与算账
+// 与块列表；usable 是截断后连续可用的块数，groups 只含截断段。首块即缺行时
+// usable=0、ok=false，整体不可行（D92 既有口径）。
+func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64, groups []SourceBlocks, usable int, ok bool) {
 	snap := in.Snapshot
 	discount := a.tables.ForwardDiscount(snap.DecodeBatch, snap.PrefillTokens)
 	keep := 1 - snap.InflightRatio
 
 	type pick struct {
-		layer Path
-		node  string
+		layer     Path
+		node      string
+		direct    bool
+		directSec float64
 	}
 	picks := make([]pick, len(in.Blocks))
 	layerBandwidth := make(map[Path]float64)
 	layerBytes := make(map[Path]float64)
+	layerDirect := make(map[Path]float64)
 	nodeFixed := make(map[string]float64)
+	blocksByNode := make(map[string]int)
+	nodesUsed := make(map[string]bool)
 	for i, b := range in.Blocks {
 		var best pick
 		var bestCost float64
@@ -301,9 +423,26 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			if eff <= 0 {
 				continue // 折扣与占用把有效带宽压到零时该候选不可用
 			}
+			// 低于最小档的块按最小档 p25 直测耗时线性折算，直测值已含固定
+			// 开销，不再另加（D27）。
+			if minBytes, minSec, ok := a.tables.FetchMinBlock(r.Layer); ok &&
+				b.Bytes > 0 && b.Bytes < minBytes {
+				directSec := minSec * float64(b.Bytes) / float64(minBytes)
+				cost := directSec / eff
+				if !found || cost < bestCost {
+					best = pick{
+						layer:     r.Layer,
+						node:      r.Node,
+						direct:    true,
+						directSec: directSec,
+					}
+					bestCost, found = cost, true
+				}
+				continue
+			}
 			layerBandwidth[r.Layer] = bw
 			if cur, seen := nodeFixed[r.Node]; !seen || fixed > cur {
-				nodeFixed[r.Node] = fixed // 同节点各层共用一次，取各层路径固定开销的最大值以免低估
+				nodeFixed[r.Node] = fixed // 同节点各层取各路径固定开销的最大值，块数在汇总时按块计
 			}
 			cost := float64(b.Bytes) / eff
 			if !found || cost < bestCost {
@@ -311,28 +450,52 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			}
 		}
 		if !found {
-			return 0, nil, false
+			break // 缺行截断（D92 部分取回口径）：该块及其后不再参与选路
 		}
 		picks[i] = best
+		usable = i + 1
+		nodesUsed[best.node] = true
+		if best.direct {
+			layerDirect[best.layer] += best.directSec
+			continue
+		}
 		layerBytes[best.layer] += float64(b.Bytes)
+		blocksByNode[best.node]++
+	}
+	if usable == 0 {
+		return 0, nil, 0, false
 	}
 
-	// 排队延迟与固定开销按指令计，指令按来源节点拆分，每节点各一次。
-	nodeNames := make([]string, 0, len(nodeFixed))
-	for node := range nodeFixed {
+	// 排队延迟按指令计（每来源节点一次）；固定开销按块请求计，每个块在数据面
+	// 是一条独立请求帧，存储侧每帧各付一次固定开销（D62、R20）。低于最小档的
+	// 块走直测折算，直测值已含固定开销，不计入 blocksByNode；节点排队延迟仍按
+	// 实际使用到的来源节点计一次。
+	nodeNames := make([]string, 0, len(nodesUsed))
+	for node := range nodesUsed {
 		nodeNames = append(nodeNames, node)
 	}
 	sort.Strings(nodeNames)
 	for _, node := range nodeNames {
-		totalSec += snap.QueueDelaySec + nodeFixed[node]
+		totalSec += snap.QueueDelaySec + nodeFixed[node]*float64(blocksByNode[node])
 	}
-	layerPaths := make([]Path, 0, len(layerBytes))
+	layerPaths := make([]Path, 0, len(layerBytes)+len(layerDirect))
 	for path := range layerBytes {
 		layerPaths = append(layerPaths, path)
 	}
+	for path := range layerDirect {
+		if _, seen := layerBytes[path]; !seen {
+			layerPaths = append(layerPaths, path)
+		}
+	}
 	sort.Slice(layerPaths, func(i, j int) bool { return layerPaths[i] < layerPaths[j] })
+	effFactor := discount * keep * gearRatioVal
 	for _, path := range layerPaths {
-		totalSec += layerBytes[path] / (layerBandwidth[path] * discount * keep * gearRatioVal)
+		if bytes := layerBytes[path]; bytes > 0 {
+			totalSec += bytes / (layerBandwidth[path] * effFactor)
+		}
+		if directSec := layerDirect[path]; directSec > 0 {
+			totalSec += directSec / effFactor
+		}
 	}
 
 	// 来源层块列表按来源层路径与来源节点分组，组内按前缀深度顺序（D68）。
@@ -341,18 +504,15 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		node  string
 	}
 	grouped := make(map[groupKey][]string)
-	for i, b := range in.Blocks {
+	for i := range usable {
+		b := in.Blocks[i]
 		key := groupKey{layer: picks[i].layer, node: picks[i].node}
 		grouped[key] = append(grouped[key], b.Hash)
 	}
 
 	nodeByPath := make(map[Path][]string)
-	for node := range nodeFixed {
-		for _, p := range layerPaths {
-			if _, hit := grouped[groupKey{layer: p, node: node}]; hit {
-				nodeByPath[p] = append(nodeByPath[p], node)
-			}
-		}
+	for key := range grouped {
+		nodeByPath[key.layer] = append(nodeByPath[key.layer], key.node)
 	}
 	for _, path := range layerPaths {
 		nodes := nodeByPath[path]
@@ -361,7 +521,7 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			groups = append(groups, SourceBlocks{Layer: path, Node: node, Hashes: grouped[groupKey{layer: path, node: node}]})
 		}
 	}
-	return totalSec, groups, true
+	return totalSec, groups, usable, true
 }
 
 // recomputeCost 按命中段口径算重算耗时：命中段 token 数 × 每 token 时间 × 反向增幅。

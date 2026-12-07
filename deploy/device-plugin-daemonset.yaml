@@ -1,0 +1,48 @@
+# GPU 装置 device plugin（D223）：镜像由 scripts/cluster.sh 本地构建导入，
+# 节点 default runtime 已由集群 containerdConfigPatches 配为 nvidia。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: nvidia-device-plugin
+  namespace: kube-system
+  labels:
+    app: nvidia-device-plugin
+spec:
+  selector:
+    matchLabels:
+      app: nvidia-device-plugin
+  template:
+    metadata:
+      labels:
+        app: nvidia-device-plugin
+    spec:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+        - key: nvidia.com/gpu
+          operator: Exists
+      containers:
+        - name: nvidia-device-plugin
+          image: nvidia/k8s-device-plugin:v0.20.2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: all
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+          resources:
+            requests:
+              cpu: 0.2
+              memory: 256Mi
+            limits:
+              cpu: 0.2
+              memory: 256Mi
+          volumeMounts:
+            - name: device-plugin
+              mountPath: /var/lib/kubelet/device-plugins
+      volumes:
+        - name: device-plugin
+          hostPath:
+            path: /var/lib/kubelet/device-plugins

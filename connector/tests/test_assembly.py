@@ -274,3 +274,141 @@ def test_defer_slot_release_two_stage_completion():
     finally:
         a.close()
         b.close()
+
+def test_receive_data_reuses_provided_slot_without_pool_acquire():
+    """接收侧复用调度预占槽（D63/D64 槽账本单一来源）：slot_provider 注入时
+    用该槽写入，不再向池二次取槽。同块双占会把有效槽数压到一半，块数超过池
+    半量时首批 slot_unavailable（42 块取回实测根因）。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)  # 单槽：双占下必然失败
+    rec = _Recorder()
+    reserved = pool.acquire()  # 模拟调度出队预占
+    assert pool.free_count == 0
+    asm = Assembly(
+        pool,
+        rec.copy_to_hbm,
+        rec.on_complete,
+        slot_provider=lambda bid: reserved if bid == "blk1" else None,
+    )
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok is True
+        assert rec.copies == [(DATA, "blk1", OFFSET)]
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.type == FRAME_ACK
+        assert ack.result == RESULT_OK
+        # 预占槽归调度侧账本，装配中心拷完不归还（避免与调度侧双释放）。
+        assert pool.free_count == 0
+    finally:
+        a.close()
+        b.close()
+
+
+def test_receive_data_without_reserved_slot_acks_failed_no_acquire():
+    """slot_provider 返回 None（无预占槽，未出队或已撤读）时按失败回执，
+    不回退向池二次取槽：回退会掩盖调度侧账本错位并引入双占。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    rec = _Recorder()
+    asm = Assembly(
+        pool, rec.copy_to_hbm, rec.on_complete, slot_provider=lambda bid: None
+    )
+    a, b = _pair()
+    try:
+        a.sendall(encode(_data_frame()))
+        ok = asm.receive_data(b, request_id="r1", source_node="nodeA")
+        assert ok is False
+        assert rec.copies == []
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.type == FRAME_ACK
+        assert ack.result == RESULT_FAILED
+        # 未取槽，池空闲不变。
+        assert pool.free_count == 1
+    finally:
+        a.close()
+        b.close()
+
+# ------------------------------------------------------- 段账本只读口（D149）
+
+
+def _segment_frame(rel: int, data: bytes, block_id: str = "blk1") -> Frame:
+    """层段数据帧：帧偏移即块内相对偏移（未注入 block_offset_of 口径）。"""
+    return Frame(
+        type=FRAME_DATA,
+        block_id=block_id,
+        segment_offset=rel,
+        length=len(data),
+        data=data,
+    )
+
+
+def test_segment_view_and_received_expose_ready_segments():
+    # D149 段就绪查询与段数据切片：段就绪后等待侧读槽视图切片，未就绪段
+    # 返回 False/None；段未收齐不产生块级完成事件。
+    pool = PinnedPool(64, 64)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete, num_layers=2)
+    a, b = _pair()
+    try:
+        seg0 = bytes([0x11]) * 32
+        a.sendall(encode(_segment_frame(0, seg0)))
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.segment_received("blk1", 0) is True
+        assert asm.segment_received("blk1", 1) is False
+        assert bytes(asm.segment_view("blk1", 0)) == seg0
+        assert asm.segment_view("blk1", 1) is None
+        assert rec.events == []
+        ack = recv_frame(a, MAX_BLOCK_BYTES)
+        assert ack.result == RESULT_OK
+    finally:
+        a.close()
+        b.close()
+
+
+def test_segment_view_blocked_after_block_discard():
+    # R91 段失败按块级失败处理：discard 清段账本（调度侧槽形态标记放弃）
+    # 后段就绪与切片关闭，等待侧经块状态表进失败出口。
+    pool = PinnedPool(64, 64)
+    rec = _Recorder()
+    reserved = pool.acquire()
+    asm = Assembly(
+        pool,
+        rec.copy_to_hbm,
+        rec.on_complete,
+        num_layers=2,
+        slot_provider=lambda bid: reserved,
+    )
+    a, b = _pair()
+    try:
+        seg0 = bytes([0x22]) * 32
+        a.sendall(encode(_segment_frame(0, seg0)))
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.segment_received("blk1", 0) is True
+        assert asm.discard("r1", "blk1") is False
+        assert asm.segment_received("blk1", 0) is False
+        assert asm.segment_view("blk1", 0) is None
+    finally:
+        a.close()
+        b.close()
+
+
+def test_segment_queries_closed_after_block_completed():
+    # 段收齐清账（块级数据面完成）：段查询返回未就绪，等待侧取数退块级
+    # 状态与整块字节兜底；槽内整块字节经 copy_to_hbm 落位。
+    pool = PinnedPool(64, 64)
+    rec = _Recorder()
+    asm = Assembly(pool, rec.copy_to_hbm, rec.on_complete, num_layers=2)
+    a, b = _pair()
+    try:
+        seg0 = bytes([0x11]) * 32
+        seg1 = bytes([0x22]) * 32
+        a.sendall(encode(_segment_frame(0, seg0)) + encode(_segment_frame(32, seg1)))
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.receive_data(b, request_id="r1", source_node="nodeA") is True
+        assert asm.segment_received("blk1", 0) is False
+        assert asm.segment_view("blk1", 0) is None
+        assert rec.copies == [(seg0 + seg1, "blk1", 0)]
+        assert len(rec.events) == 1
+    finally:
+        a.close()
+        b.close()

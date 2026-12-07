@@ -225,14 +225,17 @@ func (s *Sender) handleRequest(connID string, req Frame) error {
 	return s.sendBlock(conn, connID, req)
 }
 
-// sendBlock 先查 DRAM LRU，命中走 zerocopy，未命中按请求帧的段偏移 sendfile。
-// 两种方式都在全部字节写进 socket 后才算完成；未命中路径完成后再对段区间
-// 做页对齐外扩的 DONTNEED，提前调用会把 sendfile 还没读到的页释放掉。
+// sendBlock 处理一条传输请求：先按块内范围校验，请求范围必须落在块数据区
+// 内，整块请求是相对偏移零、长度取块字节的特例；再查 DRAM LRU，整块请求
+// 命中走 zerocopy，块内范围请求命中整块数据取子范围普通写；未命中按请求
+// 范围从段文件 sendfile。两种方式都在全部字节写进 socket 后才算完成；
+// 未命中路径完成后再对发送范围做页对齐外扩的 DONTNEED，提前调用会把
+// sendfile 还没读到的页释放掉。
 func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 	hash := req.BlockID
 	start := time.Now()
-	// D58 冻结的请求帧 length 字段为零，块长度按段层节点口径取；兼容显式
-	// 带 length 的请求帧，但必须与段层一致，避免两侧对同一块发不同字节数。
+	// 请求帧带块内范围：SegmentOffset 取段层数据起点文件偏移加块内相对偏移，
+	// Length 取范围字节数；Length 为零仍表示整块的既有形态。
 	seq, off, blockBytes, ok := s.segments.Lookup(hash)
 	if !ok {
 		err := fmt.Errorf("%w: %s", ErrBlockNotFound, hash)
@@ -243,7 +246,11 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 	if req.Length != 0 {
 		length = int64(req.Length)
 	}
-	if off != req.SegmentOffset || blockBytes != length || length == 0 || length > int64(s.maxBlockBytes) {
+	// 块内范围校验：请求范围必须落在块数据区 [off, off+blockBytes) 内。
+	// 层段是块内范围，层段边界与层号推导在接收端做，发送端不持有层数（D148），
+	// 不做层段边界校验；整块请求是相对偏移零、长度取块字节的特例，路径不变。
+	rel := req.SegmentOffset - off
+	if rel < 0 || rel+length > blockBytes || length == 0 || length > int64(s.maxBlockBytes) {
 		err := fmt.Errorf("%w: offset %d/%d bytes %d/%d", ErrBadRequest, req.SegmentOffset, off, length, blockBytes)
 		s.logSendFailed(connID, hash, seq, length, start, err, 0)
 		return err
@@ -266,24 +273,13 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 	// 超期限的块由接收端撤读置失败。
 	rateWait := s.takeRate(length)
 
-	// DRAM 命中：块字节在进程内，走 MSG_ZEROCOPY，发送完成前不回收页引用。
-	// 命中数据长度与本次发送长度不一致时不能发帧头声明长度与载荷不一致的帧，
-	// 回退 sendfile 从段文件按段层长度直发。
+	// DRAM 命中：块字节在进程内。整块请求走 MSG_ZEROCOPY，发送完成前不回收
+	// 页引用；块内范围请求在缓存持有整块数据时取子范围普通写，帧 CRC 对范围
+	// 字节现算，不回退 sendfile 重复读盘。缓存数据长度既不是发送长度也不是
+	// 块字节口径时不能发帧头声明长度与载荷不一致的帧，回退 sendfile 直发。
 	if data, hit := s.lru.Get(hash); hit {
-		if int64(len(data)) != length {
-			s.log.Warn("transfer dram length mismatch, fallback to sendfile", telemetry.Fields{
-				TraceID:    telemetry.NewTraceID(connID, hash),
-				ConnID:     connID,
-				BlockHash:  hash,
-				SegmentSeq: seq,
-				FrameType:  "data",
-				StateFrom:  "sending",
-				StateTo:    "fallback",
-				Bytes:      length,
-				Result:     "fallback",
-				Reason:     "length_mismatch",
-			})
-		} else {
+		switch {
+		case rel == 0 && int64(len(data)) == length:
 			crc := crc32.Checksum(data, crc32cTable)
 			header, err := encodeDataHeader(headerReq, crc)
 			if err != nil {
@@ -319,6 +315,30 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 			}
 			s.logSendDone(connID, hash, seq, length, start, "dram", rateWait)
 			return nil
+		case int64(len(data)) == blockBytes:
+			// 整块数据在 DRAM、请求是块内范围：取子范围普通写，层段请求是
+			// 常态路径，不走下方的段文件回退。
+			sub := data[rel : rel+length]
+			crc := crc32.Checksum(sub, crc32cTable)
+			if err := s.writeDataFrame(conn, headerReq, crc, sub); err != nil {
+				s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
+				return err
+			}
+			s.logSendDone(connID, hash, seq, length, start, "dram", rateWait)
+			return nil
+		default:
+			s.log.Warn("transfer dram length mismatch, fallback to sendfile", telemetry.Fields{
+				TraceID:    telemetry.NewTraceID(connID, hash),
+				ConnID:     connID,
+				BlockHash:  hash,
+				SegmentSeq: seq,
+				FrameType:  "data",
+				StateFrom:  "sending",
+				StateTo:    "fallback",
+				Bytes:      length,
+				Result:     "fallback",
+				Reason:     "length_mismatch",
+			})
 		}
 	}
 
@@ -333,11 +353,25 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
 		return err
 	}
+	file := s.segments.File()
 	crc, ok := s.segments.SegmentDataCRC(seq)
 	if !ok {
 		err := fmt.Errorf("%w: segment %d", ErrSegmentMeta, seq)
 		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
 		return err
+	}
+	// 层段请求的数据帧载荷是请求范围字节，帧 CRC 必须对范围字节成立；段层
+	// 只存整块 CRC（存储占有按块，R90），范围 CRC 在发送前读范围字节现算，
+	// 读进来的字节只算校验不作发送 staging，R38 不变，sendfile 仍按偏移直发。
+	// 整块请求保持段层整块 CRC，不读盘。
+	if length != blockBytes {
+		rc, err := rangeCRC(file, off+rel, length)
+		if err != nil {
+			err = fmt.Errorf("transfer: range crc segment %d [%d,%d): %w", seq, off+rel, off+rel+length, err)
+			s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
+			return err
+		}
+		crc = rc
 	}
 	header, err := encodeDataHeader(headerReq, crc)
 	if err != nil {
@@ -348,13 +382,13 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
 		return err
 	}
-	file := s.segments.File()
-	if err := s.sendFileRangeLoop(conn, file, off, length); err != nil {
+	if err := s.sendFileRangeLoop(conn, file, off+rel, length); err != nil {
 		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
 		return err
 	}
 	// 全部字节写进 socket 之后才释放页缓存；失败只记日志，不影响已发送结果。
-	if err := s.dontNeed(int(file.Fd()), off, length); err != nil {
+	// 释放范围跟随发送范围。
+	if err := s.dontNeed(int(file.Fd()), off+rel, length); err != nil {
 		s.log.Warn("transfer fadvise dontneed failed", telemetry.Fields{
 			TraceID:    telemetry.NewTraceID(connID, hash),
 			ConnID:     connID,
@@ -627,6 +661,36 @@ func writeFullWithTimeout(w io.Writer, p []byte, timeout time.Duration) error {
 		return fmt.Errorf("%w: %v", ErrSendTimeout, err)
 	}
 	return err
+}
+
+// rangeCRC 读段文件 [off, off+length) 算 CRC32C，按页块分多次读避免为
+// CRC 一次性分配整块缓冲。层段请求的帧 CRC 对范围字节成立，段层只有整块
+// CRC，范围值在发送前现算。
+func rangeCRC(file *os.File, off, length int64) (uint32, error) {
+	if length <= 0 {
+		return 0, fmt.Errorf("range crc length %d <= 0", length)
+	}
+	buf := make([]byte, 64*1024)
+	var crc uint32
+	var done int64
+	for done < length {
+		want := int64(len(buf))
+		if want > length-done {
+			want = length - done
+		}
+		n, err := file.ReadAt(buf[:want], off+done)
+		if n > 0 {
+			crc = crc32.Update(crc, crc32cTable, buf[:n])
+			done += int64(n)
+		}
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			return 0, io.ErrUnexpectedEOF
+		}
+	}
+	return crc, nil
 }
 
 // readWriteRange 是非 sendfile 环境的回退：从段偏移读一块写向连接。

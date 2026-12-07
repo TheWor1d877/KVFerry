@@ -1,0 +1,34 @@
+# 真副本引擎配置 ConfigMap（D198、D220）：config.yaml 与 mock 副本同形态，
+# kv_pool_gib、block_bytes、transfer_path 三个显式配置项随报告入库；
+# block_bytes 与 save-env-configmap 的 KVFERRY_KV_SPEC_BLOCK_BYTES 同值，
+# 两侧数字由 scripts/gen_model_spec.py 生成（生成命令：
+#   python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B --format configmap
+# 输出即 save-env-configmap.yaml），改口径时重新生成两侧并跑
+#   python3 scripts/gen_model_spec.py --verify-deploy
+# 校验仓库清单口径一致，改容器启动参数时同步改本文件。
+# kv-transfer-config.json 是 vLLM --kv-transfer-config 的内容，source_node 写
+# 占位符，Pod 内 initContainer 按向下 API 的 Pod 名替换（D220）；写块通路七键
+# 不经该文件，由 KVFERRY_* 环境变量注入（D221）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvferry-replica-engine-config
+  namespace: kvferry
+data:
+  config.yaml: |
+    kv_pool_gib: 2
+    block_bytes: 7340032
+    transfer_path: tcp
+  kv-transfer-config.json: |
+    {
+      "kv_connector": "KVFerryConnector",
+      "kv_connector_module_path": "kvferry_connector.upstream",
+      "kv_role": "kv_consumer",
+      "kv_load_failure_policy": "recompute",
+      "kv_connector_extra_config": {
+        "storage_addr": "10.0.0.11:9100",
+        "decision_addr": "kvferry-decision.kvferry.svc.cluster.local:9200",
+        "source_node": "__SOURCE_NODE__",
+        "recv_buffer_mib": 2048
+      }
+    }

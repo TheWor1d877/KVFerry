@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
@@ -36,6 +37,10 @@ const reasonSinkDemoted = "sink_demoted"
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
 
+// rdmaAssembler 注入回环 verbs 装配器（D121）：本机回环形态下暂存注册与释放
+// 在进程内缓冲模拟执行，地址与 rkey 语义与注册契约一致（D184）。
+var rdmaAssembler transfer.RDMAAssembler = transfer.NewLoopbackAssembler()
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -43,10 +48,11 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("kvferry-storage", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var configPath, specPath, adminListen string
+	var configPath, specPath, adminListen, metricsListen string
 	fs.StringVar(&configPath, "config", "", "YAML 配置文件路径")
 	fs.StringVar(&specPath, "spec-file", "", "引擎 KVCacheSpec JSON 文件路径")
 	fs.StringVar(&adminListen, "admin-listen", "", "管理端点监听地址（空 = 不启用；bench 装置的存储层复位经此端点）")
+	fs.StringVar(&metricsListen, "metrics-listen", "", "指标端点监听地址（空 = 不启用；Prometheus 抓取 /metrics）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -67,24 +73,35 @@ func run(args []string) int {
 
 	log := telemetry.New()
 
-	// 数据通道路径装配（D60）：启动最早期调用路径选择；rdma 当前是空实现，
-	// 在此失败退出（ErrRDMAUnavailable），不进段区恢复与服务状态。
+	// 数据通道路径装配（D60、D121）：启动最早期调用路径选择；rdma 在此建立 verbs
+	// 通道并注册暂存内存区，装配器缺失、verbs 不可用或注册失败都报错退出，
+	// 不进段区恢复与服务状态，不静默退化 TCP。
 	path, err := transfer.ParsePath(cfg.TransferPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("select transfer path: %w", err))
 		return 1
 	}
-	channel, err := transfer.Select(path, nil, log)
+	channel, err := transfer.SelectWithOptions(path, transfer.SelectOptions{
+		Log:          log,
+		RDMA:         rdmaAssembler,
+		StagingBytes: cfg.ReadCacheBytes,
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("select transfer path: %w", err))
 		return 1
 	}
+	defer channel.Close()
 
-	// 事件环形缓冲（D47）：五类事件共用一套节点内 seq，emit 回调接入缓冲，
-	// seq 高水位随段清单快照同频落盘。
-	buf := event.NewBuffer(cfg.NodeID, event.DefaultCapacity, cfg.DataDir, log)
+	// 事件环形缓冲（D47、D171）：五类事件共用一套节点内 seq，emit 回调接入缓冲，
+	// seq 高水位随段清单快照同频落盘；容量经 event_buffer_capacity 配置注入（D42）。
+	buf := event.NewBuffer(cfg.NodeID, cfg.EventBufferCapacity, cfg.DataDir, log)
 	defer buf.Close()
 	emit := segment.EmitFunc(buf.Consume)
+
+	// Prometheus 指标（D153）：counter 在业务打点分支递增，两个 gauge 的读数来源
+	// 在段层与缓冲装配后注入，端点经 -metrics-listen 启用（D154）。
+	metrics := telemetry.NewStorageMetrics(cfg.NodeID)
+	metrics.SetEventLagSource(buf)
 
 	// KVCacheSpec 读取失败时进程不得进入服务状态，不启动 gRPC（D44）。
 	nodeSpec, err := readEngineSpec(specPath)
@@ -112,7 +129,22 @@ func run(args []string) int {
 	}
 
 	// 决策连接懒建立，决策不可达不阻塞启动口径编排与节点服务（D51）。
-	decisionConn, err := grpc.NewClient(cfg.DecisionEndpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// 重连退避显式压小：决策服务按轮重启（D93 装置接线），gRPC 默认退避会
+	// 累积到数十秒，重建窗口（D49）随节点接入关闭，接入迟会拖长每轮就绪等待，
+	// 装置轮转期间窗口迟迟不关会让当轮查询全部落空索引。
+	decisionConn, err := grpc.NewClient(
+		cfg.DecisionEndpoint,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  500 * time.Millisecond,
+				Multiplier: 1.5,
+				Jitter:     0.2,
+				MaxDelay:   2 * time.Second,
+			},
+			MinConnectTimeout: 2 * time.Second,
+		}),
+	)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("dial decision endpoint %s: %w", cfg.DecisionEndpoint, err))
 		return 1
@@ -128,12 +160,14 @@ func run(args []string) int {
 		Log:          log,
 		Pins:         pins,
 		WatermarkPct: cfg.NVMEWatermarkPct,
+		Metrics:      metrics,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer store.Close()
+	metrics.SetSegmentsSource(store)
 
 	// 清单条目与容量水位从段头与段总数取，供清单上报与心跳共用（D48）。
 	scanEntries := func() ([]manifest.Entry, float64, error) {
@@ -180,6 +214,7 @@ func run(args []string) int {
 		IntervalS:    cfg.AuditIntervalS,
 		SamplePct:    cfg.AuditSamplePct,
 		MaxBytesPerS: int64(cfg.AuditMaxMbps) * 1000 * 1000 / 8,
+		Metrics:      metrics,
 	})
 	auditCtx, cancelAudit := context.WithCancel(context.Background())
 	defer cancelAudit()
@@ -203,9 +238,9 @@ func run(args []string) int {
 	}
 
 	// 下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。决策侧保留决策输出
-	// 沉远层时，块哈希经下发通路到达节点后调 sink.Sink：读本机块字节按环推远端，
-	// 下沉成功后本机段按普通驱逐流程回收（D50）。下发通路落地前本编排待接线，
-	// pin 变更仅走 pin 语义（R25），不再触发下沉。
+	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读本机块字节按环推远端，
+	// 下沉成功后本机段按普通驱逐流程回收（D50）。pin 变更仅走 pin 语义（R25），
+	// 不触发下沉。
 	sink := &sinkRunner{
 		getBlock: func(blockHash string) ([]byte, bool) {
 			data, _, err := store.Get(blockHash)
@@ -221,7 +256,6 @@ func run(args []string) int {
 			store.DropBlock(blockHash, reasonSinkDemoted)
 		},
 	}
-	_ = sink
 
 	// 事件流客户端（D41、D47）：断线续传与重连补传，决策不可达时循环重试不阻塞服务（D51）。
 	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{})
@@ -253,10 +287,28 @@ func run(args []string) int {
 	go hb.Run(hbCtx)
 
 	lru := cache.New(cfg.ReadCacheBytes)
+	if path == transfer.PathRDMA {
+		// RDMA 暂存区复用读缓存与既有 pin 机制（D182、R116）：装配期注册器来自 verbs
+		// 通道，暂存块 pin 住不驱逐不覆写；未就绪的地址按暂存失败处理。
+		rdmaCh, ok := channel.(*transfer.RDMAChannel)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "rdma path selected without rdma channel")
+			return 1
+		}
+		lru = cache.NewStaging(cfg.ReadCacheBytes, cache.StagingOptions{
+			PinPct:     cfg.RDMAStagingPinPct,
+			TTL:        cache.DefaultStagingTTL,
+			BlockBytes: nodeSpec.BlockBytes,
+			Registrar:  rdmaCh.Registrar(),
+		})
+		stagingCtx, cancelStaging := context.WithCancel(context.Background())
+		defer cancelStaging()
+		go runStagingSweeper(stagingCtx, lru, log)
+	}
 
 	// 数据通道发送端装配（最小接线）：与 gRPC 服务同进程（R36），段文件
 	// 句柄与 DRAM LRU 都在本进程内。限速按 rate_limit_mbps 注入，0 关闭（D60）；
-	// 路径选择在启动早期完成，rdma 已被拒退出，本装配只服务 tcp 通道。
+	// 路径选择在启动早期完成，rdma 装配失败已在入口退出。
 	transferMaxBytes := uint32(nodeSpec.BlockBytes)
 	if nodeSpec.BlockBytes <= 0 || int64(transferMaxBytes) != nodeSpec.BlockBytes {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("block_bytes %d out of transfer range", nodeSpec.BlockBytes))
@@ -309,8 +361,42 @@ func run(args []string) int {
 		})
 	}
 
+	// 指标端点装配（D154）：-metrics-listen 非空时起独立 HTTP 服务挂 /metrics，
+	// 缺省不启用；不复用 -admin-listen，管理端点定位是 bench 装置清态编排。
+	if metricsListen != "" {
+		metricsLis, err := net.Listen("tcp", metricsListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("listen metrics %s: %w", metricsListen, err))
+			return 1
+		}
+		go func() {
+			if err := http.Serve(metricsLis, metrics.Handler()); err != nil {
+				log.Warn("metrics serve stopped", telemetry.Fields{
+					Result: "failed",
+					Reason: err.Error(),
+				})
+			}
+		}()
+		log.Info("metrics endpoint serving", telemetry.Fields{
+			NodeID: cfg.NodeID,
+			Result: metricsListen,
+		})
+	}
+
 	var ready atomic.Bool
 	ready.Store(true)
+
+	// 盘探测循环（D190）：四项参数经 D42 配置键注入，周期探测数据目录可读写，
+	// 连续失败翻转 NOT_SERVING，连续成功恢复 SERVING，翻转联动标准健康检查。
+	probe := server.NewDiskProbe(cfg.NodeID, cfg.DataDir, server.DiskProbeConfig{
+		Mode:             cfg.ProbeMode,
+		Interval:         time.Duration(cfg.ProbeIntervalS) * time.Second,
+		FailThreshold:    cfg.ProbeFailThreshold,
+		SuccessThreshold: cfg.ProbeSuccessThreshold,
+	}, nil, metrics, log)
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	defer cancelProbe()
+	go probe.Run(probeCtx)
 
 	gsrv := grpc.NewServer(grpc.MaxRecvMsgSize(server.MaxRecvMsgSize(int64(cfg.RPCMaxMessageMB))))
 	api.RegisterBlockStoreServer(gsrv, server.New(server.Deps{
@@ -323,12 +409,15 @@ func run(args []string) int {
 		Emit:            emit,
 		Pins:            pins,
 		Remote:          remoteClient,
+		Sink:            sink.Sink,
+		Staging:         path == transfer.PathRDMA,
+		Metrics:         metrics,
 		Log:             log,
 	}))
 	// 标准健康检查（grpc.health.v1，TODO B 类条目一）：与业务 gRPC 同端口，
 	// 消费方连接前探活复用此端点；就绪状态与 BlockStore 的 Ready 同源（D46），
-	// 协议选型理由见 server.NewHealth。
-	grpc_health_v1.RegisterHealthServer(gsrv, server.NewHealth(ready.Load))
+	// 运行期盘故障翻转由盘探测循环联动（D190），协议选型理由见 server.NewHealth。
+	grpc_health_v1.RegisterHealthServer(gsrv, server.NewHealthWithProbe(ready.Load, probe))
 
 	lis, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -431,6 +520,31 @@ func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) serve
 			})
 		}
 	})
+}
+
+// runStagingSweeper 周期释放 rkey 到期的 RDMA 暂存（D184）：无回执且无撤读时
+// 按 rkey 有效期回收，是暂存三源释放的最后一源。
+func runStagingSweeper(ctx context.Context, lru *cache.LRU, log *telemetry.Logger) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			released := lru.SweepStaging()
+			if len(released) == 0 {
+				continue
+			}
+			bytes, _, pct := lru.StagingStats()
+			log.Info("rdma staging expired", telemetry.Fields{
+				Result:       "staging_expired",
+				Blocks:       int64(len(released)),
+				StagingBytes: bytes,
+				StagingPct:   pct,
+			})
+		}
+	}
 }
 
 func readEngineSpec(path string) (spec.KVCacheSpec, error) {

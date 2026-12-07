@@ -214,9 +214,8 @@ def main() -> int:
     # 单进程引擎让 scheduler 与 worker 两个角色共享装配中心接线。
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
-    from vllm import LLM, SamplingParams
-
     from kvferry_connector.upstream import _ASSEMBLY_HUB, reset_assembly_hub
+    from vllm import LLM, SamplingParams
 
     logging.basicConfig(level=logging.INFO)
     reset_assembly_hub()

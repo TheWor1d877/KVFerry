@@ -1,0 +1,59 @@
+# 手动多进程数据面 e2e：workflow_dispatch 触发，硬件探测前置。
+# 无 GPU 的 runner 上探测步骤优雅退出（exit 0，job 绿色），e2e job 跳过；
+# 有 GPU 时跑真实 vLLM 多进程形态的数据面验证（scripts/verify_multiproc_datapath.py）。
+# 设计记录见 .github/PIPELINE.md「手动多进程 e2e 通道」，用法见 docs/RELEASE.md。
+name: E2E Multi-Process
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_labels:
+        description: 'Runner 标签（JSON 数组；默认无卡则优雅跳过）'
+        required: false
+        default: '["ubuntu-latest"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-multiproc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ${{ fromJSON(inputs.runner_labels) }}
+    timeout-minutes: 5
+    outputs:
+      gpu: ${{ steps.probe.outputs.gpu }}
+    steps:
+      - name: Probe GPU
+        id: probe
+        shell: bash
+        run: |
+          if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+            echo "gpu=true" >> "$GITHUB_OUTPUT"
+            nvidia-smi -L
+          else
+            echo "gpu=false" >> "$GITHUB_OUTPUT"
+            echo "runner 无可用 GPU，多进程 e2e 跳过（优雅退出，非失败）"
+          fi
+
+  e2e:
+    needs: probe
+    if: needs.probe.outputs.gpu == 'true'
+    runs-on: ${{ fromJSON(inputs.runner_labels) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install deps
+        run: |
+          pip install pytest==9.2.0 grpcio==1.85.3 protobuf==7.36.2
+          pip install vllm==0.34.0
+        # 版本取自 scripts/requirements.lock；有 GPU 的 runner 装默认 CUDA 发行版。
+      - name: Multi-process datapath e2e
+        run: python scripts/verify_multiproc_datapath.py --model Qwen/Qwen2.5-0.5B-Instruct
+        # 模型用 HuggingFace 仓库 id 由 vLLM 自动下载；块字节默认 786432
+        # （0.5B/24 层/4 token 块），换模型时按引擎日志 --block-bytes 调整。

@@ -52,6 +52,19 @@ func run(args []string) int {
 
 	table := sticky.NewTable()
 	events := drill.NewBuffer(1024)
+
+	// 落盘写入器挂到 drill 事件出口，事件同步追加写文件，重启后历史事件保留（D16、R12）。
+	sink, err := drill.OpenSink(cfg.DrillEventsPath)
+	if err != nil {
+		slog.Error("gateway stopped",
+			"component", "gateway",
+			"error", err.Error(),
+		)
+		return 1
+	}
+	defer func() { _ = sink.Close() }()
+	events.Attach(sink)
+
 	probes := probe.NewManager(cfg, probe.Callbacks{
 		OnRemove: func(node string) {
 			table.DropNode(node)

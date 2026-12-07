@@ -49,34 +49,46 @@ func (c *StepTimeCache) Milliseconds() (float64, bool) {
 }
 
 // OverheadOf 把代价表 T4 基准与步时间缓存适配成开销判据来源（D75、D90）：
-// T4 lookup_s 与 rpc_s 两键秒值转毫秒返回，tables 为 nil 或键缺失返回 false；
-// 步时间透传缓存读数。
-func OverheadOf(tables *costtable.Tables, steps *StepTimeCache) fallback.OverheadSource {
+// T4 lookup_s 与 rpc_s 两键秒值转毫秒返回，tables 为表快照源（D186），查询取当
+// 前快照表，快照无表或键缺失返回 false；步时间透传缓存读数。
+func OverheadOf(tables CostSnapshotSource, steps *StepTimeCache) fallback.OverheadSource {
 	return overheadSource{tables: tables, steps: steps}
 }
 
 type overheadSource struct {
-	tables *costtable.Tables
+	tables CostSnapshotSource
 	steps  *StepTimeCache
 }
 
-// LookupBaselineMs 返回 T4 lookup_s 基准毫秒值（D28、D90）：键缺失返回 false。
-func (o overheadSource) LookupBaselineMs() (float64, bool) {
+// current 取当前快照表（D186）：快照源未注入或快照无表返回 nil，开销判据跳过。
+func (o overheadSource) current() *costtable.Tables {
 	if o.tables == nil {
+		return nil
+	}
+	return o.tables.Snapshot().Tables
+}
+
+// LookupBaselineMs 返回 T4 lookup_s 基准毫秒值（D28、D90）：快照无表或键缺失
+// 返回 false。
+func (o overheadSource) LookupBaselineMs() (float64, bool) {
+	t := o.current()
+	if t == nil {
 		return 0, false
 	}
-	if sec, ok := o.tables.OverheadLookupSec(); ok && sec > 0 {
+	if sec, ok := t.OverheadLookupSec(); ok && sec > 0 {
 		return sec * 1000, true
 	}
 	return 0, false
 }
 
-// RPCBaselineMs 返回 T4 rpc_s 基准毫秒值（D28、D90）：键缺失返回 false。
+// RPCBaselineMs 返回 T4 rpc_s 基准毫秒值（D28、D90）：快照无表或键缺失返回
+// false。
 func (o overheadSource) RPCBaselineMs() (float64, bool) {
-	if o.tables == nil {
+	t := o.current()
+	if t == nil {
 		return 0, false
 	}
-	if sec, ok := o.tables.OverheadRPCSec(); ok && sec > 0 {
+	if sec, ok := t.OverheadRPCSec(); ok && sec > 0 {
 		return sec * 1000, true
 	}
 	return 0, false

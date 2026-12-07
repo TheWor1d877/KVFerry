@@ -7,21 +7,35 @@ register 成功时登记，完成打点取差值后清除。
 import logging
 from types import SimpleNamespace
 
+import pytest
+
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.scheduler import RequestDoneEvent
 from kvferry_connector.transfer import TransferEngine
 
 BLOCK_BYTES = 4096
 
+_created: list[TransferEngine] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_engines():
+    """用例结束后释放运输引擎（共享中转区 close 并 unlink，不留 /dev/shm 残留）。"""
+    yield
+    while _created:
+        _created.pop().close()
+
 
 def make_engine() -> TransferEngine:
-    return TransferEngine(
+    engine = TransferEngine(
         storage_addr="127.0.0.1:9100",
         transfer_addr="127.0.0.1:9101",
         lookup=SimpleNamespace(lookup=lambda hashes: []),
         cfg=TransferConfig(recv_buffer_mib=1),
         block_bytes=BLOCK_BYTES,
     )
+    _created.append(engine)
+    return engine
 
 
 def _done_lines(caplog):

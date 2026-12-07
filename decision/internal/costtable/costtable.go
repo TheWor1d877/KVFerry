@@ -30,6 +30,10 @@ const (
 // tableFiles 是五份表文件的落盘清单（D26）。
 var tableFiles = [...]string{t1File, t2File, t3File, t4File, tunedFile}
 
+// t3BaselineRow 是 T3 反向子表的基线行：存无干扰 decode 步时间，不存增幅比值，
+// 不进增幅查询与插值（D94、R64）。
+const t3BaselineRow = 0
+
 // 版本目录名格式与 unknown 声明（D29、D30）。
 var dirNameRE = regexp.MustCompile(`^\d{8}T\d{6}Z$`)
 
@@ -250,6 +254,9 @@ func parseTables(dir string, payloads map[string]map[string]any) (*Tables, error
 	if err := checkGridUniform(t.t3Reverse, t3File+" t3_reverse"); err != nil {
 		return nil, err
 	}
+	// D94、R64：0 行存步时间不存增幅比值，不进增幅查询与插值，
+	// 加载后从反向子表剔除，查询端只面对增幅行。
+	delete(t.t3Reverse, t3BaselineRow)
 
 	if err := decodeInto(payloads[t4File]["t4"], &t.t4); err != nil {
 		return nil, fmt.Errorf("%s t4 无效（D28）: %w", t4File, err)

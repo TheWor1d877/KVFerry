@@ -1,8 +1,16 @@
 # 存储节点 DaemonSet：一机一个节点（D55）。
+# 存储节点身份按节点唯一（D210）：config.yaml 模板的 node_id 键写占位符，
+# initContainer 经 downward API（fieldRef spec.nodeName）读调度节点名替换
+# 占位符，渲染产物进 emptyDir，主容器从 emptyDir 读入配置（D42 五项必填）。
 # 镜像名规范见 CLAUDE.md；版本标签以 git tag 为唯一权威来源，首个 tag 发布后逐字替换。
 # 滚动升级保留 data_dir：升级后 Pod 重挂同一数据目录，启动口径校验决定是否清空重建——
 # 文件头记录口径与节点口径一致时段区与位图原样保留，不一致时清空重建并触发一次全量
 # 清单重报（D55），因此升级不丢已写块，引擎口径变更时按新口径重建。
+# spec.json 的口径四项由 scripts/gen_model_spec.py 生成，生成命令：
+#   python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B --format spec-file
+# 与真副本 save-env ConfigMap、决策 FORM 键同口径；部署前跑
+#   python3 scripts/gen_model_spec.py --verify-deploy
+# 校验仓库清单口径一致，不一致的清单不得 apply。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,20 +19,26 @@ metadata:
 data:
   spec.json: |
     {
-      "block_bytes": 1048576,
+      "block_bytes": 7340032,
       "kv_precision": "fp16",
-      "bytes_per_token": 16384,
+      "bytes_per_token": 114688,
       "alignment_pad": 0
     }
   config.yaml: |
     # 五项必填（D42）：node_id、decision_endpoint、data_dir、capacity_bytes、engine_endpoint。
-    # node_id 按部署机清单逐机替换；decision_endpoint 指向决策服务 Service。
-    node_id: node-1
+    # node_id 为占位符，Pod 渲染时由 initContainer 替换为调度节点名（D210）；
+    # decision_endpoint 指向决策服务 Service。
+    node_id: __NODE_ID__
     decision_endpoint: kvferry-decision.kvferry.svc.cluster.local:9200
     data_dir: /var/lib/kvferry
     capacity_bytes: 107374182400
     engine_endpoint: 127.0.0.1:0
     listen: :9100
+    # 盘探测四项（D190）：缺省为部署演练实测回填前的临时保守值，实测后逐项回填。
+    probe_mode: read
+    probe_interval_s: 30
+    probe_fail_threshold: 3
+    probe_success_threshold: 3
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -45,10 +59,32 @@ spec:
       # 一机一个节点：DaemonSet 每节点一个 Pod（D55）；节点不与决策服务同机约束。
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      initContainers:
+        # 配置渲染（D210）：以调度节点名替换 node_id 占位符，spec.json 原样
+        # 复制；渲染以 root 执行，产物 0644 供主容器用户读。
+        - name: render-config
+          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'sed "s/__NODE_ID__/${NODE_NAME}/" /config-src/config.yaml > /config-out/config.yaml && cp /config-src/spec.json /config-out/spec.json'
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: config-src
+              mountPath: /config-src
+              readOnly: true
+            - name: config-out
+              mountPath: /config-out
       containers:
         - name: kvferry-storage
           # 版本标签与仓库 git tag 逐字一致（CLAUDE.md 版本规范）。
-          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.1.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - "--config"
@@ -59,7 +95,7 @@ spec:
             - containerPort: 9100
               name: grpc
           volumeMounts:
-            - name: config
+            - name: config-out
               mountPath: /etc/kvferry
               readOnly: true
             - name: data-dir
@@ -73,9 +109,11 @@ spec:
               memory: "1Gi"
               cpu: "1"
       volumes:
-        - name: config
+        - name: config-src
           configMap:
             name: kvferry-storage-config
+        - name: config-out
+          emptyDir: {}
         - name: data-dir
           # hostPath 直挂本机 NVMe 挂载点下的数据目录：部署时把该目录建在 NVMe 分区的
           # 挂载点内（如 /mnt/nvme0/kvferry），保证段文件写在本机 NVMe（D55）。

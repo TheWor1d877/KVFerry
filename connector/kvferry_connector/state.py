@@ -60,7 +60,8 @@ _DONE = frozenset({BlockState.ASSEMBLED})
 class BlockRecord:
     """单块状态记录。deadline_ms 为绝对单调时钟毫秒，缺省表示未设期限。
 
-    layer_no 是块层序号（D108），None 表示主干形态。
+    层段化后块粒度调度不持层号（指令层序字段已作废），块内层段由传输寻址本地推导
+    （D146/D148）。
     """
 
     block_id: str
@@ -68,7 +69,6 @@ class BlockRecord:
     block_seq: int
     source_node: str
     deadline_ms: int | None = None
-    layer_no: int | None = None
     state: BlockState = BlockState.NOT_SENT
     transferred_bytes: int = 0
 
@@ -98,13 +98,11 @@ class BlockTable:
         block_seq: int,
         source_node: str,
         deadline_ms: int | None = None,
-        layer_no: int | None = None,
     ) -> BlockRecord:
         """登记一个未发起的块，返回记录副本。
 
         键取 (request_id, block_id)，同一块 id 可分别登记到不同请求；同一请求内
-        重复登记同一块 id 时报错，避免静默覆盖。layer_no 是块层序号（D108），
-        None 表示主干形态。
+        重复登记同一块 id 时报错，避免静默覆盖。
         """
         key = (request_id, block_id)
         if key in self._records:
@@ -117,7 +115,6 @@ class BlockTable:
             block_seq=block_seq,
             source_node=source_node,
             deadline_ms=deadline_ms,
-            layer_no=layer_no,
         )
         self._records[key] = record
         return replace(record)

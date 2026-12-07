@@ -42,7 +42,14 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import config
+import layer_metrics
 import record
+
+# request id 归一函数单点在 layer_metrics（D125 对齐键空间），层等待读数解
+# 析与对齐共用同一口径；这里保留原名引用，模块内调用与既有测试
+# 的属性访问不中断。
+_external_request_id = layer_metrics.external_request_id
+_strip_round_prefix = layer_metrics.strip_round_prefix
 
 RECHECK_GROUPS = ("kvferry", "fetch-all", "recompute-all")
 NORMAL_GROUP = "kvferry"
@@ -271,8 +278,10 @@ def align_requests(
 ) -> list[dict[str, Any]]:
     """逐请求按 request id 对齐三遍组 TTFT 并产出对照行。
 
-    对齐键是 request id：负载台的 X-Request-Id 与 connector 决策查询的
-    request_id 同空间，id 编码 mode 与 rep 不编码组，跨组同 id 即同轨迹请求。
+    对齐键是归一后的轨迹请求 id：负载台的 X-Request-Id 与 connector 决策查询
+    的 request_id 经 _external_request_id 与 _strip_round_prefix 归一（剥
+    cmpl 包装与 {mode}{rep}- 轮前缀），id 编码 mode 与 rep 不编码组，跨组
+    跨 rep 同序号即同轨迹请求。
     对齐全集取三组全部 rep 的 TTFT 键并集：任何组任何 rep 缺请求（含正常组
     自身各 rep 间不齐）或正常组决策记录缺行都按硬断言 2 终止，交集基准会把
     共同缺失的请求静默排除，不采用。实测最优边取强制取回与强制重算中位数的
@@ -294,9 +303,18 @@ def align_requests(
                 missing[f"{group}-{rep}"] = absent
     decision_missing: dict[str, list[str]] = {}
     exempt = local_hits or set()
+    # 豁免只对当轮无决策行的请求生效：引擎日志跨组跨轮追加，历史轮的本地
+    # 全命中行经 request id 归一化后与本轮同 id，整表照搬会把本轮进过决策
+    # 查询的请求也豁免掉，对照行被清空。D67 语义是「本地全命中不进决策查
+    # 询」，当轮有决策行即进过决策查询，与豁免互斥。
+    exempt_by_rep = {
+        rep: exempt - set(artifacts[(NORMAL_GROUP, rep)].decisions)
+        for rep in range(1, reps + 1)
+    }
+    exempt_final = set.intersection(*exempt_by_rep.values()) if exempt_by_rep else set()
     for rep in range(1, reps + 1):
         absent = sorted(
-            base_ids - set(artifacts[(NORMAL_GROUP, rep)].decisions) - exempt
+            base_ids - set(artifacts[(NORMAL_GROUP, rep)].decisions) - exempt_by_rep[rep]
         )
         if absent:
             decision_missing[f"{NORMAL_GROUP}-{rep}"] = absent
@@ -304,7 +322,7 @@ def align_requests(
 
     edge_median_group = {"retrieve": "fetch-all", "recompute": "recompute-all"}
     rows: list[dict[str, Any]] = []
-    for request_id in sorted(base_ids - exempt):
+    for request_id in sorted(base_ids - exempt_final):
         medians = {
             group: statistics.median(
                 [
@@ -324,6 +342,7 @@ def align_requests(
             [
                 str(artifacts[(NORMAL_GROUP, rep)].decisions[request_id].get("action", ""))
                 for rep in range(1, reps + 1)
+                if request_id in artifacts[(NORMAL_GROUP, rep)].decisions
             ]
         )
         if decision_action is None:
@@ -482,7 +501,10 @@ def run_recheck(
                 list(art.ttft_ms.values()), label=f"组 {group} rep {rep}"
             )
     local_hits = local_hit_request_ids(
-        plan.tier, [int(p) for p in plan.engine_ports]
+        plan.tier,
+        [int(p) for p in plan.engine_ports],
+        mode=plan.mode,
+        reps=plan.reps,
     )
     rows = align_requests(artifacts, plan.reps, local_hits=local_hits)
     for group in RECHECK_GROUPS:
@@ -497,29 +519,21 @@ def run_recheck(
     return summary
 
 
-_CMPL_TAIL_RE = re.compile(r"-\d+-[0-9a-f]{8,}$")
-
 _LOOKUP_LINE_RE = re.compile(
     r"upstream lookup request_id=(\S+) blocks=(\d+) matched=\d+"
 )
 
 
-def _external_request_id(request_id: str) -> str:
-    """把引擎内部请求 id 归一化到负载台 id 空间：vLLM 对带 X-Request-Id 的
-    请求生成 cmpl-<外部id>-<序号>-<哈希> 形式的内部 id（对齐键同空间约定），
-    决策查询携带的是内部 id，对齐前剥去包装；非 cmpl 前缀原样返回。"""
-    if not request_id.startswith("cmpl-"):
-        return request_id
-    return _CMPL_TAIL_RE.sub("", request_id[len("cmpl-"):]).strip()
-
-
-def local_hit_request_ids(tier: str, engine_ports: list[int]) -> set[str]:
-    """从引擎日志收集本地前缀全命中的请求 id（外部 id 空间）。
+def local_hit_request_ids(
+    tier: str, engine_ports: list[int], *, mode: str, reps: int
+) -> set[str]:
+    """从引擎日志收集本地前缀全命中的请求 id（轨迹请求空间）。
 
     D67：已命中前缀不进决策查询，前缀全命中（start_block >= blocks）的请求
     合法地无决策行。引擎日志是共享 logs 层产物，行含结构化 lookup 字段；解析
     失败或文件缺失按空集合处理，不阻塞对齐。三组共用引擎端口，日志跨组追加，
-    命中行只需存在即构成豁免证据。"""
+    命中行只需存在即构成豁免证据。日志行 id 带轮前缀而不带轮号，归一按 mode
+    与 reps 范围逐个尝试剥 {mode}{rep}- 前缀（D125 三遍组键归一口径）。"""
     hits: set[str] = set()
     from loadgen import ENGINE_LOG_PREFIX
 
@@ -537,13 +551,24 @@ def local_hit_request_ids(tier: str, engine_ports: list[int]) -> set[str]:
                 if sb:
                     start_block = int(sb.group(1))
                 if blocks > 0 and start_block >= blocks:
-                    hits.add(_external_request_id(m.group(1)))
+                    raw = _external_request_id(m.group(1))
+                    normalized = raw
+                    for rep in range(1, reps + 1):
+                        stripped = _strip_round_prefix(raw, mode, rep)
+                        if stripped != raw:
+                            normalized = stripped
+                            break
+                    hits.add(normalized)
     return hits
 
 
-def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
+def collect_rep_artifacts(
+    run_dir: Path, group: str, rep: int, *, mode: str
+) -> RepArtifacts:
     """从轮目录既有产物解析 RepArtifacts：run_meta 聚合口径、loadgen.log 的
-    request_done 逐请求 TTFT、决策记录逐行（同请求多行按回填语义取末行）。"""
+    request_done 逐请求 TTFT、决策记录逐行（同请求多行按回填语义取末行）。
+    TTFT 键与决策键统一剥 {mode}{rep}- 轮前缀归一到轨迹请求空间（D125），
+    跨 rep 同序号即同请求，对齐与中位数按轨迹键成立。"""
     meta = record.read_run_meta(run_dir)
     metrics = meta.get("metrics") or {}
     ttft_ms: dict[str, float] = {}
@@ -560,7 +585,9 @@ def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
                     continue
                 if not isinstance(event, dict) or event.get("event") != "request_done":
                     continue
-                request_id = str(event.get("request_id") or "")
+                request_id = _strip_round_prefix(
+                    str(event.get("request_id") or ""), mode, rep
+                )
                 value = event.get("ttft_ms")
                 if request_id and value is not None:
                     ttft_ms[request_id] = float(value)
@@ -578,7 +605,9 @@ def collect_rep_artifacts(run_dir: Path, group: str, rep: int) -> RepArtifacts:
                     continue
                 if not isinstance(row, dict):
                     continue
-                request_id = _external_request_id(str(row.get("request_id") or ""))
+                request_id = _strip_round_prefix(
+                    _external_request_id(str(row.get("request_id") or "")), mode, rep
+                )
                 if request_id:
                     decisions[request_id] = row
     causes = metrics.get("n_failed_by_cause")
@@ -663,7 +692,7 @@ def make_round_runner(plan: RecheckPlan) -> RoundRunner:
             request_timeout_s=plan.request_timeout_s,
         )
         result = loadgen.run_round(spec)
-        return collect_rep_artifacts(Path(result["run_dir"]), group, rep)
+        return collect_rep_artifacts(Path(result["run_dir"]), group, rep, mode=plan.mode)
 
     return runner
 

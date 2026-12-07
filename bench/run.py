@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -13,6 +15,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import config
 import record
+
+# 逐格验收落盘文件名：每格全部轮跑完后写一份，含有效/作废结论与作废归因。
+CELL_ACCEPT_FILE = "accept.json"
+
+# 作废归因类别（D 号/R 号）：把 loadgen 透传的 validity.reasons 判据文本归到
+# 被测系统或装置两类，并在 run.py 层组装处置动作，不改 loadgen 的判据实现。
+_INVALID_CATEGORY_SUT = "sut"
+_INVALID_CATEGORY_HARNESS = "harness"
+_INVALID_CATEGORY_MIXED = "mixed"
+
+# 判据关键字到类别的映射：现有 four 条判据（对账、饱和、压力档、表签名）都是
+# 装置侧读数校验，归装置；其余命中完成数/报错的归被测系统。未命中按装置。
+_REASON_CATEGORY_KEYWORDS = (
+    ("对账", _INVALID_CATEGORY_HARNESS),
+    ("饱和", _INVALID_CATEGORY_HARNESS),
+    ("压力档", _INVALID_CATEGORY_HARNESS),
+    ("签名", _INVALID_CATEGORY_HARNESS),
+    ("完成", _INVALID_CATEGORY_SUT),
+    ("error", _INVALID_CATEGORY_SUT),
+)
+_CATEGORY_ACTION = {
+    _INVALID_CATEGORY_HARNESS: "修装置后重跑该轮",
+    _INVALID_CATEGORY_SUT: "重跑该轮",
+    _INVALID_CATEGORY_MIXED: "修装置并重跑该轮",
+}
 
 
 def _print_error(message: str) -> None:
@@ -88,6 +115,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=config.DEFAULT_REQUEST_TIMEOUT_S,
         help="单请求超时（秒）",
     )
+    run.add_argument(
+        "--stage", default=None, help="产物根阶段 smoke / prod，缺省读环境变量"
+    )
     run.add_argument("--dry-run", action="store_true", help="只打印计划，不发请求")
     run.set_defaults(handler=cmd_run)
 
@@ -100,6 +130,9 @@ def build_parser() -> argparse.ArgumentParser:
     collect = subparsers.add_parser("collect", help="汇总每轮有效结果")
     _add_tier(collect)
     collect.add_argument("--group", default="all", help="组 ID，或 all")
+    collect.add_argument(
+        "--stage", default=None, help="产物根阶段 smoke / prod，缺省读环境变量"
+    )
     collect.set_defaults(handler=cmd_collect)
 
     return parser
@@ -194,6 +227,136 @@ def _registry_values(
     return kv_pool_gib, replicas, ports
 
 
+def _reason_category(reason: str) -> str:
+    text = (reason or "").strip()
+    for keyword, category in _REASON_CATEGORY_KEYWORDS:
+        if keyword in text:
+            return category
+    # 未命中关键字按装置归因：现有 validity 判据全部校验装置侧读数。
+    return _INVALID_CATEGORY_HARNESS
+
+
+def classify_round_attribution(valid: bool, reasons: list[str]) -> dict[str, Any]:
+    """组装单轮归因：有效轮三字段留空；作废轮逐条原因归类并给处置动作。"""
+    if valid:
+        return {"category": None, "action": None, "items": []}
+    items = [
+        {"reason": reason, "category": _reason_category(reason), "action": None}
+        for reason in reasons
+    ]
+    categories = {item["category"] for item in items}
+    if len(categories) > 1:
+        category = _INVALID_CATEGORY_MIXED
+    elif categories:
+        category = next(iter(categories))
+    else:
+        category = _INVALID_CATEGORY_HARNESS
+    action = _CATEGORY_ACTION[category]
+    for item in items:
+        item["action"] = action
+    return {"category": category, "action": action, "items": items}
+
+
+def build_cell_acceptance(
+    tier: str,
+    group: str,
+    stage: str,
+    cell_id: str,
+    rounds: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """把一格全部轮结果汇总成验收结论：有效/作废计数、按类别细分与逐轮明细。"""
+    total = len(rounds)
+    valid_rounds = sum(1 for item in rounds if item.get("valid"))
+    invalid = total - valid_rounds
+    by_category = {
+        _INVALID_CATEGORY_SUT: 0,
+        _INVALID_CATEGORY_HARNESS: 0,
+        _INVALID_CATEGORY_MIXED: 0,
+    }
+    for item in rounds:
+        if item.get("valid"):
+            continue
+        category = (item.get("attribution") or {}).get("category")
+        if category in by_category:
+            by_category[category] += 1
+    return {
+        "schema_version": 1,
+        "tier": tier,
+        "group": group,
+        "cell": cell_id,
+        "stage": stage,
+        "total_rounds": total,
+        "valid_rounds": valid_rounds,
+        "invalid_rounds": invalid,
+        "accepted": total > 0 and valid_rounds == total,
+        "invalid_by_category": by_category,
+        "rounds": rounds,
+    }
+
+
+def write_cell_acceptance(cell_dir: Path, payload: dict[str, Any]) -> Path:
+    """验收结论落盘到格目录：先写临时文件再原子替换，避免半截文件。"""
+    cell_dir.mkdir(parents=True, exist_ok=True)
+    target = cell_dir / CELL_ACCEPT_FILE
+    tmp = cell_dir / (CELL_ACCEPT_FILE + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(tmp, target)
+    return target
+
+
+def filter_invalid_rounds(
+    rounds: list[dict[str, Any]], category: str = "all"
+) -> list[dict[str, Any]]:
+    """按归因类别筛作废轮：category 取 all / sut / harness / mixed。"""
+    invalid = [item for item in rounds if not item.get("valid")]
+    if category == "all":
+        return invalid
+    return [
+        item
+        for item in invalid
+        if (item.get("attribution") or {}).get("category") == category
+    ]
+
+
+def read_summary_rows(tier: str, stage: str) -> list[dict[str, str]]:
+    path = config.summary_path(tier, stage)
+    if not path.is_file():
+        return []
+    with open(path, encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _row_valid_reps(row: dict[str, str]) -> int:
+    try:
+        return int(row.get("valid_reps") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def find_missing_smoke_rows(
+    tier: str,
+    group: str,
+    cells: tuple[config.Cell, ...],
+    modes: tuple[str, ...],
+) -> list[tuple[str, str]]:
+    """正式跑前核对冒烟根：每个格乘跑法都要有一条有效轮数大于 0 的汇总
+    行，缺行返回清单供阻断（D 号/R 号：冒烟通过才进正式根）。"""
+    rows = read_summary_rows(tier, config.RECHECK_STAGE_SMOKE)
+    passed = {
+        (row.get("group"), row.get("cell"), row.get("mode"))
+        for row in rows
+        if _row_valid_reps(row) > 0
+    }
+    missing: list[tuple[str, str]] = []
+    for cell in cells:
+        for mode in modes:
+            if (group, cell.cell_id, mode) not in passed:
+                missing.append((cell.cell_id, mode))
+    return missing
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     import loadgen
 
@@ -209,12 +372,28 @@ def cmd_run(args: argparse.Namespace) -> int:
     modes = config.resolve_modes(args.mode)
     if args.reps <= 0:
         raise ValueError("--reps 必须为正整数")
+    if getattr(args, "stage", None) is not None:
+        # --stage 显式声明时写回环境变量：逐轮产物、日志、汇总与冒烟核对同根
+        # 都读该变量，正式跑前才能定位到 smoke 根（D 号/R 号）。
+        os.environ[config.ENV_RECHECK_STAGE] = args.stage.strip().lower()
+    stage = config.stage_root().name
+    if not args.dry_run and stage == config.RECHECK_STAGE_PROD:
+        missing = find_missing_smoke_rows(tier, group, cells, modes)
+        if missing:
+            for cell_id, mode in missing:
+                _print_error(
+                    f"冒烟根缺 {tier}/{group}/{cell_id}/{mode} 的通过行，正式跑阻断"
+                )
+            _print_error(
+                "正式跑前须先在 smoke 根跑通对应格并执行 collect 产出汇总，缺行不进 prod"
+            )
+            return 2
     registry = loadgen.load_registry(tier)
     if args.dry_run:
         kv_pool_gib = args.kv_pool_gib or (registry["kv_pool_gib"] if registry else "未定")
         replicas = args.replicas or (registry["replicas"] if registry else "未定")
         print(
-            f"run tier={tier} group={group} cells={len(cells)}"
+            f"run stage={stage} tier={tier} group={group} cells={len(cells)}"
             f" modes={','.join(modes)} reps={args.reps}"
             f" kv_pool_gib={kv_pool_gib} replicas={replicas}"
         )
@@ -240,7 +419,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     group_params = config.group_launch_params(group)
 
     failures = 0
+    all_rounds: list[dict[str, Any]] = []
     for cell in cells:
+        cell_rounds: list[dict[str, Any]] = []
         for mode in modes:
             for rep in range(1, args.reps + 1):
                 spec = loadgen.RoundSpec(
@@ -269,6 +450,19 @@ def cmd_run(args: argparse.Namespace) -> int:
                 ttft = metrics["ttft_p50_ms"]
                 ttft_text = "未采集" if ttft is None else f"{ttft:.3f} ms"
                 state = "有效" if result["valid"] else "作废"
+                attribution = classify_round_attribution(
+                    bool(result["valid"]), result["reasons"]
+                )
+                entry = {
+                    "mode": mode,
+                    "rep": rep,
+                    "valid": bool(result["valid"]),
+                    "reasons": list(result["reasons"]),
+                    "run_dir": str(result["run_dir"]),
+                    "attribution": attribution,
+                }
+                cell_rounds.append(entry)
+                all_rounds.append(entry)
                 print(
                     f"{cell.cell_id}\t{mode}-{rep}\t{state}"
                     f"\tcompleted={metrics['n_completed']}/{metrics['n_planned']}"
@@ -276,9 +470,37 @@ def cmd_run(args: argparse.Namespace) -> int:
                 )
                 if not result["valid"]:
                     failures += 1
-                    print("  作废原因: " + "；".join(result["reasons"]))
+                    print(
+                        f"  作废原因[{attribution.get('category')}]"
+                        f"（{attribution.get('action')}）: "
+                        + "；".join(result["reasons"])
+                    )
+        acceptance = build_cell_acceptance(
+            tier, group, stage, cell.cell_id, cell_rounds
+        )
+        accept_path = write_cell_acceptance(
+            config.cell_dir(tier, group, cell.cell_id), acceptance
+        )
+        by_category = acceptance["invalid_by_category"]
+        extras = (
+            f" / 混合 {by_category[_INVALID_CATEGORY_MIXED]}"
+            if by_category[_INVALID_CATEGORY_MIXED]
+            else ""
+        )
+        print(
+            f"格 {cell.cell_id} 验收：有效 {acceptance['valid_rounds']}"
+            f"/{acceptance['total_rounds']}，作废 {acceptance['invalid_rounds']}"
+            f"（被测系统 {by_category[_INVALID_CATEGORY_SUT]}"
+            f" / 装置 {by_category[_INVALID_CATEGORY_HARNESS]}{extras}）"
+            f" → {accept_path}"
+        )
     if failures:
-        print(f"有 {failures} 轮作废，已移进各格 quarantine/，详见 run_meta.json")
+        sut = len(filter_invalid_rounds(all_rounds, _INVALID_CATEGORY_SUT))
+        harness = len(filter_invalid_rounds(all_rounds, _INVALID_CATEGORY_HARNESS))
+        print(
+            f"有 {failures} 轮作废（被测系统 {sut} / 装置 {harness}），"
+            "已移进各格 quarantine/，详见 accept.json 与 run_meta.json"
+        )
     return 0
 
 
@@ -346,6 +568,7 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "overlap_ratio_pageable": [],
                 "ttft_pinned": [],
                 "ttft_pageable": [],
+                "hit_recovery_requests": [],
             },
         )
         bucket["reps"] += 1
@@ -379,6 +602,13 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
         if metrics.get("fetch_bytes_collected") and metrics.get("fetch_bytes") is not None:
             bucket["fetch_collected"] = True
             bucket["fetch"] += int(metrics["fetch_bytes"])
+        # 恢复请求数（D192）：收各有效轮恢复判定结果取均值，非演练轮无该
+        # 判定不收。
+        recovery = metrics.get("hit_recovery")
+        if isinstance(recovery, dict) and recovery.get("recovery_requests") is not None:
+            bucket["hit_recovery_requests"].append(
+                float(recovery["recovery_requests"])
+            )
 
     rows: list[dict[str, Any]] = []
     for (group_name, cell_id, mode), bucket in sorted(
@@ -412,6 +642,7 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "overlap_ratio_pageable": _mean(bucket["overlap_ratio_pageable"]),
                 "ttft_p50_pinned_ms": _percentile(bucket["ttft_pinned"], 50),
                 "ttft_p50_pageable_ms": _percentile(bucket["ttft_pageable"], 50),
+                "hit_recovery_requests": _mean(bucket["hit_recovery_requests"]),
             }
         )
     return rows
@@ -442,6 +673,10 @@ def _percentile(values: list[float], percent: float) -> float | None:
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
+    if getattr(args, "stage", None) is not None:
+        # 与 run 同口径：显式声明阶段时写回环境变量，汇总读对应产物根
+        # （D 号/R 号：冒烟与正式汇总不串根）。
+        os.environ[config.ENV_RECHECK_STAGE] = args.stage.strip().lower()
     tier = config.normalize_tier(args.tier)
     group = config.resolve_group(args.group)
     rows = aggregate(tier, None if group == "all" else group)
@@ -464,6 +699,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     _fmt(row["prompt_tokens"]),
                     _fmt(row["cached_tokens"]),
                     _fmt(row["fetch_bytes"]),
+                    _fmt(row["hit_recovery_requests"], 1),
                     _fmt(row["overlap_ratio"], 6),
                     _fmt(row["overlap_ratio_pageable"], 6),
                     _fmt(row["ttft_p50_pinned_ms"], 3),

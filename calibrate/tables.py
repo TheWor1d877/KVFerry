@@ -56,6 +56,13 @@ class RecomputeCell:
     per_token_s_p25: float
 
 
+@dataclass(frozen=True)
+class MrRegistration:
+    # D181：MR 注册耗时单独记录，供核对注册一次性，不进 PathFit 拟合与固定开销
+    elapsed_s_median: float
+    bytes: int
+
+
 @dataclass
 class CostTables:
     version: str
@@ -74,6 +81,7 @@ class CostTables:
     t1_write: dict[str, PathFit] = field(
         default_factory=dict
     )  # 写方向列：数据目录顺序写拟合参数与最小档直测值（D39），无写行时为空
+    mr_registration: MrRegistration | None = None  # D181：MR 注册耗时附加字段
 
     @classmethod
     def load(cls, table_root: Path, declared_version: str) -> CostTables:
@@ -119,12 +127,17 @@ class CostTables:
             model=str(head["model"]),
             kv_precision=str(head["kv_precision"]),
             block_tokens=int(head["block_tokens"]),
+            acs_status=str(head.get("acs_status", _UNKNOWN)),
         )
         t1 = {path: PathFit(**body) for path, body in head["t1"].items()}
         # 写方向列缺省空：旧版本目录无 t1_write 键时按空列加载（D39）
         t1_write = {
             path: PathFit(**body) for path, body in head.get("t1_write", {}).items()
         }
+        mr_payload = head.get("mr_registration")
+        mr_registration = (
+            MrRegistration(**mr_payload) if isinstance(mr_payload, dict) else None
+        )
         t2 = {
             mode: {int(length): RecomputeCell(**cell) for length, cell in cells.items()}
             for mode, cells in payloads[T2_FILE]["t2"].items()
@@ -155,6 +168,7 @@ class CostTables:
             t4=t4,
             tuned=tuned,
             t1_write=t1_write,
+            mr_registration=mr_registration,
         )
 
     # 查询统一走 p25（R16）；返回值不含排队延迟，排队延迟由调用方按快照叠加（R20）；
@@ -311,12 +325,19 @@ def _table_payloads(tables: CostTables) -> dict[str, dict[str, object]]:
         "model": provenance.model,
         "kv_precision": provenance.kv_precision,
         "block_tokens": provenance.block_tokens,
+        "acs_status": provenance.acs_status,
     }
     return {
         T1_FILE: {
             **base,
             "t1": {path: asdict(fit) for path, fit in tables.t1.items()},
             "t1_write": {path: asdict(fit) for path, fit in tables.t1_write.items()},
+            # D181：MR 注册耗时落 t1 表附加字段，不进拟合与固定开销
+            "mr_registration": (
+                asdict(tables.mr_registration)
+                if tables.mr_registration is not None
+                else None
+            ),
         },
         T2_FILE: {
             **base,

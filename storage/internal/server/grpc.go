@@ -36,7 +36,15 @@ type Deps struct {
 	// Remote 是远端块服务客户端（D50）：本机未命中时按环取远端，远端不可达或读失败
 	// 按未命中返回（D51）；取 nil 时行为与不启用远端块服务一致（D42）。
 	Remote *remote.Client
-	Log    *telemetry.Logger
+	// Sink 是下沉触发编排入口（D76）：保留决策指定的块哈希到达时同步执行节点侧
+	// 下沉流程（D50）；取 nil 时端点按受理完成返回，不触发下沉（D42）。
+	Sink func(blockHash string)
+	// Staging 为 true 时 LookupBlocks 命中块先暂存进读缓存并 pin，暂存完成才回注册
+	// 地址与 rkey（D182、D184）；false 时按 TCP 口径只回偏移与长度。
+	Staging bool
+	// Metrics 是 Prometheus 指标集合（D153），nil 时打点跳过。
+	Metrics *telemetry.StorageMetrics
+	Log     *telemetry.Logger
 }
 
 // Server 实现 kvferry.storage.v1.BlockStore 两个方法（D40）。
@@ -102,6 +110,7 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 
 	if !s.ready() {
 		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), block.ErrNotReady.Error(), traceID))
+		s.deps.Metrics.IncPut("rejected")
 		return nil, status.Error(codes.Unavailable, block.ErrNotReady.Error())
 	}
 
@@ -119,12 +128,14 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 	})
 	if err != nil {
 		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), err.Error(), traceID))
+		s.deps.Metrics.IncPut("rejected")
 		return nil, status.Error(block.MapError(err), err.Error())
 	}
 
 	seq, isNew, err := s.deps.Store.Put(hash, data)
 	if err != nil {
 		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), err.Error(), traceID))
+		s.deps.Metrics.IncPut("rejected")
 		return nil, status.Error(block.MapError(err), err.Error())
 	}
 
@@ -154,6 +165,7 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 		Result:     "saved",
 		Layer:      "local",
 	})
+	s.deps.Metrics.IncPut("saved")
 
 	return &api.PutBlockResponse{SegmentSeq: seq, IsNewWrite: isNew}, nil
 }
@@ -175,6 +187,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 			Reason:     block.ErrNotReady.Error(),
 			DurationMs: time.Since(start).Milliseconds(),
 		})
+		s.deps.Metrics.IncGet("failed")
 		return nil, status.Error(codes.Unavailable, block.ErrNotReady.Error())
 	}
 
@@ -188,6 +201,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 			Reason:     err.Error(),
 			DurationMs: time.Since(start).Milliseconds(),
 		})
+		s.deps.Metrics.IncGet("failed")
 		return nil, status.Error(block.MapError(err), err.Error())
 	}
 
@@ -200,6 +214,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 			Layer:      "local",
 			DurationMs: time.Since(start).Milliseconds(),
 		})
+		s.deps.Metrics.IncGet("hit_cache")
 		return &api.GetBlockResponse{BlockData: data, FileDescriptor: 0, RegisteredMemory: 0}, nil
 	}
 
@@ -219,6 +234,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 					Layer:      "remote",
 					DurationMs: time.Since(start).Milliseconds(),
 				})
+				s.deps.Metrics.IncGet("hit_remote")
 				return &api.GetBlockResponse{BlockData: rdata, FileDescriptor: 0, RegisteredMemory: 0}, nil
 			}
 			err = fmt.Errorf("%w: %s", segment.ErrNotFound, hash)
@@ -232,6 +248,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 			Layer:      "local",
 			DurationMs: time.Since(start).Milliseconds(),
 		})
+		s.deps.Metrics.IncGet("failed")
 		return nil, status.Error(block.MapError(err), err.Error())
 	}
 
@@ -247,8 +264,31 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 		Layer:      "local",
 		DurationMs: time.Since(start).Milliseconds(),
 	})
+	s.deps.Metrics.IncGet("hit_nvme")
 
 	return &api.GetBlockResponse{BlockData: data, FileDescriptor: 0, RegisteredMemory: 0}, nil
+}
+
+// SinkBlock 触发节点侧下沉流程（D76）：入口把请求携带的块哈希交给下沉编排（D50），
+// 同步执行完成后按受理完成返回；本机无该块或下沉失败不回传错误，结果经既有事件
+// 链路上报（D47、D51）。编排未接线时同样按受理完成返回（D42）。
+func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api.SinkBlockResponse, error) {
+	start := time.Now()
+	hash := req.GetBlockHash()
+	traceID := telemetry.NewTraceID("sink", hash, time.Now().String())
+
+	if s.deps.Sink != nil {
+		s.deps.Sink(hash)
+	}
+
+	s.log.Info("sinkblock accepted", telemetry.Fields{
+		TraceID:    traceID,
+		NodeID:     s.deps.NodeID,
+		BlockHash:  hash,
+		Result:     "accepted",
+		DurationMs: time.Since(start).Milliseconds(),
+	})
+	return &api.SinkBlockResponse{}, nil
 }
 
 // isLocalMiss 判定本机读失败是否为未命中（D50）：映射无键与段被回收复用两类转远端，

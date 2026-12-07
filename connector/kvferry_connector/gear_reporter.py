@@ -132,7 +132,7 @@ class GrpcGearReportTransport:
     （R70：完成事件按请求节奏触发与档位不同步，心跳需要独立周期）。
 
     超时沿用 decision_rpc_timeout_ms 缺省值（D69）；send 失败直接抛出，
-    由 GearReporter._dispatch 兜底记 warning 丢弃（10.1 第 55 行口径）。
+    由 GearReporter._dispatch 兜底记 warning 丢弃，不重试不排队。
     """
 
     DEFAULT_METHOD = "/kvferry.decision.v1.DecisionQuery/ReportGear"
@@ -168,13 +168,13 @@ class GearReporter:
     clock 注入单调毫秒时钟，测试手动推进（10.3 注入装置），缺省真实单调
     时钟。启动即报（D99）：emit_initial 在启动时组装一条当前档位建立基准，
     start 启动的线程模式在 start 内调用，手动泵模式由调用方在构造后显式
-    调用；心跳补发判定（10.1 主链路第 4 步）：距上次上报超过 heartbeat_ms
+    调用；心跳补发判定：距上次上报超过 heartbeat_ms
     时补一条。
 
     线程模型：变化即报（on_gear_change）只组装入队即返回；网络触点单点在
     run_pending（手动泵）或 start 启动的上报线程，调度线程与调档线程都不做
     网络 IO。last_report 在消息组装（入队）时推进：心跳按固定周期走，下发
-    失败不加速下一条（D99 周期语义、10.1 第 55 行失败不重试口径）。
+    失败不加速下一条（D99 周期语义，下发失败不重试）。
     """
 
     def __init__(
@@ -225,7 +225,7 @@ class GearReporter:
         """下发泵：清空队列逐条下发，再按注入时钟判心跳补发。
 
         手动泵模式（测试）：注入时钟推进后调用；线程模式下由上报线程每轮
-        调用。返回本轮下发条数。心跳补发（10.1 主链路第 4 步）：距上次
+        调用。返回本轮下发条数。心跳补发：距上次
         上报超过 heartbeat_ms 时按当前档位读数组装 changed 取假值的心跳，
         与变化即报走同一个 _dispatch 触点（D99 共用方法口径）。
         """
@@ -255,7 +255,7 @@ class GearReporter:
         """按 D99 五字段组装消息，上报时刻取注入时钟当前值。
 
         last_report 在组装时推进：心跳周期按消息产出节奏走，下发失败不
-        加速下一条（10.1 第 55 行失败不重试口径）。
+        加速下一条（下发失败不重试）。
         """
         if gear_blocks is None or full_blocks is None:
             gear_blocks, full_blocks = self._gear()
@@ -276,9 +276,10 @@ class GearReporter:
         self._queue.put(message)
 
     def _dispatch(self, message: GearReportMessage) -> None:
-        """统一下发触点：失败不重试排队，记 warning 丢弃（10.1 第 55 行）。
+        """统一下发触点：失败不重试排队，记 warning 丢弃。
 
-        下发成功按 10.1 打点表打 debug（档位块数、距上次变化时长）。
+        下发成功按 connector 既有 logging 组件打 debug（档位块数、距上次
+        变化时长）。
         """
         try:
             self._transport.send(message)

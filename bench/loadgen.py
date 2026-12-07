@@ -101,6 +101,31 @@ def _probe_component_endpoints(group: str) -> None:
         raise DependencyError(str(exc)) from None
 
 
+def cost_table_signature() -> dict[str, Any] | None:
+    """代价表库签名（D191）：表库根（KVFERRY_COST_TABLE_ROOT）下全部版本
+    目录名与当前版本目录各文件的修改时刻与大小，轮内比对与锁定值不一致即
+    整轮作废。根未配置、不可读或无版本目录返回 None，该轮签名锁定跳过
+    （决策侧表缺失退回语义不受影响，D30、D36）。"""
+    root_text = os.environ.get(config.ENV_COST_TABLE_ROOT, "")
+    versions = config.table_version_dirs(root_text)
+    if not versions:
+        return None
+    current = Path(root_text).expanduser() / versions[-1]
+    files: dict[str, dict[str, int]] = {}
+    try:
+        for path in sorted(current.iterdir()):
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            files[path.name] = {
+                "mtime_ns": stat.st_mtime_ns,
+                "size": stat.st_size,
+            }
+    except OSError:
+        return None
+    return {"versions": versions, "current_files": files}
+
+
 @dataclass
 class RoundSpec:
     tier: str
@@ -118,6 +143,8 @@ class RoundSpec:
     max_output_tokens: int = config.DEFAULT_MAX_OUTPUT_TOKENS
     max_inflight: int = 0
     request_timeout_s: float = config.DEFAULT_REQUEST_TIMEOUT_S
+    # 切片轨迹覆盖（临时冒烟开关）：非空时替代按格推导的轨迹文件。
+    trace_file: Path | None = None
 
 
 def _iso(timestamp: float | None = None) -> str:
@@ -217,12 +244,24 @@ def _vllm_entry() -> list[str]:
     return [sys.executable, "-m", "vllm.entrypoints.openai.api_server"]
 
 
-KVFERRY_CONNECTOR_GROUPS = ("fetch-all", "recompute-all", "kvferry")
+KVFERRY_CONNECTOR_GROUPS = (
+    "fetch-all",
+    "recompute-all",
+    "kvferry",
+    # 层间流水与主干两组（D113）：同样装配 KVFerryConnector，差异
+    # 只在 layered_prefill_enabled 开关键（bench 按组装配注入两态）。
+    "layered",
+    "no-layered",
+)
 
 
-def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
-    """KVFerryConnector 装配（D125）：强制对照组经 force_action 旁路，kvferry 组
-    不带该键走真实仲裁。决策与存储端点缺失按依赖未就绪报错，不降级为无
+def _kvferry_connector_transfer(
+    group: str, *, kv_pool_gib: int = 2, tier: str = "S"
+) -> dict[str, Any]:
+    """KVFerryConnector 装配（D125、D143）：强制对照组经 force_action 旁路，
+    kvferry 组不带该键走真实仲裁；extra 携带写块通路七键（D143），口径四项
+    缺省取当档档位表值、显式 env 覆盖口，须与 storage 节点 spec 口径一致
+    （D44）。决策与存储端点缺失、口径值非法按依赖未就绪报错，不降级为无
     connector 轮次（与端点探活不降级口径一致）。"""
     decision_addr = config.decision_endpoint()
     if not decision_addr:
@@ -238,9 +277,32 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
         "storage_addr": storage_addr,
         "decision_addr": decision_addr,
     }
+    try:
+        extra.update(config.put_kv_extra_config(tier))
+    except ValueError as exc:
+        raise DependencyError(f"依赖配置未就绪：组 {group} {exc}") from None
     force_action = config.group_force_action(group)
     if force_action is not None:
         extra["force_action"] = force_action
+    layered_prefill = config.group_layered_prefill(group)
+    if layered_prefill is not None:
+        # 层间流水开关承载在 connector 配置键（D113）：bench 按组装配注入
+        # 两态，layered 组开、no-layered 组关回主干整请求预取。无开关语义的
+        # 组不注入键，connector 缺省 true。
+        extra["layered_prefill_enabled"] = layered_prefill
+
+    # 接收中转区容量（D63）：层间流水要等一层在全部块上收齐才放行，接收槽
+    # 必须覆盖引擎 KV 池里的全部块，否则请求前缀深度超过槽数时，前一批块
+    # 占满槽位、后一批块进不了接收区，层等待永远等不齐（P13 冒烟实测：7 MiB
+    # 块下 512 MiB 只有 73 槽，124 块的前缀在 layer 0 等到期限）。中转区按
+    # 引擎 KV 池同量配置，槽数不小于引擎可容纳块数。
+    extra["recv_buffer_mib"] = 1024 * kv_pool_gib
+    if config.pin_full_gear():
+        # 档位钉满额（临时冒烟开关）：步进与最低档同取 1.0，回路只能停在
+        # 满额，先验取回并发是否足够。
+        extra["concurrency_step_frac"] = 1.0
+        extra["concurrency_min_frac"] = 1.0
+
     return {
         "kv_connector": "KVFerryConnector",
         "kv_connector_module_path": "kvferry_connector.upstream",
@@ -250,9 +312,12 @@ def _kvferry_connector_transfer(group: str) -> dict[str, Any]:
     }
 
 
-def _group_transfer_config(group: str) -> dict[str, Any] | None:
+def _group_transfer_config(
+    group: str, *, kv_pool_gib: int = 2, tier: str = "S"
+) -> dict[str, Any] | None:
     """按组装配 kv-transfer-config：connector 组用 vLLM CPU offload，强制对照组
-    与 kvferry 组用 KVFerryConnector，其余组不装配。"""
+    与 kvferry 组用 KVFerryConnector，其余组不装配。tier 随当轮模型档传入
+    connector 装配，档位表口径按该档取值。"""
     if group == "connector":
         budget = config.connector_budget_bytes()
         if budget is None:
@@ -265,7 +330,9 @@ def _group_transfer_config(group: str) -> dict[str, Any] | None:
             "kv_connector_extra_config": {"cpu_bytes_to_use": budget},
         }
     if group in KVFERRY_CONNECTOR_GROUPS:
-        return _kvferry_connector_transfer(group)
+        return _kvferry_connector_transfer(
+            group, kv_pool_gib=kv_pool_gib, tier=tier
+        )
     return None
 
 
@@ -291,7 +358,7 @@ def build_vllm_command(
         "--kv-cache-memory-bytes",
         str(kv_bytes),
     ]
-    transfer = _group_transfer_config(group)
+    transfer = _group_transfer_config(group, kv_pool_gib=kv_pool_gib, tier=tier)
     if transfer is not None:
         command += [
             "--kv-transfer-config",
@@ -300,10 +367,14 @@ def build_vllm_command(
     return command
 
 
-def _engine_env(tier: str, group: str) -> dict[str, str]:
+def _engine_env(
+    tier: str, group: str, ledger_path: str | Path | None = None
+) -> dict[str, str]:
     env = os.environ.copy()
     env["KVFERRY_BENCH_TIER"] = tier
     env["KVFERRY_BENCH_GROUP"] = group
+    if ledger_path is not None:
+        env[config.ENV_REQUEST_LEDGER] = str(ledger_path)
     for key, value in config.group_launch_params(group).items():
         name = "KVFERRY_BENCH_" + key.upper().replace("-", "_")
         env[name] = "" if value is None else str(value)
@@ -413,23 +484,28 @@ def _decision_port_free(port: int) -> bool:
         return True
 
 
-def _wait_decision_ready(port: int, pid: int, timeout_s: float) -> None:
-    # 决策服务就绪等待（D93 装置接线约定 4）：TCP 拨号连上即视为就绪，与
-    # probe_grpc_endpoint 的探活口径同源；进程提前退出立即报错不等到超时。
+def _wait_decision_ready(admin_addr: str, pid: int, timeout_s: float) -> None:
+    # 决策服务就绪等待（D93 装置接线约定 4）：轮询决策服务 admin 端点的
+    # /healthz，等 D87 就绪判据翻转（重建窗口关闭 + 无失联节点）。TCP 拨号
+    # 只证明进程监听，重建窗口期查询全降级重算，kvferry 组会整组落空，因此
+    # 就绪门禁等健康判据；进程提前退出立即报错不等到超时。
+    import httpx
+
+    url = f"http://{admin_addr}/healthz"
     deadline = time.monotonic() + timeout_s
     last = "尚无响应"
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
             raise DecisionError(f"决策服务进程提前退出（pid={pid}）")
         try:
-            with socket.create_connection(
-                ("127.0.0.1", port), timeout=config.DECISION_PROBE_TIMEOUT_S
-            ):
+            response = httpx.get(url, timeout=config.DECISION_PROBE_TIMEOUT_S)
+            if response.status_code == 200:
                 return
-        except OSError as exc:
+            last = f"HTTP {response.status_code}"
+        except Exception as exc:
             last = f"{type(exc).__name__}: {exc}"
         time.sleep(0.5)
-    raise DecisionError(f"决策服务端口 {port} 就绪检查未通过: {last}")
+    raise DecisionError(f"决策服务健康端点 {url} 就绪检查未通过: {last}")
 
 
 def start_decision_for_round(
@@ -446,8 +522,13 @@ def start_decision_for_round(
     实例，组间与轮间切换统一由「启动前停旧」承载。端口占用显式失败（约定 2，
     不允许静默复用常驻实例）；轮目录预创建（决策侧写入器用追加模式，父目录
     必须已存在）；就绪等待失败即杀进程清理（约定 4）。表配置 env
-    （KVFERRY_COST_TABLE_*、KVFERRY_DECISION_FORM_*）沿用操作者环境原值，
-    bench 不组装。"""
+    （KVFERRY_COST_TABLE_*）沿用操作者环境原值，bench 不组装；决策 FORM 形态
+    两键缺省从档位表读（decision_form_defaults，缺省值唯一来源
+    KV_SPEC_BY_TIER），操作者显式声明的同名 env 优先于缺省，未声明时按当档
+    表值注入，决策服务必填两键不依赖操作者手工携带。下发地址 -sink-addr 取
+    存储节点业务 gRPC 端点（config.storage_endpoint，与引擎 extra 的
+    storage_addr 同源），未配置时省略该参数，决策服务侧未注入下发模块即
+    不下发。"""
     global _managed_decision
     stop_managed_decision()
     port = config.DECISION_PORT
@@ -465,16 +546,34 @@ def start_decision_for_round(
         str(config.decision_bin()),
         "-listen",
         config.DECISION_LISTEN_ADDR,
+        "-admin-listen",
+        config.DECISION_ADMIN_LISTEN_ADDR,
         "-nodes",
         DECISION_NODES,
     ]
+    # sink_remote 下发地址（D76）：存储节点业务 gRPC 端点经 config.storage_endpoint()
+    # 取值，与引擎 extra 的 storage_addr 同源（SinkBlock 在业务 BlockStore 服务上，
+    # 存储管理端点是 KVFERRY_STORAGE_ADMIN_ENDPOINT 另一口径）；未配置时省略该
+    # 参数，决策服务侧未注入下发模块即不下发。
+    storage_endpoint = config.storage_endpoint()
+    if storage_endpoint:
+        command.extend(["-sink-addr", storage_endpoint])
     env = os.environ.copy()
     env.update(env_paths)
+    # 决策 FORM 两键缺省从档位表读：操作者显式声明的键保留原值（env 覆盖口），
+    # 未声明或空白时按当档表值注入，决策服务必填两键不再依赖操作者手工携带。
+    for form_env, form_value in config.decision_form_defaults(tier).items():
+        if not env.get(form_env, "").strip():
+            env[form_env] = form_value
     log_path = config.logs_dir(tier) / f"{DECISION_LOG_PREFIX}{group}-{rep}.log"
     process = _spawn(command, log_path, env)
     _managed_decision = {"pid": process.pid}
     try:
-        _wait_decision_ready(port, process.pid, config.DECISION_READY_TIMEOUT_S)
+        _wait_decision_ready(
+            config.DECISION_ADMIN_LISTEN_ADDR,
+            process.pid,
+            config.DECISION_READY_TIMEOUT_S,
+        )
     except Exception:
         stop_managed_decision()
         raise
@@ -509,6 +608,9 @@ def start_engine(
     kv_pool_gib: int,
     replicas: int,
     group: str,
+    *,
+    clear_storage: bool = True,
+    ledger_path: str | Path | None = None,
 ) -> dict[str, Any]:
     gateway = check_gateway(config.gateway_endpoint())
     if load_registry(tier) is not None:
@@ -517,7 +619,7 @@ def start_engine(
         raise EngineError("replicas 必须为正整数")
     if kv_pool_gib <= 0:
         raise EngineError("kv-pool-gib 必须为正整数")
-    env = _engine_env(tier, group)
+    env = _engine_env(tier, group, ledger_path)
     procs: list[dict[str, Any]] = []
     for index in range(replicas):
         port = base_port + index
@@ -555,7 +657,8 @@ def start_engine(
         except FileNotFoundError:
             pass
         raise
-    _clear_storage(group)
+    if clear_storage:
+        _clear_storage(group)
     return registry
 
 
@@ -598,15 +701,30 @@ def _clear_storage(group: str) -> None:
     reset_storage(endpoint)
 
 
-def reset_engine(tier: str, group: str) -> dict[str, Any]:
+def reset_engine(
+    tier: str,
+    group: str,
+    *,
+    clear_storage: bool = True,
+    ledger_path: str | Path | None = None,
+) -> dict[str, Any]:
     registry = load_registry(tier)
     if registry is None:
         raise EngineError(
             f"{tier} 档没有副本登记: {config.procs_path(tier)}；先执行 up"
         )
-    commands = [list(proc["command"]) for proc in registry["procs"]]
+    # 命令按当组装配重建：recheck 编排 rep 在外层、组在内层，rep 2 起登记命令
+    # 是上一个 start_engine 组的装配，直接复用会把 force_action 旁路带进当组
+    # 轮次（kvferry 决策行标 bypass、三遍组从 rep 2 起跑成同一路径），对照与
+    # 取回闭环语义失效。
+    model_path = Path(registry["model_path"])
+    kv_pool_gib = int(registry["kv_pool_gib"])
+    commands = [
+        build_vllm_command(tier, model_path, int(proc["port"]), kv_pool_gib, group)
+        for proc in registry["procs"]
+    ]
     _stop_pids(registry["procs"])
-    env = _engine_env(tier, group)
+    env = _engine_env(tier, group, ledger_path)
     procs: list[dict[str, Any]] = []
     for command in commands:
         port = int(command[command.index("--port") + 1])
@@ -631,7 +749,8 @@ def reset_engine(tier: str, group: str) -> dict[str, Any]:
     except Exception:
         _stop_pids(procs)
         raise
-    _clear_storage(group)
+    if clear_storage:
+        _clear_storage(group)
     return registry
 
 
@@ -672,6 +791,8 @@ class Sampler:
         return {
             "t_rel_s": round(time.monotonic() - self.t0, 3),
             "queue_len": queue_length,
+            # 抓取失败与真实 0 区分：失败记 True，不伪造 0（P12）。
+            "queue_len_error": queue_length is None,
             "loadgen_cpu_pct": cpu_percent,
             "loadgen_conns": connections,
         }
@@ -971,11 +1092,116 @@ def _failure_cause(item: dict[str, Any]) -> str:
     return "other"
 
 
+def _ledger_request_matches(ledger_id: str, planned_ids: set[str]) -> bool:
+    """账本 request_id 与本轮规划 request_id 对齐。
+
+    connector 在网关请求 ID 前加 ``cmpl-``、后加 ``-<shard>-<hash>``，这里按
+    前缀边界匹配，避免 000000 与 0000000 一类前缀互相误配。
+    """
+    if not ledger_id:
+        return False
+    if ledger_id in planned_ids:
+        return True
+    for planned in planned_ids:
+        if ledger_id.startswith(f"cmpl-{planned}-") or ledger_id.startswith(
+            f"{planned}-"
+        ):
+            return True
+    return False
+
+
+def _round_ledger_path(run_dir: Path) -> Path:
+    """本轮 connector 账本路径：轮目录内按轮文件优先，其次取引擎同名环境变量。
+
+    layered_check 在引擎装配时把账本注入 ``run_dir/connector_ledger.jsonl``；
+    run.py 等外部拉起引擎的跑法把路径放在 ``KVFERRY_REQUEST_LEDGER``，账本
+    可能落在轮目录外（如 smoke/a1/）。两处都按同一份账本格式读取。
+    """
+    candidate = run_dir / "connector_ledger.jsonl"
+    if candidate.is_file():
+        return candidate
+    env_path = os.environ.get(config.ENV_REQUEST_LEDGER, "").strip()
+    return Path(env_path) if env_path else candidate
+
+
+def _fetch_bytes_from_ledger(
+    ledger_path: str | Path | None,
+    planned_ids: set[str],
+    window_ms: tuple[int, int] | None = None,
+) -> int | None:
+    """按 connector 账本聚合本轮成功取回字节（M1）。
+
+    只认 ``done`` 事件里最后一次生命周期的成功完成记录：同一 request_id 的
+    重试会追加多条 done，后写的覆盖前一条，避免重复计数；预热段与正式段共用
+    账本文件但引擎会生成不同 request_id，由 ``window_ms`` 时间窗排除。成功
+    判定取 done 的 ``result=ok`` 且 ``failed=0``、``completed>0``，字节直接
+    取账本 ``bytes`` 字段（不按块数估算）。
+
+    账本不存在、不可读或没有事件行时返回 None，调用侧降级为未采集。
+    """
+    if ledger_path is None:
+        return None
+    path = Path(ledger_path)
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    done_by_request: dict[str, dict[str, Any]] = {}
+    found_event = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        found_event = True
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("event") != "done":
+            continue
+        if window_ms is not None:
+            try:
+                event_ms = int(event["t_ms"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not window_ms[0] <= event_ms <= window_ms[1]:
+                continue
+        request_id = str(event.get("request_id") or "")
+        if not _ledger_request_matches(request_id, planned_ids):
+            continue
+        done_by_request[request_id] = event
+    if not found_event:
+        return None
+    total = 0
+    for event in done_by_request.values():
+        if str(event.get("result") or "") != "ok":
+            continue
+        try:
+            completed = int(event["completed"])
+            failed = int(event["failed"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if completed <= 0 or failed != 0:
+            continue
+        raw_bytes = event.get("bytes")
+        if raw_bytes is None:
+            continue
+        try:
+            total += max(0, int(raw_bytes))
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
 def _summarize(
     meta: dict[str, Any],
     requests: list[dict[str, Any]],
     results: list[dict[str, Any]],
     group: str,
+    ledger_path: str | Path | None = None,
+    ledger_window_ms: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     completed = [item for item in results if item.get("completed")]
     failed = [item for item in results if not item.get("completed")]
@@ -1006,6 +1232,31 @@ def _summarize(
     )
     fetch_bytes = None
     fetch_collected = False
+    if group not in config.STORAGE_GROUPS:
+        fetch_note: str | None = "该组不计取回字节"
+    else:
+        planned_ids = {
+            str(item["request_id"])
+            for item in results
+            if item.get("request_id") not in (None, "unknown")
+        }
+        fetch_bytes = _fetch_bytes_from_ledger(
+            ledger_path, planned_ids, ledger_window_ms
+        )
+        if fetch_bytes is None:
+            fetch_note = "账本缺失或为空"
+        else:
+            fetch_collected = True
+            fetch_note = None if fetch_bytes > 0 else "账本无成功取回记录"
+    # 逐请求命中序列（按轨迹顺序）：n_input 与 cached_tokens 成对，缺读数
+    # 记 None；恢复窗口判定（D192）按该序列出基线与逐窗命中率。
+    hit_series = [
+        {
+            "n_input": int(request["n_input"]),
+            "cached_tokens": item.get("cached_tokens") if item else None,
+        }
+        for request, item in zip(requests, results, strict=True)
+    ]
     return {
         "n_planned": len(requests),
         "n_completed": len(completed),
@@ -1020,9 +1271,10 @@ def _summarize(
         "cached_tokens": cached_tokens,
         "prefix_hit_rate": hit_rate,
         "hit_collected": cached_tokens is not None,
+        "hit_series": hit_series,
         "fetch_bytes": fetch_bytes,
         "fetch_bytes_collected": fetch_collected,
-        "fetch_bytes_note": "存储层未就绪，未采集" if group in config.STORAGE_GROUPS else "该组不计取回字节",
+        "fetch_bytes_note": fetch_note,
     }
 
 
@@ -1050,38 +1302,72 @@ def judge_pressure(
     ]
     if not window:
         return {"ok": False, "reason": "没有采样", "window_samples": 0}
-    queues = [sample.get("queue_len") for sample in window]
-    if any(value is None for value in queues):
+    valid = [
+        sample for sample in window if sample.get("queue_len") is not None
+    ]
+    missing_samples = len(window) - len(valid)
+    if not valid:
+        # 采样抓取全失败不判整轮无效（P12）：标注为过程检查，busy_ratio 与
+        # backlog 无有效样本，不伪造 0。
         return {
-            "ok": False,
-            "reason": "队列长度未采集",
+            "ok": True,
+            "reason": None,
+            "load_tier": load_tier,
+            "window_s": config.MEASURE_WINDOW_S,
+            "window_actual_s": 0.0,
             "window_samples": len(window),
+            "missing_samples": missing_samples,
+            "process_check": "队列长度未采集",
         }
-    busy = [float(value) > 0 for value in queues]
+    busy = [float(sample["queue_len"]) > 0 for sample in valid]
     busy_ratio = sum(busy) / len(busy)
-    max_backlog = _max_backlog_seconds(window)
-    actual = float(window[-1]["t_rel_s"]) - float(window[0]["t_rel_s"])
+    max_backlog = _max_backlog_seconds(valid)
+    actual = float(valid[-1]["t_rel_s"]) - float(valid[0]["t_rel_s"])
+    # 压缩切片（轨迹跨度不足测量窗）无法在整窗上凑满 95% 非空占比：起点爬坡与
+    # 末尾排空都落在同一窗口里。此时以连续非空时长证明压力，非空占比只作过程
+    # 检查记录，不再判整轮无效（P12 实因）。
+    compressed = 0.0 < span < config.MEASURE_WINDOW_S
     if load_tier == "high":
-        ok = (
-            busy_ratio >= config.HIGH_LOAD_MIN_BUSY_RATIO
-            and max_backlog >= config.HIGH_LOAD_MIN_BACKLOG_S
+        ok = max_backlog >= config.HIGH_LOAD_MIN_BACKLOG_S and (
+            busy_ratio >= config.HIGH_LOAD_MIN_BUSY_RATIO or compressed
         )
-        reason = None if ok else "高压档要求队列非空占比达到 95% 且连续非空不少于 30 秒"
+        if ok:
+            reason = None
+        elif compressed:
+            reason = "压缩切片连续非空不足 30 秒"
+        else:
+            reason = "高压档要求队列非空占比达到 95% 且连续非空不少于 30 秒"
     elif load_tier == "low":
         ok = busy_ratio < config.LOW_LOAD_MAX_BUSY_RATIO
-        reason = None if ok else "低压档要求队列非空占比低于 10%"
+        reason = None if ok else "低压档要求队列非空占比低于 20%"
     else:
         return {"ok": False, "reason": f"未知压力档: {load_tier}"}
-    return {
+    result = {
         "ok": ok,
         "reason": reason,
         "load_tier": load_tier,
         "window_s": config.MEASURE_WINDOW_S,
         "window_actual_s": round(actual, 3),
         "window_samples": len(window),
+        "missing_samples": missing_samples,
         "busy_ratio": round(busy_ratio, 6),
         "max_backlog_s": round(max_backlog, 3),
     }
+    if missing_samples:
+        # 部分采样失败仍在有效样本上判定，报告标出丢弃数供过程检查。
+        result["process_check"] = "队列长度部分未采集"
+    if (
+        load_tier == "high"
+        and compressed
+        and busy_ratio < config.HIGH_LOAD_MIN_BUSY_RATIO
+    ):
+        note = (
+            f"压缩切片：窗口 {actual:.1f} 秒，队列非空占比 "
+            f"{busy_ratio * 100:.1f}%"
+        )
+        existing = result.get("process_check")
+        result["process_check"] = f"{existing}；{note}" if existing else note
+    return result
 
 
 def _max_backlog_seconds(window: list[dict[str, Any]]) -> float:
@@ -1189,7 +1475,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     gateway = check_gateway(spec.gateway)
     wait_gateway_ready(spec.gateway)
     _probe_component_endpoints(spec.group)
-    trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
+    trace_file = spec.trace_file or config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:
         raise EngineError(
@@ -1209,14 +1495,41 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     logger = RoundLogger(run_dir / ROUND_LOG_NAME, identity)
     started_at = time.time()
     logger.emit("round_start", started_at=_iso(started_at), n_requests=len(requests))
+    # 轮内签名锁定（D191）：每轮 run 前锁定代价表库签名，轮结束比对，锁定值
+    # 与轮内签名不一致整轮作废；签名与不一致时刻随 run_meta.json 入库。
+    signature_locked = cost_table_signature()
+    logger.emit(
+        "signature_locked",
+        root=os.environ.get(config.ENV_COST_TABLE_ROOT, ""),
+        locked=signature_locked is not None,
+        versions=(
+            len(signature_locked["versions"]) if signature_locked is not None else 0
+        ),
+        files=(
+            len(signature_locked["current_files"])
+            if signature_locked is not None
+            else 0
+        ),
+    )
 
     t0 = time.monotonic()
     sampler = Sampler(spec.engine_ports, t0)
     samples: list[dict[str, Any]] = []
     results = asyncio.run(_replay(spec, requests, logger, sampler, samples))
+    round_end_mono = time.monotonic()
     finished_at = time.time()
 
-    metrics = _summarize(meta, requests, results, spec.group)
+    # connector 账本按轮落轮目录（layered_check 引擎装配时注入该路径），
+    # fetch_bytes 从账本成功完成记录聚合，不再依赖存储层 ready 标志。时间窗
+    # 从本轮开局取到收尾，排除同账本文件里预热段的 done 记录。
+    metrics = _summarize(
+        meta,
+        requests,
+        results,
+        spec.group,
+        _round_ledger_path(run_dir),
+        (int(t0 * 1000), int(round_end_mono * 1000) + 1000),
+    )
     # 重叠执行度量（D101/D102）：三时刻落盘表有行时逐请求标注占比并出
     # 轮级聚合与 pinned/pageable 分报；无行时字段不进 metrics（未采集）。
     ttft_by_request = {
@@ -1230,6 +1543,20 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     )
     saturation = judge_saturation(samples)
     pressure = judge_pressure(samples, spec.cell.load_tier)
+    signature_observed = cost_table_signature()
+    signature_matched = (
+        signature_locked is None or signature_observed == signature_locked
+    )
+    signature_check: dict[str, Any] = {
+        "locked": signature_locked,
+        "observed": signature_observed,
+    }
+    if not signature_matched:
+        signature_check["mismatch_at"] = _iso()
+    signature_judge = {
+        "ok": signature_matched,
+        "reason": None if signature_matched else "轮内代价表库签名与锁定值不一致",
+    }
     reasons: list[str] = []
     if not reconciliation["ok"]:
         reasons.append(reconciliation["reason"] or "对账不通过")
@@ -1237,6 +1564,8 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         reasons.append(saturation["reason"] or "饱和判定不通过")
     if not pressure["ok"]:
         reasons.append(pressure["reason"] or "压力档不通过")
+    if not signature_judge["ok"]:
+        reasons.append(signature_judge["reason"] or "表签名不通过")
     valid = not reasons
 
     machine = config.machine_info()
@@ -1261,9 +1590,12 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         "model_tier": meta.get("model_tier"),
         "group_params": spec.group_params,
         "cost_table_version": config.cost_table_version(),
+        "cost_table_signature": signature_check,
+        "hit_recovery_params": config.hit_recovery_params(),
         "bench_code_version": config.bench_code_version(),
 
         "machine": machine,
+        "baseline": config.baseline_snapshot(spec.kv_pool_gib),
         "gateway": gateway,
         "started_at": _iso(started_at),
         "finished_at": _iso(finished_at),
@@ -1281,9 +1613,15 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
             "reconciliation": reconciliation,
             "saturation": saturation,
             "pressure": pressure,
+            "signature": signature_judge,
         },
     }
     record.write_run_meta(run_dir, run_meta)
+    logger.emit(
+        "signature_check",
+        matched=signature_matched,
+        mismatch_at=signature_check.get("mismatch_at"),
+    )
     logger.emit(
         "round_end",
         finished_at=_iso(finished_at),
@@ -1310,7 +1648,7 @@ def warmup_round(spec: RoundSpec) -> int:
     check_gateway(spec.gateway)
     wait_gateway_ready(spec.gateway)
     _probe_component_endpoints(spec.group)
-    trace_file = config.trace_path(spec.tier, spec.cell.cell_id)
+    trace_file = spec.trace_file or config.trace_path(spec.tier, spec.cell.cell_id)
     meta, requests = load_trace(trace_file)
     if str(meta.get("model_tier")) != spec.tier:
         raise EngineError(

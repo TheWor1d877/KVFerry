@@ -85,6 +85,7 @@ func (b *Bitmap) UsedCount() int {
 	}
 	return n
 }
+
 // Occupied 返回占用段号升序列表，运维复位与诊断共用。
 func (b *Bitmap) Occupied() []int64 {
 	out := make([]int64, 0, b.UsedCount())

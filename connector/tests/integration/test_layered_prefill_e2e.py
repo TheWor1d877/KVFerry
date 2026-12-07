@@ -8,8 +8,9 @@ KVFerryConnector，验证四件事：
   序号、等待时长毫秒与出口类型（D114），出口为装配齐（D112）；
 - 每层等待分布落盘：等待读数按层序号逐条成记录，多层数条可聚合（读数
   供 bench 侧消费）；
-- 层号上报到指令基线闭环：worker 读数经 get_kv_connector_stats 回流调度
-  进程（D135），回流后指令基线取更新后的读数（D108）；
+- 层号读数回流闭环：worker 读数经 get_kv_connector_stats 回流调度
+  进程（D135），读数随决策查询捎带、决策服务不消费，不作指
+  令基线（指令层序字段已作废）；
 - pinned 退化下层间交付照常：共享中转区注册失败退 pageable（D60、R52）
   口径下，层间交付与输出语义不变。
 
@@ -53,7 +54,7 @@ def _cuda_ready() -> bool:
 class DemoEngine:
     """传输引擎副本：调度器 + 哈希寻址数据面，带层号与撤读转发。
 
-    与 test_hit_path_local 的差异：enqueue 按命中块层号下发（D108），调度
+    与 test_hit_path_local 的差异：enqueue 按命中块层号下发（指令层序字段已作废），调度
     器构造注入装配中心的层事件聚合器（D109 同实例贯通），撤读事件转发给
     connector 的 on_request_abort（D112 撤读收尾清账）。
     """
@@ -113,13 +114,17 @@ class DemoEngine:
             layer_aggregator=hub.layer_aggregator,
         )
 
-    def _send(self, block) -> None:
-        self.sent.append(block.block_id)
+    def _send(self, batch) -> None:
+        # 发送回调按批交付（R129）：逐块记账并排完成定时器。
         import threading
 
-        timer = threading.Timer(SEND_DELAY_S or self.send_delay_s, self._complete, args=(block,))
-        timer.daemon = True
-        timer.start()
+        for block in batch:
+            self.sent.append(block.block_id)
+            timer = threading.Timer(
+                SEND_DELAY_S or self.send_delay_s, self._complete, args=(block,)
+            )
+            timer.daemon = True
+            timer.start()
 
     def _complete(self, block) -> None:
         import time
@@ -162,7 +167,9 @@ class DemoEngine:
 
 class DemoRegistrar:
     """命中登记回调：块字节数就绪后惰性建立调度器再登记，逐块层号
-    随指令下发（D108），binding 记录供基线闭环断言。"""
+    随指令下发，binding 记录供断言。层段化后指令不携带逐块层号（指令层序字段已作废），
+    统一按 (块哈希, 块序, 期限) 三元组下发，段寻址由传输侧本地推导
+    （D146/D148）。"""
 
     def __init__(self, engine: DemoEngine, source_node: str = "nodeA") -> None:
         self.engine = engine
@@ -173,7 +180,6 @@ class DemoRegistrar:
 
         self.engine.ensure_scheduler(_ASSEMBLY_HUB.block_bytes)
         self.engine.bindings.append(binding)
-        layered = binding.block_layer_nos
         blocks = []
         for offset, seq in enumerate(
             range(binding.start_block, binding.start_block + binding.matched_blocks)
@@ -183,17 +189,7 @@ class DemoRegistrar:
                 if offset < len(binding.block_deadlines)
                 else binding.deadline_ms
             )
-            if layered:
-                blocks.append(
-                    (
-                        binding.block_hashes[seq],
-                        seq,
-                        deadline,
-                        layered[offset],
-                    )
-                )
-            else:
-                blocks.append((binding.block_hashes[seq], seq, deadline))
+            blocks.append((binding.block_hashes[seq], seq, deadline))
         self.engine._scheduler.enqueue(binding.request_id, blocks, self.source_node)
         self.engine._scheduler.tick()
 
@@ -269,7 +265,10 @@ def _arm_blocks(lookup: DemoLookup, engine: DemoEngine, hub, count: int = 1) -> 
 
 
 def _wire_hub(engine: DemoEngine, lookup: DemoLookup):
-    """把层号接线一并装配：层事件聚合器、块状态视图与层号注入源。"""
+    """把层事件接线一并装配：层事件聚合器与块状态视图。
+
+    层段化后层数由 connector 本地推导（D148），层事件经段回执驱动
+    （D149），无需指令侧层号注入源。"""
     from kvferry_connector.upstream import _ASSEMBLY_HUB
 
     hub = _ASSEMBLY_HUB
@@ -281,7 +280,6 @@ def _wire_hub(engine: DemoEngine, lookup: DemoLookup):
             "kvferry_connector.layer", fromlist=["LayerAggregator"]
         ).LayerAggregator(),
         block_states=engine,
-        layer_provider=lambda request, matched: tuple(range(matched)),
     )
     return hub
 
@@ -361,10 +359,11 @@ def test_layered_wait_effective_and_distributed(monkeypatch):
     _arm_blocks(lookup, engine, hub)
     out2 = llm.generate(prompt, params)
 
-    # 命中确实发生，且命中指令逐块带层号（D108）：1 块命中带层号 0。
+    # 命中确实发生；层段化后指令不携带层号（指令层序字段已作废），登记的 binding
+    # 供块序与期限断言，段寻址由传输侧本地推导（D146/D148）。
     assert lookup.hit_prefixes and max(lookup.hit_prefixes) > 0
     assert engine.bindings, "命中请求未登记"
-    assert engine.bindings[-1].block_layer_nos == (0,)
+    assert engine.bindings[-1].matched_blocks == 1
     assert engine.sent and engine.dones
     assert all(not event.failed_block_ids for event in engine.dones)
 
@@ -422,13 +421,11 @@ def test_layer_reading_roundtrip_updates_baseline(monkeypatch):
 
     # D135 层号读数回流：worker 在等待回调处记读数，经 get_kv_connector_stats
     # 回流调度进程，调度侧 connector 在既有 stats 汇总消费点更新聚合器读数，
-    # 调度侧读数大于零说明回流链路真实发生。
+    # 调度侧读数大于零说明回流链路真实发生。层段化后读数随决策查询捎带、
+    # 决策服务不消费，不再作指令基线（指令层序字段已作废）。
     scheduler_connector = hub.scheduler_connector
     reading = scheduler_connector._hooks.last_layer_no()
     assert reading > 0, "worker 层号读数未回流调度进程"
-    # D108 基线闭环：第二轮命中指令的层号基线取下发时刻调度侧最新读数。
-    baseline = engine.bindings[-1].layer_no_baseline
-    assert baseline is not None and baseline > 0, "指令基线未取到回流后的读数"
 
 
 @pytest.mark.skipif(not _cuda_ready(), reason="无可用 CUDA 显存")

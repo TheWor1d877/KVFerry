@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
         - name: kvferry-gateway
-          image: ghcr.io/thewor1d877/kvferry/kvferry-gateway:v0.1.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-gateway:v0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - "--config"

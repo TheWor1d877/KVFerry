@@ -1,0 +1,19 @@
+# mock 副本配置 ConfigMap：KV 池容量、块大小与路径开关三个显式配置项
+# （D198），键名与真副本配置形态平移。mock 进程读配置只校验 YAML 可解析，
+# 三项不进 mock 运行行为（D198）。
+# block_bytes 与真副本 save-env-configmap 的 KVFERRY_KV_SPEC_BLOCK_BYTES
+# 同值，由 scripts/gen_model_spec.py 生成（生成命令：
+#   python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B --format configmap
+# 输出即 save-env-configmap.yaml）；部署前跑
+#   python3 scripts/gen_model_spec.py --verify-deploy
+# 校验仓库清单口径一致，不一致的清单不得 apply。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvferry-replica-mock-config
+  namespace: kvferry
+data:
+  config.yaml: |
+    kv_pool_gib: 16
+    block_bytes: 7340032
+    transfer_path: tcp

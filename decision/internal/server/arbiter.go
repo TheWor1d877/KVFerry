@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"sync"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
@@ -17,19 +16,35 @@ var _ RetrieveEnumerator = (*ArbiterService)(nil)
 // ArbiterService 把命中查询与决策算术装配成决策查询服务的仲裁出口（D70、D72）：
 // 请求按前缀哈希链逐块查块索引定位命中块（D67、D89），同块多份登记全部进来源层
 // 选路候选，索引未登记的哈希不进账，链上全部未登记时按缺行口径输出重算（D92）。
+// 两笔账与命中块数随当次响应返回（D84、D67），不经全局最近值，并发决策下记录
+// 行不串号。
 type ArbiterService struct {
 	querier *index.Querier
 	form    index.FormConfig
 	arb     *arbitrate.Arbiter
+	tp      arbitrate.TransferPath // 装配期路径（D183），跨机登记块按它选表行，缺省 tcp
+	topo    arbitrate.Topology     // 装配期拓扑（D183），rdma 路径下定 rdma-hbm 或 rdma-pinned
+}
 
-	mu   sync.Mutex
-	last arbitrate.Decision
+// ArbiterOption 注入仲裁装配适配的装配期口径。
+type ArbiterOption func(*ArbiterService)
+
+// WithTransferPath 注入装配期路径与拓扑（D183）：跨机登记块的取回表行按它选
+// rdma-hbm、rdma-pinned 或 tcp-remote，本机登记块固定 tcp-loopback；映射随装配
+// 期确定，决策查询期间不重读配置（D183）。未注入按 tcp 口径（缺省部署形态）。
+func WithTransferPath(tp arbitrate.TransferPath, topo arbitrate.Topology) ArbiterOption {
+	return func(s *ArbiterService) { s.tp, s.topo = tp, topo }
 }
 
 // NewArbiterService 建立仲裁装配适配（D70）：querier 提供命中块定位，form 提供
-// 形态裁决与块字节口径，arb 执行两笔耗时算术与迟滞。
-func NewArbiterService(querier *index.Querier, form index.FormConfig, arb *arbitrate.Arbiter) *ArbiterService {
-	return &ArbiterService{querier: querier, form: form, arb: arb}
+// 形态裁决与块字节口径，arb 执行两笔耗时算术与迟滞，装配期路径与拓扑经 Option
+// 注入（D183），未注入按 tcp 口径。
+func NewArbiterService(querier *index.Querier, form index.FormConfig, arb *arbitrate.Arbiter, opts ...ArbiterOption) *ArbiterService {
+	s := &ArbiterService{querier: querier, form: form, arb: arb, tp: arbitrate.TransferTCP}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Decide 把决策查询请求转成仲裁输入执行裁决（D67、D72）：形态裁决在最前，
@@ -48,10 +63,11 @@ func (s *ArbiterService) Decide(_ context.Context, req *api.DecisionQueryRequest
 		}
 	}
 	d := s.arb.Decide(in)
-	s.mu.Lock()
-	s.last = d
-	s.mu.Unlock()
-	return FromArbitration(d)
+	resp := FromArbitration(d)
+	// 命中块数随响应携带（D67、D89）：登记哈希与请求前缀链的交集块数，即进账
+	// 的真实命中数，决策记录行按它记 hit_depth，不再记请求全长。
+	resp.HitDepth = int64(len(in.Blocks))
+	return resp
 }
 
 // EnumerateRetrieve 旁路强制取回的块枚举（D125）：实现 RetrieveEnumerator，块
@@ -72,21 +88,26 @@ func (s *ArbiterService) EnumerateRetrieve(_ context.Context, req *api.DecisionQ
 	if !ok {
 		return nil, false
 	}
-	return FromArbitration(d), true
+	resp := FromArbitration(d)
+	resp.HitDepth = int64(len(in.Blocks))
+	return resp, true
 }
 
 // locate 把决策查询请求转成仲裁输入（D67、D89）：逐块查块索引定位命中块，同块
-// 多份登记全部进来源层选路候选，索引未登记的哈希不进账；排队延迟、在途占用
-// 比例与在飞块数不随请求携带，快照对应项为零值；登记层位到表行路径的映射按
-// 本机 nvme-direct、远端 tcp-remote（D91）。正常仲裁与旁路枚举共用本定位，
-// 两条路径的索引查找口径一致（D125）。
+// 多份登记全部进来源层选路候选，索引未登记的哈希不进账；排队延迟与在飞块数不
+// 随请求携带，快照对应项为零值；在途占用比例随请求携带（inflight_bytes_per_ms，
+// D88 快照随查询携带），经仲裁按表行带宽换算填进快照（D173）；登记层位到表行
+// 路径的映射经 pathOfLayer 按装配期路径与拓扑执行——本机登记固定 tcp-loopback，
+// 跨机登记按装配期 transfer_path 选 rdma-hbm、rdma-pinned 或 tcp-remote（D183）。
+// 正常仲裁与旁路枚举共用本定位，两条路径的索引查找口径一致（D125）。
 func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 	in := arbitrate.Input{
-		PrefixHashes:  req.GetPrefixHashes(),
-		Snapshot:      SnapshotFromRequest(req),
-		FormChunked:   s.form.ChunkedRetrieval,
-		BytesPerToken: s.form.BytesPerToken,
-		ReplicaID:     req.GetReplicaId(),
+		PrefixHashes:       req.GetPrefixHashes(),
+		Snapshot:           SnapshotFromRequest(req),
+		FormChunked:        s.form.ChunkedRetrieval,
+		BytesPerToken:      s.form.BytesPerToken,
+		ReplicaID:          req.GetReplicaId(),
+		InflightBytesPerMs: req.GetInflightBytesPerMs(),
 	}
 	for _, hash := range req.GetPrefixHashes() {
 		records := s.querier.Hits(hash, s.form.Spec)
@@ -95,19 +116,11 @@ func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 		}
 		b := arbitrate.HitBlock{Hash: hash, Bytes: s.form.Spec.BlockBytes}
 		for _, rec := range records {
-			b.Replicas = append(b.Replicas, arbitrate.Replica{Layer: pathOfLayer(rec.Layer), Node: rec.Node})
+			b.Replicas = append(b.Replicas, arbitrate.Replica{Layer: s.pathOfLayer(rec.Layer), Node: rec.Node})
 		}
 		in.Blocks = append(in.Blocks, b)
 	}
 	return in
-}
-
-// LastCosts 返回最近一次裁决的取回与重算估计耗时（D84），并发决策下取完成
-// 时间最近一次的结果。
-func (s *ArbiterService) LastCosts() (retrieveSec, recomputeSec float64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.last.RetrieveSec, s.last.RecomputeSec
 }
 
 // LastGear 返回最近一次算账用的档位读数（D116），透传仲裁读数出口。
@@ -115,11 +128,12 @@ func (s *ArbiterService) LastGear() (gearBlocks, fullBlocks int64) {
 	return s.arb.LastGear()
 }
 
-// pathOfLayer 把登记层位映射成表行路径（D91）：本机登记按 nvme-direct 路径行、
-// 远端登记按 tcp-remote 路径行。
-func pathOfLayer(l storageapi.BlockLayer) arbitrate.Path {
-	if l == storageapi.BlockLayer_BLOCK_LAYER_REMOTE {
-		return arbitrate.PathTCPRemote
-	}
-	return arbitrate.PathNVMeDirect
+// pathOfLayer 把登记层位映射成表行路径（D91、D183）：本机登记按 tcp-loopback
+// 路径行（本机块的取回实际经存储节点的本机 tcp 数据通道，connector 统一走帧
+// 协议，无本地介质直读旁路，账目按实际路径的标定行估）；跨机登记按装配期
+// transfer_path 选行——rdma 按装配期拓扑取 rdma-hbm 或 rdma-pinned，tcp 取
+// tcp-remote（D183）。映射随装配期确定，决策查询期间不重读配置（D183）；
+// nvme-direct 行保留给将来接入的本地介质直读路径。
+func (s *ArbiterService) pathOfLayer(l storageapi.BlockLayer) arbitrate.Path {
+	return arbitrate.PathOfLayer(l == storageapi.BlockLayer_BLOCK_LAYER_REMOTE, s.tp, s.topo)
 }

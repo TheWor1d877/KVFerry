@@ -12,7 +12,6 @@ from typing import Any
 
 import config
 
-
 RUN_META_FILE = "run_meta.json"
 
 
@@ -78,6 +77,14 @@ def read_run_meta(source: Path) -> dict[str, Any]:
     path = source / "run_meta.json" if source.is_dir() else source
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def update_run_meta(source: Path, fields: dict[str, Any]) -> Path:
+    """读改写 run_meta.json：fields 覆盖写进顶层键后原位回写，供轮后计算
+    的结果（如恢复窗口判定）补进既有轮产物。"""
+    meta = read_run_meta(source)
+    meta.update(fields)
+    return write_run_meta(source, meta)
 
 
 def iter_round_metas(

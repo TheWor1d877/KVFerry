@@ -62,11 +62,16 @@ message LookupBlocksRequest {
 }
 
 // D57：未命中项 found 为 false，segment_offset 与 block_bytes 置零。
+// D184：RDMA 路径命中项另携注册内存地址与 rkey；数据搬运不用偏移与长度。
+// D200：source_crc 是暂存完成时算出的整块 CRC32C，随地址交换捎带（R118）。
 message LookupEntry {
   string block_hash = 1;
   bool found = 2;
   int64 segment_offset = 3;
   int64 block_bytes = 4;
+  uint64 mem_addr = 5;
+  uint32 rkey = 6;
+  uint32 source_crc = 7;
 }
 
 // D57：批量查询响应。
@@ -74,10 +79,43 @@ message LookupBlocksResponse {
   repeated LookupEntry entries = 1;
 }
 
+// D184：接收端读完全部段后的读完成回执，存储节点据此解暂存 pin。
+message CompleteReadRequest {
+  string request_id = 1;
+  repeated string block_ids = 2;
+  string status = 3;
+}
+
+message CompleteReadResponse {}
+
+// D184：撤读通知，与回执同源释放暂存；字段口径沿用撤读事件（D59）。
+message AbortReadRequest {
+  string request_id = 1;
+  repeated string block_ids = 2;
+}
+
+message AbortReadResponse {}
+
+// D76：保留决策指定的下沉触发请求，块哈希必携，节点标识随请求携带供链路排查。
+message SinkBlockRequest {
+  string node_id = 1;
+  string block_hash = 2;
+}
+
+// D76：下沉受理响应。受理即同步执行完节点侧下沉流程（D50），本机无该块或下沉
+// 失败按受理完成返回，结果经既有事件链路上报（D47、D51）。
+message SinkBlockResponse {}
+
 // D40
 service BlockStore {
   rpc PutBlock(PutBlockRequest) returns (PutBlockResponse);
   rpc GetBlock(GetBlockRequest) returns (GetBlockResponse);
   // D57：批量查地址，一次调用处理整个块列表。
   rpc LookupBlocks(LookupBlocksRequest) returns (LookupBlocksResponse);
+  // D184：读完成回执，解暂存 pin。
+  rpc CompleteRead(CompleteReadRequest) returns (CompleteReadResponse);
+  // D184：撤读通知，释放该请求的暂存。
+  rpc AbortRead(AbortReadRequest) returns (AbortReadResponse);
+  // D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
+  rpc SinkBlock(SinkBlockRequest) returns (SinkBlockResponse);
 }

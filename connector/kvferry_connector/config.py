@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 # transfer_path 的合法取值；rdma 在第一版是空实现。
 VALID_PATHS = ("tcp", "rdma")
@@ -10,6 +13,83 @@ VALID_PATHS = ("tcp", "rdma")
 
 class ConfigError(ValueError):
     """配置取值非法。"""
+
+
+# 写块通路七键的环境变量注入名（D143、D221）：env 名到 kv_connector_extra_config
+# 键名一一对应，键集与 upstream 的 _SAVE_CFG_KEYS 相同。部署清单把七键写成
+# 容器环境变量，connector 解析走同一键名；两份定义键集不一致时口径漂移。
+SAVE_ENV_KEYS: dict[str, str] = {
+    "KVFERRY_PUT_KV_ENABLED": "put_kv_enabled",
+    "KVFERRY_KV_SPEC_BLOCK_BYTES": "kv_spec_block_bytes",
+    "KVFERRY_KV_SPEC_PRECISION": "kv_spec_precision",
+    "KVFERRY_KV_SPEC_BYTES_PER_TOKEN": "kv_spec_bytes_per_token",
+    "KVFERRY_KV_SPEC_ALIGNMENT_PAD": "kv_spec_alignment_pad",
+    "KVFERRY_PUT_KV_CONCURRENCY": "put_kv_concurrency",
+    "KVFERRY_PUT_KV_TIMEOUT_MS": "put_kv_timeout_ms",
+}
+
+# 七键取值类型（D143）：开关取布尔，口径四项与并发、超时取整数或字符串。
+SAVE_ENV_TYPES: dict[str, type] = {
+    "put_kv_enabled": bool,
+    "kv_spec_block_bytes": int,
+    "kv_spec_precision": str,
+    "kv_spec_bytes_per_token": int,
+    "kv_spec_alignment_pad": int,
+    "put_kv_concurrency": int,
+    "put_kv_timeout_ms": int,
+}
+
+
+def _parse_env_value(key: str, raw: str) -> object:
+    """按七键类型解析环境变量文本，非法值抛 ConfigError。"""
+    convert = SAVE_ENV_TYPES[key]
+    if convert is bool:
+        text = raw.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"{key} must be a bool, got {raw!r}")
+    if convert is int:
+        try:
+            return int(raw)
+        except ValueError:
+            raise ConfigError(f"{key} must be an integer, got {raw!r}") from None
+    return raw
+
+
+def save_config_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """从 KVFERRY_* 环境变量读写块通路七键（D143、D221）。
+
+    只返回已设置的键，缺省与必填口径留给 connector 的写块通路装配：块字节
+    未注入时按引擎缓存布局推导（D143），推导不出时写块通路不装配。值类型按
+    SAVE_ENV_TYPES 转换，非法值在装配期抛 ConfigError，与 extra_config 解析
+    同一早失败口径。
+    """
+    env = os.environ if environ is None else environ
+    parsed: dict[str, Any] = {}
+    for env_name, key in SAVE_ENV_KEYS.items():
+        raw = env.get(env_name)
+        if raw is None or raw == "":
+            continue
+        parsed[key] = _parse_env_value(key, raw)
+    return parsed
+
+
+def merge_save_env(
+    extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """把七键环境变量合并进 kv_connector_extra_config，env 同名键优先（D221）。
+
+    显式环境变量覆盖 extra_config 的同名键：部署清单以 env 为口径来源，
+    加载期改 env 即改装配口径；未设置的键保留 extra_config 原值，不注入
+    空值（空串按未设置处理）。
+    """
+    merged = dict(extra)
+    merged.update(save_config_from_env(environ))
+    return merged
 
 
 @dataclass(frozen=True)
@@ -43,11 +123,22 @@ class TransferConfig:
     control_window_steps: int = 20
     control_debounce_windows: int = 3
     concurrency_step_frac: float = 0.25
-    concurrency_min_frac: float = 0.125
+    # D178：最低档位比例由八分之一上调到四分之一。第五跑实测 flip-ahead 时
+    # 档位已降到最低档（满额 73 块取 9 块），最后一批 9 块差几毫秒被改判；
+    # 上调后最低档为满额四分之一，最低在途块数翻倍。
+    concurrency_min_frac: float = 0.25
     gear_report_heartbeat_ms: int = 1000
     # 搬运速率滑动窗口时长（D100）：None 表示尚未标定，生效值回落构造注入，
     # 注入缺省为 scheduler 模块常量；取整数时表示显式指定窗口时长。
     rate_window_ms: int | None = None
+    # RDMA 数据通道五键（D60）：qp 数与显存池容量缺省取标定值，标定产出前
+    # None 表示未标定，生效值回落 rdma 模块常量；rdma_hbm_pool_mib 未标定或
+    # 取 0 时显存中转池不装配，接收落点固定主机中转（R119）。
+    rdma_qp_count: int | None = None
+    rdma_stripe_threshold_mib: int = 64
+    rdma_cq_poll_batch: int = 32
+    rdma_hbm_pool_mib: int | None = None
+    rdma_ack_timeout_ms: int | None = None
 
 
 def validate_config(cfg: TransferConfig) -> None:
@@ -111,4 +202,26 @@ def validate_config(cfg: TransferConfig) -> None:
     if cfg.rate_window_ms is not None and cfg.rate_window_ms <= 0:
         raise ConfigError(
             f"rate_window_ms must be positive or None, got {cfg.rate_window_ms}"
+        )
+    # RDMA 五键校验（D60）：未标定键取 None 或正整数，阈值允许 0 表示全部条带化。
+    if cfg.rdma_qp_count is not None and cfg.rdma_qp_count <= 0:
+        raise ConfigError(
+            f"rdma_qp_count must be positive or None, got {cfg.rdma_qp_count}"
+        )
+    if cfg.rdma_stripe_threshold_mib < 0:
+        raise ConfigError(
+            f"rdma_stripe_threshold_mib must be non-negative, "
+            f"got {cfg.rdma_stripe_threshold_mib}"
+        )
+    if cfg.rdma_cq_poll_batch <= 0:
+        raise ConfigError(
+            f"rdma_cq_poll_batch must be positive, got {cfg.rdma_cq_poll_batch}"
+        )
+    if cfg.rdma_hbm_pool_mib is not None and cfg.rdma_hbm_pool_mib <= 0:
+        raise ConfigError(
+            f"rdma_hbm_pool_mib must be positive or None, got {cfg.rdma_hbm_pool_mib}"
+        )
+    if cfg.rdma_ack_timeout_ms is not None and cfg.rdma_ack_timeout_ms <= 0:
+        raise ConfigError(
+            f"rdma_ack_timeout_ms must be positive or None, got {cfg.rdma_ack_timeout_ms}"
         )
