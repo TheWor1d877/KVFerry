@@ -39,7 +39,7 @@ log/slog 的 JSONHandler 输出到 stdout，八处打点：
 
 事件输出集中在 calibrate/events.py，打点不改变任何业务状态；探针与被动聚合器所在进程内其余输出一律走 stderr，事件流保持纯 JSON 行。标定命令的进度与失败原因写 stderr，不进事件流；探针偏差上报走决策服务一元方法（D130、D131），不进事件流，上报失败记 warning 走 stderr，决策侧受理打点见存储节点节决策侧表。日志组件按 stdout JSON 行对接事件流。
 
-RDMA 探针与 MR 注册记录随标定命令输出（D180、D181）：RDMA 行实测数据进 t1 收益行，rdma-hbm 与 rdma-pinned 实测完成时各打一条提示走 stderr，带行键与行口径字段 caliber 的取值（D236）；rdma-pinned 未配置远端 RDMA sink 或无可用 RDMA 设备时跳过不产出，每行打一条跳过提示走 stderr，tcp-remote 未配置远端 sink 同口径；rdma-hbm 无 peermem 支持时跳过并打跳过原因（无 peermem 支持）走 stderr（D240）。探针运行环境失败（pyverbs 导入失败、ibv_devices 无 RDMA 设备、memlock 低于注册大小）打一条失败提示走 stderr，RDMA 行按缺装置跳过不产出表行。MR 注册耗时在 RDMA 行标定同轮单独测量一次（D181、R115）：探针字节量固定 64 MiB，测五次取中位数，产出 elapsed_s_median（秒）与 bytes（注册字节量）两个字段落 t1 表文件 mr_registration 附加字段，不进拟合与固定开销（R115）。
+RDMA 探针与 MR 注册记录随标定命令输出（D180、D181）：RDMA 行实测数据进 t1 表对应行，行口径字段 caliber 随行落盘（D236），探针装配成功时打一条提示走 stderr，带设备名、GID 索引与口径取值；rdma-hbm 与 rdma-pinned 未配置远端 RDMA sink 或探针未装配（无可用 RDMA 设备、pyverbs 不可用）时跳过不产出，每行打一条跳过提示走 stderr，tcp-remote 未配置远端 sink 同口径；rdma-hbm 无 peermem 支持时跳过并打跳过原因（无 peermem 支持）走 stderr（D240）。探针装配失败（pyverbs 导入失败、RDMA 设备枚举为空）打一条跳过提示走 stderr，RDMA 行按缺装置跳过不产出表行；MR 注册失败时 rdma-pinned 行按标定失败退出（D31），rdma-hbm 行按无 peermem 支持跳过（D240）。MR 注册耗时在 RDMA 行标定同轮单独测量一次（D181、R115）：探针字节量固定 64 MiB，测五次取中位数，产出 elapsed_s_median（秒）与 bytes（注册字节量）两个字段落 t1 表文件 mr_registration 附加字段，不进拟合与固定开销（R115）。
 
 ## 存储节点
 

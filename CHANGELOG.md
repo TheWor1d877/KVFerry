@@ -1,7 +1,12 @@
 # CHANGELOG
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本号与 git tag 逐字一致，带 `v`；最新版本在最上面。
-每完成一项改变交付镜像内容的改动就补一条，写在 `## 未发布` 下，先不写版本号；发版时把该节标题改成 `## [vX.Y.Z] - 日期`。
+写在 `## 未发布` 下，先不写版本号；发版时把该节标题改成 `## [vX.Y.Z] - 日期`。
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
+CHANGLOG不要长篇大论，每个version字数控制在500字之内
+
+## [v0.3.1] - 2026-12-07
+
+- connector 决策响应生成代码与 proto 同步（D84）：decision_pb2.py 按现行 decision.proto 重新生成，补齐 hit_depth、retrieve_sec、recompute_sec 三字段，旧生成代码解析新响应会丢这三个字段
 
 ## [v0.3.0] - 2026-12-07
 
