@@ -85,6 +85,18 @@ func TestDefaults(t *testing.T) {
 	if cfg.RDMAStagingPinPct != 50 {
 		t.Errorf("rdma_staging_pin_pct = %d, want 50", cfg.RDMAStagingPinPct)
 	}
+	if cfg.RDMAQPCount != DefaultRDMAQPCount {
+		t.Errorf("rdma_qp_count = %d, want %d", cfg.RDMAQPCount, DefaultRDMAQPCount)
+	}
+	if cfg.RDMACQPollBatch != DefaultRDMACQPollBatch {
+		t.Errorf("rdma_cq_poll_batch = %d, want %d", cfg.RDMACQPollBatch, DefaultRDMACQPollBatch)
+	}
+	if cfg.RDMAStripeThresholdMIB != DefaultRDMAStripeThresholdMIB {
+		t.Errorf("rdma_stripe_threshold_mib = %d, want %d", cfg.RDMAStripeThresholdMIB, DefaultRDMAStripeThresholdMIB)
+	}
+	if cfg.RDMAHBMPoolMIB != DefaultRDMAHBMPoolMIB {
+		t.Errorf("rdma_hbm_pool_mib = %d, want %d", cfg.RDMAHBMPoolMIB, DefaultRDMAHBMPoolMIB)
+	}
 	if cfg.ProbeMode != DefaultProbeMode {
 		t.Errorf("probe_mode = %q, want %q", cfg.ProbeMode, DefaultProbeMode)
 	}
@@ -99,6 +111,52 @@ func TestDefaults(t *testing.T) {
 	}
 	if DefaultEventBufferCapacity != event.DefaultCapacity {
 		t.Errorf("DefaultEventBufferCapacity = %d, want %d to match event.DefaultCapacity (D171)", DefaultEventBufferCapacity, event.DefaultCapacity)
+	}
+}
+
+// TestRDMAChannelKeysExplicitAndInvalid 覆盖 RDMA 数据通道四个配置键（D60）：
+// 显式取值生效；三个数值键的正整数约束拒绝 0 与负值；显存池容量非负、0 表示
+// 未配置，消费方为取回组件（R119）。
+func TestRDMAChannelKeysExplicitAndInvalid(t *testing.T) {
+	content := fullRequired + "\nrdma_qp_count: 4\nrdma_cq_poll_batch: 16\n" +
+		"rdma_stripe_threshold_mib: 8\nrdma_hbm_pool_mib: 128\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.RDMAQPCount != 4 {
+		t.Errorf("rdma_qp_count = %d, want 4", cfg.RDMAQPCount)
+	}
+	if cfg.RDMACQPollBatch != 16 {
+		t.Errorf("rdma_cq_poll_batch = %d, want 16", cfg.RDMACQPollBatch)
+	}
+	if cfg.RDMAStripeThresholdMIB != 8 {
+		t.Errorf("rdma_stripe_threshold_mib = %d, want 8", cfg.RDMAStripeThresholdMIB)
+	}
+	if cfg.RDMAHBMPoolMIB != 128 {
+		t.Errorf("rdma_hbm_pool_mib = %d, want 128", cfg.RDMAHBMPoolMIB)
+	}
+
+	cases := []struct {
+		key   string
+		value string
+	}{
+		{"rdma_qp_count", "0"},
+		{"rdma_qp_count", "-2"},
+		{"rdma_cq_poll_batch", "0"},
+		{"rdma_cq_poll_batch", "-1"},
+		{"rdma_stripe_threshold_mib", "0"},
+		{"rdma_stripe_threshold_mib", "-64"},
+		{"rdma_hbm_pool_mib", "-1"},
+	}
+	for _, tc := range cases {
+		line := "\n" + tc.key + ": " + tc.value + "\n"
+		_, err := Load(writeConfig(t, fullRequired+line))
+		if err == nil {
+			t.Errorf("%s %s should be rejected", tc.key, tc.value)
+		} else if !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("error %q should mention %s", err.Error(), tc.key)
+		}
 	}
 }
 

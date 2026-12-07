@@ -448,7 +448,7 @@ class LookupProtocol(Protocol):
 class _MissLookup:
     """未配置 storage 地址时的降级实现：一律未命中，不取回、不发起传输。
 
-    calls 记录每次查询的块哈希，供联调断言 connector 确实被调用。
+    calls 记录每次查询的块哈希，供测试断言 connector 确实被调用。
     """
 
     def __init__(self) -> None:
@@ -713,7 +713,7 @@ class BlockStateView(Protocol):
 
     等待集合内块进失败态（提前改判块置失败同口径，D100）时等待回调提前
     返回（D112），撤读兜底（R41）照常触发。生产装配包传输调度器的块表，
-    联调与测试注入替身。
+    demo 与测试注入替身。
     """
 
     def state(self, request_id: str, block_id: str) -> str | None: ...
@@ -998,7 +998,7 @@ class AssemblyHub:
         self._fetch: FetchView | None = None
         self._lookup: LookupProtocol | None = None
         # D111 等待回调的调度侧读数接线：层事件聚合器、块状态视图与层号
-        # 注入源经 bind_transfer 装配（demo 与联调装置），connector 构造时
+        # 注入源经 bind_transfer 装配（demo 与测试装置），connector 构造时
         # 回落读取，调度器、聚合器与等待回调同实例贯通。
         self._layer_aggregator: LayerAggregator | None = None
         self._block_states: BlockStateView | None = None
@@ -1020,7 +1020,7 @@ class AssemblyHub:
         layer_aggregator: LayerAggregator | None = None,
         block_states: BlockStateView | None = None,
     ) -> None:
-        """传输引擎装配方接线（demo 与联调装置使用）。"""
+        """传输引擎装配方接线（demo 与测试装置使用）。"""
         with self._lock:
             if registrar is not None:
                 self._registrar = registrar
@@ -1473,8 +1473,8 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     构造签名必须接受 kv_cache_config 并传给 super().__init__，这是外部模块
     connector 的加载要求（factory.py 的 supports_kw 检查）。额外依赖全部以
-    关键字参数注入，vLLM 只传前三个位置参数，不影响生产加载；联调装置经
-    AssemblyHub 接线，不需要在构造参数里传传输引擎。
+    关键字参数注入，vLLM 只传前三个位置参数，不影响生产加载；demo 与测试
+    装置经 AssemblyHub 接线，不需要在构造参数里传传输引擎。
     """
 
     @property
@@ -1522,7 +1522,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
         self._clock = clock or _monotonic_ms
         # stats 聚合点（10.1 引擎内接线与 decode 步时间挂点）：显式注入
-        # 优先（联调装置口径）；未注入时调度进程侧按 extra_config 开关
+        # 优先（demo 与测试注入口径）；未注入时调度进程侧按 extra_config 开关
         # （step_stats_enabled，缺省启用）在构造期生产装配，worker 角色实例
         # 不装配，get_kv_connector_stats 返回 None。
         self._stats_call_ms: int | None = None
@@ -1606,10 +1606,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._decide = decide or self._default_decide
         # D111 等待回调的调度侧读数注入：层事件聚合器（LayerAggregator，
         # D109）与块状态视图（D112 改判与失败出口判定）经构造注入，生产
-        # 装配接传输调度器，联调与测试注入替身；未注入时等待回调无等待量
+        # 装配接传输调度器，demo 与测试注入替身；未注入时等待回调无等待量
         # 直接返回。轮询间隔注入供测试推进时钟，缺省微秒级 sleep。
         # D111 等待回调的调度侧读数注入：构造参数缺省时回落装配中心接线
-        # （vLLM 经模块路径构造 connector，无构造注入机会；demo 与联调装置
+        # （vLLM 经模块路径构造 connector，无构造注入机会；demo 与测试装置
         # 经 bind_transfer 接线，调度器、聚合器与块状态视图同实例贯通）；
         # 未注入时等待回调无等待量直接返回。轮询推进注入供测试驱动时钟，
         # 缺省毫秒级 sleep。

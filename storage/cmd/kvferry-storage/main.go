@@ -37,10 +37,6 @@ const reasonSinkDemoted = "sink_demoted"
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
 
-// rdmaAssembler 注入回环 verbs 装配器（D121）：本机回环形态下暂存注册与释放
-// 在进程内缓冲模拟执行，地址与 rkey 语义与注册契约一致（D184）。
-var rdmaAssembler transfer.RDMAAssembler = transfer.NewLoopbackAssembler()
-
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -81,9 +77,17 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("select transfer path: %w", err))
 		return 1
 	}
+	// rdma 装配参数从 rdma_* 配置键构造（D60）：QP 数、轮询批与条带化阈值；
+	// 装配器工厂注入（D121、R139）：cgo 构建且 ib_uverbs 设备可用时注入真实
+	// verbs 装配器，其余形态维持回环装配器，装配失败退出不退化 TCP。
+	rdmaCfg := transfer.VerbsConfig{
+		QPCount:         cfg.RDMAQPCount,
+		PollBatch:       cfg.RDMACQPollBatch,
+		StripeThreshold: int64(cfg.RDMAStripeThresholdMIB) << 20,
+	}
 	channel, err := transfer.SelectWithOptions(path, transfer.SelectOptions{
 		Log:          log,
-		RDMA:         rdmaAssembler,
+		RDMA:         transfer.NewPlatformAssembler(rdmaCfg),
 		StagingBytes: cfg.ReadCacheBytes,
 	})
 	if err != nil {

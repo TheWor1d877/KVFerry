@@ -206,3 +206,111 @@ func TestRDMAStagingReleasesRegionOnSweep(t *testing.T) {
 		t.Fatalf("register calls = %d, want 1", registers)
 	}
 }
+
+// TestQPParamsFrameRoundTrip 覆盖 40 字节 QP 参数帧往返（D184、D239）：六项
+// 字段按定长布局大端编码后逐项还原，帧长恒为 40 字节。
+func TestQPParamsFrameRoundTrip(t *testing.T) {
+	p := qpParams{
+		GIDIndex: 7,
+		GID:      [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		QPN:      0x123456,
+		PSN:      0xABCDEF,
+		RKey:     0x55AA55AA,
+		Addr:     0x1122334455667788,
+	}
+	b := encodeQPParams(p)
+	if len(b) != qpParamsFrameSize {
+		t.Fatalf("frame size = %d, want %d", len(b), qpParamsFrameSize)
+	}
+	got, err := decodeQPParams(b)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got != p {
+		t.Fatalf("round trip = %+v, want %+v", got, p)
+	}
+}
+
+// TestQPParamsFrameRejectsWrongLength 覆盖帧长校验：长度不是 40 字节按解码
+// 失败返回，不产出参数。
+func TestQPParamsFrameRejectsWrongLength(t *testing.T) {
+	for _, n := range []int{0, 39, 41, 80} {
+		if _, err := decodeQPParams(make([]byte, n)); err == nil {
+			t.Errorf("decode %d bytes must fail", n)
+		}
+	}
+}
+
+// TestReadSegmentsDoubleBound 覆盖段长双重约束（D185、R140）：阈值内单段读完；
+// 超阈值按 QP 数均分；均分超过单 WR 载荷上限 2 GiB 时按上限继续拆段；阈值内
+// 但超过上限同样按上限拆段；余数并入末段；QP 数不足 1 按单 QP 兜底。
+func TestReadSegmentsDoubleBound(t *testing.T) {
+	giB := int64(1) << 30
+	cases := []struct {
+		name      string
+		total     int64
+		qpCount   int
+		threshold int64
+		wantLens  []int64
+	}{
+		{"single within threshold", 1 << 20, 4, 64 << 20, []int64{1 << 20}},
+		{"striped evenly", 100 << 20, 4, 64 << 20, []int64{25 << 20, 25 << 20, 25 << 20, 25 << 20}},
+		{"stripe capped by wr limit", 5 * giB, 4, 64 << 20, []int64{1280 << 20, 1280 << 20, 1280 << 20, 1280 << 20}},
+		{"even split capped repeatedly", 10 * giB, 2, 64 << 20, []int64{2 * giB, 2 * giB, 2 * giB, 2 * giB, 2 * giB}},
+		{"within threshold over wr limit", 3 * giB, 1, 4 * giB, []int64{2 * giB, 1 * giB}},
+		{"remainder lands on last segment", 100<<20 + 7, 4, 64 << 20,
+			[]int64{26214402, 26214402, 26214402, 26214401}},
+		{"qp count below one falls back to single", 100 << 20, 0, 64 << 20, []int64{100 << 20}},
+		{"non positive total yields no segment", 0, 4, 64 << 20, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := readSegments(tc.total, tc.qpCount, tc.threshold, maxWRPayloadBytes)
+			if len(got) != len(tc.wantLens) {
+				t.Fatalf("segments = %v, want %v", got, tc.wantLens)
+			}
+			var sum int64
+			for i, n := range got {
+				if i < len(tc.wantLens) && n != tc.wantLens[i] {
+					t.Fatalf("segment %d = %d, want %d", i, n, tc.wantLens[i])
+				}
+				if n > maxWRPayloadBytes {
+					t.Fatalf("segment %d = %d exceeds wr payload limit %d", i, n, maxWRPayloadBytes)
+				}
+				sum += n
+			}
+			if sum != tc.total {
+				t.Fatalf("segment sum = %d, want total %d", sum, tc.total)
+			}
+		})
+	}
+}
+
+// TestVerbsConfigWithDefaults 覆盖零值参数补缺省：数值口径与 D60 的 RDMA 配置
+// 键对应，显式值优先于缺省。
+func TestVerbsConfigWithDefaults(t *testing.T) {
+	cfg := VerbsConfig{}.withDefaults()
+	if cfg.PortNum != defaultPortNum {
+		t.Fatalf("endpoint defaults = port %d, want %d", cfg.PortNum, defaultPortNum)
+	}
+	// GIDIndex 保留 0 语义（自动选择），缺省阶段不改写。
+	if cfg.GIDIndex != 0 {
+		t.Fatalf("gid index default = %d, want 0 (auto)", cfg.GIDIndex)
+	}
+	if cfg.QPCount != defaultQPCount || cfg.CQDepth != defaultCQDepth || cfg.PollBatch != defaultPollBatch {
+		t.Fatalf("queue defaults = qp %d cq %d poll %d, want %d/%d/%d",
+			cfg.QPCount, cfg.CQDepth, cfg.PollBatch, defaultQPCount, defaultCQDepth, defaultPollBatch)
+	}
+	if cfg.StripeThreshold != defaultStripeThresholdBytes || cfg.MaxWRPayload != maxWRPayloadBytes {
+		t.Fatalf("segment defaults = threshold %d payload %d, want %d/%d",
+			cfg.StripeThreshold, cfg.MaxWRPayload, defaultStripeThresholdBytes, maxWRPayloadBytes)
+	}
+	if cfg.ReleaseGrace != defaultReleaseGrace {
+		t.Fatalf("release grace = %v, want %v", cfg.ReleaseGrace, defaultReleaseGrace)
+	}
+
+	explicit := VerbsConfig{PortNum: 2, QPCount: 3, PollBatch: 8, ReleaseGrace: time.Second}.withDefaults()
+	if explicit.PortNum != 2 || explicit.QPCount != 3 || explicit.PollBatch != 8 || explicit.ReleaseGrace != time.Second {
+		t.Fatalf("explicit values must win, got %+v", explicit)
+	}
+}

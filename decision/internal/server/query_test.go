@@ -1774,3 +1774,91 @@ func TestQueryDecisionRecordHitsAndCosts(t *testing.T) {
 		t.Errorf("record recompute = %v, want %v", got.RecomputeSec, wantRecompute)
 	}
 }
+// rdmaRowTables 是 RDMA 装配用的表值注入桩：本机 tcp-loopback 与跨机 rdma-pinned
+// 两路径行给固定表值（D183），rdma-pinned 行带 soft-roce 口径由表文件承载，
+// 仲裁对口径取值不做行为区分（D236）。
+type rdmaRowTables struct{}
+
+func (rdmaRowTables) FetchPath(p arbitrate.Path) (float64, float64, bool) {
+	switch p {
+	case arbitrate.PathTCPLoopback:
+		return 5e8, 2e-4, true
+	case arbitrate.PathRDMAPinned:
+		return 4e8, 2e-4, true
+	}
+	return 0, 0, false
+}
+
+func (rdmaRowTables) FetchMinBlock(arbitrate.Path) (int64, float64, bool) { return 0, 0, false }
+
+func (rdmaRowTables) ForwardDiscount(int, int) float64 { return 0.8 }
+func (rdmaRowTables) TokenTime(int64) float64          { return 1e-3 }
+func (rdmaRowTables) BackwardBoost(int, int) float64   { return 1.5 }
+func (rdmaRowTables) HysteresisBand() float64          { return 0.8 }
+
+// TestQueryDecisionRecordPathRowFollowsTransferPath 覆盖决策记录行来源 path_row
+// （D84、D183）：rdma 装配（拓扑 pinned）下跨机登记块的取回落 rdma-pinned 行，
+// 记录行 path_row 记首组来源层对应的表行路径键 rdma-pinned，与算账行同源；命中
+// 请求取回成功（决策对表行口径取值不区分，D236）；无块列表的重算请求 path_row
+// 留空（D84）。
+func TestQueryDecisionRecordPathRowFollowsTransferPath(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-2", "hash-r", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 0, Length: 64})
+	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
+	ab := NewArbiterService(q, arbForm(), arbitrate.New(rdmaRowTables{}),
+		WithTransferPath(arbitrate.TransferRDMA, arbitrate.TopologyPinned))
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	rec, err := record.Open(path)
+	if err != nil {
+		t.Fatalf("open recorder: %v", err)
+	}
+	client, _ := startDecision(t, WithArbiter(ab), WithRecorder(rec))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		RequestId:    "req-path",
+		PrefixHashes: []string{"hash-r"},
+	})
+	if err != nil {
+		t.Fatalf("query decision: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	got, ok := rec.Lookup("req-path")
+	if !ok {
+		t.Fatalf("record req-path missing")
+	}
+	if got.Layer != "remote" {
+		t.Errorf("record layer = %q, want remote", got.Layer)
+	}
+	if got.PathRow != "rdma-pinned" {
+		t.Errorf("record path_row = %q, want rdma-pinned（D84、D183）", got.PathRow)
+	}
+	// 手算：rdma-pinned 行带宽 4e8，有效带宽 = 4e8 × 0.8（正向折扣）= 3.2e8，
+	// 取回账 = 2e-4 + 64 ÷ 3.2e8 = 0.0002002，按 rdma-pinned 行计账。
+	wantRetrieve := 2e-4 + 64.0/(4e8*0.8)
+	if math.Abs(got.RetrieveSec-wantRetrieve) > 1e-12 {
+		t.Errorf("record retrieve = %v, want %v billed by rdma-pinned row", got.RetrieveSec, wantRetrieve)
+	}
+
+	// 无块列表的请求（链上全部未登记，输出重算）path_row 留空（D84）。
+	resp, err = client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		RequestId:    "req-noblocks",
+		PrefixHashes: []string{"hash-miss"},
+	})
+	if err != nil {
+		t.Fatalf("query decision without blocks: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Fatalf("action = %v, want recompute without blocks", resp.GetAction())
+	}
+	got, ok = rec.Lookup("req-noblocks")
+	if !ok {
+		t.Fatalf("record req-noblocks missing")
+	}
+	if got.PathRow != "" {
+		t.Errorf("record path_row = %q, want empty without block list（D84）", got.PathRow)
+	}
+}

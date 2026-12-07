@@ -38,6 +38,7 @@ type Record struct {
 	RequestID    string  `json:"request_id"`
 	HitDepth     int64   `json:"hit_depth"`
 	Layer        string  `json:"layer"`
+	PathRow      string  `json:"path_row"` // 行来源（D84、D183）：首组来源层对应的表行路径键，无块列表留空
 	Action       string  `json:"action"`
 	Reason       string  `json:"reason"`
 	RetrieveSec  float64 `json:"retrieve_sec"`

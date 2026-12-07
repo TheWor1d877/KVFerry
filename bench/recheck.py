@@ -1,15 +1,16 @@
-"""决策误差复核对照驱动（步骤 7）：三遍组编排、逐请求对齐与硬断言。
+"""决策误差复核对照驱动：三遍组编排、逐请求对齐与硬断言。
 
-三遍组（D125）：正常组（kvferry，决策走真实仲裁）与强制对照组（fetch-all
-强制取回、recompute-all 强制重算，决策经 force_action 旁路）在同一固定种子
-轨迹上各跑 reps 轮，每轮前经编排钩子重启引擎清 KV 池，并把存储层经管理端点
-复位回空态（三组同起点，对照成立前置）；决策服务由 bench 按轮启动与停止
-（D93 装置接线），决策记录与退回、驱逐事件表按当轮轮目录注入；逐请求按
-request id 对齐 TTFT，每请求取 reps 轮中位数，强制取回与强制重算的中位数
-较小者为该请求的实测最优边，对照正常组决策结果统计选错边占比与损失分布。
+对照在线决策与强制旁路两个实测边的决策误差。三遍组（D125）在同一固定种子
+轨迹上各跑 reps 轮：正常组（kvferry，决策走真实仲裁）与强制对照组（fetch-all
+强制取回、recompute-all 强制重算，决策经 force_action 旁路）；fetch-all 与
+recompute-all 是归因用的调试臂（D234），不进族跑法，本工具是调试臂的单跑
+入口。每轮前经编排钩子重启引擎清 KV 池，并把存储层经管理端点复位回空态
+（三组同起点，对照成立前置）；决策服务由 bench 按轮启动与停止（D93 装置接
+线），决策记录与退回、驱逐事件表按当轮轮目录注入；逐请求按 request id 对
+齐 TTFT，每请求取 reps 轮中位数，强制取回与强制重算的中位数较小者为该请求
+的实测最优边，对照正常组决策结果统计选错边占比与损失分布。
 
-硬断言清单（任务书步骤 7，任何一条不符立即终止并输出具体条目，禁止跑完再
-统一验收）：
+硬断言清单（任何一条不符立即终止并输出具体条目，禁止跑完再统一验收）：
 1. 三遍组请求完成数一致；
 2. 逐请求对齐后无缺行，强制组缺失的请求单独列出；
 3. 全部 TTFT 非负且组内 p50 ≤ p99；
@@ -55,7 +56,7 @@ RECHECK_GROUPS = ("kvferry", "fetch-all", "recompute-all")
 NORMAL_GROUP = "kvferry"
 FORCED_GROUPS = ("fetch-all", "recompute-all")
 DEFAULT_REPS = config.DEFAULT_RECHECK_REPS
-DEFAULT_RECHECK_MODE = "hot"
+DEFAULT_RECHECK_MODE = "warm"
 
 SOURCE_ARBITER = "arbiter"
 SOURCE_BYPASS = "bypass"
@@ -700,11 +701,16 @@ def make_round_runner(plan: RecheckPlan) -> RoundRunner:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench/recheck.py",
-        description="决策误差复核对照驱动：三遍组编排、逐请求对齐与硬断言（步骤 7）。",
+        description="决策误差复核对照驱动：三遍组编排、逐请求对齐与硬断言。",
     )
     parser.add_argument("--tier", required=True, help="模型档 S / M / L")
     parser.add_argument("--cell", default=config.DEFAULT_CELL, help="格 ID（单格）")
-    parser.add_argument("--mode", default=DEFAULT_RECHECK_MODE, help="轮跑法，默认 hot")
+    parser.add_argument(
+        "--mode",
+        default=DEFAULT_RECHECK_MODE,
+        choices=("cold", "warm"),
+        help="轮跑法，默认 warm",
+    )
     parser.add_argument(
         "--reps", type=int, default=config.DEFAULT_RECHECK_REPS, help="每遍组轮数"
     )

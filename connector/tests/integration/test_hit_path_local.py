@@ -1,4 +1,4 @@
-"""命中路径与撤读路径联调（可选）。
+"""命中路径与撤读路径端到端验证（可选）。
 
 默认跳过。设 KVFERRY_RUN_E2E=1 时，在单进程引擎内装配传输引擎副本（传输
 调度器 + 哈希寻址数据面），验证两条路径：
@@ -26,7 +26,7 @@ MODEL = Path("/home/howardhe/models/Qwen2.5-0.5B-Instruct")
 pytestmark = [
     pytest.mark.skipif(
         os.environ.get("KVFERRY_RUN_E2E") != "1",
-        reason="端到端联调默认关闭，设 KVFERRY_RUN_E2E=1 开启",
+        reason="端到端验证默认关闭，设 KVFERRY_RUN_E2E=1 开启",
     ),
     pytest.mark.skipif(not MODEL.exists(), reason=f"模型目录不存在: {MODEL}"),
 ]

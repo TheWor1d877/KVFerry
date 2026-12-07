@@ -15,6 +15,15 @@ const DefaultEventBufferCapacity = 65536
 // DefaultRDMAStagingPinPct 是 RDMA 暂存占读缓存比例的缺省上限（D182）。
 const DefaultRDMAStagingPinPct = 50
 
+// RDMA 数据通道配置键的缺省值（D60）：QP 数与显存池容量缺省取标定值，标定值
+// 未回填前 QP 数取 1、显存池容量 0 表示未配置；轮询批与条带化阈值取文档缺省。
+const (
+	DefaultRDMAQPCount            = 1
+	DefaultRDMACQPollBatch        = 32
+	DefaultRDMAStripeThresholdMIB = 64
+	DefaultRDMAHBMPoolMIB         = 0
+)
+
 // DefaultProbeMode 是盘探测方式的缺省取值（D190）：read 在可达性检查之上加
 // 探测文件写读回读，覆盖面最全。
 const DefaultProbeMode = "read"
@@ -63,6 +72,18 @@ type Config struct {
 	// RDMAStagingPinPct 是 RDMA 暂存占读缓存容量的比例上限（D182），缺省 50。
 	// 到达上限时 LookupBlocks 延迟回地址。
 	RDMAStagingPinPct int
+	// RDMAQPCount 是单请求条带化 QP 数（D60 rdma_qp_count），缺省 1；装配期
+	// 按来源节点建立该数量的 RC QP（D185），标定回填前的保守值。
+	RDMAQPCount int
+	// RDMACQPollBatch 是 CQ 轮询单批完成事件数（D60 rdma_cq_poll_batch），缺省 32。
+	RDMACQPollBatch int
+	// RDMAStripeThresholdMIB 是条带化阈值（D60 rdma_stripe_threshold_mib），MiB
+	// 口径，缺省 64；块字节不超过该阈值时单段读完，超过才按 QP 数拆段（D185、R140）。
+	RDMAStripeThresholdMIB int
+	// RDMAHBMPoolMIB 是直落显存中转池容量（D60 rdma_hbm_pool_mib），MiB 口径；
+	// 消费方为取回组件的接收落点（R119），存储节点只解析与校验不消费该值；
+	// 0 表示未配置，标定值回填后替代该哨兵。
+	RDMAHBMPoolMIB int
 	// ProbeMode 是盘探测方式（D190），取 stat 或 read：stat 只检查数据目录与
 	// 探测文件可达，read 在 stat 之上加探测文件写读回读。
 	ProbeMode string
@@ -102,6 +123,15 @@ type fileConfig struct {
 	RateLimitMbps  *int   `yaml:"rate_limit_mbps"`
 	// 空值表示未配置，缺省值由 defaults 补 50；RDMA 暂存占读缓存比例上限（D182）。
 	RDMAStagingPinPct *int `yaml:"rdma_staging_pin_pct"`
+	// 空值表示未配置，缺省值由 defaults 补 1；单请求条带化 QP 数（D60）。
+	RDMAQPCount *int `yaml:"rdma_qp_count"`
+	// 空值表示未配置，缺省值由 defaults 补 32；CQ 轮询单批完成事件数（D60）。
+	RDMACQPollBatch *int `yaml:"rdma_cq_poll_batch"`
+	// 空值表示未配置，缺省值由 defaults 补 64；条带化阈值，MiB 口径（D60）。
+	RDMAStripeThresholdMIB *int `yaml:"rdma_stripe_threshold_mib"`
+	// 空值表示未配置，缺省 0 表示未配置；直落显存中转池容量（D60），消费方
+	// 为取回组件（R119）。
+	RDMAHBMPoolMIB *int `yaml:"rdma_hbm_pool_mib"`
 	// 空串表示未配置，缺省值由 defaults 补 read；盘探测方式（D190）。
 	ProbeMode string `yaml:"probe_mode"`
 	// 空值表示未配置，缺省值由 defaults 补 30；盘探测周期（D190）。
@@ -135,6 +165,13 @@ func defaults() Config {
 		RateLimitMbps:  0,
 		// RDMA 暂存缺省占读缓存一半，到达上限时延迟回地址（D182）。
 		RDMAStagingPinPct: DefaultRDMAStagingPinPct,
+		// RDMA 数据通道四项缺省（D60）：轮询批与条带化阈值取文档缺省，QP 数
+		// 与显存池容量缺省取标定值，标定值未回填前 QP 数取 1、显存池 0 表示
+		// 未配置。
+		RDMAQPCount:            DefaultRDMAQPCount,
+		RDMACQPollBatch:        DefaultRDMACQPollBatch,
+		RDMAStripeThresholdMIB: DefaultRDMAStripeThresholdMIB,
+		RDMAHBMPoolMIB:         DefaultRDMAHBMPoolMIB,
 		// 盘探测四项缺省（D190）：read 方式、30 秒周期、3 次翻转与 3 次恢复，
 		// 数值为演练回填前的临时保守值。
 		ProbeMode:             DefaultProbeMode,
@@ -230,6 +267,18 @@ func Load(path string) (Config, error) {
 	if fc.RDMAStagingPinPct != nil {
 		cfg.RDMAStagingPinPct = *fc.RDMAStagingPinPct
 	}
+	if fc.RDMAQPCount != nil {
+		cfg.RDMAQPCount = *fc.RDMAQPCount
+	}
+	if fc.RDMACQPollBatch != nil {
+		cfg.RDMACQPollBatch = *fc.RDMACQPollBatch
+	}
+	if fc.RDMAStripeThresholdMIB != nil {
+		cfg.RDMAStripeThresholdMIB = *fc.RDMAStripeThresholdMIB
+	}
+	if fc.RDMAHBMPoolMIB != nil {
+		cfg.RDMAHBMPoolMIB = *fc.RDMAHBMPoolMIB
+	}
 	if fc.ProbeMode != "" {
 		cfg.ProbeMode = fc.ProbeMode
 	}
@@ -286,6 +335,24 @@ func Load(path string) (Config, error) {
 	// 暂存比例取 [0, 100] 的百分数（D182）：越界拒绝，0 表示不允许暂存。
 	if cfg.RDMAStagingPinPct < 0 || cfg.RDMAStagingPinPct > 100 {
 		return Config{}, fmt.Errorf("rdma_staging_pin_pct must be in [0, 100], got %d", cfg.RDMAStagingPinPct)
+	}
+
+	// RDMA 数据通道三个数值键必须为正整数（D60）：0 与负值无意义，非法值拒绝
+	// 而不是静默兜底。
+	if cfg.RDMAQPCount <= 0 {
+		return Config{}, fmt.Errorf("rdma_qp_count must be positive, got %d", cfg.RDMAQPCount)
+	}
+	if cfg.RDMACQPollBatch <= 0 {
+		return Config{}, fmt.Errorf("rdma_cq_poll_batch must be positive, got %d", cfg.RDMACQPollBatch)
+	}
+	if cfg.RDMAStripeThresholdMIB <= 0 {
+		return Config{}, fmt.Errorf("rdma_stripe_threshold_mib must be positive, got %d", cfg.RDMAStripeThresholdMIB)
+	}
+
+	// 直落显存中转池容量取非负整数（D60）：0 表示未配置，消费方为取回组件
+	// （R119）；负值无意义，拒绝。
+	if cfg.RDMAHBMPoolMIB < 0 {
+		return Config{}, fmt.Errorf("rdma_hbm_pool_mib must be non-negative, got %d", cfg.RDMAHBMPoolMIB)
 	}
 
 	// 盘探测方式只允许 stat 或 read（D190），与 transfer_path 同口径不做大小写归一。

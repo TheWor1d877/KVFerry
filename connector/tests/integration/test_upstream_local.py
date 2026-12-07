@@ -22,7 +22,7 @@ PROMPT_TOKEN_IDS = [100 + (index % 200) for index in range(128)]
 pytestmark = [
     pytest.mark.skipif(
         os.environ.get("KVFERRY_RUN_E2E") != "1",
-        reason="端到端联调默认关闭，设 KVFERRY_RUN_E2E=1 开启",
+        reason="端到端验证默认关闭，设 KVFERRY_RUN_E2E=1 开启",
     ),
     pytest.mark.skipif(not MODEL.exists(), reason=f"模型目录不存在: {MODEL}"),
 ]
@@ -40,7 +40,7 @@ def _cuda_ready() -> bool:
 
 
 class _MinimalFetch:
-    """未命中联调的占位接收侧视图：只满足装配守卫，状态恒为在途。"""
+    """未命中验证的占位接收侧视图：只满足装配守卫，状态恒为在途。"""
 
     def block_bytes(self) -> int:
         return 4096

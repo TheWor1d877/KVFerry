@@ -579,3 +579,149 @@ def test_engine_env_injects_request_ledger(loadgen, monkeypatch):
     assert env["KVFERRY_REQUEST_LEDGER"] == "/tmp/ledger.jsonl"
     quiet = loadgen._engine_env("S", "kvferry")
     assert "KVFERRY_REQUEST_LEDGER" not in quiet
+
+# ---- 组态名与基组名解析（D232）：查表口径统一按基组名 ----
+
+
+def test_base_group_of_resolves_config_names(loadgen):
+    assert loadgen.base_group_of("kvferry-cold") == "kvferry"
+    assert loadgen.base_group_of("sticky-static-warm") == "sticky-static"
+    assert loadgen.base_group_of("no-layered-cold") == "no-layered"
+
+
+def test_base_group_of_passes_base_groups_through(loadgen):
+    # recheck/layered_check 编排直传基组名：校验后原样返回，不切后缀。
+    assert loadgen.base_group_of("kvferry") == "kvferry"
+    assert loadgen.base_group_of("fetch-all") == "fetch-all"
+
+
+def test_base_group_of_rejects_unknown_names(loadgen):
+    with pytest.raises(ValueError):
+        loadgen.base_group_of("bogus")
+    with pytest.raises(ValueError):
+        loadgen.base_group_of("sticky-bogus-cold")
+
+
+def test_probe_component_endpoints_resolves_config_name(loadgen, monkeypatch):
+    # 组态名 spec.group（D232）经 base_group_of 解析出基组名后查依赖表：
+    # kvferry-cold 按 kvferry 的依赖组件探活；native-cold 无依赖不探。
+    calls = []
+
+    def fake_probe(endpoint, env_name, label):
+        calls.append((env_name, label))
+        return endpoint
+
+    monkeypatch.setattr(loadgen.config, "probe_grpc_endpoint", fake_probe)
+    monkeypatch.setenv(loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
+    monkeypatch.setenv(loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
+    loadgen._probe_component_endpoints(loadgen.base_group_of("kvferry-cold"))
+    assert calls == [
+        (loadgen.config.ENV_STORAGE_ENDPOINT, "KVFerry 存储节点"),
+        (loadgen.config.ENV_DECISION_ENDPOINT, "决策服务"),
+    ]
+    calls.clear()
+    loadgen._probe_component_endpoints(loadgen.base_group_of("native-cold"))
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "kvferry-cold",
+        "overlap-warm",
+        "layered-cold",
+        "serial-warm",
+        "sticky-static-cold",
+    ],
+)
+def test_storage_config_names_resolve_into_storage_groups(loadgen, config_name):
+    assert loadgen.base_group_of(config_name) in loadgen.config.STORAGE_GROUPS
+
+
+@pytest.mark.parametrize(
+    "config_name", ["kvferry-cold", "overlap-warm", "layered-cold"]
+)
+def test_summarize_storage_config_names_collect_fetch_bytes(
+    loadgen, tmp_path, config_name
+):
+    ledger = _write_ledger(
+        tmp_path / "connector_ledger.jsonl",
+        [
+            {
+                "event": "done",
+                "request_id": "cmpl-req-0-0-hash0",
+                "completed": 2,
+                "failed": 0,
+                "bytes": 100,
+                "result": "ok",
+            }
+        ],
+    )
+    metrics = loadgen._summarize(
+        {},
+        [{"n_input": 10}],
+        _completed_results("req-0"),
+        loadgen.base_group_of(config_name),
+        ledger,
+    )
+    assert metrics["fetch_bytes"] == 100
+    assert metrics["fetch_bytes_collected"] is True
+
+
+def test_summarize_native_config_name_keeps_no_fetch(loadgen, tmp_path):
+    ledger = _write_ledger(
+        tmp_path / "connector_ledger.jsonl",
+        [
+            {
+                "event": "done",
+                "request_id": "cmpl-req-0-0-hash0",
+                "completed": 2,
+                "failed": 0,
+                "bytes": 100,
+                "result": "ok",
+            }
+        ],
+    )
+    metrics = loadgen._summarize(
+        {},
+        [{"n_input": 10}],
+        _completed_results("req-0"),
+        loadgen.base_group_of("native-cold"),
+        ledger,
+    )
+    assert metrics["fetch_bytes"] is None
+    assert metrics["fetch_bytes_collected"] is False
+    assert metrics["fetch_bytes_note"] == "该组不计取回字节"
+
+
+class _HeaderCaptureClient:
+    def __init__(self):
+        self.headers = None
+
+    def stream(self, *args, **kwargs):
+        self.headers = kwargs.get("headers")
+        raise RuntimeError("capture after headers")
+
+
+def test_send_one_group_header_carries_config_name(loadgen, tmp_path):
+    # 组别头（D232）发组态名：轮次组态随请求标识，网关不消费该头，不参与路由。
+    spec = SimpleNamespace(
+        group="kvferry-cold",
+        group_params={},
+        tier="S",
+        max_output_tokens=4,
+        gateway="http://127.0.0.1:9000",
+    )
+    request = {"session": 1, "n_input": 3, "text": "hello"}
+    log_path = tmp_path / loadgen.ROUND_LOG_NAME
+    logger = loadgen.RoundLogger(
+        log_path, {"round": "cold-1", "group": "kvferry-cold"}
+    )
+    client = _HeaderCaptureClient()
+    result = asyncio.run(
+        loadgen._send_one(client, spec, request, "cold1-000000", logger, None)
+    )
+    logger.close()
+    assert client.headers["X-KVFerry-Group"] == "kvferry-cold"
+    assert client.headers["X-Request-Id"] == "cold1-000000"
+    assert result["error"] is not None

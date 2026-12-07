@@ -1,7 +1,7 @@
 """层间流水对照的 bench 侧自测（D113、D114）。
 
 覆盖三块：两组注册与开关读数（组配置与 kvferry 一致，开关承载在 connector
-配置键，bench 按组装配注入两态）、层等待读数解析与分布聚合（日志行解析的
+配置键，bench 按臂装配注入）、层等待读数解析与分布聚合（日志行解析的
 时间窗过滤与 id 归一、按层分桶、逐请求等待合计、分布读法分类三态）、对照
 编排（fake 钩子与 fake 轮产物注入，不依赖 GPU 与真实 vLLM；完成数不一致或
 轮判定无效即终止）。模块加载口径同 test_bench_recheck.py：config/record/
@@ -118,7 +118,7 @@ def test_switch_not_in_launch_params(bench):
 
 
 def test_connector_transfer_injects_both_states(bench, monkeypatch):
-    # 装配注入两态（D113）：layered 组注入 True、no-layered 组注入 False，
+    # 装配注入两臂（D113）：layered 臂注入 True、no-layered 臂注入 False，
     # kvferry 组不带键走 connector 缺省 true。
     monkeypatch.setenv("KVFERRY_DECISION_ENDPOINT", "127.0.0.1:9200")
     monkeypatch.setenv("KVFERRY_STORAGE_ENDPOINT", "127.0.0.1:9100")
@@ -164,13 +164,13 @@ def test_parse_layer_waits_window_and_normalization(bench, tmp_path):
     log = tmp_path / "engine-8000.log"
     log.write_text(
         # 窗口内两行：cmpl 包装 id 剥包装再剥轮前缀归一到轨迹请求空间。
-        _wait_line("12-02 11:00:01", "cmpl-hot1-000000-0-a50b4f71", 0, 40)
-        + _wait_line("12-02 11:00:02", "cmpl-hot1-000001-0-b4be55ce", 1, 20)
+        _wait_line("12-02 11:00:01", "cmpl-warm1-000000-0-a50b4f71", 0, 40)
+        + _wait_line("12-02 11:00:02", "cmpl-warm1-000001-0-b4be55ce", 1, 20)
         # 窗外（起点前 5 秒、终点后 5 秒）与无时间戳行不收：追加式日志坑，
         # 不带时间窗的统计会把历史轮算进本轮。
-        + _wait_line("12-02 10:59:55", "cmpl-hot1-000002-0-c1c1c1c1", 2, 999)
-        + _wait_line("12-02 11:00:10", "cmpl-hot1-000003-0-d2d2d2d2", 3, 999)
-        + "kvferry layer wait request_id=cmpl-hot1-000004-0-e3e3e3e3 layer_no=4 "
+        + _wait_line("12-02 10:59:55", "cmpl-warm1-000002-0-c1c1c1c1", 2, 999)
+        + _wait_line("12-02 11:00:10", "cmpl-warm1-000003-0-d2d2d2d2", 3, 999)
+        + "kvferry layer wait request_id=cmpl-warm1-000004-0-e3e3e3e3 layer_no=4 "
         "wait_ms=999 exit=assembled gear_blocks=0\n",
         encoding="utf-8",
     )
@@ -178,7 +178,7 @@ def test_parse_layer_waits_window_and_normalization(bench, tmp_path):
         log,
         "2026-12-02T11:00:00.000",
         "2026-12-02T11:00:05.000",
-        mode="hot",
+        mode="warm",
         rep=1,
     )
     assert [row["request_id"] for row in rows] == ["000000", "000001"]
@@ -194,7 +194,7 @@ def test_parse_layer_waits_missing_log_is_empty(bench, tmp_path):
             tmp_path / "nope.log",
             "2026-12-02T11:00:00.000",
             "2026-12-02T11:00:05.000",
-            mode="hot",
+            mode="warm",
             rep=1,
         )
         == []
@@ -293,14 +293,14 @@ def _plan(bench, tmp_path, cells, **overrides):
         port=8000,
         gateway="http://127.0.0.1:9000",
         engine_ports=(8000,),
-        mode="hot",
+        mode="warm",
         reps=1,
         **overrides,
     )
 
 
 def _round_dir(bench, tmp_path, group, cell_id, rep=1):
-    run_dir = bench.config.round_dir("S", group, cell_id, "hot", rep)
+    run_dir = bench.config.round_dir("S", group, cell_id, "warm", rep)
     run_dir.mkdir(parents=True, exist_ok=True)
     return run_dir
 
@@ -316,7 +316,7 @@ def _write_round_artifacts(bench, tmp_path, group, cell_id, *, n_completed, rep=
         {
             "group": group,
             "cell": cell_id,
-            "mode": "hot",
+            "mode": "warm",
             "rep": rep,
             "trace_sha256": f"sha-{cell_id}",
             "started_at": f"2026-12-02T11:00:{offset:02d}.000",
@@ -329,7 +329,7 @@ def _write_round_artifacts(bench, tmp_path, group, cell_id, *, n_completed, rep=
             run_dir / "loadgen.log",
             {
                 "event": "request_done",
-                "request_id": f"hot{rep}-{index:06d}",
+                "request_id": f"warm{rep}-{index:06d}",
                 "ttft_ms": 100.0 + index,
             },
         )
@@ -341,7 +341,7 @@ def _write_engine_log(bench, tmp_path, layer_waits):
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "engine-8000.log"
     lines = "".join(
-        _wait_line("12-02 11:00:01", f"cmpl-hot1-{rid:06d}-0-a50b4f71", layer, ms)
+        _wait_line("12-02 11:00:01", f"cmpl-warm1-{rid:06d}-0-a50b4f71", layer, ms)
         for rid, layer, ms in layer_waits
     )
     log.write_text(lines, encoding="utf-8")
@@ -356,7 +356,7 @@ def _fake_runner(bench, tmp_path, n_completed):
             bench, tmp_path, group, cell.cell_id, n_completed=n_completed, rep=rep
         )
         return {"valid": True, "reasons": [], "run_dir": str(
-            bench.config.round_dir("S", group, cell.cell_id, "hot", rep)
+            bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
         )}
 
     runner.calls = calls
@@ -443,7 +443,7 @@ def test_run_layered_check_terminates_on_count_mismatch(bench, tmp_path, monkeyp
             bench, tmp_path, group, cell.cell_id, n_completed=state["n"], rep=rep
         )
         return {"valid": True, "reasons": [], "run_dir": str(
-            bench.config.round_dir("S", group, cell.cell_id, "hot", rep)
+            bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
         )}
 
     with pytest.raises(bench.layered.LayeredCheckError, match="完成数不一致"):
@@ -469,7 +469,7 @@ def test_run_layered_check_keeps_quarantine_rounds(bench, tmp_path, monkeypatch)
             "valid": False,
             "reasons": ["低压档要求队列非空占比低于 20%"],
             "run_dir": str(
-                bench.config.round_dir("S", group, cell.cell_id, "hot", rep)
+                bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
             ),
         }
 
@@ -491,6 +491,74 @@ def test_report_dir_rejects_existing(bench, tmp_path):
     plan = _plan(bench, tmp_path, (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")))
     with pytest.raises(RuntimeError, match="拒绝覆盖"):
         bench.layered.report_dir(tmp_path / "root", plan, explicit=existing)
+
+
+# ---- --mode 取值统一与 warm 预热分支（D235） ----
+
+
+def test_layered_plan_rejects_unknown_mode(bench, tmp_path):
+    # mode 取值统一 cold / warm（D235）：构造期校验，非法取值拒绝编排。
+    with pytest.raises(ValueError, match="cold/warm"):
+        bench.layered.LayeredPlan(
+            tier="S",
+            cells=(_cell(bench, "p50-lenmid-low"),),
+            model_path=tmp_path / "model",
+            kv_pool_gib=2,
+            replicas=1,
+            port=8000,
+            gateway="http://127.0.0.1:9000",
+            engine_ports=(8000,),
+            mode="hot",
+            reps=1,
+        )
+
+
+def test_layered_check_mode_defaults_to_warm_and_rejects_hot(bench):
+    # --mode 缺省 warm、cold/warm 合法、hot 被 argparse choices 拒绝。
+    parser = bench.layered.build_parser()
+    assert bench.layered.DEFAULT_LAYERCHECK_MODE == "warm"
+    assert parser.parse_args(["--tier", "S"]).mode == "warm"
+    assert parser.parse_args(["--tier", "S", "--mode", "warm"]).mode == "warm"
+    assert parser.parse_args(["--tier", "S", "--mode", "cold"]).mode == "cold"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--tier", "S", "--mode", "hot"])
+
+
+def test_make_round_runner_share_warmup_skips_second_group_warmup(
+    bench, tmp_path, monkeypatch
+):
+    # 共用预热冒烟开关：share_warmup 时首臂照常预热写块，第二臂跳过预热
+    # 直接吃首臂写入存储的块；正式轮与清单同步窗不受开关影响。
+    plan = _plan(
+        bench,
+        tmp_path,
+        (_cell(bench, "p50-lenmid-low"),),
+        share_warmup=True,
+    )
+    warmup_groups: list[str] = []
+    monkeypatch.setattr(
+        bench.loadgen,
+        "warmup_round",
+        lambda spec: warmup_groups.append(spec.group),
+    )
+    run_groups: list[str] = []
+    monkeypatch.setattr(
+        bench.loadgen,
+        "run_round",
+        lambda spec: run_groups.append(spec.group)
+        or {"run_dir": str(tmp_path / "run")},
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(bench.layered, "time", SimpleNamespace(sleep=sleeps.append))
+    runner = bench.layered.make_round_runner(plan)
+    cell = _cell(bench, "p50-lenmid-low")
+    runner(cell, "layered", 1)
+    runner(cell, "no-layered", 1)
+    # 首臂预热、第二臂跳过；两臂都走正式轮与同步窗。
+    assert warmup_groups == ["layered"]
+    assert run_groups == ["layered", "no-layered"]
+    assert len(sleeps) == 2
+
 
 # ---- connector 账本汇总（M1） ----
 

@@ -39,6 +39,7 @@ func sampleRecord(id string) Record {
 		RequestID:    id,
 		HitDepth:     7,
 		Layer:        "/mnt/nvme1",
+		PathRow:      "rdma-pinned",
 		Action:       ActionRetrieve,
 		RetrieveSec:  0.012,
 		RecomputeSec: 0.4,
@@ -88,7 +89,8 @@ func TestAddWritesFullLineWithEmptyCompletionFields(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if got.Session != "sess-1" || got.RequestID != "req-1" || got.HitDepth != 7 ||
-		got.Layer != "/mnt/nvme1" || got.Action != ActionRetrieve ||
+		got.Layer != "/mnt/nvme1" || got.PathRow != "rdma-pinned" ||
+		got.Action != ActionRetrieve ||
 		got.RetrieveSec != 0.012 || got.RecomputeSec != 0.4 || got.TriggerMs != 1000 ||
 		got.Confidence != "high" || got.TableVersion != "t-v3" || got.Reason != "" {
 		t.Errorf("record fields = %+v", got)

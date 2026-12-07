@@ -76,6 +76,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="tcp-remote 双机标定远端 sink 地址 HOST:PORT（D91），未配置跳过跨机行",
     )
+    parser.add_argument(
+        "--rdma-sink",
+        default=None,
+        help="RDMA 远端 sink 地址 HOST:PORT（D180），未配置跳过 RDMA 两行",
+    )
+    parser.add_argument(
+        "--rdma-device",
+        default=None,
+        help="RDMA 探针设备名，缺省取首个 RDMA 设备（D237）",
+    )
+    parser.add_argument(
+        "--rdma-gid-index",
+        type=int,
+        default=None,
+        help="RDMA 探针 GID 索引，缺省取 GID 表首个 IPv4 mapped 项（D237）",
+    )
     return parser
 
 
@@ -93,6 +109,9 @@ def main(argv: list[str] | None = None) -> int:
         nominal = _load_nominal(args.nominal_file)
         # D91：跨机行双机实测，远端地址未配置时 build_t1 跳过 tcp-remote 不产出表行
         fetchbench.set_remote_sink(args.remote_sink)
+        # D180/D237：RDMA 探针装配失败（pyverbs 不可用、设备枚举为空）按缺装置
+        # 跳过 RDMA 两行，原因打 stderr，其余路径照常
+        _wire_rdma_probe(args)
         print("采口径字段", file=sys.stderr)
         provenance = config.collect_provenance(
             args.engine or "",
@@ -101,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             args.block_tokens,
         )
         print("T1 传输标定", file=sys.stderr)
-        # D180/D181：RDMA 行与 MR 注册耗时同一轮标定；软件 RoCE 联调记录不进收益行
+        # D180/D181：RDMA 行与 MR 注册耗时同一轮标定，行口径随实测环境标注（D236）
         t1, mr_registration = fetchbench.build_t1_with_mr(nominal)
         print("存储写标定", file=sys.stderr)
         # D39：写列标定紧跟 T1 读标定，同窗口冷态，不依赖引擎写路径；
@@ -151,6 +170,41 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"标定失败，退出码 1，不落版本目录: {exc}", file=sys.stderr)
         return 1
+
+
+def _wire_rdma_probe(args: argparse.Namespace) -> None:
+    """装配 RDMA 探针并注入 fetchbench 的测量、MR 注册与行口径三个注入点（D180、D236、D237）。"""
+    fetchbench.set_rdma_sink(args.rdma_sink)
+    if not (args.rdma_sink or "").strip():
+        _clear_rdma_injections()
+        return
+    try:
+        from rdma_probe import PyverbsProbe
+
+        probe = PyverbsProbe(
+            sink=args.rdma_sink,
+            device=args.rdma_device,
+            gid_index=args.rdma_gid_index,
+        )
+    except Exception as exc:
+        print(f"跳过 RDMA 两行：探针装配失败，{exc}", file=sys.stderr)
+        _clear_rdma_injections()
+        return
+    fetchbench.set_rdma_measure(probe.measure_block_times)
+    fetchbench.set_mr_measure(probe.measure_mr_registration)
+    fetchbench.set_rdma_caliber(probe.caliber)
+    print(
+        f"RDMA 探针已装配：设备 {probe.device}，GID 索引 {probe.gid_index}，"
+        f"口径 {probe.caliber}",
+        file=sys.stderr,
+    )
+
+
+def _clear_rdma_injections() -> None:
+    """清空 RDMA 三个注入点，sink 未配置或探针装配失败时不残留上一轮注入（D180、D236）。"""
+    fetchbench.set_rdma_measure(None)
+    fetchbench.set_mr_measure(None)
+    fetchbench.set_rdma_caliber(None)
 
 
 class _VllmEngineClient:

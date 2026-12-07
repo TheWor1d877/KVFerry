@@ -1,9 +1,9 @@
-"""层间流水对照驱动：两态两组、短/长队列两档与分布读法。
+"""层间流水对照驱动：两臂 layered/no-layered、短/长队列两档与分布读法。
 
-两组（D113 两态）：layered 组开层间流水、no-layered 组关（主干整请求预取，
-命中回 async 口径）。开关承载在 connector 配置键 layered_prefill_enabled
-（D113），bench 按组装配注入（loadgen._kvferry_connector_transfer）；两组组
-配置与 kvferry 组一致（D102 组机制），决策走真实仲裁，共用同格同轨迹，决策
+层间流水族两臂（D113）：layered 臂开层间流水、no-layered 臂关（主干整请求
+预取，命中回 async 口径）。开关承载在 connector 配置键 layered_prefill_enabled
+（D113），bench 按臂装配注入（loadgen._kvferry_connector_transfer）；两臂的
+组配置与 kvferry 组一致（D102 组机制），决策走真实仲裁，共用同格同轨迹，决策
 服务由 bench 按轮启动与停止（D93 装置接线）。
 
 短队列与长队列两档由格的负载档承载（low=短队列、high=长队列），各档分开报
@@ -42,7 +42,7 @@ import record
 LAYERED_GROUP = "layered"
 NO_LAYERED_GROUP = "no-layered"
 LAYERED_GROUPS = (LAYERED_GROUP, NO_LAYERED_GROUP)
-DEFAULT_LAYERCHECK_MODE = "hot"
+DEFAULT_LAYERCHECK_MODE = "warm"
 # 短/长队列两档的缺省格：负载档 low=短队列（重叠窗口小）、high=长队列。
 DEFAULT_CELLS = ("p50-lenmid-low", "p50-lenmid-high")
 QUEUE_TIER_BY_LOAD = {"low": "short", "high": "long"}
@@ -57,7 +57,7 @@ class LayeredCheckError(RuntimeError):
 
 @dataclass(frozen=True)
 class LayeredPlan:
-    """层间流水对照计划：两态两组共用同档轨迹与引擎装配参数（R3 全族同值）。"""
+    """层间流水对照计划：两臂共用同档轨迹与引擎装配参数（R3 全族同值）。"""
 
     tier: str
     cells: tuple[config.Cell, ...]
@@ -72,23 +72,28 @@ class LayeredPlan:
     max_output_tokens: int = config.DEFAULT_MAX_OUTPUT_TOKENS
     max_inflight: int = 0
     request_timeout_s: float = config.DEFAULT_REQUEST_TIMEOUT_S
-    # 临时冒烟开关（跑完恢复）：groups 允许只跑一态组；trace_overrides 按格
-    # 指向切片轨迹文件；share_warmup 让第二组跳过预热并共用第一组写入存储的块。
+    # 临时冒烟开关（跑完恢复）：groups 允许只跑单臂；trace_overrides 按格
+    # 指向切片轨迹文件；share_warmup 让第二臂跳过预热并共用首臂写入存储的块。
     groups: tuple[str, ...] = LAYERED_GROUPS
     trace_overrides: dict[str, Path] = field(default_factory=dict)
     share_warmup: bool = False
+
+    def __post_init__(self) -> None:
+        # mode 取值统一 cold / warm（D235）：构造期校验，非法取值拒绝编排。
+        if self.mode not in ("cold", "warm"):
+            raise ValueError(f"未知跑法: {self.mode}（取值 cold/warm）")
 
 
 
 def assert_group_counts_equal(
     counts: dict[str, int], *, cell_id: str, rep: int
 ) -> None:
-    """两态组同 rep 的请求完成数一致：同一轨迹同一起点，完成数不一致说明
+    """两臂同 rep 的请求完成数一致：同一轨迹同一起点，完成数不一致说明
     装配或负载异常，对照不成立。"""
     if len(set(counts.values())) > 1:
         detail = "、".join(f"{group}={count}" for group, count in sorted(counts.items()))
         raise LayeredCheckError(
-            f"两态组 rep {rep} 请求完成数不一致（格 {cell_id}）: {detail}"
+            f"两臂 rep {rep} 请求完成数不一致（格 {cell_id}）: {detail}"
         )
 
 
@@ -419,10 +424,10 @@ def run_layered_check(
     explicit_report_dir: Path | None = None,
     estimate_section: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """编排档 × 两态组 × reps 轮：每轮前钩子重启清态，不一致即终止。
+    """编排档 × 两臂 × reps 轮：每轮前钩子重启清态，不一致即终止。
 
-    引擎装配按组两态：rep 1 经 start_engine 按组装配拉起（layered 组带开关
-    on、no-layered 组带 off），rep 2 起经 reset_engine 按当组重建命令（装配
+    引擎装配按臂：rep 1 经 start_engine 按臂装配拉起（layered 臂带开关
+    on、no-layered 臂带 off），rep 2 起经 reset_engine 按当臂重建命令（装配
     错位修复后的语义）；决策服务按轮启动停止（D93）。轮读数就地收集，组间
     完成数与轨迹指纹逐轮核对。轮判定沿用 recheck 口径：轮产物落 quarantine
     照样进对照（低压档压力判定在 S 档为常态不过，recheck 同口径），组间完成
@@ -499,8 +504,8 @@ def run_layered_check(
 
 
 def make_engine_hook(plan: LayeredPlan) -> ENGINE_HOOK:
-    """真实重启清态钩子：组首 rep 经 start_engine 按组装配拉起（开关两态经
-    装配注入，loadgen._kvferry_connector_transfer 按组读配置），同组后续 rep
+    """真实重启清态钩子：臂首 rep 经 start_engine 按臂装配拉起（开关经装配
+    注入，loadgen._kvferry_connector_transfer 按臂读配置），同臂后续 rep
     经 reset_engine 按当组重建命令；决策服务按轮启动（D93），决策记录路径随
     当轮格与轮目录注入，主流程成功或抛错都停止最后一轮实例。"""
     import loadgen
@@ -568,11 +573,11 @@ def make_round_runner(plan: LayeredPlan) -> ROUND_RUNNER:
             trace_file=plan.trace_overrides.get(cell.cell_id),
         )
         first_group = plan.groups[0]
-        if plan.mode == "hot":
+        if plan.mode == "warm":
             # 共用预热：非首组跳过预热，直接吃第一组写入存储的块（首组轮次
             # 结束时存储里已有这些块）。
             if not (plan.share_warmup and group != first_group):
-                # hot 轮预热沿 run.py 编排口径：同轨迹先跑一遍把块写进存储，
+                # warm 轮预热沿 run.py 编排口径：同轨迹先跑一遍把块写进存储，
                 # 正式轮才有命中可取（warmup 不落轮目录，不进对照读数）。
                 loadgen.warmup_round(spec)
             # warmup 与正式轮之间留清单同步窗：warmup 尾批写块的 manifest
@@ -594,7 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench/layered_check.py",
         description=(
-            "层间流水对照驱动：两态两组、短/长队列两档与分布读法。"
+            "层间流水对照驱动：两臂 layered/no-layered、短/长队列两档与分布读法。"
         ),
     )
     parser.add_argument("--tier", required=True, help="模型档 S / M / L")
@@ -611,7 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--groups",
         nargs="+",
         default=list(LAYERED_GROUPS),
-        help="两态组（缺省两组全跑），可只传 layered 或 no-layered",
+        help="两臂（缺省两臂全跑），可只传 layered 或 no-layered",
     )
     parser.add_argument(
         "--trace",
@@ -626,7 +631,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="第二组跳过预热并共用第一组写入存储的块（临时冒烟开关）",
     )
     parser.add_argument(
-        "--mode", default=DEFAULT_LAYERCHECK_MODE, help="轮跑法，默认 hot"
+        "--mode",
+        default=DEFAULT_LAYERCHECK_MODE,
+        choices=("cold", "warm"),
+        help="轮跑法，默认 warm",
     )
     parser.add_argument(
         "--reps", type=int, default=config.DEFAULT_REPS, help="每组每档轮数"

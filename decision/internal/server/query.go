@@ -50,6 +50,13 @@ type RetrieveEnumerator interface {
 	EnumerateRetrieve(ctx context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, bool)
 }
 
+// PathRowSource 是仲裁实现可选提供的记录行来源映射（D84、D183）：决策记录行的
+// path_row 记首组来源层对应的表行路径键，映射随装配期路径与拓扑确定，与仲裁
+// 算账取同一映射（D183）。占位裁决未提供本映射，记录行 path_row 留空。
+type PathRowSource interface {
+	PathRowOf(l storageapi.BlockLayer) string
+}
+
 // QueryOption 注入 DecisionService 依赖。
 type QueryOption func(*DecisionService)
 
@@ -477,6 +484,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			RequestID:    req.GetRequestId(),
 			HitDepth:     resp.GetHitDepth(), // 进账的真实命中数（D67、D89），不再记请求全长
 			Layer:        layerOf(resp),
+			PathRow:      pathRowOf(resp, s.arbiter), // 首组来源层对应的表行路径键（D84、D183）
 			Action:       recordAction(resp.GetAction()),
 			Reason:       resp.GetReason(),
 			TriggerMs:    trigger,
@@ -1014,6 +1022,22 @@ func layerOf(resp *api.DecisionQueryResponse) string {
 			return "local"
 		case storageapi.BlockLayer_BLOCK_LAYER_REMOTE:
 			return "remote"
+		}
+	}
+	return ""
+}
+
+// pathRowOf 取首组来源层对应的表行路径键作为记录行来源（D84、D183）：层位经
+// 仲裁装配的路径行映射取键，混合多层记首组行，无块列表留空；仲裁实现未提供
+// 映射（PathRowSource）时留空。
+func pathRowOf(resp *api.DecisionQueryResponse, arb Arbiter) string {
+	src, ok := arb.(PathRowSource)
+	if !ok {
+		return ""
+	}
+	for _, lb := range resp.GetLayerBlocks() {
+		if key := src.PathRowOf(lb.GetLayer()); key != "" {
+			return key
 		}
 	}
 	return ""

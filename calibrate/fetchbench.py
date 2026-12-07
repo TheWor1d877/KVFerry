@@ -18,6 +18,7 @@ from pathlib import Path
 
 import config
 import tables
+from rdma_probe import PeerMemUnavailableError
 
 PATH_BLOCK_LADDERS: dict[str, tuple[int, ...]] = {
     "dram": (8, 64, 256, 1024, 4096),
@@ -55,11 +56,12 @@ _LEN_HEADER_BYTES = 8  # 远端 sink 协议的块长度头，网络字节序 uin
 
 _REMOTE_SINK: tuple[str, int] | None = None  # tcp-remote 远端 sink 地址（D91）
 
-# D180/D181：RDMA 取块测量与 MR 注册耗时均抽象为可注入函数；verbs 客户端
-# 未接入，当前只留接口与软件 RoCE 占位实现，接入后替换
+# D180/D181/D236：RDMA 取块测量、MR 注册耗时与行口径均经注入装配，探针实现
+# 在 rdma_probe.py，标定命令的装配接线见 run.py
 _RDMA_SINK: str | None = None
 _RDMA_MEASURE: Callable[[str, int, int], list[float]] | None = None
 _MR_MEASURE: Callable[[int], float] | None = None
+_RDMA_CALIBER: str | None = None
 
 
 def set_rdma_sink(addr: str | None) -> None:
@@ -79,6 +81,12 @@ def set_mr_measure(measure: Callable[[int], float] | None) -> None:
     """注入 MR 注册测量函数，返回注册耗时秒（D181）。"""
     global _MR_MEASURE
     _MR_MEASURE = measure
+
+
+def set_rdma_caliber(caliber: str | None) -> None:
+    """注入 RDMA 行口径（hardware 或 soft-roce），None 清除（D236）。"""
+    global _RDMA_CALIBER
+    _RDMA_CALIBER = caliber
 
 
 def set_remote_sink(addr: str | None) -> None:
@@ -145,14 +153,6 @@ class FitResult:
     residuals_s: dict[int, float]  # 键为字节档，值为中位数拟合残差，单位秒
 
 
-@dataclass(frozen=True)
-class RoceIntegration:
-    # 软件 RoCE 联调记录，只作联调，不写进 t1 收益行
-    path: str
-    block_mib: int
-    elapsed_s: tuple[float, ...]
-
-
 def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockSample:
     if path not in PATH_BLOCK_LADDERS:
         raise RuntimeError(f"未知传输路径: {path}（R21）")
@@ -172,57 +172,24 @@ def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockS
     return BlockSample(path=path, block_mib=block_mib, elapsed_s=tuple(times))
 
 
-def measure_rdma_software_roce(
-    path: str, block_mib: int, reps: int = MEASURE_REPS
-) -> list[float]:
-    # D180：软件 RoCE 路径为占位实现，verbs 网络客户端未接入，接入后替换；
-    # 本机软件栈跑通的产出只记联调，不进 t1 收益行
-    raise RuntimeError(
-        f"RDMA 取块探针 {path} 为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D180）"
-    )
-
-
-def measure_mr_registration_software_roce(register_bytes: int) -> float:
-    # D181：MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换
-    raise RuntimeError(
-        "MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D181）"
-    )
-
-
 def _measure_rdma(path: str, block_mib: int, reps: int) -> list[float]:
-    measure = _RDMA_MEASURE or measure_rdma_software_roce
-    return list(measure(path, block_mib, reps))
+    if _RDMA_MEASURE is None:
+        # D180/D237：探针未装配（未配 sink 或设备缺失）时直调测量报错提醒
+        raise RuntimeError(
+            f"RDMA 探针未装配，路径 {path} 无法直测；标定须先装配 verbs 探针（D180、D237）"
+        )
+    return list(_RDMA_MEASURE(path, block_mib, reps))
 
 
 def _measure_mr_registration(
     register_bytes: int = MR_REGISTER_BYTES,
 ) -> tables.MrRegistration:
-    measure = _MR_MEASURE or measure_mr_registration_software_roce
-    times = [float(measure(register_bytes)) for _ in range(MEASURE_REPS)]
-    return tables.MrRegistration(elapsed_s_median=_median(times), bytes=register_bytes)
-
-
-def probe_roce_integration(
-    paths: tuple[str, ...] = RDMA_PATHS,
-    block_mib: int = 64,
-    reps: int = MEASURE_REPS,
-) -> list[RoceIntegration]:
-    # 本机软件 RoCE 联调只产出记录，不落 t1 收益行；真 IB 双机实测
-    # 由 build_t1_with_mr 独立产出
-    measure = _RDMA_MEASURE or measure_rdma_software_roce
-    records: list[RoceIntegration] = []
-    for path in paths:
-        if path not in RDMA_PATHS:
-            raise RuntimeError(f"未知 RDMA 路径: {path}（D180）")
-        times = measure(path, block_mib, reps)
-        records.append(
-            RoceIntegration(path=path, block_mib=block_mib, elapsed_s=tuple(times))
+    if _MR_MEASURE is None:
+        raise RuntimeError(
+            "MR 注册探针未装配，无法直测；标定须先装配 verbs 探针（D181、D237）"
         )
-    print(
-        "RDMA 软件 RoCE 联调记录，只记联调不进 t1 收益行",
-        file=sys.stderr,
-    )
-    return records
+    times = [float(_MR_MEASURE(register_bytes)) for _ in range(MEASURE_REPS)]
+    return tables.MrRegistration(elapsed_s_median=_median(times), bytes=register_bytes)
 
 
 def fit_bandwidth(samples: list[BlockSample]) -> FitResult:
@@ -319,9 +286,17 @@ def build_t1_with_mr(
             continue
         if path in RDMA_PATHS:
             if _RDMA_SINK is None:
-                # D180：无 IB 或未配置远端 RDMA sink 时两行跳过不产出
+                # D180：未配置远端 RDMA sink 时两行跳过不产出
                 print(
                     f"跳过 {path}：未配置远端 RDMA sink，跨机 RDMA 行不产出（D180）",
+                    file=sys.stderr,
+                )
+                continue
+            if _RDMA_MEASURE is None:
+                # D180/D237：探针未装配（无可用 RDMA 设备）按缺装置跳过
+                print(
+                    f"跳过 {path}：RDMA 探针未装配（无可用 RDMA 设备或 pyverbs 不可用），"
+                    "行不产出（D180）",
                     file=sys.stderr,
                 )
                 continue
@@ -329,6 +304,15 @@ def build_t1_with_mr(
                 # D181/R115：MR 注册耗时在 RDMA 同一轮标定单独记一项，
                 # 不进 PathFit 拟合、不计入固定开销
                 mr_registration = _measure_mr_registration()
+            try:
+                result[path] = _calibrate_path(
+                    path, ladder, nominal.get(path) if nominal else None
+                )
+            except PeerMemUnavailableError as exc:
+                # D240：无 peermem 支持跳过 rdma-hbm，不产占位或拟合数据；
+                # rdma-pinned 行照常实测产出
+                print(f"跳过 rdma-hbm：{exc}", file=sys.stderr)
+            continue
         result[path] = _calibrate_path(
             path, ladder, nominal.get(path) if nominal else None
         )
@@ -412,6 +396,8 @@ def _path_fit(
         min_block_mib=min_block,
         min_block_s_median=_median(seq),
         min_block_s_p25=_p25(seq),
+        # D236：RDMA 两行带行口径字段，其余行口径为空、落盘不写键
+        caliber=_RDMA_CALIBER if path in RDMA_PATHS else None,
     )
 
 

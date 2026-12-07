@@ -174,6 +174,48 @@ func TestLoadRejectsVersionMismatch(t *testing.T) {
 	}
 }
 
+// TestLoadRowsWithCaliberKeyLoadAndQuery 覆盖 T1 行口径字段的读取兼容（D183、D236）：
+// rdma 行带 caliber 键时装载不报错，行值照常进查询，决策对口径取值不做行为区分；
+// 行缺 caliber 键的旧版本目录照常装载。两分支共用同一套表值口径，装载后经
+// FetchPath 对账同一行值。
+func TestLoadRowsWithCaliberKeyLoadAndQuery(t *testing.T) {
+	for _, withCaliber := range []struct {
+		name string
+		set  bool
+	}{
+		{name: "带 caliber 键", set: true},
+		{name: "缺 caliber 键旧表", set: false},
+	} {
+		t.Run(withCaliber.name, func(t *testing.T) {
+			root, version := writeFixture(t, func(files map[string]map[string]any) {
+				row := map[string]any{}
+				for k, v := range baseFit() {
+					row[k] = v
+				}
+				if withCaliber.set {
+					// D236：行口径字段随实测环境标注，本分支给 soft-roce 取值。
+					row["caliber"] = "soft-roce"
+				}
+				files[t1File]["t1"] = map[string]any{
+					"dram":        baseFit(),
+					"rdma-pinned": row,
+				}
+			}, nil)
+			tb, err := Load(root, version)
+			if err != nil {
+				t.Fatalf("装载失败: %v", err)
+			}
+			bw, fixed, ok := tb.FetchPath(arbitrate.PathRDMAPinned)
+			if !ok {
+				t.Fatalf("rdma-pinned 行缺表值（D92）")
+			}
+			if !almostEq(bw, 2.0*1024*1024*1024) || !almostEq(fixed, 1.0e-4) {
+				t.Errorf("rdma-pinned 行值 = (%v, %v), want (2GiB/s, 1e-4)", bw, fixed)
+			}
+		})
+	}
+}
+
 // TestLoadRejectsTamperedFile 断言文件内容与 manifest 哈希不符拒绝加载（D29）。
 func TestLoadRejectsTamperedFile(t *testing.T) {
 	root, version := writeFixture(t, nil, nil)

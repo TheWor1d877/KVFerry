@@ -167,7 +167,7 @@ def test_report_carries_estimate_section(bench, tmp_path, monkeypatch):
         port=8000,
         gateway="http://127.0.0.1:9000",
         engine_ports=(8000,),
-        mode="hot",
+        mode="warm",
         reps=1,
     )
     estimate = {"n_layers": 28, "cells": {}}
@@ -180,7 +180,7 @@ def test_report_carries_estimate_section(bench, tmp_path, monkeypatch):
             "valid": True,
             "reasons": [],
             "run_dir": str(
-                bench.config.round_dir("S", group, cell.cell_id, "hot", rep)
+                bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
             ),
         }
 
