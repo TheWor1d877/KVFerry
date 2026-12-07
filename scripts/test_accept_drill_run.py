@@ -122,17 +122,23 @@ def test_accept_run_rejects_empty_values(tmp_path):
     assert "必填键 reconciliation 缺失或为空" in result["problems"]
 
 
-def test_accept_run_rejects_hit_fail_mismatch(tmp_path):
-    # ok 为真但 cached_tokens 为零的行既非命中也非失败，等式破并列出三量。
+def test_accept_run_counts_reroute_bypass_rows(tmp_path):
+    # ok 为真但 cached_tokens 为零的行是改路修正置零的旁路读数，单计旁路，
+    # 等式命中 + 失败 + 旁路 = 总数自洽，验收通过。
     hits = [{"ok": True, "cached_tokens": 8, "n_input": 8} for _ in range(2)] + [
         {"ok": True, "cached_tokens": 0, "n_input": 8}
     ]
-    run_dir = _write_round(tmp_path, dict(BASE_META), hits)
+    meta = dict(BASE_META)
+    meta["hit_recovery"] = dict(BASE_META["hit_recovery"], recovered_at_index=2)
+    meta["metrics"] = dict(BASE_META["metrics"], hit_recovery=dict(
+        BASE_META["metrics"]["hit_recovery"], recovered_at_index=2))
+    run_dir = _write_round(tmp_path, meta, hits)
     result = accept.accept_run(run_dir)
-    problem = next(p for p in result["problems"] if "读数不自洽" in p)
-    assert "命中数 2" in problem
-    assert "失败数 0" in problem
-    assert "总请求数 3" in problem
+    assert result["ok"] is True
+    assert result["total_requests"] == 3
+    assert result["hit"] == 2
+    assert result["fail"] == 0
+    assert result["bypassed"] == 1
 
 
 def test_accept_run_rejects_missing_hits(tmp_path):

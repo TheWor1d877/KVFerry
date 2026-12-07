@@ -85,14 +85,14 @@ def test_transcribe_same_ts_keeps_gateway_first():
 def test_count_hit_fail_limits_hits_to_ok_rows():
     # 命中限 ok 为真：fetch 口径「探测成功但决策查询失败」的行 ok 为假且
     # cached_tokens 大于零，单计失败；ok 为真但 cached_tokens 为零的行既非
-    # 命中也非失败。
+    # 命中也非失败，单计旁路（kill-replica 改路修正置零的读数形态）。
     hits = [
         {"ok": True, "cached_tokens": 8},
         {"ok": False, "cached_tokens": 8},
         {"ok": True, "cached_tokens": 0},
         {"ok": False, "cached_tokens": 0},
     ]
-    assert collect.count_hit_fail(hits) == {"hit": 1, "fail": 2}
+    assert collect.count_hit_fail(hits) == {"hit": 1, "fail": 2, "bypassed": 1}
 
 
 # ---- 追加写与交叉对账（D209、R124、M6）----

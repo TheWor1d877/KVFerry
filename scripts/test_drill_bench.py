@@ -151,18 +151,30 @@ def test_assert_hit_equation_passes_on_hit_or_fail_rows():
     bench.assert_hit_equation(hits)
 
 
-def test_assert_hit_equation_fails_and_lists_counts():
-    # ok 为真但 cached_tokens 为零的行既非命中也非失败，等式破并列出三量。
+def test_assert_hit_equation_passes_reroute_bypass_rows():
+    # ok 为真但 cached_tokens 为零的行单计旁路（改路修正置零），等式
+    # 命中 + 失败 + 旁路 = 总数成立，不再触发 DrillAbort。
     hits = [
         {"ok": True, "cached_tokens": 8},
         {"ok": True, "cached_tokens": 0},
         {"ok": False, "cached_tokens": 0},
     ]
+    bench.assert_hit_equation(hits)
+
+
+def test_assert_hit_equation_fails_and_lists_counts(monkeypatch):
+    # 防御路径：计数写点返回不自洽的三量时 DrillAbort 文案逐项列出。
+    monkeypatch.setattr(
+        bench.collect, "count_hit_fail",
+        lambda hits: {"hit": 1, "fail": 1, "bypassed": 0},
+    )
+    hits = [{"ok": True, "cached_tokens": 8} for _ in range(3)]
     with pytest.raises(bench.DrillAbort) as excinfo:
         bench.assert_hit_equation(hits)
     message = str(excinfo.value)
     assert "命中数 1" in message
     assert "失败数 1" in message
+    assert "旁路数 0" in message
     assert "总请求数 3" in message
 
 
@@ -318,6 +330,203 @@ def test_cut_data_plane_stops_on_cut_not_effective(tmp_path, monkeypatch):
     assert calls["actions"] == ["cut-data-plane", "resume-data-plane"]
 
 
+# ---- D228：heartbeat 演练生效判定 ----
+
+
+def _write_heartbeat_actions(record_path: Path) -> None:
+    # cut 与 resume 两动作行（D209）：演练记录文件真实落盘，供动作时刻切段。
+    record_path.write_text(
+        json.dumps({"ts_ms": 1000, "node": "node-a",
+                    "method": "cut-data-plane", "events": []}) + "\n"
+        + json.dumps({"ts_ms": 3000, "node": "node-a",
+                      "method": "resume-data-plane", "events": []}) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _heartbeat_readings(all_hit: bool) -> list[dict]:
+    # 基线段 200 行满命中达 D192 基线量（cut ts=1000 对齐索引 200）；断窗段
+    # 50 行按 all_hit 取全命中或全失败（resume ts=3000 对齐索引 250）；恢复段
+    # 150 行满命中走恢复判定门。
+    baseline_rows = [
+        {"ts_ms": i, "n_input": 8, "cached_tokens": 8, "ok": True}
+        for i in range(200)
+    ]
+    cut_cached = 8 if all_hit else 0
+    cut_rows = [
+        {"ts_ms": 1000 + i, "n_input": 8, "cached_tokens": cut_cached,
+         "ok": all_hit}
+        for i in range(50)
+    ]
+    recover_rows = [
+        {"ts_ms": 5000 + i, "n_input": 8, "cached_tokens": 8, "ok": True}
+        for i in range(150)
+    ]
+    return baseline_rows + cut_rows + recover_rows
+
+
+def test_read_action_ts_all_returns_all_action_stamps(tmp_path):
+    record_path = tmp_path / "record.jsonl"
+    _write_heartbeat_actions(record_path)
+    assert bench.read_action_ts_all(record_path) == [1000, 3000]
+    assert bench.read_action_ts_all(tmp_path / "missing.jsonl") == []
+
+
+def test_cut_heartbeat_stops_on_baseline_miss(tmp_path, monkeypatch):
+    calls = {"actions": [], "judge": 0}
+
+    def count_actions(args, _record_path):
+        calls["actions"].append(args[0])
+        return 0
+
+    def count_judge(run_dir, hits, upgrade_index):
+        calls["judge"] += 1
+        return {"recovered": True, "recovery_requests": 1}
+
+    # cut 前基线段只剩 199 行，不足 D192 基线请求量：基线断言即停，此时
+    # cut 动作已执行、心跳规则已插入，先补 resume 清理再终止，恢复判定
+    # 不执行。
+    readings = _heartbeat_readings(True)[1:]
+    monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(bench, "drill_run", count_actions)
+    monkeypatch.setattr(
+        bench.collect, "read_hits", lambda path: readings
+    )
+    monkeypatch.setattr(bench, "judge_and_write", count_judge)
+    monkeypatch.setattr(
+        bench, "decision_log_counts",
+        lambda start_iso, window_ts_ms, end_ts_ms: {
+            "disconnected": 1, "dead": 1, "recovered": 1, "connected": 1},
+    )
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+    record_path = tmp_path / "record.jsonl"
+    _write_heartbeat_actions(record_path)
+
+    with pytest.raises(bench.DrillAbort) as excinfo:
+        bench.run_cut_heartbeat(
+            tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z"
+        )
+    assert "基线段命中不达" in str(excinfo.value)
+    assert calls["judge"] == 0
+    # cut 已执行、心跳规则已插入：时间线 resume 先清一次，基线断言失败再补
+    # resume 兜底，清理幂等，规则必清。
+    assert calls["actions"] == [
+        "cut-data-plane", "resume-data-plane", "resume-data-plane"
+    ]
+
+
+def test_cut_heartbeat_stops_when_rate_holds(tmp_path, monkeypatch):
+    calls = {"actions": [], "judge": 0}
+
+    def count_actions(args, _record_path):
+        calls["actions"].append(args[0])
+        return 0
+
+    def count_judge(run_dir, hits, upgrade_index):
+        calls["judge"] += 1
+        return {"recovered": True, "recovery_requests": 1}
+
+    monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(bench, "drill_run", count_actions)
+    monkeypatch.setattr(
+        bench.collect, "read_hits", lambda path: _heartbeat_readings(True)
+    )
+    monkeypatch.setattr(bench, "judge_and_write", count_judge)
+    monkeypatch.setattr(
+        bench, "decision_log_counts",
+        lambda start_iso, window_ts_ms, end_ts_ms: {
+            "disconnected": 1, "dead": 1, "recovered": 1, "connected": 1},
+    )
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+    record_path = tmp_path / "record.jsonl"
+    _write_heartbeat_actions(record_path)
+
+    with pytest.raises(bench.DrillAbort) as excinfo:
+        bench.run_cut_heartbeat(
+            tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z"
+        )
+    assert "未跌破基线" in str(excinfo.value)
+    assert calls["judge"] == 0
+    # cut 与 resume 已执行，断窗生效断言失败先补 resume 恢复现场再终止。
+    assert calls["actions"] == [
+        "cut-data-plane", "resume-data-plane", "resume-data-plane"
+    ]
+
+
+def test_cut_heartbeat_passes_when_rate_drops(tmp_path, monkeypatch):
+    calls = {"actions": [], "judge": []}
+
+    def count_actions(args, _record_path):
+        calls["actions"].append(args[0])
+        return 0
+
+    def count_judge(run_dir, hits, upgrade_index):
+        calls["judge"].append(upgrade_index)
+        return {"recovered": True, "recovery_requests": 100}
+
+    monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(bench, "drill_run", count_actions)
+    monkeypatch.setattr(
+        bench.collect, "read_hits", lambda path: _heartbeat_readings(False)
+    )
+    monkeypatch.setattr(bench, "judge_and_write", count_judge)
+    monkeypatch.setattr(
+        bench, "decision_log_counts",
+        lambda start_iso, window_ts_ms, end_ts_ms: {
+            "disconnected": 1, "dead": 1, "recovered": 1, "connected": 1},
+    )
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+    # decision_log_counts 收集后写回 run_meta：先落盘承载写回。
+    bench.record.write_run_meta(tmp_path, {"kind": "drill"})
+    record_path = tmp_path / "record.jsonl"
+    _write_heartbeat_actions(record_path)
+
+    verdict, blockers = bench.run_cut_heartbeat(
+        tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z"
+    )
+    assert verdict == {"recovered": True, "recovery_requests": 100}
+    assert blockers == []
+    assert calls["actions"] == ["cut-data-plane", "resume-data-plane"]
+    # 恢复判定起点对齐 cut 动作时刻（基线段 200 行）。
+    assert calls["judge"] == [200]
+
+
+def test_cut_heartbeat_stops_on_zero_disconnected(tmp_path, monkeypatch):
+    calls = {"actions": [], "judge": 0}
+
+    def count_actions(args, _record_path):
+        calls["actions"].append(args[0])
+        return 0
+
+    def count_judge(run_dir, hits, upgrade_index):
+        calls["judge"] += 1
+        return {"recovered": True, "recovery_requests": 100}
+
+    monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(bench, "drill_run", count_actions)
+    monkeypatch.setattr(
+        bench.collect, "read_hits", lambda path: _heartbeat_readings(False)
+    )
+    monkeypatch.setattr(bench, "judge_and_write", count_judge)
+    monkeypatch.setattr(
+        bench, "decision_log_counts",
+        lambda start_iso, window_ts_ms, end_ts_ms: {
+            "disconnected": 0, "dead": 0, "recovered": 0, "connected": 0},
+    )
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+    # 断窗命中率跌破照常走到日志核对：run_meta 先落盘承载 decision_log_counts。
+    bench.record.write_run_meta(tmp_path, {"kind": "drill"})
+    record_path = tmp_path / "record.jsonl"
+    _write_heartbeat_actions(record_path)
+
+    with pytest.raises(bench.DrillAbort) as excinfo:
+        bench.run_cut_heartbeat(
+            tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z"
+        )
+    assert "决策日志无失联打点" in str(excinfo.value)
+    assert calls["judge"] == 1
+
+
 # ---- M3：前置条件失败即停 ----
 
 
@@ -345,6 +554,10 @@ def test_kill_storage_stops_on_missing_storage_ip(tmp_path, monkeypatch):
 
 def test_kill_storage_stops_on_seed_failure(tmp_path, monkeypatch):
     calls = {"load": 0}
+    monkeypatch.setattr(
+        bench, "drillload_env",
+        lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032", "KVFERRY_KV_SPEC_PRECISION": "fp16"},
+    )
 
     def fake_run(cmd, *args, **kwargs):
         if cmd and cmd[0] == "kubectl":
@@ -393,6 +606,10 @@ def test_cut_data_plane_stops_on_missing_storage_ip(tmp_path, monkeypatch):
 
 def test_kill_storage_stops_on_action_failure(tmp_path, monkeypatch):
     calls = {"wait": 0, "judge": 0}
+    monkeypatch.setattr(
+        bench, "drillload_env",
+        lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032", "KVFERRY_KV_SPEC_PRECISION": "fp16"},
+    )
 
     def count_wait(app, timeout_s=150):
         calls["wait"] += 1
@@ -432,12 +649,12 @@ def test_kill_storage_stops_on_action_failure(tmp_path, monkeypatch):
 # ---- M3：等式断言失败即停 ----
 
 
-def test_kill_replica_stops_on_equation_break(tmp_path, monkeypatch):
+def test_kill_replica_counts_reroute_bypassed(tmp_path, monkeypatch):
     calls = {"judge": 0}
 
     def count_judge(run_dir, hits, upgrade_index):
         calls["judge"] += 1
-        return {}
+        return {"recovered": True, "recovery_requests": 2}
 
     def fake_run(cmd, *args, **kwargs):
         # kubectl get sts 返回 readyReplicas=2，等待循环立即退出。
@@ -455,11 +672,11 @@ def test_kill_replica_stops_on_equation_break(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "judge_and_write", count_judge)
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
 
-    with pytest.raises(bench.DrillAbort) as excinfo:
-        bench.run_kill_replica(tmp_path, "node-a", tmp_path / "record.jsonl")
-    assert "等式断言不成立" in str(excinfo.value)
-    assert "总请求数 2" in str(excinfo.value)
-    assert calls["judge"] == 0
+    # 改路置零行走旁路口径，等式自洽，重判照常执行，整轮无 blockers。
+    verdict, blockers = bench.run_kill_replica(tmp_path, "node-a", tmp_path / "record.jsonl")
+    assert verdict == {"recovered": True, "recovery_requests": 2}
+    assert blockers == []
+    assert calls["judge"] == 1
 
 
 # ---- M3：main 当段即停跳过采集 + --stage 落位 ----
@@ -509,6 +726,10 @@ def test_main_aborts_skips_collect_and_lands_stage_root(tmp_path, monkeypatch):
 def test_verify_seed_blocks_invokes_verify_read_subcommand(tmp_path, monkeypatch):
     bench.record.write_run_meta(tmp_path, {"node": "node-a"})
     monkeypatch.setattr(bench, "pod_ip_on_node", lambda label, node: "10.0.0.9")
+    monkeypatch.setattr(
+        bench, "drillload_env",
+        lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032", "KVFERRY_KV_SPEC_PRECISION": "fp16"},
+    )
     captured = {}
 
     def fake_run(cmd, *args, **kwargs):
@@ -696,6 +917,7 @@ def test_cleanup_closes_load_log_handles(tmp_path):
 
 def test_start_load_registers_log_handle(tmp_path, monkeypatch):
     created = []
+    monkeypatch.setattr(bench, "drillload_env", lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032"})
 
     def fake_popen(*_args, **_kwargs):
         created.append(True)

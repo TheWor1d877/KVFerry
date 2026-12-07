@@ -171,10 +171,10 @@ def accept_run(run_dir: Path) -> dict:
     readings = collect.count_hit_fail(hits)
     if total == 0:
         problems.append("hits.jsonl 无读数行，总请求数为零")
-    elif readings["hit"] + readings["fail"] != total:
+    elif readings["hit"] + readings["fail"] + readings["bypassed"] != total:
         problems.append(
             f"读数不自洽: 命中数 {readings['hit']} + 失败数 {readings['fail']}"
-            f" != 总请求数 {total}"
+            f" + 旁路数 {readings['bypassed']} != 总请求数 {total}"
         )
     for key in ("recovery_requests", "recovered_at_index", "upgrade_index"):
         value = verdict.get(key)
@@ -188,6 +188,7 @@ def accept_run(run_dir: Path) -> dict:
         "total_requests": total,
         "hit": readings["hit"],
         "fail": readings["fail"],
+        "bypassed": readings["bypassed"],
     }
 
 

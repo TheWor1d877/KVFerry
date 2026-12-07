@@ -192,17 +192,10 @@ stage_prereqs() {
       failures+=("docker 数据根 $docker_root 所在盘可用 ${free_gib} GiB，低于阈值 ${DOCKER_DISK_MIN_GIB} GiB")
     fi
   fi
-  # GPU 口径预检（D223）：宿主机有 nvidia-smi 时要求 docker 默认 runtime 为
-  # nvidia，否则节点内 containerd 取不到 nvidia-container-runtime；这是宿主
-  # 机一次性前置，与集群创建解耦。节点镜像与 device plugin 的可达性不在此
-  # 硬检查，由 stage_cluster 内建构建兜底。
-  if has_host_gpu && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    local default_runtime
-    default_runtime="$(docker info -f '{{.DefaultRuntime}}')"
-    if [ "$default_runtime" != "nvidia" ]; then
-      failures+=("docker 默认 runtime 为 ${default_runtime:-未知}，GPU 口径要求 nvidia（宿主机一次性前置：sudo nvidia-ctk runtime configure --runtime=docker；/etc/docker/daemon.json 加 \"default-runtime\": \"nvidia\"；sudo systemctl restart docker）")
-    fi
-  fi
+  # GPU 口径前置（D223）挂到集群创建路径（stage_cluster）：新建 GPU 集群必须
+  # docker 默认 runtime 为 nvidia，否则节点内 containerd 取不到 nvidia-container
+  # runtime；复用集群跑 mock 不依赖 GPU，不在此拦截。节点镜像与 device plugin
+  # 的可达性由 stage_cluster 内建构建兜底。
   local src latest
   src="$(cost_table_src_dir)"
   if [ ! -d "$src" ]; then
@@ -232,6 +225,15 @@ stage_cluster() {
   if kind get clusters | grep -qx "$CLUSTER_NAME"; then
     echo "cluster: 复用现有集群 $CLUSTER_NAME（D194）"
     return 0
+  fi
+  # GPU 口径创建前置（D223）：宿主机一次性配置 docker 默认 runtime 为 nvidia，
+  # 缺项即硬失败并列出修复命令；复用集群路径（上方 return 0）不经过此检查。
+  if has_host_gpu && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    local default_runtime
+    default_runtime="$(docker info -f '{{.DefaultRuntime}}')"
+    if [ "$default_runtime" != "nvidia" ]; then
+      die_stage "集群创建" "docker 默认 runtime 为 ${default_runtime:-未知}，GPU 口径要求 nvidia（宿主机一次性前置：sudo nvidia-ctk runtime configure --runtime=docker；/etc/docker/daemon.json 加 \"default-runtime\": \"nvidia\"；sudo systemctl restart docker）"
+    fi
   fi
   # 节点镜像选择（D223）：KIND_NODE_IMAGE 仍优先；GPU 机器缺省用带 container
   # toolkit 的节点镜像，本地缺失时经 deb 缓存目录构建。
@@ -272,14 +274,54 @@ EOF
     cat <<'EOF'
 nodes:
 EOF
+    # GPU 口径补驱动库挂载（D223）：节点镜像只装 nvidia-container-toolkit，
+    # NVIDIA 驱动库（NVML 与 CUDA 驱动）随宿主机文件挂进节点，节点内
+    # nvidia-container-runtime 的 CDI 修饰与 device plugin 的 NVML 初始化
+    # 都依赖它们；CDI 发现器按 .so.1 解析版本后还要找带版本号的完整文件，
+    # 两类都挂；挂载缺失即 device plugin 起不来。
+    local gpu_mounts=""
+    if has_host_gpu; then
+      local lib_dir="/usr/lib/x86_64-linux-gnu"
+      local gpu_libs=""
+      local lib link target
+      for lib in libnvidia-ml libcuda; do
+        link="$lib_dir/${lib}.so.1"
+        target="$(readlink -f "$link" 2>/dev/null || true)"
+        if [ -n "$target" ] && [ -e "$target" ]; then
+          gpu_libs="$gpu_libs      - hostPath: \"$link\"
+        containerPath: \"$link\"
+      - hostPath: \"$target\"
+        containerPath: \"$target\"
+"
+        else
+          die_stage "集群创建" "GPU 口径缺宿主机驱动库 $link"
+        fi
+      done
+      gpu_mounts="$gpu_libs"
+    fi
+    local model_mount=""
+    if [ -d "$model_dir" ]; then
+      model_mount="      - hostPath: \"$model_dir\"
+        containerPath: /models/qwen3-1.7b
+        readOnly: true"
+    fi
     for node_role in control-plane worker worker; do
       echo "  - role: $node_role"
-      if [ -d "$model_dir" ]; then
+      if [ -n "$model_mount" ] && [ -n "$gpu_mounts" ]; then
         cat <<EOF
     extraMounts:
-      - hostPath: "$model_dir"
-        containerPath: /models/qwen3-1.7b
-        readOnly: true
+$model_mount
+$gpu_mounts
+EOF
+      elif [ -n "$model_mount" ]; then
+        cat <<EOF
+    extraMounts:
+$model_mount
+EOF
+      elif [ -n "$gpu_mounts" ]; then
+        cat <<EOF
+    extraMounts:
+$gpu_mounts
 EOF
       fi
     done
@@ -344,6 +386,10 @@ stage_gpu() {
     build_device_plugin_image
   fi
   echo "cluster: 安装 GPU device plugin（D223）"
+  # 镜像先导入集群节点再 apply：nvidia/k8s-device-plugin:v0.20.2 是本机构建
+  # 的非上游发布 tag，节点拉不到远端镜像，漏导入即 ImagePullBackOff。
+  kind load docker-image "$DEVICE_PLUGIN_IMAGE" --name "$CLUSTER_NAME" \
+    || die_stage "GPU 装置" "kind load device plugin 镜像失败"
   kubectl apply -f "$REPO_ROOT/deploy/device-plugin-daemonset.yaml" >/dev/null \
     || die_stage "GPU 装置" "kubectl apply device-plugin-daemonset 失败"
   local deadline=$((SECONDS + GPU_WAIT_TIMEOUT_S))
@@ -447,8 +493,18 @@ stage_images() {
       || die_stage "镜像构建与导入" "kind load $image 失败"
   done
   # 真副本引擎镜像（D222）：官方 vLLM 底座加 connector wheel 安装（R134），
-  # tag 取 real overlay images 块的 newTag，与四组件同构建导入路径。
-  local rtag rimage
+  # tag 取 real overlay images 块的 newTag，与四组件同构建导入路径。底座与
+  # initContainer（check-model、render-config）都引官方名，官方名本地缺失时
+  # 经 KVFERRY_VLLM_BASE 指定的镜像代理源 tag 补齐；底座镜像同样导入节点，
+  # initContainer 不依赖外网拉取。
+  local rtag rimage vllm_base
+  vllm_base="vllm/vllm-openai:v0.34.0"
+  if ! docker image inspect "$vllm_base" >/dev/null 2>&1; then
+    [ -n "${KVFERRY_VLLM_BASE:-}" ] \
+      || die_stage "镜像构建与导入" "缺底座镜像 $vllm_base：宿主机先经镜像代理拉取后设 KVFERRY_VLLM_BASE=<代理镜像名> 重跑，或自行 tag 为官方名"
+    docker tag "$KVFERRY_VLLM_BASE" "$vllm_base" \
+      || die_stage "镜像构建与导入" "底座镜像 $KVFERRY_VLLM_BASE tag 为 $vllm_base 失败"
+  fi
   rtag="$(read_new_tag "$REPO_ROOT/deploy/overlays/real/kustomization.yaml" "$IMAGE_PREFIX/kvferry-replica")"
   [ -n "$rtag" ] || die_stage "镜像构建与导入" "real overlay 缺 $IMAGE_PREFIX/kvferry-replica 的 newTag"
   rimage="$IMAGE_PREFIX/kvferry-replica:$rtag"
@@ -457,6 +513,8 @@ stage_images() {
     || die_stage "镜像构建与导入" "docker build $REPO_ROOT/deploy/Dockerfile.replica 失败"
   kind load docker-image "$rimage" --name "$CLUSTER_NAME" >/dev/null \
     || die_stage "镜像构建与导入" "kind load $rimage 失败"
+  kind load docker-image "$vllm_base" --name "$CLUSTER_NAME" >/dev/null \
+    || die_stage "镜像构建与导入" "kind load 底座 $vllm_base 失败"
 }
 
 # stage_apply 渲染 overlay 并 apply（D193）：渲染失败（清单引用缺失、YAML

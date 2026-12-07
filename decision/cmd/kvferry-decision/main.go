@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 
 	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
@@ -56,6 +57,11 @@ const (
 
 	envDecisionTransferPath = "KVFERRY_DECISION_TRANSFER_PATH" // 装配期路径（D183），tcp 或 rdma，缺省 tcp
 	envDecisionRDMATopology = "KVFERRY_DECISION_RDMA_TOPOLOGY" // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
+
+	// 决策 gRPC 服务端 keepalive 缺省参数（D227）：ping 间隔与 ack 等待合计不超
+	// 过 30 秒，静默失联的连接在此窗口内被探测断开并进入失联判定（D51）。
+	keepaliveDefaultTimeS    = 15 // grpc_keepalive_time_s 缺省值
+	keepaliveDefaultTimeoutS = 10 // grpc_keepalive_timeout_s 缺省值
 )
 
 // 编译期断言（D132）：运行期重读判据源满足退回判据的表可用性信号源接口（D74）。
@@ -80,11 +86,17 @@ func run(args []string) int {
 	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
 	sinkAddr := fs.String("sink-addr", "", "存储节点 SinkBlock 下发地址，逗号分隔多节点（D76），空为不下发")
 	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
+	keepaliveTimeS := fs.Int64("grpc_keepalive_time_s", keepaliveDefaultTimeS, "服务端 keepalive ping 间隔秒数（D227）")
+	keepaliveTimeoutS := fs.Int64("grpc_keepalive_timeout_s", keepaliveDefaultTimeoutS, "服务端 keepalive ping ack 等待秒数（D227）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *queryTimeout < 0 {
 		fmt.Fprintln(os.Stderr, "decision_rpc_timeout_ms must not be negative")
+		return 2
+	}
+	if *keepaliveTimeS <= 0 || *keepaliveTimeoutS <= 0 {
+		fmt.Fprintln(os.Stderr, "grpc_keepalive_time_s and grpc_keepalive_timeout_s must be positive")
 		return 2
 	}
 
@@ -298,7 +310,10 @@ func run(args []string) int {
 		server.WithLog(log),
 	)
 
-	gsrv := grpc.NewServer()
+	// 决策 gRPC 服务端（D227）：携带 keepalive 参数，ping 走决策到存储方向，
+	// 存储侧 ack 不到使服务端按 ack 等待断开静默失联的连接，断开经 StorageReporter
+	// 流的 Recv 报错进入失联判定（D51）。
+	gsrv := newDecisionGRPCServer(time.Duration(*keepaliveTimeS)*time.Second, time.Duration(*keepaliveTimeoutS)*time.Second)
 	api.RegisterStorageReporterServer(gsrv, rep)
 
 	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。升温判定经
@@ -382,6 +397,21 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// serverKeepaliveParams 返回决策 gRPC 服务端 keepalive 参数（D227）：ping 间隔
+// 与 ack 等待经 flag 注入，服务端对空闲连接即发 ping 探测。
+func serverKeepaliveParams(kaTime, kaTimeout time.Duration) keepalive.ServerParameters {
+	return keepalive.ServerParameters{
+		Time:    kaTime,
+		Timeout: kaTimeout,
+	}
+}
+
+// newDecisionGRPCServer 组装决策 gRPC 服务端（D227）：服务端携带 keepalive 参数，
+// 全部服务方法共用同一 server 同一监听（D73）。
+func newDecisionGRPCServer(kaTime, kaTimeout time.Duration) *grpc.Server {
+	return grpc.NewServer(grpc.KeepaliveParams(serverKeepaliveParams(kaTime, kaTimeout)))
 }
 
 // healthzHandler 把 D87 就绪判据接到 HTTP 探针：就绪 200，未就绪 503。装置

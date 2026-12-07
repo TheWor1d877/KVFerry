@@ -204,14 +204,20 @@ def read_hits(hits_path: str | Path) -> list[dict]:
 
 def count_hit_fail(hits: list[dict]) -> dict[str, int]:
     """负载读数命中失败计数（等式断言口径唯一写点）：命中数取 ok 为真且
-    cached_tokens 大于零的行数，失败数取 ok 为假的行数；drill_bench 的等式
-    断言与 M6 交叉对账共用同一算法。"""
+    cached_tokens 大于零的行数，失败数取 ok 为假的行数，旁路数取 ok 为真且
+    cached_tokens 等于零的行数（kill-replica 改路修正置零的请求，不计命中
+    也不计失败）；drill_bench 的等式断言与 M6 交叉对账共用同一算法，等式为
+    命中数 + 失败数 + 旁路数 = 总请求数。"""
     return {
         "hit": sum(
             1 for row in hits
             if row.get("ok") and int(row.get("cached_tokens") or 0) > 0
         ),
         "fail": sum(1 for row in hits if not row.get("ok")),
+        "bypassed": sum(
+            1 for row in hits
+            if row.get("ok") and int(row.get("cached_tokens") or 0) == 0
+        ),
     }
 
 

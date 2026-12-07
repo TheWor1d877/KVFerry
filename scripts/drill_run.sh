@@ -2,10 +2,12 @@
 # 演练动作脚本（D199）：kill-storage、kill-replica、cut-data-plane、
 # resume-data-plane、collect、restart-loop 六个子命令。动作前向
 # KVFERRY_DRILL_RECORD_PATH 指向的 JSONL 文件追加动作行（D209）：ts_ms、node、
-# method、events 空数组。cut-data-plane 缺省在目标节点 FORWARD 链丢弃副本 Pod
-# 出向到存储节点 :9100 的数据面流量；--heartbeat 变体在 OUTPUT 链丢弃该节点
-# 存储 Pod（hostNetwork）出向到决策服务 :9200 的心跳流量；--all 同断。演练规
-# 则带 kvferry-drill 注释，resume-data-plane 按注释清除该节点全部演练规则。
+# method、events 空数组。cut-data-plane 缺省在存储 Pod 所在节点容器的 INPUT
+# 链丢弃外部到存储节点 :9100 的数据面流量（hostNetwork 下 Pod IP 即节点容器
+# IP，跨节点访问必经该节点容器 INPUT），并在目标节点补 FORWARD 与 OUTPUT 覆盖
+# 本节点内经转发与本节点内探测流量；--heartbeat 变体在目标节点 OUTPUT 链丢弃
+# 存储 Pod 出向到决策服务 :9200 的心跳流量；--all 同断。演练规则带 kvferry-drill
+# 注释，resume-data-plane 遍历全部 kind 节点按注释清除演练规则。
 # restart-loop 按次数反复重启目标节点上指定组件的 Pod 并等待重新 Ready（M9
 # 生命周期彩排），每次间隔与 Ready 超时可经 env 调整。退出码：0 成功，1 目标
 # 节点不存在或动作失败或 Pod 未回 Ready，2 参数非法（含
@@ -71,6 +73,13 @@ check_node() { # check_node <节点名>
 storage_pod_ips() {
   kubectl get pods -n "$NAMESPACE" -l app=kvferry-storage \
     -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' | grep . || true
+}
+
+# storage_pod_node_pairs 输出「节点名 存储 Pod IP」对（hostNetwork 下 Pod IP
+# 即所在节点容器 IP），cut_data_plane 按落点节点插 INPUT 链演练规则。
+storage_pod_node_pairs() {
+  kubectl get pods -n "$NAMESPACE" -l app=kvferry-storage \
+    -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.status.podIP}{"\n"}{end}' | grep . || true
 }
 
 # decision_pod_ip 输出决策 Pod 的 IP。
@@ -154,12 +163,16 @@ restart_loop() { # restart_loop <节点名> <组件短名> <次数> [间隔秒]
 # iptables_rules_dump 输出目标节点带演练注释的全部规则（FORWARD 与 OUTPUT 链）。
 iptables_rules_dump() { # iptables_rules_dump <节点名>
   docker exec "$1" iptables -S FORWARD 2>/dev/null || true
+  docker exec "$1" iptables -S INPUT 2>/dev/null || true
   docker exec "$1" iptables -S OUTPUT 2>/dev/null || true
 }
 
-# cut_data_plane 插入演练规则（D199）：缺省按存储 Pod IP 逐条在 FORWARD 链插
-# 数据面 DROP；--heartbeat 在 OUTPUT 链对决策 Pod IP 插心跳 DROP；--all 两者
-# 同插。规则只匹配目标端口，心跳通道与数据面互不影响。
+# cut_data_plane 插入演练规则（D199）：数据面 DROP 逐存储 Pod 落到该 Pod 所
+# 在节点容器的 INPUT 链（跨节点访问存储必经），目标节点另插 FORWARD 与
+# OUTPUT 覆盖本节点内经转发与节点内探测流量；--heartbeat 在目标节点 OUTPUT
+# 链对决策 Pod IP 插心跳 DROP；--all 两者同插。规则只匹配目标端口，心跳通
+# 道与数据面互不影响。规则节点集合记 DRILL_RULES_NODE（空格分隔）供恢复与
+# 退出兜底遍历。
 cut_data_plane() { # cut_data_plane <节点名> <--heartbeat|--all|无>
   local node="$1" variant="${2:-}"
   local ips ip dip
@@ -170,49 +183,69 @@ cut_data_plane() { # cut_data_plane <节点名> <--heartbeat|--all|无>
     *) usage_exit 2 ;;
   esac
   if [ -z "$variant" ] || [ "$variant" = "--all" ]; then
+    DRILL_RULES_NODE=""
+    while IFS=' ' read -r pod_node ip; do
+      [ -n "$pod_node" ] || continue
+      case " $DRILL_RULES_NODE " in
+        *" $pod_node "*) ;;
+        *) DRILL_RULES_NODE="$DRILL_RULES_NODE $pod_node" ;;
+      esac
+      docker exec "$pod_node" iptables -I INPUT 1 -p tcp -m tcp \
+        -d "$ip" --dport 9100 -m comment --comment "$DRILL_COMMENT" -j DROP
+    done <<EOF
+$(storage_pod_node_pairs)
+EOF
     for ip in $ips; do
       docker exec "$node" iptables -I FORWARD 1 -p tcp -m tcp \
         -d "$ip" --dport 9100 -m comment --comment "$DRILL_COMMENT" -j DROP
       docker exec "$node" iptables -I OUTPUT 1 -p tcp -m tcp \
         -d "$ip" --dport 9100 -m comment --comment "$DRILL_COMMENT" -j DROP
     done
-    echo "drill_run: 节点 $node 数据面规则已插入（FORWARD 覆盖副本 Pod 流量、OUTPUT 覆盖节点内探测流量，存储节点 :9100）"
-    DRILL_RULES_NODE="$node"
+    case " $DRILL_RULES_NODE " in
+      *" $node "*) ;;
+      *) DRILL_RULES_NODE="$DRILL_RULES_NODE $node" ;;
+    esac
+    echo "drill_run: 节点 $node 数据面规则已插入（存储 Pod 落点节点 INPUT + 目标节点 FORWARD/OUTPUT，存储节点 :9100）"
   fi
   if [ "$variant" = "--heartbeat" ] || [ "$variant" = "--all" ]; then
     dip="$(decision_pod_ip)"
     [ -n "$dip" ] || { echo "drill_run: 未发现决策 Pod IP" >&2; exit 1; }
     docker exec "$node" iptables -I OUTPUT 1 -p tcp -m tcp \
       -d "$dip" --dport 9200 -m comment --comment "$DRILL_COMMENT" -j DROP
+    case " $DRILL_RULES_NODE " in
+      *" $node "*) ;;
+      *) DRILL_RULES_NODE="$DRILL_RULES_NODE $node" ;;
+    esac
     echo "drill_run: 节点 $node 心跳规则已插入（决策服务 $dip:9200）"
-    DRILL_RULES_NODE="$node"
   fi
 }
 
-# resume_data_plane 清除目标节点全部演练规则（D199）：按 kvferry-drill 注释
-# 从 iptables -S 输出反解删除，FORWARD 与 OUTPUT 链都清理。
-resume_data_plane() { # resume_data_plane <节点名>
-  local node="$1"
-  local rules removed=0
-  rules="$(iptables_rules_dump "$node" | grep "$DRILL_COMMENT" || true)"
-  if [ -z "$rules" ]; then
-    echo "drill_run: 节点 $node 无演练规则"
-    DRILL_RULES_NODE=""
-    return 0
-  fi
-  while IFS= read -r rule; do
-    rule="${rule#-A }"
-    local chain
-    chain="${rule%% *}"
-    local spec
-    spec="${rule#"$chain" }"
-    if docker exec "$node" iptables -D "$chain" $spec 2>/dev/null; then
-      removed=$((removed + 1))
+# resume_data_plane 清除全部 kind 节点上的演练规则（D199）：规则节点集合跨
+# drill_bench 的多次调用进程不可见，恢复与兜底一律按 kvferry-drill 注释遍历
+# 全部节点反解删除，FORWARD、INPUT 与 OUTPUT 链都清理；无规则的节点跳过。
+resume_data_plane() { # resume_data_plane <节点名>（参数保留兼容调用方，实际全节点清理）
+  local node="${1:-}" target removed
+  for target in $(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
+    removed=0
+    local rules
+    rules="$(iptables_rules_dump "$target" | grep "$DRILL_COMMENT" || true)"
+    if [ -z "$rules" ]; then
+      continue
     fi
-  done <<EOF
+    while IFS= read -r rule; do
+      rule="${rule#-A }"
+      local chain
+      chain="${rule%% *}"
+      local spec
+      spec="${rule#"$chain" }"
+      if docker exec "$target" iptables -D "$chain" $spec 2>/dev/null; then
+        removed=$((removed + 1))
+      fi
+    done <<EOF
 $rules
 EOF
-  echo "drill_run: 节点 $node 已清除 $removed 条演练规则"
+    echo "drill_run: 节点 $target 已清除 $removed 条演练规则"
+  done
   DRILL_RULES_NODE=""
 }
 
@@ -250,13 +283,15 @@ main() {
   esac
 }
 
-# 跑后兜底清理（M8）：cut_data_plane 插入演练规则后 DRILL_RULES_NODE 记节点
-# 名，resume_data_plane 清除后清空；EXIT 时标志非空即兜底清除残留规则，
-# HUP/INT/TERM 先转为 exit 走同一兜底。清理不改变原退出码。
+# 跑后兜底清理（M8）：仅异常退出（rc 非 0）时兜底清除演练规则；正常退出
+# （cut 成功 rc=0）必须保留规则——drill_bench 的 cut 与 resume 是两次独立
+# 调用进程，规则要活到后续 resume-data-plane 才清理，正常退出就清会让
+# cut-data-plane 的故障注入从未生效。DRILL_RULES_NODE 记插过规则的节点集
+# 合，HUP/INT/TERM 先转为 exit 走同一兜底。清理不改变原退出码。
 DRILL_RULES_NODE=""
 cleanup_on_exit() {
   local rc=$?
-  if [ -n "$DRILL_RULES_NODE" ]; then
+  if [ "$rc" -ne 0 ] && [ -n "$DRILL_RULES_NODE" ]; then
     resume_data_plane "$DRILL_RULES_NODE" >/dev/null 2>&1 || true
   fi
   exit "$rc"

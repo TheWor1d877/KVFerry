@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
@@ -264,5 +265,34 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Errorf("healthz code = %d, want 200", rec.Code)
+	}
+}
+
+// TestServerKeepaliveParamsDefaults 覆盖决策 gRPC 服务端 keepalive 缺省参数
+// （D227）：缺省 ping 间隔 15 秒、ack 等待 10 秒，合计不超过 30 秒。
+func TestServerKeepaliveParamsDefaults(t *testing.T) {
+	p := serverKeepaliveParams(keepaliveDefaultTimeS*time.Second, keepaliveDefaultTimeoutS*time.Second)
+	if p.Time != 15*time.Second || p.Timeout != 10*time.Second {
+		t.Fatalf("params = (%v, %v), want (15s, 10s)（D227）", p.Time, p.Timeout)
+	}
+	if p.Time+p.Timeout > 30*time.Second {
+		t.Fatalf("time+timeout = %v, want within 30s（D227）", p.Time+p.Timeout)
+	}
+}
+
+// TestServerKeepaliveParamsFollowFlags 覆盖 flag 注入口径（D227）：ping 间隔与
+// ack 等待取 flag 值。
+func TestServerKeepaliveParamsFollowFlags(t *testing.T) {
+	p := serverKeepaliveParams(5*time.Second, 3*time.Second)
+	if p.Time != 5*time.Second || p.Timeout != 3*time.Second {
+		t.Fatalf("params = (%v, %v), want flag values（D227）", p.Time, p.Timeout)
+	}
+}
+
+// TestNewDecisionGRPCServerBuildsServer 覆盖服务端装配（D227）：装配函数携带
+// keepalive 参数构造服务端成功。
+func TestNewDecisionGRPCServerBuildsServer(t *testing.T) {
+	if gsrv := newDecisionGRPCServer(15*time.Second, 10*time.Second); gsrv == nil {
+		t.Fatal("server = nil, want built with keepalive params（D227）")
 	}
 }

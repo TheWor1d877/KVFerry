@@ -30,9 +30,10 @@ KVFERRY_DRILL_RECORD_PATH、拉起演练负载（scripts/drillload 编译产物�
                             must_fetch 决策查询，核对失联四态跳过命中查询路径。
 
 等式断言口径（对 hits.jsonl 行数）：总请求数取行数，命中数取 ok 为真且
-cached_tokens 大于零的行数，失败数取 ok 为假的行数，三量满足命中数 +
-失败数 = 总请求数。计数唯一写点在 drill_collect.count_hit_fail，等式断言
-与 M6 交叉对账共用同一算法。
+cached_tokens 大于零的行数，失败数取 ok 为假的行数，旁路数取 ok 为真且
+cached_tokens 等于零的行数（kill-replica 改路修正置零的请求，不计命中也
+不计失败），三量满足命中数 + 失败数 + 旁路数 = 总请求数。计数唯一写点在
+drill_collect.count_hit_fail，等式断言与 M6 交叉对账共用同一算法。
 
 已知答案探针（M5）：seed 块内容可预知（第 i 块整块字节为 i），kill-storage
 场景 seed 后把哈希清单写进 run_meta 的 seed_hashes，verify 通路经 drillload
@@ -165,15 +166,16 @@ def build_run_dir(stage: str, method: str, variant: str, node: str) -> Path:
 
 def assert_hit_equation(hits: list[dict]) -> None:
     """等式断言（1.4/1.8 类，对 hits.jsonl 行数口径）：命中数（ok 为真且
-    cached_tokens 大于零的行数）+ 失败数（ok 为假的行数）= 总请求数（行数），
+    cached_tokens 大于零的行数）+ 失败数（ok 为假的行数）+ 旁路数（ok 为真
+    且 cached_tokens 等于零的行数，改路修正置零）= 总请求数（行数），
     计数取 drill_collect.count_hit_fail（M6 交叉对账同一算法），不成立即终止
     整轮并列出三量。"""
     total = len(hits)
     readings = collect.count_hit_fail(hits)
-    if readings["hit"] + readings["fail"] != total:
+    if readings["hit"] + readings["fail"] + readings["bypassed"] != total:
         raise DrillAbort(
             f"等式断言不成立: 命中数 {readings['hit']} + 失败数 {readings['fail']}"
-            f" != 总请求数 {total}"
+            f" + 旁路数 {readings['bypassed']} != 总请求数 {total}"
         )
 
 
@@ -235,7 +237,9 @@ def judge_segment_and_gate(
 def ensure_drillload() -> None:
     if DRILLLOAD_BIN.is_file():
         return
-    env = dict(os.environ, CGO_ENABLED="0", GOWORK="0")
+    # GOWORK 禁用值只有 off：传 0 会被当作 go.work 路径，向上搜索命中仓库
+    # 根 workspace 后拒绝构建不在清单里的 drillload 模块。
+    env = dict(os.environ, CGO_ENABLED="0", GOWORK="off")
     subprocess.run(
         ["go", "build", "-o", str(DRILLLOAD_BIN), "."],
         cwd=DRILLLOAD_SRC, check=True, capture_output=True, env=env,
@@ -355,6 +359,32 @@ def drill_collect(record_path: Path, verify: bool) -> tuple[bool, str]:
     return result.returncode == 0, output
 
 
+def drillload_env() -> dict[str, str]:
+    """演练写入块口径四项（D221）：从部署存储 ConfigMap 的 spec.json 读出，
+    转成 drillload 的四个 KVFERRY_KV_SPEC_* 环境变量。口径单一写点在部署
+    清单（scripts/gen_model_spec.py 生成并六处校验，D198），drill 不自持数字；
+    ConfigMap 取不到或键缺失即抛 DrillAbort，不回落缺省。"""
+    result = subprocess.run(
+        ["kubectl", "get", "configmap", "kvferry-storage-config", "-n", "kvferry",
+         "-o", "jsonpath={.data.spec\\.json}"],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise DrillAbort(f"读取部署存储口径失败: {result.stderr.strip()}")
+    spec = json.loads(result.stdout)
+    missing = [key for key in
+               ("block_bytes", "bytes_per_token", "kv_precision", "alignment_pad")
+               if key not in spec]
+    if missing:
+        raise DrillAbort(f"部署存储 spec.json 缺口径键: {missing}")
+    return {
+        "KVFERRY_KV_SPEC_BLOCK_BYTES": str(spec["block_bytes"]),
+        "KVFERRY_KV_SPEC_BYTES_PER_TOKEN": str(spec["bytes_per_token"]),
+        "KVFERRY_KV_SPEC_PRECISION": str(spec["kv_precision"]),
+        "KVFERRY_KV_SPEC_ALIGNMENT_PAD": str(spec["alignment_pad"]),
+    }
+
+
 def verify_seed_blocks(run_dir: Path, hashes: str) -> tuple[bool, str]:
     """已知答案探针读回比对（M5）：对 seed 块按首块、末块与其余随机抽样经
     drillload verify-read 走 GetBlock 读回，与期望字节逐字节比对，返回比对
@@ -368,6 +398,7 @@ def verify_seed_blocks(run_dir: Path, hashes: str) -> tuple[bool, str]:
         [str(DRILLLOAD_BIN), "verify-read", "-target", f"{storage_ip}:9100",
          "-hash", hashes, "-sample", str(PROBE_SAMPLE_BLOCKS)],
         capture_output=True, text=True, check=False, timeout=120,
+        env=dict(os.environ, **drillload_env()),
     )
     return result.returncode == 0, (result.stdout + result.stderr).strip()
 
@@ -383,6 +414,7 @@ def start_load(args: list[str], out_path: Path) -> subprocess.Popen:
     _LOAD_LOG_HANDLES.append(handle)
     proc = subprocess.Popen(
         [str(DRILLLOAD_BIN), *args], stdout=handle, stderr=subprocess.STDOUT,
+        env=dict(os.environ, **drillload_env()),
     )
     _LOAD_PROCS.append(proc)
     return proc
@@ -726,18 +758,25 @@ def _iso_to_ms(time_str: str) -> int:
         return 0
 
 
-def read_action_ts(record_path: Path) -> int:
-    """首条动作行 ts_ms（D209）：找不到动作行取 0。"""
+def read_action_ts_all(record_path: Path) -> list[int]:
+    """全部动作行 ts_ms 按记录顺序（D209）：找不到动作行返回空列表。"""
     if not record_path.is_file():
-        return 0
+        return []
+    stamps: list[int] = []
     for line in record_path.read_text(encoding="utf-8").splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
         if row.get("events") == [] and row.get("method"):
-            return int(row.get("ts_ms", 0))
-    return 0
+            stamps.append(int(row.get("ts_ms", 0)))
+    return stamps
+
+
+def read_action_ts(record_path: Path) -> int:
+    """首条动作行 ts_ms（D209）：找不到动作行取 0。"""
+    stamps = read_action_ts_all(record_path)
+    return stamps[0] if stamps else 0
 
 
 def read_event_rows(record_path: Path) -> list[dict]:
@@ -808,6 +847,7 @@ def run_kill_storage(run_dir: Path, node: str, record_path: Path) -> tuple[dict,
         [str(DRILLLOAD_BIN), "seed", "-target", f"{storage_ip}:9100",
          "-n", str(SEED_BLOCKS), "-node-id", node],
         capture_output=True, text=True, check=False,
+        env=dict(os.environ, **drillload_env()),
     )
     if seed.returncode != 0:
         raise DrillAbort(f"seed 写块失败: {seed.stderr.strip()}")
@@ -1024,12 +1064,36 @@ def run_cut_heartbeat(run_dir: Path, node: str, record_path: Path, start_iso: st
     healthz_load.wait(timeout=HEARTBEAT_DURATION_S + 60)
     decision_load.wait(timeout=HEARTBEAT_DURATION_S + 60)
     hits = collect.read_hits(hits_path)
-    verdict = judge_segment_and_gate(
-        run_dir, hits, align_upgrade_index(hits, read_action_ts(record_path))
+    action_ts = read_action_ts_all(record_path)
+    cut_ts = action_ts[0] if action_ts else 0
+    cut_index = align_upgrade_index(hits, cut_ts)
+    resume_index = (
+        align_upgrade_index(hits, action_ts[-1]) if len(action_ts) > 1 else 0
     )
+    # 断窗生效判定一（D228）：healthz 读数按 cut 与 resume 两动作时刻切段，
+    # 基线取 cut 前段，断窗段命中率跌破基线阈值才判故障生效；healthz 读数
+    # 行自带 n_input 与 cached_tokens（成功满命中、失败置零），按 token 加权
+    # 口径与数据面路径同一断言写点。基线与断窗断言任一不达即终止整轮，此时
+    # cut 动作已执行、心跳规则仍在，先尽力恢复现场。
+    try:
+        baseline_rate = assert_baseline_ready(hits[:cut_index])
+        assert_segment_cut_effective(
+            hits, cut_index, resume_index, baseline_rate, "断窗段"
+        )
+    except DrillAbort:
+        drill_run(["resume-data-plane", node], record_path)
+        raise
+    verdict = judge_segment_and_gate(run_dir, hits, cut_index)
     window_end = int(time.time() * 1000)
-    counts = decision_log_counts(start_iso, read_action_ts(record_path), window_end)
+    counts = decision_log_counts(start_iso, cut_ts, window_end)
     record.update_run_meta(run_dir, {"decision_log_counts": counts})
+    # 断窗生效判定二（D228）：cut 生效则决策日志必有 node disconnected 打点，
+    # 计数为零说明故障生效但决策无感，场景不通过，终止整轮。
+    if counts["disconnected"] < 1:
+        raise DrillAbort(
+            f"决策日志无失联打点: disconnected 计数 {counts['disconnected']}，"
+            f"故障未生效"
+        )
     return verdict, blockers
 
 

@@ -69,7 +69,23 @@ const (
 	bytesPerTokenEnv = "KVFERRY_KV_SPEC_BYTES_PER_TOKEN"
 	precisionEnv     = "KVFERRY_KV_SPEC_PRECISION"
 	alignmentPadEnv  = "KVFERRY_KV_SPEC_ALIGNMENT_PAD"
+
+	// 演练消息上限：S 档 block_bytes 7.3MB 超 gRPC 默认 4MB，PutBlock 与
+	// GetBlock 的单条消息收发都放开到 64MB。
+	drillMsgLimit = 64 << 20
 )
+
+// dialOpts 汇总演练侧 gRPC 拨号选项：不加密连接加消息上下限，全部连接点
+// 共用，避免单点漏配消息上限。
+func dialOpts() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(drillMsgLimit),
+			grpc.MaxCallSendMsgSize(drillMsgLimit),
+		),
+	}
+}
 
 // 口径精度的合法取值，与 gen_model_spec 的 DTYPE_BYTES 集合一致。
 var validPrecisions = []string{"fp16", "bf16", "fp32", "fp8"}
@@ -176,7 +192,7 @@ func cmdSeed(args []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(*target, dialOpts()...)
 	if err != nil {
 		return fmt.Errorf("连接 %s: %w", *target, err)
 	}
@@ -306,7 +322,7 @@ func actionName(a dapi.DecisionAction) string {
 
 // loadDecision 决策查询命中率：hit_depth 为 cached_tokens，请求失败或超时记零。
 func loadDecision(addr string, hashes []string, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, dialOpts()...)
 	if err != nil {
 		return fmt.Errorf("连接决策 %s: %w", addr, err)
 	}
@@ -338,7 +354,7 @@ func loadDecision(addr string, hashes []string, stop time.Time, interval time.Du
 // loadLookup 直连存储命中率：found 块数为 cached_tokens，调用失败记零；单节点
 // 观测口径，不依赖决策侧连接状态。
 func loadLookup(addr string, hashes []string, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, dialOpts()...)
 	if err != nil {
 		return fmt.Errorf("连接存储 %s: %w", addr, err)
 	}
@@ -375,7 +391,7 @@ func loadFetch(decisionAddr, probeTarget string, dialTimeout time.Duration, hash
 	if probeTarget == "" {
 		return fmt.Errorf("fetch 模式需要 -probe-target")
 	}
-	conn, err := grpc.NewClient(decisionAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(decisionAddr, dialOpts()...)
 	if err != nil {
 		return fmt.Errorf("连接决策 %s: %w", decisionAddr, err)
 	}
@@ -401,7 +417,9 @@ func loadFetch(decisionAddr, probeTarget string, dialTimeout time.Duration, hash
 		if err != nil {
 			line.Detail = "query: " + err.Error()
 		} else {
-			line.OK = true
+			// 命中读数取探测结果映射（注释口径）：探测失败即取回失败，
+			// 决策查询成功不能把探测失败行记成命中。
+			line.OK = probeOk
 			line.Action = actionName(resp.GetAction())
 			line.HitDepth = resp.GetHitDepth()
 		}
@@ -629,7 +647,7 @@ func cmdVerifyRead(args []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(*target, dialOpts()...)
 	if err != nil {
 		return fmt.Errorf("连接 %s: %w", *target, err)
 	}
