@@ -41,6 +41,8 @@ jobs:
           listen: 127.0.0.1:9400
           upstreams:
             - 127.0.0.1:9401
+          drill:
+            events_path: /tmp/drill-events.jsonl
           EOF
       - name: Start fake upstream
         run: |
@@ -63,12 +65,15 @@ jobs:
           sleep 1
       - name: Start gateway
         run: |
-          /tmp/kvferry-gateway --config /tmp/gateway-config.yaml &
+          /tmp/kvferry-gateway --config /tmp/gateway-config.yaml > /tmp/gw.log 2>&1 &
           sleep 2
       - name: Probe gateway health
         run: |
-          code=$(curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:9400/health)
-          test "$code" = 200
+          code=$(curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:9400/health) || true
+          if test "$code" != 200; then
+            cat /tmp/gw.log
+            exit 1
+          fi
       - name: Proxy request through gateway
         run: |
           body=$(curl -sf http://127.0.0.1:9400/data)
