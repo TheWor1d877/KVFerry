@@ -387,6 +387,7 @@ def test_cut_heartbeat_stops_on_baseline_miss(tmp_path, monkeypatch):
     # cut 动作已执行、心跳规则已插入，先补 resume 清理再终止，恢复判定
     # 不执行。
     readings = _heartbeat_readings(True)[1:]
+    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
@@ -427,6 +428,7 @@ def test_cut_heartbeat_stops_when_rate_holds(tmp_path, monkeypatch):
         return {"recovered": True, "recovery_requests": 1}
 
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
         bench.collect, "read_hits", lambda path: _heartbeat_readings(True)
@@ -465,6 +467,7 @@ def test_cut_heartbeat_passes_when_rate_drops(tmp_path, monkeypatch):
         return {"recovered": True, "recovery_requests": 100}
 
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
         bench.collect, "read_hits", lambda path: _heartbeat_readings(False)
@@ -503,6 +506,7 @@ def test_cut_heartbeat_stops_on_zero_disconnected(tmp_path, monkeypatch):
         return {"recovered": True, "recovery_requests": 100}
 
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
         bench.collect, "read_hits", lambda path: _heartbeat_readings(False)
@@ -677,6 +681,33 @@ def test_kill_replica_counts_reroute_bypassed(tmp_path, monkeypatch):
     assert verdict == {"recovered": True, "recovery_requests": 2}
     assert blockers == []
     assert calls["judge"] == 1
+
+
+def test_kill_replica_load_targets_gateway_forwarded_path(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_start_load(args, out_path):
+        captured["args"] = list(args)
+        return FakeProc()
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "kubectl":
+            return subprocess.CompletedProcess(cmd, 0, "1", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+    monkeypatch.setattr(bench, "start_load", fake_start_load)
+    monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 0)
+    monkeypatch.setattr(bench.collect, "read_hits", lambda path: [])
+    monkeypatch.setattr(bench, "judge_and_write",
+                        lambda run_dir, hits, idx: {"recovered": True, "recovery_requests": 0})
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+
+    bench.run_kill_replica(tmp_path, "node-a", tmp_path / "record.jsonl")
+    args = captured["args"]
+    assert args[0] == "load" and args[1] == "-mode" and args[2] == "gateway"
+    target = args[args.index("-target") + 1]
+    assert target.endswith("/v1/models")
 
 
 # ---- M3：main 当段即停跳过采集 + --stage 落位 ----
@@ -1083,7 +1114,8 @@ def test_read_gpu_memory_sums_cards_and_marks_unavailable():
     }
 
 
-def test_count_processes_matches_component_patterns():
+def test_count_processes_matches_component_patterns(monkeypatch):
+    monkeypatch.setattr(bench, "_REPLICA_FORM", "mock")
     ps_output = "\n".join([
         "vllm serve qwen3 --served-model-name kvferry-replica-mock --port 8000",
         "/usr/bin/python3 EngineCore_host kvferry-replica-mock",
@@ -1096,6 +1128,15 @@ def test_count_processes_matches_component_patterns():
     assert bench.count_processes(ps_output="") == {
         "storage": 0, "replica": 0, "decision": 0,
     }
+
+
+def test_process_patterns_follow_replica_form(monkeypatch):
+    monkeypatch.setattr(bench, "_REPLICA_FORM", "real")
+    assert bench.process_patterns()["replica"] == bench.REPLICA_PROC_PATTERN
+    assert bench.component_label("replica") == "kvferry-replica"
+    monkeypatch.setattr(bench, "_REPLICA_FORM", "mock")
+    assert bench.process_patterns()["replica"] == "kvferry-replica-mock"
+    assert bench.component_label("replica") == "kvferry-replica-mock"
 
 
 def test_take_resource_snapshot_fields_without_empty_values():
@@ -1204,6 +1245,7 @@ def test_run_lifecycle_rehearsal_blocks_beyond_tolerance(tmp_path, monkeypatch):
 
 
 def test_run_lifecycle_rehearsal_stops_on_restart_loop_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "_REPLICA_FORM", "mock")
     bench.record.write_run_meta(tmp_path, {"resource_baseline": _rehearsal_baseline(
         {"storage": 1, "replica": 2, "decision": 1})})
     wait_calls = []

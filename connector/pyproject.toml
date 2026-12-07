@@ -17,7 +17,7 @@ version = "0.2.0"
 description = "KVFerry KV 传输引擎 connector，嵌入 vLLM 引擎进程做命中装配与块传输"
 requires-python = ">=3.12"
 dependencies = [
-    "protobuf>=4",
+    "protobuf>=7",
     "grpcio>=1.60",
 ]
 

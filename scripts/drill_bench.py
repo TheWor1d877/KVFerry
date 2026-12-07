@@ -109,6 +109,9 @@ INTERVAL_MS = 200
 SEED_BLOCKS = 8
 PROBE_SAMPLE_BLOCKS = 3
 BASELINE_SEGMENT_S = 40
+# cut-data-plane 的基线段时长：40s 在 200ms 间隔下恰好 200 条，零余量，远端
+# fetch 启动延迟波动 0.2s 即跌破 D192 基线 200；取 60s 给 50% 余量。
+CUT_BASELINE_S = 60
 CUT_SEGMENT_S = 60
 RECOVER_SEGMENT_S = 40
 REHEARSAL_COMPONENT_LABELS = {
@@ -121,6 +124,46 @@ COMPONENT_PROCESS_PATTERNS = {
     "replica": "kvferry-replica-mock",
     "decision": "kvferry-decision",
 }
+# 副本部署形态（D222）：mock 形态副本组件 kvferry-replica-mock 双副本，real
+# 形态真副本 StatefulSet kvferry-replica，引擎进程命令行携模型目录路径。
+REPLICA_STS_NAMES = {"mock": "kvferry-replica-mock", "real": "kvferry-replica"}
+REPLICA_PROC_PATTERN = "/models/qwen3-1.7b"
+_REPLICA_FORM = None
+
+
+def replica_form() -> str:
+    """副本部署形态探测（结果缓存一轮）：集群内存在真副本 StatefulSet
+    kvferry-replica 即 real 形态，否则 mock 形态。"""
+    global _REPLICA_FORM
+    if _REPLICA_FORM is None:
+        result = subprocess.run(
+            ["kubectl", "get", "sts", "-n", NAMESPACE,
+             REPLICA_STS_NAMES["real"], "--no-headers"],
+            capture_output=True, text=True, check=False,
+        )
+        _REPLICA_FORM = "real" if result.returncode == 0 else "mock"
+    return _REPLICA_FORM
+
+
+def replica_component() -> str:
+    """副本组件 app 标签按部署形态取：real 形态真副本 kvferry-replica，
+    mock 形态 kvferry-replica-mock（D222）。"""
+    return REPLICA_STS_NAMES[replica_form()]
+
+
+def component_label(component: str) -> str:
+    """组件 app 标签按形态解析：replica 键随部署形态取，其余组件固定映射。"""
+    return replica_component() if component == "replica" \
+        else REHEARSAL_COMPONENT_LABELS[component]
+
+
+def process_patterns() -> dict[str, str]:
+    """组件进程匹配串按形态解析：real 形态副本引擎进程命令行携模型目录
+    路径，匹配串取 REPLICA_PROC_PATTERN；其余组件与 mock 形态取常量映射。"""
+    resolved = dict(COMPONENT_PROCESS_PATTERNS)
+    if replica_form() == "real":
+        resolved["replica"] = REPLICA_PROC_PATTERN
+    return resolved
 ENV_VRAM_TOLERANCE_MIB = "KVFERRY_DRILL_VRAM_TOLERANCE_MIB"
 ENV_PROC_TOLERANCE = "KVFERRY_DRILL_PROC_TOLERANCE"
 VRAM_TOLERANCE_MIB_DEFAULT = 512
@@ -556,7 +599,7 @@ def count_processes(
     """按组件统计宿主进程数（M9 资源回比）：ps 全量命令行输出逐行包含组件
     匹配串即计一条，覆盖 kind 节点容器内的引擎与决策进程（宿主进程表可见）。
     ``ps_output`` 传入时直接统计该文本，供单测注入；ps 不可用时各组件记 0。"""
-    resolved = COMPONENT_PROCESS_PATTERNS if patterns is None else patterns
+    resolved = process_patterns() if patterns is None else patterns
     if ps_output is None:
         try:
             result = subprocess.run(
@@ -642,7 +685,7 @@ def run_lifecycle_rehearsal(
     退出码非零时先尽力等待组件回 Ready 恢复现场再终止。"""
     rc = drill_run(["restart-loop", node, component, str(times)], record_path)
     if rc != 0:
-        wait_pod_ready(REHEARSAL_COMPONENT_LABELS[component])
+        wait_pod_ready(component_label(component))
         raise DrillAbort(f"restart-loop 动作退出码 {rc}")
     baseline = record.read_run_meta(run_dir).get("resource_baseline") or {}
     if not baseline:
@@ -878,7 +921,10 @@ def run_kill_replica(run_dir: Path, node: str, record_path: Path) -> tuple[dict,
     blockers: list[str] = []
     hits_path = run_dir / "hits.jsonl"
     load = start_load(
-        ["load", "-mode", "gateway", "-target", "http://127.0.0.1:19000/",
+        # 网关负载路径取 /v1/models：网关自身 /health 不走转发（D23），测不到
+        # 副本摘除语义；vLLM 的 /v1/models GET 200，mock 副本任意路径 200
+        # （D196），两形态都经网关转发到副本。
+        ["load", "-mode", "gateway", "-target", "http://127.0.0.1:19000/v1/models",
          "-out", str(hits_path), "-interval-ms", str(INTERVAL_MS),
          "-duration-s", "150", "-session", f"drill-{int(time.time())}"],
         run_dir / "gateway_load.log",
@@ -887,14 +933,23 @@ def run_kill_replica(run_dir: Path, node: str, record_path: Path) -> tuple[dict,
     rc = drill_run(["kill-replica", node], record_path)
     if rc != 0:
         raise DrillAbort(f"kill-replica 动作退出码 {rc}")
+    # 副本恢复等待按部署形态取 StatefulSet 名，期望 Ready 数取 sts 的
+    # spec.replicas，不硬编码副本数。
+    sts = replica_component()
+    want = subprocess.run(
+        ["kubectl", "get", "sts", "-n", NAMESPACE, sts,
+         "-o", "jsonpath={.spec.replicas}"],
+        capture_output=True, text=True, check=False,
+    )
+    expected = want.stdout.strip() or "1"
     deadline = time.time() + 150
     while time.time() < deadline:
         result = subprocess.run(
-            ["kubectl", "get", "sts", "-n", NAMESPACE, "kvferry-replica-mock",
+            ["kubectl", "get", "sts", "-n", NAMESPACE, sts,
              "-o", "jsonpath={.status.readyReplicas}"],
             capture_output=True, text=True, check=False,
         )
-        if result.stdout.strip() == "2":
+        if result.stdout.strip() == expected:
             break
         time.sleep(3)
     load.wait(timeout=REPLICA_DURATION_S + 90)
@@ -997,7 +1052,7 @@ def run_cut_data_plane(run_dir: Path, node: str, record_path: Path) -> tuple[dic
     # 恢复段（resume 后连通），读数追加进同一文件形成连续命中率序列；
     # 每段结束做命中断言（M3），断言不达即终止整轮，后续段不执行。
     run_fetch_segment(run_dir, node, remote_bin, remote_hits,
-                      decision_addr, probe_target, BASELINE_SEGMENT_S, 400)
+                      decision_addr, probe_target, CUT_BASELINE_S, 400)
     baseline_hits = fetch_remote_hits(node, remote_hits)
     baseline_rate = assert_baseline_ready(baseline_hits)
     rc = drill_run(["cut-data-plane", node], record_path)
@@ -1036,8 +1091,30 @@ def run_cut_data_plane(run_dir: Path, node: str, record_path: Path) -> tuple[dic
     return verdict, blockers
 
 
+def wait_decision_healthy(timeout_s: int = 90) -> None:
+    """heartbeat 轮前置（D87）：决策 /healthz 必须就绪（重建窗口关闭且无失联
+    节点）。前一轮演练的失联滞回未消时 healthz 返回 503，heartbeat 基线段必然
+    不达；轮询到 200 为止，超时即终止整轮并列出前置原因。"""
+    deadline = time.time() + timeout_s
+    url = f"http://127.0.0.1:{PF_ADMIN_PORT}/healthz"
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                if resp.status == 200:
+                    return
+        except (OSError, urllib.error.URLError):
+            pass
+        if time.time() >= deadline:
+            raise DrillAbort(
+                f"heartbeat 前置不满足: 决策 /healthz 在 {timeout_s}s 内未就绪"
+                "（D87：存在失联节点），上一轮演练的失联滞回未消或节点真实失联"
+            )
+        time.sleep(3)
+
+
 def run_cut_heartbeat(run_dir: Path, node: str, record_path: Path, start_iso: str) -> tuple[dict, list[str]]:
     blockers: list[str] = []
+    wait_decision_healthy()
 
     hits_path = run_dir / "hits.jsonl"
     dec_path = run_dir / "decision_hits.jsonl"

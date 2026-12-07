@@ -1,5 +1,8 @@
 # 真副本引擎镜像（D222）：底座官方 vLLM v0.34.0，connector 以 wheel 形式
-# 安装进引擎 Python 环境（R134），构建入口 scripts/cluster.sh。
-FROM vllm/vllm-openai:v0.34.0
+# 安装进引擎 Python 环境（R134），构建入口 scripts/cluster.sh。底座可换：
+# 自带 vLLM 镜像（含改造版）经 --build-arg BASE_IMAGE=<镜像名> 注入，缺省
+# 取官方镜像；connector 只叠加 Python 包不改引擎代码。
+ARG BASE_IMAGE=vllm/vllm-openai:v0.34.0
+FROM ${BASE_IMAGE}
 COPY connector/ /build/kvferry-connector/
 RUN pip install --no-cache-dir /build/kvferry-connector/ && rm -rf /build

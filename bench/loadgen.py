@@ -1339,7 +1339,7 @@ def judge_pressure(
             reason = "高压档要求队列非空占比达到 95% 且连续非空不少于 30 秒"
     elif load_tier == "low":
         ok = busy_ratio < config.LOW_LOAD_MAX_BUSY_RATIO
-        reason = None if ok else "低压档要求队列非空占比低于 10%"
+        reason = None if ok else "低压档要求队列非空占比低于 20%"
     else:
         return {"ok": False, "reason": f"未知压力档: {load_tier}"}
     result = {

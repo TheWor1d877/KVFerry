@@ -467,7 +467,7 @@ def test_run_layered_check_keeps_quarantine_rounds(bench, tmp_path, monkeypatch)
         )
         return {
             "valid": False,
-            "reasons": ["低压档要求队列非空占比低于 10%"],
+            "reasons": ["低压档要求队列非空占比低于 20%"],
             "run_dir": str(
                 bench.config.round_dir("S", group, cell.cell_id, "hot", rep)
             ),

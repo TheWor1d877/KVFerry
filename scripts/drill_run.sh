@@ -103,12 +103,22 @@ delete_pods_on_node() { # delete_pods_on_node <节点名> <app 标签值>
   echo "drill_run: 已删除节点 $node 上的 $app Pod: $pods"
 }
 
+# replica_app_label 副本组件 app 标签按部署形态取（D222）：集群内存在真副本
+# StatefulSet kvferry-replica 即 real 形态，否则 mock 副本 kvferry-replica-mock。
+replica_app_label() {
+  if kubectl get sts -n "$NAMESPACE" kvferry-replica >/dev/null 2>&1; then
+    echo "kvferry-replica"
+  else
+    echo "kvferry-replica-mock"
+  fi
+}
+
 # component_app_label 组件短名映射 Pod app 标签（M9 restart-loop）：storage、
-# replica、decision 三个短名，其余值判参数非法。
+# replica、decision 三个短名，其余值判参数非法；replica 随部署形态取。
 component_app_label() { # component_app_label <组件短名>
   case "$1" in
     storage) echo "kvferry-storage" ;;
-    replica) echo "kvferry-replica-mock" ;;
+    replica) replica_app_label ;;
     decision) echo "kvferry-decision" ;;
     *) usage_exit 2 ;;
   esac
@@ -262,7 +272,7 @@ main() {
       append_action_line "$node" "$action"
       case "$action" in
         kill-storage) delete_pods_on_node "$node" kvferry-storage ;;
-        kill-replica) delete_pods_on_node "$node" kvferry-replica-mock ;;
+        kill-replica) delete_pods_on_node "$node" "$(replica_app_label)" ;;
         cut-data-plane) cut_data_plane "$node" "${2:-}" ;;
         resume-data-plane) resume_data_plane "$node" ;;
       esac
