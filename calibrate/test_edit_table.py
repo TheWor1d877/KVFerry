@@ -191,6 +191,7 @@ def test_rewrite_manifest_matches_write_version_format(tmp_path):
         assert manifest["files"][name]["version"] == payload["version"] == final.name
         assert tables._sha256_file(final / name) == manifest["files"][name]["sha256"]
 
+
 def test_edit_rdma_caliber_path(tmp_path):
     # D133、D236：rdma 行的 caliber 是既有字段，编辑合法路径改值后重算 manifest
     # 且加载校验通过，行口径随改动落盘
