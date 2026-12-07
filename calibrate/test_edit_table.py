@@ -190,3 +190,41 @@ def test_rewrite_manifest_matches_write_version_format(tmp_path):
         payload = json.loads((final / name).read_text(encoding="utf-8"))
         assert manifest["files"][name]["version"] == payload["version"] == final.name
         assert tables._sha256_file(final / name) == manifest["files"][name]["sha256"]
+
+def test_edit_rdma_caliber_path(tmp_path):
+    # D133、D236：rdma 行的 caliber 是既有字段，编辑合法路径改值后重算 manifest
+    # 且加载校验通过，行口径随改动落盘
+    source = _make_tables()
+    source.t1["rdma-pinned"] = tables.PathFit(
+        bandwidth_gib_s_median=3.0,
+        bandwidth_gib_s_p25=2.7,
+        fixed_cost_s_median=3e-4,
+        fixed_cost_s_p25=3.3e-4,
+        min_block_mib=8,
+        min_block_s_median=9e-4,
+        min_block_s_p25=9.5e-4,
+        caliber="soft-roce",
+    )
+    root = tmp_path / "tables"
+    final = tables.write_version(root, source)
+    code = edit_table.main(
+        ["--dir", str(final), "--set", "t1_fetch.json:t1.rdma-pinned.caliber=hardware"]
+    )
+    assert code == 0
+    loaded = tables.CostTables.load(root, final.name)
+    assert loaded.t1["rdma-pinned"].caliber == "hardware"
+    # 未改字段原样保留
+    assert loaded.t1["rdma-pinned"].bandwidth_gib_s_p25 == 2.7
+
+
+def test_edit_caliber_missing_leaf_exits_1(tmp_path):
+    # D133：字段路径必须指向既有字段，不新建键——非 RDMA 行对象不带 caliber 键，
+    # 对它编辑 caliber 报字段不存在，退出码 1，目录内容不变
+    final = _write_baseline(tmp_path)
+    before = _snapshot(final)
+    code = edit_table.main(
+        ["--dir", str(final), "--set", "t1_fetch.json:t1.dram.caliber=hardware"]
+    )
+    assert code == 1
+    assert _snapshot(final) == before
+    tables.CostTables.load(final.parent, final.name)

@@ -50,7 +50,7 @@ func TestDeadlineFormulaHandCalculation(t *testing.T) {
 
 // TestDeadlineTransmitTermReusesRetrieveCost 覆盖期限第二项复用包内 retrieveCost
 // 传输账：期限与同一决策输出的 RetrieveSec 同源一致（D71）。
-// 手算：传输账 = 1.2101（同上）；等待项 = 2 × 0.04 × 1.5 = 0.12；
+// 手算：传输账 = 1.2101（块输入同 TestDeadlineFormulaHandCalculation）；等待项 = 2 × 0.04 × 1.5 = 0.12；
 // 期限 = 100000 + round((0.12 + 1.2101 × 1.5) × 1000) + 1200（D177）= 103135。
 func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
 	a := New(newFake())

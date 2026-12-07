@@ -329,6 +329,13 @@ def test_build_t1_rdma_rows_and_mr_record(monkeypatch):
     fake, calls = _make_fake()
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     monkeypatch.setattr(fetchbench, "_RDMA_SINK", "10.0.0.1:4791")
+    # D180：探针装配判据要求 _RDMA_MEASURE 非空；本测试以假 measure_block
+    # 覆盖全路径，注入的探针测量不被触达
+    monkeypatch.setattr(
+        fetchbench,
+        "_RDMA_MEASURE",
+        lambda path, block_mib, reps: [_linear(block_mib)] * reps,
+    )
     mr_calls: list[int] = []
 
     def fake_mr(register_bytes: int) -> float:
@@ -359,6 +366,11 @@ def test_mr_registration_not_in_path_fit(monkeypatch):
     fake, _ = _make_fake()
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     monkeypatch.setattr(fetchbench, "_RDMA_SINK", "10.0.0.1:4791")
+    monkeypatch.setattr(
+        fetchbench,
+        "_RDMA_MEASURE",
+        lambda path, block_mib, reps: [_linear(block_mib)] * reps,
+    )
     monkeypatch.setattr(fetchbench, "_MR_MEASURE", lambda _bytes: 10.0)
     t1, mr = fetchbench.build_t1_with_mr(None)
     assert mr is not None
@@ -382,32 +394,113 @@ def test_build_t1_skips_rdma_without_sink(monkeypatch, capsys):
     assert "跳过 rdma-pinned" in err
 
 
-def test_software_roce_integration_not_in_t1(monkeypatch, capsys):
-    # 软件 RoCE 产出只记联调记录，不写进 t1 收益行
-    def fake_rdma(path: str, block_mib: int, reps: int) -> list[float]:
+def _fake_rdma_measure(calls: list[tuple[str, int]] | None = None):
+    def measure(path: str, block_mib: int, reps: int) -> list[float]:
+        if calls is not None:
+            calls.append((path, block_mib))
         center = _linear(block_mib)
         return [center] * reps
 
-    monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", fake_rdma)
-    monkeypatch.setattr(fetchbench, "_RDMA_SINK", None)
-    records = fetchbench.probe_roce_integration()
-    assert [record.path for record in records] == ["rdma-hbm", "rdma-pinned"]
-    assert records[0].block_mib == 64
-    assert len(records[0].elapsed_s) == fetchbench.MEASURE_REPS
-    assert "联调" in capsys.readouterr().err
+    return measure
+
+
+def _patch_probe_measure(monkeypatch, fake, rdma_measure) -> None:
+    # 非 RDMA 路径走假测量，RDMA 路径落回真 measure_block 经注入的探针测量（D180）
+    real_measure = fetchbench.measure_block
+
+    def measure(path, block_mib, reps=fetchbench.MEASURE_REPS):
+        if path in fetchbench.RDMA_PATHS:
+            return real_measure(path, block_mib, reps)
+        return fake(path, block_mib, reps)
+
+    monkeypatch.setattr(fetchbench, "measure_block", measure)
+    monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", rdma_measure)
+
+
+def test_soft_roce_caliber_row_in_t1(monkeypatch):
+    # D180/D236：soft-roce 口径实测照常进 T1，两行 caliber 标 soft-roce，其余行不带口径
+    fake, calls = _make_fake()
+    rdma_calls: list[tuple[str, int]] = []
+    _patch_probe_measure(monkeypatch, fake, _fake_rdma_measure(rdma_calls))
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", "127.0.0.1:4791")
+    monkeypatch.setattr(fetchbench, "_RDMA_CALIBER", "soft-roce")
+    monkeypatch.setattr(fetchbench, "_MR_MEASURE", lambda _bytes: 0.004)
+    t1, mr = fetchbench.build_t1_with_mr(None)
+    assert set(t1) == {
+        "dram",
+        "nvme-direct",
+        "nvme-staged",
+        "tcp-loopback",
+        "rdma-hbm",
+        "rdma-pinned",
+    }
+    for path in fetchbench.RDMA_PATHS:
+        assert [b for p, b in rdma_calls if p == path] == [8, 64, 256, 1024, 4096]
+        assert t1[path].caliber == "soft-roce"
+        assert t1[path].bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)
+    assert t1["dram"].caliber is None
+    assert mr is not None
+
+
+def test_rdma_caliber_injection_into_rows(monkeypatch):
+    # D236/D237：探针注入后 measure_block 走探针测量，行口径随注入值标注
+    rdma_calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", "127.0.0.1:4791")
+    monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", _fake_rdma_measure(rdma_calls))
+    monkeypatch.setattr(fetchbench, "_RDMA_CALIBER", "hardware")
+    sample = fetchbench.measure_block("rdma-pinned", 8, reps=3)
+    assert sample.path == "rdma-pinned"
+    assert sample.elapsed_s == (_linear(8),) * 3
+    assert rdma_calls == [("rdma-pinned", 8)]
+    fit = fetchbench.remeasure_path("rdma-hbm", None)
+    assert fit.caliber == "hardware"
+
+
+def test_rdma_hbm_skipped_without_peermem(monkeypatch, capsys):
+    # D240：无 peermem 支持跳过 rdma-hbm 记原因，不产占位数据；rdma-pinned 照常产出
+    from rdma_probe import PeerMemUnavailableError
+
+    def measure(path, block_mib, reps):
+        if path == "rdma-hbm":
+            raise PeerMemUnavailableError("显存 MR 注册失败，无 peermem 支持（D240）")
+        center = _linear(block_mib)
+        return [center] * reps
+
     fake, _ = _make_fake()
+    _patch_probe_measure(monkeypatch, fake, measure)
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", "127.0.0.1:4791")
+    monkeypatch.setattr(fetchbench, "_MR_MEASURE", lambda _bytes: 0.004)
+    t1, mr = fetchbench.build_t1_with_mr(None)
+    assert "rdma-hbm" not in t1
+    assert "rdma-pinned" in t1
+    assert t1["rdma-pinned"].bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)
+    assert mr is not None
+    err = capsys.readouterr().err
+    assert "跳过 rdma-hbm" in err
+    assert "无 peermem 支持" in err
+
+
+def test_rdma_skipped_without_probe(monkeypatch, capsys):
+    # D180/D237：sink 已配置但探针未装配（设备缺失）时行按缺装置跳过
+    fake, calls = _make_fake()
     monkeypatch.setattr(fetchbench, "measure_block", fake)
+    monkeypatch.setattr(fetchbench, "_RDMA_SINK", "127.0.0.1:4791")
+    monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", None)
     t1 = fetchbench.build_t1(None)
     assert "rdma-hbm" not in t1
     assert "rdma-pinned" not in t1
+    assert all(path not in fetchbench.RDMA_PATHS for path, _ in calls)
+    err = capsys.readouterr().err
+    assert "跳过 rdma-hbm" in err
+    assert "跳过 rdma-pinned" in err
+    assert "探针未装配" in err
 
 
-def test_software_roce_placeholders_raise(monkeypatch):
-    # D180/D181：verbs 客户端未接入，未注入测量时占位实现报错提醒
-    with pytest.raises(RuntimeError, match="软件 RoCE 占位实现"):
-        fetchbench.measure_rdma_software_roce("rdma-hbm", 8)
-    with pytest.raises(RuntimeError, match="软件 RoCE 占位实现"):
-        fetchbench.measure_mr_registration_software_roce(1024)
+def test_measure_rdma_without_probe_raises(monkeypatch):
+    # D180/D237：探针未装配时直调 RDMA 测量报错提醒
     monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", None)
-    with pytest.raises(RuntimeError, match="软件 RoCE 占位实现"):
+    with pytest.raises(RuntimeError, match="RDMA 探针未装配"):
         fetchbench.measure_block("rdma-pinned", 8)
+    monkeypatch.setattr(fetchbench, "_MR_MEASURE", None)
+    with pytest.raises(RuntimeError, match="MR 注册探针未装配"):
+        fetchbench._measure_mr_registration()

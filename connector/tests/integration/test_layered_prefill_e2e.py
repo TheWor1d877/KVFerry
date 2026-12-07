@@ -29,7 +29,7 @@ MODEL = Path("/home/howardhe/models/Qwen2.5-0.5B-Instruct")
 pytestmark = [
     pytest.mark.skipif(
         os.environ.get("KVFERRY_RUN_E2E") != "1",
-        reason="端到端联调默认关闭，设 KVFERRY_RUN_E2E=1 开启",
+        reason="端到端验证默认关闭，设 KVFERRY_RUN_E2E=1 开启",
     ),
     pytest.mark.skipif(not MODEL.exists(), reason=f"模型目录不存在: {MODEL}"),
 ]

@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -37,6 +37,8 @@ _UNKNOWN = "unknown"
 _COLLISION_RETRIES = 3
 _GIB_BYTES = 1024**3
 _MIB_BYTES = 1024**2
+# D236：带行口径字段的两行，旧版本目录缺 caliber 键时按 hardware 兼容加载
+_CALIBER_ROWS = ("rdma-hbm", "rdma-pinned")
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ class PathFit:
     min_block_mib: int  # 最小档字节，直测档
     min_block_s_median: float  # 最小档实测耗时，秒
     min_block_s_p25: float
+    caliber: str | None = None  # D236：行口径 hardware 或 soft-roce，非 RDMA 行为空
 
 
 @dataclass(frozen=True)
@@ -129,10 +132,11 @@ class CostTables:
             block_tokens=int(head["block_tokens"]),
             acs_status=str(head.get("acs_status", _UNKNOWN)),
         )
-        t1 = {path: PathFit(**body) for path, body in head["t1"].items()}
+        t1 = {path: _load_path_fit(path, body) for path, body in head["t1"].items()}
         # 写方向列缺省空：旧版本目录无 t1_write 键时按空列加载（D39）
         t1_write = {
-            path: PathFit(**body) for path, body in head.get("t1_write", {}).items()
+            path: _load_path_fit(path, body)
+            for path, body in head.get("t1_write", {}).items()
         }
         mr_payload = head.get("mr_registration")
         mr_registration = (
@@ -290,6 +294,22 @@ def rewrite_manifest(version_dir: Path) -> dict[str, dict[str, str]]:
     return manifest
 
 
+def _load_path_fit(path: str, body: dict) -> PathFit:
+    fit = PathFit(**body)
+    if fit.caliber is None and path in _CALIBER_ROWS:
+        # D236：两行缺 caliber 键按 hardware 兼容加载，旧版本目录不拒绝
+        return replace(fit, caliber="hardware")
+    return fit
+
+
+def _pathfit_payload(fit: PathFit) -> dict:
+    # D236：口径为空的行对象不写 caliber 键
+    payload = asdict(fit)
+    if payload.get("caliber") is None:
+        payload.pop("caliber", None)
+    return payload
+
+
 def _resolve_version_dir(table_root: Path, declared_version: str) -> Path:
     if declared_version != _UNKNOWN:
         version_dir = table_root / declared_version
@@ -330,8 +350,10 @@ def _table_payloads(tables: CostTables) -> dict[str, dict[str, object]]:
     return {
         T1_FILE: {
             **base,
-            "t1": {path: asdict(fit) for path, fit in tables.t1.items()},
-            "t1_write": {path: asdict(fit) for path, fit in tables.t1_write.items()},
+            "t1": {path: _pathfit_payload(fit) for path, fit in tables.t1.items()},
+            "t1_write": {
+                path: _pathfit_payload(fit) for path, fit in tables.t1_write.items()
+            },
             # D181：MR 注册耗时落 t1 表附加字段，不进拟合与固定开销
             "mr_registration": (
                 asdict(tables.mr_registration)

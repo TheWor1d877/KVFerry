@@ -3,7 +3,11 @@
 每完成一项改变交付镜像内容的改动就补一条，写在 `## 未发布` 下，先不写版本号；发版时把该节标题改成 `## [vX.Y.Z] - 日期`。
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 
-## 未发布
+## [v0.3.0] - 2026-12-07
+
+- 存储节点传输面新增真实 verbs 装配器与 RDMA READ 数据面（D184、D185、R139-R141）：cgo 封装 libibverbs 最小调用集（build tag linux && cgo），装配按 transfer_path=rdma 建 RC QP 与暂存注册区，40 字节定长帧交换 QP 参数（与标定探针同协议），块读经 RDMA READ 条带化完成，单 WR 载荷上限 2 GiB 超限拆段，完成事件校验按落点分档（主机档 CRC 比对、显存档直通），回执直接注销、撤读与 rkey 超期走延迟宽限；RDMA 不可用时装配报错退出不退化 TCP（D121）
+- 存储节点新增四个 RDMA 配置键（D60）：rdma_qp_count、rdma_cq_poll_batch、rdma_stripe_threshold_mib、rdma_hbm_pool_mib，缺省取标定回填前的保守值，非法值启动期拒绝并回指键名
+- 决策服务决策记录新增 path_row 字段（D84）：记录取回账来源表行键，装配 rdma 路径时记录 rdma-pinned 行来源（D183），表行带口径字段（hardware/soft-roce）照常比较，缺行改用另一条 RDMA 行
 
 ## [v0.2.0] - 2026-12-06
 

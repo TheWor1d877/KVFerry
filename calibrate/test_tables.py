@@ -294,3 +294,47 @@ def test_replay_missing_path_falls_back_to_recompute():
     )
     assert flips == 0
     assert ttft_sum == pytest.approx(expected)
+
+
+def test_caliber_roundtrip(tmp_path):
+    # D236：RDMA 行 caliber 落盘与加载还原；口径为空的行对象不写该键
+    source = _make_tables()
+    source.t1["rdma-pinned"] = tables.PathFit(
+        bandwidth_gib_s_median=3.0,
+        bandwidth_gib_s_p25=2.8,
+        fixed_cost_s_median=2e-4,
+        fixed_cost_s_p25=2.2e-4,
+        min_block_mib=8,
+        min_block_s_median=9e-4,
+        min_block_s_p25=9.5e-4,
+        caliber="soft-roce",
+    )
+    root = tmp_path / "tables"
+    final = tables.write_version(root, source)
+    payload = json.loads((final / tables.T1_FILE).read_text(encoding="utf-8"))
+    assert payload["t1"]["rdma-pinned"]["caliber"] == "soft-roce"
+    assert "caliber" not in payload["t1"]["dram"]
+    loaded = tables.CostTables.load(root, final.name)
+    assert loaded.t1["rdma-pinned"].caliber == "soft-roce"
+    assert loaded.t1["dram"].caliber is None
+
+
+def test_old_table_without_caliber_loads_hardware(tmp_path):
+    # D236：旧版本目录两行缺 caliber 键按 hardware 兼容加载，不拒绝
+    root = tmp_path / "tables"
+    final = tables.write_version(root, _make_tables())
+    payload = json.loads((final / tables.T1_FILE).read_text(encoding="utf-8"))
+    payload["t1"]["rdma-hbm"] = {
+        "bandwidth_gib_s_median": 2.0,
+        "bandwidth_gib_s_p25": 1.9,
+        "fixed_cost_s_median": 3e-4,
+        "fixed_cost_s_p25": 3.3e-4,
+        "min_block_mib": 8,
+        "min_block_s_median": 8e-4,
+        "min_block_s_p25": 8.4e-4,
+    }
+    (final / tables.T1_FILE).write_text(tables._json_text(payload), encoding="utf-8")
+    tables.rewrite_manifest(final)
+    loaded = tables.CostTables.load(root, final.name)
+    assert loaded.t1["rdma-hbm"].caliber == "hardware"
+    assert loaded.t1["dram"].caliber is None

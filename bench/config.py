@@ -188,7 +188,7 @@ DEFAULT_MODE = "all"
 DEFAULT_GROUP = "native-cold"
 # warmup 与紧随其后的对照轮之间的清单同步窗（秒）：warmup 尾批写块的
 # manifest 事件还在向决策服务传播，立即开轮会命中未就绪的块，装配
-# load_error 打崩引擎（冒烟实测，详见 11.3 覆盖缺口）。
+# load_error 打崩引擎（冒烟实测）。
 WARMUP_SETTLE_S = 5.0
 
 # 决策误差复核对照驱动（步骤 7）与逐轮产物按 stage 分根：bench 根取 data_root

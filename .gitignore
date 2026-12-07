@@ -12,3 +12,7 @@ docs/rdma-plan.md
 scripts/drillload/drillload
 connector/build/
 *.egg-info/
+
+# 编译产物
+storage/kvferry-storage
+storage/kvferry-storage.exe
