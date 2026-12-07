@@ -185,7 +185,7 @@ DEFAULT_REPS = 2
 DEFAULT_SEED = 0
 DEFAULT_CELL = "all"
 DEFAULT_MODE = "all"
-DEFAULT_GROUP = "native"
+DEFAULT_GROUP = "native-cold"
 # warmup 与紧随其后的对照轮之间的清单同步窗（秒）：warmup 尾批写块的
 # manifest 事件还在向决策服务传播，立即开轮会命中未就绪的块，装配
 # load_error 打崩引擎（冒烟实测，详见 11.3 覆盖缺口）。
@@ -354,6 +354,55 @@ STORAGE_GROUPS = (
     "no-layered",
 )
 
+# 族定义（D231）：族 ID 到组态集与格集的映射，组态取组态名（D232）、格取格
+# ID；每格每态默认跑 DEFAULT_REPS 轮。调试臂 fetch-all 与 recompute-all 不进
+# 族跑法（D234），归因时经 run 的 --group 按需单跑。
+FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
+    "baseline": {
+        "configs": ("native-cold", "native-warm"),
+        "cells": (
+            "p50-lenmid-low",
+            "p50-lenmid-high",
+            "p50-lenlong-low",
+            "p50-lenlong-high",
+        ),
+    },
+    "compare": {
+        "configs": (
+            "sticky-static-cold",
+            "sticky-static-warm",
+            "connector-cold",
+            "connector-warm",
+            "kvferry-cold",
+            "kvferry-warm",
+        ),
+        "cells": (
+            "p50-lenmid-low",
+            "p50-lenmid-high",
+            "p50-lenlong-low",
+            "p50-lenlong-high",
+        ),
+    },
+    "overlap": {
+        "configs": (
+            "overlap-cold",
+            "overlap-warm",
+            "serial-cold",
+            "serial-warm",
+        ),
+        "cells": ("p50-lenlong-low",),
+    },
+    "layered": {
+        "configs": (
+            "layered-cold",
+            "layered-warm",
+            "no-layered-cold",
+            "no-layered-warm",
+        ),
+        "cells": ("p50-lenmid-low", "p50-lenmid-high"),
+    },
+}
+
 SUMMARY_COLUMNS = (
     "tier",
     "group",
@@ -475,6 +524,31 @@ def resolve_group(group: str) -> str:
     if group not in GROUPS:
         raise ValueError(f"未知组: {group}（取值 {'/'.join(GROUPS)}/all）")
     return group
+
+
+def parse_group_config(config_name: str) -> tuple[str, str]:
+    """组态名解析（D232）：`<基组名>-cold` 或 `<基组名>-warm` 解析出
+    (基组名, 态)。基组名本身可含连字符（如 sticky-static），从尾部切
+    `-cold` / `-warm` 后缀；基组不存在、态缺失或态非 cold/warm 抛
+    ValueError。副本装配按基组名执行，与冷热无关。"""
+    name = config_name.strip()
+    base, sep, mode = name.rpartition("-")
+    if sep and mode in ("cold", "warm") and base in GROUPS:
+        return base, mode
+    raise ValueError(
+        f"未知组态名: {config_name!r}（格式 <基组名>-cold 或 "
+        f"<基组名>-warm，合法基组 {'/'.join(GROUPS)}）"
+    )
+
+
+# 族表自检：组态名须解析出合法基组与态、格 ID 须在格表内，手工改族表破
+# 自洽在 import 期即失败，不留到跑批。
+for _family_id, _family_spec in FAMILIES.items():
+    for _config_name in _family_spec["configs"]:
+        parse_group_config(_config_name)
+    for _cell_id in _family_spec["cells"]:
+        if _cell_id not in CELL_BY_ID:
+            raise ValueError(f"族 {_family_id} 含未知格: {_cell_id}")
 
 
 def load_scale_for(load_tier: str) -> float:

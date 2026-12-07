@@ -3,7 +3,7 @@
 目标结构（冻结约定）：bench 根取 data_root 的父目录，其下 data/、prod/、smoke/
 三个顶层目录；data 层存跨 run 复用的共享数据（traces、source），prod 与 smoke
 内部同构（runs/recheck/logs/summary/procs）。覆盖点：三顶层按约定生成、prod 与
-smoke 同 cell/mode/rep 轮目录互不冲突、stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE
+smoke 同格同组态同轮的目录互不冲突、stage 缺省读 KVFERRY_BENCH_RECHECK_STAGE
 且显式传参覆盖、未知 stage 报错、traces 恒落共享层，以及 record 通路（作废轮
 隔离、逐轮汇总遍历、同格上一轮对账）只在所属 stage 根内动作。
 模块加载口径同 test_bench_record.py：bench/config.py 以 "bench_paths_config"
@@ -57,7 +57,8 @@ def _isolate_roots(monkeypatch, tmp_path):
     monkeypatch.delenv("KVFERRY_BENCH_RECHECK_STAGE", raising=False)
 
 
-TIER, GROUP, CELL, MODE, REP = "M", "kvferry", "p0-lenshort-low", "hot", 1
+# runs 层目录段取组态名（D232），轮次目录名取态值；对账与隔离在组态目录内。
+TIER, GROUP, CELL, MODE, REP = "M", "kvferry-cold", "p0-lenshort-low", "cold", 1
 
 
 # ---- 三顶层目录按约定生成 ----
@@ -72,7 +73,7 @@ def test_bench_root_holds_three_top_levels(bench, tmp_path):
     assert config.stage_root(None) == tmp_path / "prod"
 
 
-# ---- prod 与 smoke 同 cell/mode/rep 轮目录互不冲突 ----
+# ---- prod 与 smoke 同格同组态同轮目录互不冲突 ----
 
 
 def test_round_dir_never_collides_across_stages(bench, tmp_path):

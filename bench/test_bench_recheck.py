@@ -296,7 +296,7 @@ def test_trace_fingerprint_mismatch_terminates(recheck, tmp_path):
 
 
 def test_collect_rep_artifacts_parses_run_dir(recheck, tmp_path):
-    run_dir = tmp_path / "hot-1"
+    run_dir = tmp_path / "warm-1"
     recheck.record.init_round_tables(run_dir)
     recheck.record.write_run_meta(
         run_dir,
@@ -306,7 +306,7 @@ def test_collect_rep_artifacts_parses_run_dir(recheck, tmp_path):
         },
     )
     events = [
-        {"event": "round_start", "round": "hot-1"},
+        {"event": "round_start", "round": "warm-1"},
         {"event": "request_done", "request_id": "r1", "ttft_ms": 12.5},
         {"event": "request_done", "request_id": "r2", "ttft_ms": None},
         "not-json",
@@ -334,7 +334,7 @@ def test_collect_rep_artifacts_parses_run_dir(recheck, tmp_path):
             "ttft_ms": 123,
         },
     )
-    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1, mode="hot")
+    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1, mode="warm")
     assert (art.group, art.rep) == ("kvferry", 1)
     assert (art.n_planned, art.n_completed) == (3, 2)
     assert art.trace_sha256 == "sha-x"
@@ -386,7 +386,7 @@ def test_stage_root_env_default(recheck, monkeypatch, tmp_path):
 
 
 def test_collect_failed_causes_and_conservation_detail(recheck, tmp_path):
-    run_dir = tmp_path / "hot-1"
+    run_dir = tmp_path / "warm-1"
     recheck.record.init_round_tables(run_dir)
     recheck.record.write_run_meta(
         run_dir,
@@ -400,7 +400,7 @@ def test_collect_failed_causes_and_conservation_detail(recheck, tmp_path):
             "trace_sha256": "sha-y",
         },
     )
-    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1, mode="hot")
+    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 1, mode="warm")
     assert art.failed_by_cause == {"gateway_no_healthy_upstream": 15}
     with pytest.raises(recheck.HardAssertionError) as excinfo:
         recheck.assert_conservation(
@@ -437,24 +437,24 @@ def test_run_recheck_conservation_detail_carries_cause(recheck, tmp_path):
 
 
 def test_strip_round_prefix_shapes(recheck):
-    assert recheck._strip_round_prefix("hot1-000000", "hot", 1) == "000000"
+    assert recheck._strip_round_prefix("warm1-000000", "warm", 1) == "000000"
     assert recheck._strip_round_prefix("cold3-000042", "cold", 3) == "000042"
     # rep 不匹配不剥。
-    assert recheck._strip_round_prefix("hot1-000000", "hot", 2) == "hot1-000000"
+    assert recheck._strip_round_prefix("warm1-000000", "warm", 2) == "warm1-000000"
     # 无轮前缀或非纯数字尾原样返回，不误伤其他命名。
-    assert recheck._strip_round_prefix("req-000", "hot", 1) == "req-000"
-    assert recheck._strip_round_prefix("hot1-abc", "hot", 1) == "hot1-abc"
+    assert recheck._strip_round_prefix("req-000", "warm", 1) == "req-000"
+    assert recheck._strip_round_prefix("warm1-abc", "warm", 1) == "warm1-abc"
 
 
 def test_collect_rep_artifacts_strips_round_prefix(recheck, tmp_path):
-    run_dir = tmp_path / "hot-2"
+    run_dir = tmp_path / "warm-2"
     recheck.record.init_round_tables(run_dir)
     recheck.record.write_run_meta(
         run_dir,
         {"metrics": {"n_planned": 2, "n_completed": 2}, "trace_sha256": "sha-p"},
     )
     events = [
-        {"event": "request_done", "request_id": "hot2-000001", "ttft_ms": 11.0},
+        {"event": "request_done", "request_id": "warm2-000001", "ttft_ms": 11.0},
         {"event": "request_done", "request_id": "keep-me", "ttft_ms": 22.0},
     ]
     log_path = run_dir / recheck.LOADGEN_LOG_FILE
@@ -465,12 +465,12 @@ def test_collect_rep_artifacts_strips_round_prefix(recheck, tmp_path):
         run_dir,
         {
             "session": "s",
-            "request_id": "cmpl-hot2-000001-0-ab12cd34",
+            "request_id": "cmpl-warm2-000001-0-ab12cd34",
             "action": "retrieve",
             "source": "arbiter",
         },
     )
-    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 2, mode="hot")
+    art = recheck.collect_rep_artifacts(run_dir, "kvferry", 2, mode="warm")
     # TTFT 键与决策键统一归一到轨迹请求空间：cmpl 包装与轮前缀都剥净，
     # 非负载台形态的 id 原样保留。
     assert art.ttft_ms == {"000001": 11.0, "keep-me": 22.0}
@@ -492,7 +492,7 @@ def _write_round_files(recheck, run_dir, *, rep, ttfts, decisions):
                 recheck.record.jsonl_line(
                     {
                         "event": "request_done",
-                        "request_id": f"hot{rep}-{index:06d}",
+                        "request_id": f"warm{rep}-{index:06d}",
                         "ttft_ms": value,
                     }
                 )
@@ -504,7 +504,7 @@ def _write_round_files(recheck, run_dir, *, rep, ttfts, decisions):
             run_dir,
             {
                 "session": "s",
-                "request_id": f"cmpl-hot{rep}-{index:06d}-0-aa11bb22",
+                "request_id": f"cmpl-warm{rep}-{index:06d}-0-aa11bb22",
                 "action": row["action"],
                 "source": row["source"],
             },
@@ -525,7 +525,7 @@ class _CollectRunner:
         self._kvferry_decisions = kvferry_decisions
 
     def __call__(self, group, rep):
-        run_dir = self._tmp_path / "runs" / group / f"hot-{rep}"
+        run_dir = self._tmp_path / "runs" / group / f"warm-{rep}"
         if group == "kvferry":
             ttfts, decisions = _KVFERRY_TTFTS[rep], self._kvferry_decisions[rep]
         elif group == "fetch-all":
@@ -538,7 +538,7 @@ class _CollectRunner:
             self._recheck, run_dir, rep=rep, ttfts=ttfts, decisions=decisions
         )
         return self._recheck.collect_rep_artifacts(
-            run_dir, group, rep, mode="hot"
+            run_dir, group, rep, mode="warm"
         )
 
 
@@ -583,19 +583,19 @@ def test_local_hit_request_ids_strips_round_prefix(recheck, monkeypatch, tmp_pat
     log_dir = tmp_path / "smoke" / "logs" / "S"
     log_dir.mkdir(parents=True)
     lines = [
-        "kvferry upstream lookup request_id=hot1-000000 blocks=5 matched=0 "
+        "kvferry upstream lookup request_id=warm1-000000 blocks=5 matched=0 "
         "start_block=5 result=decision_retrieve",
         # 部分命中不构成豁免（D67）。
-        "kvferry upstream lookup request_id=hot2-000003 blocks=5 matched=0 "
+        "kvferry upstream lookup request_id=warm2-000003 blocks=5 matched=0 "
         "start_block=2 result=decision_retrieve",
-        "kvferry upstream lookup request_id=cmpl-hot3-000005-0-cc33dd44 blocks=4 "
+        "kvferry upstream lookup request_id=cmpl-warm3-000005-0-cc33dd44 blocks=4 "
         "matched=0 start_block=4 result=decision_retrieve",
         # 非负载台形态的全命中 id 原样保留。
         "kvferry upstream lookup request_id=keep-shape blocks=2 matched=0 "
         "start_block=2 result=decision_retrieve",
     ]
     (log_dir / "engine-8001.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    hits = recheck.local_hit_request_ids("S", [8001], mode="hot", reps=3)
+    hits = recheck.local_hit_request_ids("S", [8001], mode="warm", reps=3)
     # 多 rep 前缀与 cmpl 包装都剥净，归一到轨迹请求空间。
     assert hits == {"000000", "000005", "keep-shape"}
 
@@ -610,7 +610,7 @@ def test_run_recheck_exempts_local_hits_from_decision_missing(recheck, monkeypat
     log_dir = tmp_path / "smoke" / "logs" / "M"
     log_dir.mkdir(parents=True)
     (log_dir / "engine-8001.log").write_text(
-        "kvferry upstream lookup request_id=hot2-000001 blocks=5 matched=0 "
+        "kvferry upstream lookup request_id=warm2-000001 blocks=5 matched=0 "
         "start_block=5 result=decision_retrieve\n",
         encoding="utf-8",
     )
@@ -631,3 +631,15 @@ def test_run_recheck_exempts_local_hits_from_decision_missing(recheck, monkeypat
     )
     assert summary["n_requests"] == 3
     assert summary["n_mismatch"] == 1
+
+# ---- --mode 取值统一 cold/warm：缺省与 choices 校验（D235） ----
+
+
+def test_recheck_mode_defaults_to_warm_and_rejects_hot(recheck):
+    parser = recheck.build_parser()
+    assert recheck.DEFAULT_RECHECK_MODE == "warm"
+    assert parser.parse_args(["--tier", "M"]).mode == "warm"
+    assert parser.parse_args(["--tier", "M", "--mode", "warm"]).mode == "warm"
+    assert parser.parse_args(["--tier", "M", "--mode", "cold"]).mode == "cold"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--tier", "M", "--mode", "hot"])
