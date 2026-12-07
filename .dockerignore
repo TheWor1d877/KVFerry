@@ -1,5 +1,6 @@
 # docker 构建上下文最小化：三份 deploy/Dockerfile.* 只需要 go.work 与
-# storage/、decision/、gateway/，其余一律不进上下文。
+# storage/、decision/、gateway/，其余一律不进上下文；connector/ 不排除，
+# Dockerfile.replica 构建真副本引擎镜像需要它（D222）。
 .git
 .venv
 .idea
@@ -8,7 +9,6 @@
 .ruff_cache
 bench
 calibrate
-connector
 deploy
 docs
 issue

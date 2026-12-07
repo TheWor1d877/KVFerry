@@ -476,6 +476,16 @@ func (f *fakePeer) GetBlock(ctx context.Context, in *api.GetBlockRequest, opts .
 	return nil, status.Error(codes.NotFound, "block not found")
 }
 
+// CompleteRead 与 AbortRead 是 RDMA 暂存回收端点的桩（D184）：远端传输桩不参与
+// 暂存回收，只满足 BlockStoreClient 接口。
+func (f *fakePeer) CompleteRead(ctx context.Context, in *api.CompleteReadRequest, opts ...grpc.CallOption) (*api.CompleteReadResponse, error) {
+	return &api.CompleteReadResponse{}, nil
+}
+
+func (f *fakePeer) AbortRead(ctx context.Context, in *api.AbortReadRequest, opts ...grpc.CallOption) (*api.AbortReadResponse, error) {
+	return &api.AbortReadResponse{}, nil
+}
+
 // startServerWithRemote 起 Deps.Remote 注入的服务端（D50）。
 func startServerWithRemote(t *testing.T, nodeSpec spec.KVCacheSpec, rc *remote.Client, ready bool, cacheBytes int64) *env {
 	t.Helper()
@@ -592,5 +602,141 @@ func TestGetBlockRemoteFailureReturnsNotFound(t *testing.T) {
 	_, err = e2.Client.GetBlock(context.Background(), getReq("hash-y", nodeSpec))
 	if status.Code(err) != codes.NotFound {
 		t.Errorf("unreachable remote = %v, want NotFound", err)
+	}
+}
+
+// ---------- 下沉触发端点（D76、D50） ----------
+
+// SinkBlock 是 fakePeer 的下沉方法最小桩（D76）：远端读路径不触发下沉，
+// 这里只满足接口，调用即失败。
+func (f *fakePeer) SinkBlock(ctx context.Context, in *api.SinkBlockRequest, opts ...grpc.CallOption) (*api.SinkBlockResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "sink not supported by test peer")
+}
+
+// sinkStub 记录端点转交的下沉块哈希（D76）。
+type sinkStub struct {
+	mu     sync.Mutex
+	hashes []string
+}
+
+func (s *sinkStub) record(blockHash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hashes = append(s.hashes, blockHash)
+}
+
+func (s *sinkStub) taken() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.hashes...)
+}
+
+// startServerWithSink 起 Deps.Sink 注入的服务端（D76）。
+func startServerWithSink(t *testing.T, nodeSpec spec.KVCacheSpec, sink *sinkStub) *env {
+	t.Helper()
+	dir := t.TempDir()
+	events := &eventCapture{}
+	logs := &logCapture{}
+	srvLog := telemetry.NewWithHook(logs.record)
+	store, err := segment.Open(dir, "node-1", nodeSpec, 256*4, segment.Options{Log: srvLog, Emit: events.record})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	lis := bufconn.Listen(1 << 20)
+	gsrv := grpc.NewServer(grpc.MaxRecvMsgSize(serverRecvSize(1 << 20)))
+	api.RegisterBlockStoreServer(gsrv, New(Deps{
+		NodeID:          "node-1",
+		Store:           store,
+		Cache:           cache.New(0),
+		NodeSpec:        nodeSpec,
+		MaxMessageBytes: 1 << 20,
+		Ready:           func() bool { return true },
+		Emit:            events.record,
+		Sink:            sink.record,
+		Log:             srvLog,
+	}))
+	go func() { _ = gsrv.Serve(lis) }()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, s string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() {
+		conn.Close()
+		gsrv.Stop()
+		store.Close()
+	})
+	return &env{
+		Client:  api.NewBlockStoreClient(conn),
+		DataDir: dir,
+		Store:   store,
+		Events:  events,
+		Logs:    logs,
+		stop: func() {
+			conn.Close()
+			gsrv.Stop()
+		},
+	}
+}
+
+func sinkReq(hash string) *api.SinkBlockRequest {
+	return &api.SinkBlockRequest{NodeId: "decision-1", BlockHash: hash}
+}
+
+// TestSinkBlockInvokesSinkOrchestration 覆盖下沉端点触发编排（D76）：请求携带的
+// 块哈希原样转交下沉编排，编排同步执行完后响应受理成功。
+func TestSinkBlockInvokesSinkOrchestration(t *testing.T) {
+	nodeSpec := baseSpec()
+	stub := &sinkStub{}
+	e := startServerWithSink(t, nodeSpec, stub)
+	data := make([]byte, 64)
+	if _, err := e.Client.PutBlock(context.Background(), putReq("hash-a", data, nodeSpec)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	resp, err := e.Client.SinkBlock(context.Background(), sinkReq("hash-a"))
+	if err != nil {
+		t.Fatalf("sinkblock: %v", err)
+	}
+	if resp == nil {
+		t.Fatal("sinkblock response = nil, want acceptance")
+	}
+	if got := stub.taken(); len(got) != 1 || got[0] != "hash-a" {
+		t.Fatalf("sink orchestration hashes = %v, want [hash-a]", got)
+	}
+	if accepted := e.Logs.byMsg("sinkblock accepted"); len(accepted) != 1 {
+		t.Errorf("sinkblock accepted logs = %d, want 1", len(accepted))
+	}
+}
+
+// TestSinkBlockAcceptsUnregisteredBlock 覆盖本机无该块的受理语义（D76、D50）：
+// 端点不校验块存在性，哈希仍转交编排，响应按受理完成返回（D47）。
+func TestSinkBlockAcceptsUnregisteredBlock(t *testing.T) {
+	nodeSpec := baseSpec()
+	stub := &sinkStub{}
+	e := startServerWithSink(t, nodeSpec, stub)
+	resp, err := e.Client.SinkBlock(context.Background(), sinkReq("missing"))
+	if err != nil {
+		t.Fatalf("sinkblock missing = %v, want acceptance", err)
+	}
+	if resp == nil {
+		t.Fatal("sinkblock response = nil, want acceptance")
+	}
+	if got := stub.taken(); len(got) != 1 || got[0] != "missing" {
+		t.Fatalf("sink orchestration hashes = %v, want [missing]", got)
+	}
+}
+
+// TestSinkBlockAcceptsWithoutOrchestration 覆盖编排未接线的受理语义（D42）：
+// Deps.Sink 为 nil 时端点按受理完成返回，不触发下沉。
+func TestSinkBlockAcceptsWithoutOrchestration(t *testing.T) {
+	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 0)
+	resp, err := e.Client.SinkBlock(context.Background(), sinkReq("hash-a"))
+	if err != nil {
+		t.Fatalf("sinkblock without sink = %v, want acceptance", err)
+	}
+	if resp == nil {
+		t.Fatal("sinkblock response = nil, want acceptance")
 	}
 }

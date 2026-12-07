@@ -1,0 +1,22 @@
+# 真副本写块通路七键（D143、D221）：ConfigMap 键名即容器环境变量名，经
+# envFrom 注入引擎容器；connector 侧解析键名与键集见
+# connector/kvferry_connector/config.py 的 SAVE_ENV_KEYS 与 upstream 的
+# _SAVE_CFG_KEYS，两处同键集。本文件是生成物，生成命令：
+#   python3 scripts/gen_model_spec.py <模型名或config.json路径> --format configmap
+# 口径四项与存储节点 spec 逐项一致（D44）：块字节 7340032、精度
+# fp16、每 token 字节 114688、对齐修正 0。
+# 手工编辑会在下次生成时被覆盖；部署前跑
+# python3 scripts/gen_model_spec.py --verify-deploy 校验仓库清单口径一致。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvferry-replica-save-env
+  namespace: kvferry
+data:
+  KVFERRY_PUT_KV_ENABLED: "true"
+  KVFERRY_KV_SPEC_BLOCK_BYTES: "7340032"
+  KVFERRY_KV_SPEC_PRECISION: "fp16"
+  KVFERRY_KV_SPEC_BYTES_PER_TOKEN: "114688"
+  KVFERRY_KV_SPEC_ALIGNMENT_PAD: "0"
+  KVFERRY_PUT_KV_CONCURRENCY: "2"
+  KVFERRY_PUT_KV_TIMEOUT_MS: "5000"

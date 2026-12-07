@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
 
@@ -13,7 +14,7 @@ type Path string
 const (
 	// PathTCP 走既有 TCP 数据通道，行为不随路径开关改变。
 	PathTCP Path = "tcp"
-	// PathRDMA 预留给后续章节的 RDMA 通道，当前只落空实现。
+	// PathRDMA 走 RDMA 数据通道；装配期建立 verbs 通道并注册暂存内存区（D184）。
 	PathRDMA Path = "rdma"
 )
 
@@ -21,9 +22,9 @@ const (
 var (
 	// ErrUnknownPath 表示配置值不是 tcp 或 rdma。
 	ErrUnknownPath = errors.New("unknown transfer path")
-	// ErrRDMAUnavailable 表示 RDMA 通道尚未实现。切到 rdma 的装配尽早失败，
-	// 不静默退化成 TCP，避免配置与实际路径不一致。
-	ErrRDMAUnavailable = errors.New("rdma path not implemented")
+	// ErrRDMAUnavailable 表示 RDMA 通道装配失败：verbs 不可用、注册失败或装配器缺失。
+	// 装配期直接失败，不静默退化成 TCP，避免配置与实际路径不一致（D121）。
+	ErrRDMAUnavailable = errors.New("rdma path assembly failed")
 )
 
 // ParsePath 把配置字符串解析为 Path，只接受 tcp 与 rdma。
@@ -62,48 +63,115 @@ func (c *TCPChannel) Close() error {
 	return c.srv.Close()
 }
 
-// RDMAChannel 是 RDMA 数据通道的占位实现，真实收发留待后续章节。Select 在装配期
-// 就拒绝 rdma（ErrRDMAUnavailable），本类型不再经 Select 产出；Send/Recv 的运行期
-// 报错保留作防线，防止绕过装配直接使用。
-type RDMAChannel struct{}
+// RDMARegion 是装配期注册的暂存内存区：基址、rkey 与字节数（D184）。
+type RDMARegion struct {
+	Addr  uint64
+	RKey  uint32
+	Bytes int64
+}
+
+// RDMAVerbs 是 verbs 通道与注册内存的最小抽象（D184）。
+// 装配期由 RDMAAssembler 建立通道并注册暂存区；运行期 Registry 为读缓存注册单块缓冲。
+// 真实 verbs 通道由装配方经该接口注入（D185）。
+type RDMAVerbs interface {
+	Register(data []byte) (cache.Region, error)
+	Unregister(region cache.Region) error
+	Close() error
+}
+
+// RDMAAssembler 在装配期建立 verbs 通道并注册暂存内存区（D121）。
+// 任一步失败返回错误，调用方按装配失败退出，不退化 TCP。
+type RDMAAssembler interface {
+	Assemble(stagingBytes int64) (RDMAVerbs, RDMARegion, error)
+}
+
+// RDMAChannel 是 rdma 路径的通道句柄：持有 verbs 通道与注册的暂存区。
+type RDMAChannel struct {
+	verbs  RDMAVerbs
+	region RDMARegion
+}
 
 // Path 返回 rdma。
 func (c *RDMAChannel) Path() Path { return PathRDMA }
 
-// Send 是空实现，固定返回 ErrRDMAUnavailable。
+// Region 返回装配期注册的暂存内存区。
+func (c *RDMAChannel) Region() RDMARegion { return c.region }
+
+// Registrar 返回读缓存可用的注册抽象；verbs 未装配时返回 nil。
+func (c *RDMAChannel) Registrar() cache.Registrar {
+	if c.verbs == nil {
+		return nil
+	}
+	return c.verbs
+}
+
+// Close 关闭 verbs 通道并释放注册。
+func (c *RDMAChannel) Close() error {
+	if c.verbs == nil {
+		return nil
+	}
+	return c.verbs.Close()
+}
+
+// Send 固定返回 ErrRDMAUnavailable：RDMA 数据面用 RDMA READ 直读远端注册内存，
+// 不经 TCP 帧收发（D185）。
 func (c *RDMAChannel) Send(Frame) error {
 	return fmt.Errorf("%w: send", ErrRDMAUnavailable)
 }
 
-// Recv 是空实现，固定返回 ErrRDMAUnavailable。
+// Recv 固定返回 ErrRDMAUnavailable：RDMA 数据面用 RDMA READ 直读远端注册内存，
+// 不经 TCP 帧收发（D185）。
 func (c *RDMAChannel) Recv() (Frame, error) {
 	return Frame{}, fmt.Errorf("%w: recv", ErrRDMAUnavailable)
 }
 
-// Close 无资源可释放。
-func (c *RDMAChannel) Close() error { return nil }
+// SelectOptions 是路径装配选项：tcp 复用发送端，rdma 注入装配器与暂存区字节数。
+type SelectOptions struct {
+	Server       *Server
+	Log          *telemetry.Logger
+	RDMA         RDMAAssembler
+	StagingBytes int64
+}
 
-// Select 按路径返回数据通道：tcp 复用传入的发送端；rdma 当前是空实现，装配期
-// 直接返回 ErrRDMAUnavailable，不静默退化成 TCP，避免配置与实际路径不一致。
-// log 非 nil 时打一条带 path 字段的选择日志，切换路径后日志字段随之变化；
-// 传入 nil 表示调用方自行记录。
+// Select 按路径返回数据通道，是 SelectWithOptions 的兼容入口。
+// tcp 复用传入的发送端；rdma 未注入装配器时按装配失败返回，不静默退化成 TCP（D121）。
 func Select(p Path, srv *Server, log *telemetry.Logger) (Channel, error) {
-	var ch Channel
+	return SelectWithOptions(p, SelectOptions{Server: srv, Log: log})
+}
+
+// SelectWithOptions 按路径返回数据通道并在 rdma 下完成装配（D120、D121）。
+// 路径只在此处选一次，后续连接、期限与额度行为不因开关改变（D56）。
+func SelectWithOptions(p Path, opts SelectOptions) (Channel, error) {
 	switch p {
 	case PathTCP:
-		ch = &TCPChannel{srv: srv}
+		ch := &TCPChannel{srv: opts.Server}
+		logSelected(opts.Log, ch)
+		return ch, nil
 	case PathRDMA:
-		if log != nil {
-			log.Warn("transfer path unavailable", telemetry.Fields{
-				Path:   string(p),
-				Result: "rdma_unavailable",
-				Reason: ErrRDMAUnavailable.Error(),
+		if opts.RDMA == nil {
+			logRDMAFailed(opts.Log, "rdma_assembler_missing", errors.New("rdma assembler not injected"))
+			return nil, fmt.Errorf("%w: rdma assembler not injected", ErrRDMAUnavailable)
+		}
+		verbs, region, err := opts.RDMA.Assemble(opts.StagingBytes)
+		if err != nil {
+			if verbs != nil {
+				_ = verbs.Close()
+			}
+			logRDMAFailed(opts.Log, "rdma_assembly_failed", err)
+			return nil, fmt.Errorf("%w: %v", ErrRDMAUnavailable, err)
+		}
+		ch := &RDMAChannel{verbs: verbs, region: region}
+		if opts.Log != nil {
+			opts.Log.Info("transfer path selected", telemetry.Fields{
+				Path:   string(ch.Path()),
+				Result: "ok",
+				Bytes:  region.Bytes,
 			})
 		}
-		return nil, fmt.Errorf("%w: %q is a stub, refusing assembly", ErrRDMAUnavailable, p)
+		return ch, nil
 	default:
-		if log != nil {
-			log.Warn("transfer path invalid", telemetry.Fields{
+		if opts.Log != nil {
+			opts.Log.Warn("transfer path invalid", telemetry.Fields{
 				Path:   string(p),
 				Result: "invalid",
 				Reason: ErrUnknownPath.Error(),
@@ -111,13 +179,25 @@ func Select(p Path, srv *Server, log *telemetry.Logger) (Channel, error) {
 		}
 		return nil, fmt.Errorf("%w: %q", ErrUnknownPath, p)
 	}
+}
 
-	// 路径只在此处选一次，后续连接、期限与额度行为不因开关改变（D56）。
-	if log != nil {
-		log.Info("transfer path selected", telemetry.Fields{
-			Path:   string(ch.Path()),
-			Result: "ok",
-		})
+func logSelected(log *telemetry.Logger, ch Channel) {
+	if log == nil {
+		return
 	}
-	return ch, nil
+	log.Info("transfer path selected", telemetry.Fields{
+		Path:   string(ch.Path()),
+		Result: "ok",
+	})
+}
+
+func logRDMAFailed(log *telemetry.Logger, result string, err error) {
+	if log == nil {
+		return
+	}
+	log.Warn("transfer path unavailable", telemetry.Fields{
+		Path:   string(PathRDMA),
+		Result: result,
+		Reason: err.Error(),
+	})
 }

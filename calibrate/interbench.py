@@ -89,14 +89,15 @@ def measure_decode_baseline_s(decode_batch: int) -> float:
 
 def measure_reverse_amplification(decode_batch: int, infight_blocks: int) -> float:
     # 先单独跑 decode_batch 路 decode 记步时间基线，再叠加 infight_blocks 个
-    # 在飞块传输重记步时间，两者之差除以基线得增幅（D28）；传输固定走
+    # 在飞块传输重记步时间，两者之比得增幅比值（D28）：决策侧重算账直接乘该
+    # 比值，故落表值是有干扰步时间除以无干扰步时间，无干扰时为 1；传输固定走
     # REVERSE_PROBE_PATH 一条路径，路径间带宽差异由 T1 承担
     base = measure_decode_baseline_s(decode_batch)
     loaded = [
         _decode_step_under_transfers(decode_batch, infight_blocks)
         for _ in range(_MEASURE_REPS)
     ]
-    return (_median(tuple(loaded)) - base) / base
+    return _median(tuple(loaded)) / base
 
 
 def measure_decision_overhead(
@@ -232,8 +233,8 @@ def _replay_once(
 
 def _concurrency_cap(tables: tables.CostTables) -> float:
     # 正向网格取带宽不低于空载 90% 的最高负载格的 decode 批，反向网格取
-    # 行内所有 decode 批增幅都不超过闸门的最高在飞块数，两者取较小值（D31）；
-    # 反向拐点跳过 0 行：基线行存步时间不是增幅（D94）
+    # 行内所有 decode 批增幅比值都不超过 1 加闸门的最高在飞块数，两者取较小值
+    # （D31）；反向拐点跳过 0 行：基线行存步时间不是增幅（D94）
     if not tables.t3_forward or not tables.t3_reverse:
         raise RuntimeError("正向或反向子表为空，并发上限无从判定")
     bandwidth_floor = 1.0 / _SATURATION_BANDWIDTH_RATIO
@@ -246,10 +247,11 @@ def _concurrency_cap(tables: tables.CostTables) -> float:
     if not forward_cells:
         raise RuntimeError("正向网格没有带宽不低于空载 90% 的负载格")
     forward_cap = max(forward_cells)[0]
+    gate_ratio = 1.0 + GATE_PCT / 100.0
     reverse_rows = [
         blocks
         for blocks, row in tables.t3_reverse.items()
-        if blocks > 0 and row and max(row.values()) <= GATE_PCT / 100.0
+        if blocks > 0 and row and max(row.values()) <= gate_ratio
     ]
     if not reverse_rows:
         raise RuntimeError("反向网格没有增幅不超过闸门的在飞块数")

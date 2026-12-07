@@ -72,7 +72,7 @@ def _build_crc32c_table() -> tuple[int, ...]:
 _CRC32C_TABLE = _build_crc32c_table()
 
 
-def crc32c(data: bytes) -> int:
+def _crc32c_pure(data: bytes) -> int:
     """纯 Python 查表实现 CRC32C，不依赖第三方包。"""
     crc = 0xFFFFFFFF
     for b in data:
@@ -80,9 +80,25 @@ def crc32c(data: bytes) -> int:
     return crc ^ 0xFFFFFFFF
 
 
+try:
+    # C 扩展优先（SSE4.2 硬件加速）：7MB 块校验 <2ms，纯 Python 实现约 570ms
+    # 且持 GIL，会把传输接收线程与引擎调度线程一起拖慢，取回批次在期限内
+    # 无法推进一步。扩展缺失时回退纯 Python，结果同多项式一致。
+    from crc32c import crc32c as _crc32c_ext
+
+    def crc32c(data: bytes) -> int:
+        """CRC32C（Castagnoli）：C 扩展优先，缺失回退纯 Python。"""
+        return _crc32c_ext(data)
+
+except ImportError:
+    crc32c = _crc32c_pure
+
+
 @dataclass
 class Frame:
-    """一条数据通道帧。请求帧与确认帧不带 data，length 为零（D58）。"""
+    """一条数据通道帧。数据帧带 data 现算 CRC；请求帧不带 data，length 可声明
+    块内范围字节数（层段传输按偏移与长度定位层段，D146），为零表示整块的既有
+    形态；确认帧不带 data 且 length 恒为零（D58）。"""
 
     type: int
     result: int = RESULT_NA
@@ -156,10 +172,12 @@ def encode(frame: Frame) -> bytes:
         length = len(body)
         crc = crc32c(body)
     else:
-        if frame.length != 0 or frame.data:
-            raise FrameError("non-data frame carries length or payload")
+        if frame.data:
+            raise FrameError("non-data frame carries payload")
+        if frame.type == FRAME_ACK and frame.length != 0:
+            raise FrameError("ack frame carries length")
         body = b""
-        length = 0
+        length = frame.length
         crc = 0
 
     head = _HEADER.pack(
@@ -172,13 +190,16 @@ def decode_frame(buf: bytes, max_block_bytes: int) -> Frame:
     """解析完整帧字节串。长度超上限直接拒绝，数据帧实读不足按截断处理。"""
     frame_type, result, block_id, segment_offset, length, crc = _parse_header(buf)
     if frame_type != FRAME_DATA:
-        if length != 0:
-            raise ShortFrameError(f"non-data frame declares length {length}")
+        # 请求帧可声明块内范围长度（层段传输），Decode 不读载荷；确认帧带长度
+        # 在编码与解码两侧仍拒绝，与 Go 侧 frame.go Decode 同口径。
+        if frame_type == FRAME_ACK and length != 0:
+            raise ShortFrameError(f"ack frame declares length {length}")
         return Frame(
             type=frame_type,
             result=result,
             block_id=block_id,
             segment_offset=segment_offset,
+            length=length,
         )
 
     if length > max_block_bytes:

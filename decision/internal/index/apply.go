@@ -47,6 +47,21 @@ func NewApplier(ix *Index, logs ...*telemetry.Logger) *Applier {
 func (a *Applier) Apply(ev *api.StorageEvent) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.applyLocked(ev)
+}
+
+// ApplyBatch 一次锁内按到达序逐条应用一批事件（D168）：批内逐条走单条应用规则，
+// 结果与逐条 Apply 完全一致；一批一次锁提交，调用方按批读确认位点回确认（D47）。
+// 批内事件须同一节点，接收侧按流绑定节点过滤。
+func (a *Applier) ApplyBatch(evs []*api.StorageEvent) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, ev := range evs {
+		a.applyLocked(ev)
+	}
+}
+
+func (a *Applier) applyLocked(ev *api.StorageEvent) bool {
 	node := ev.GetNodeId()
 	seq := ev.GetSeq()
 	if node == "" || seq <= 0 {

@@ -55,7 +55,10 @@ func fixtureFiles(version string) map[string]map[string]any {
 		"2": map[string]any{"0": 0.98, "512": 0.93, "1024": 0.88},
 		"4": map[string]any{"0": 0.96, "512": 0.91, "1024": 0.86},
 	}
+	// 反向行 0 是基线行，存无干扰步时间秒而非增幅比值（D94、R64），
+	// 其余行增幅随两坐标递增，供取整方向与基线行剔除断言。
 	t3r := map[string]any{
+		"0": map[string]any{"1": 0.018, "2": 0.032, "4": 0.035},
 		"1": map[string]any{"1": 1.0, "2": 1.1, "4": 1.2},
 		"2": map[string]any{"1": 1.05, "2": 1.15, "4": 1.25},
 		"4": map[string]any{"1": 1.1, "2": 1.2, "4": 1.3},
@@ -274,6 +277,22 @@ func TestFetchPathValues(t *testing.T) {
 	}
 }
 
+// TestFetchMinBlockValues 断言最小档字节数与 p25 直测耗时按表值返回（D27、R16）。
+func TestFetchMinBlockValues(t *testing.T) {
+	root, version := writeFixture(t, nil, nil)
+	tb, err := Load(root, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minBytes, minSec, ok := tb.FetchMinBlock(arbitrate.PathDRAM)
+	if !ok || minBytes != 8<<20 || !almostEq(minSec, 0.01) {
+		t.Fatalf("最小档 = (%d, %v, %v), want (8388608, 0.01, true)", minBytes, minSec, ok)
+	}
+	if _, _, ok := tb.FetchMinBlock(arbitrate.PathNVMeStaged); ok {
+		t.Fatal("fixture 未标定路径不应有最小档")
+	}
+}
+
 // TestFetchPathMissingRow 断言未标定路径返回缺行信号不抛错（D92、R62），
 // 并断言单机装置下 tcp-remote 无表行查即缺行（D91）。
 func TestFetchPathMissingRow(t *testing.T) {
@@ -375,6 +394,8 @@ func TestBackwardBoostRounding(t *testing.T) {
 		{"下界格点", 1, 1, 1.0},
 		{"超范围钳制", 16, 32, 1.3},
 		{"下界钳制", 0, 0, 1.0},
+		// 0 行存步时间不存增幅，查询跳过基线行按下界增幅行取值（D94、R64）
+		{"基线行跳过", 0, 2, 1.1},
 	}
 	for _, tc := range cases {
 		if got := tb.BackwardBoost(tc.inflight, tc.batch); !almostEq(got, tc.want) {

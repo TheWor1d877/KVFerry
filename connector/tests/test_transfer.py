@@ -1,10 +1,18 @@
 """数据通道帧与连接测试，期望值与 Go 侧 frame_test.go、conn_test.go 对齐（D58）。"""
 
+import json
+import logging
+import re
 import socket
 import struct
+import time
+from types import SimpleNamespace
 
 import pytest
 
+import kvferry_connector.transfer as transfer_mod
+from kvferry_connector.assembly import _SegmentLedger
+from kvferry_connector.config import TransferConfig
 from kvferry_connector.conn import recv_frame, send_frame
 from kvferry_connector.frame import (
     FRAME_ACK,
@@ -18,6 +26,7 @@ from kvferry_connector.frame import (
     BadMagicError,
     CRCMismatchError,
     Frame,
+    FrameError,
     FrameTooLargeError,
     ShortFrameError,
     UnknownFrameTypeError,
@@ -25,9 +34,58 @@ from kvferry_connector.frame import (
     decode_frame,
     encode,
 )
+from kvferry_connector.scheduler import AbortEvent, RequestDoneEvent
+from kvferry_connector.transfer import TransferEngine
 
 DATA = b"block-bytes"
 MAX_BLOCK_BYTES = 1 << 20
+BLOCK_BYTES = 4096
+
+_engines: list[TransferEngine] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_engines():
+    """用例结束后释放运输引擎（共享中转区 close 并 unlink，不留 /dev/shm 残留）。"""
+    yield
+    while _engines:
+        _engines.pop().close()
+
+
+def _make_engine(num_layers: int = 1) -> TransferEngine:
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr="127.0.0.1:9101",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=BLOCK_BYTES,
+        num_layers=num_layers,
+    )
+    _engines.append(engine)
+    return engine
+
+
+def test_engine_inflight_bytes_per_ms_transfers_scheduler_window():
+    """在途速率出口透传调度器速率窗口读数（D100 窗口实测）：调度器就绪、窗口
+    无样本时返回 0（无数据口径），随决策查询上报（D88 快照随查询携带）。"""
+    engine = _make_engine()
+    assert engine.scheduler is not None
+    assert engine.inflight_bytes_per_ms() == 0
+
+
+def test_segment_receipt_resolves_request_id_from_block_map():
+    """段回执补请求号：数据帧不带请求号，接收循环传空，按块到请求登记映射
+    补全后再喂层聚合；显式请求号不覆盖，未登记块保持空号（不误归属）。"""
+    engine = _make_engine(num_layers=1)
+    calls: list[tuple[str, str, int]] = []
+    engine._scheduler = SimpleNamespace(
+        on_segment_assembled=lambda *args: calls.append(args)
+    )
+    engine._block_requests["h1"] = "r1"
+    engine._on_segment_assembled("", "h1", 0)
+    engine._on_segment_assembled("r2", "h1", 0)
+    engine._on_segment_assembled("", "unknown", 0)
+    assert calls == [("r1", "h1", 0), ("r2", "h1", 0), ("", "unknown", 0)]
 
 
 def test_request_frame_header_layout():
@@ -86,6 +144,25 @@ def test_data_frame_round_trip():
 def test_crc32c_known_vector():
     # "123456789" 的 Castagnoli 校验值，与 Go 侧 crc32.Castagnoli 一致。
     assert crc32c(b"123456789") == 0xE3069283
+
+
+def test_crc32c_extension_matches_pure_reference():
+    """扩展实现与纯 Python 参考实现逐长度一致（D58 多项式口径不变）。
+
+    生产路径用 C 扩展（SSE4.2 硬件加速，7MB 块校验毫秒级），纯 Python 实现
+    保留作回退与参考基准；两实现同多项式同结果，帧校验行为不随实现切换。
+    """
+    import os
+
+    from kvferry_connector.frame import _crc32c_pure
+
+    for size in (0, 1, 7, 63, 64, 65, 255, 4096, 65536):
+        data = os.urandom(size)
+        assert crc32c(data) == _crc32c_pure(data)
+    # 已知向量与 7MB 块字节量级再各核一次。
+    assert crc32c(b"123456789") == _crc32c_pure(b"123456789")
+    big = bytes(7340032)
+    assert crc32c(big) == _crc32c_pure(big)
 
 
 def test_tampered_data_fails_crc():
@@ -207,6 +284,36 @@ def test_recv_disconnect_raises_connection_error():
         a.close()
 
 
+def test_recv_frame_skips_payload_for_request_with_range_length():
+    # 请求帧可声明块内范围长度但不带数据，接收侧按帧类型读载荷（对齐 Go 侧
+    # conn.go readLoop：只有数据帧按 length 读 payload，D146）。
+    a, b = socket.socketpair()
+    a.settimeout(2.0)
+    b.settimeout(2.0)
+    try:
+        send_frame(
+            a,
+            Frame(
+                type=FRAME_REQUEST,
+                block_id="aa",
+                segment_offset=4096,
+                length=262144,
+            ),
+        )
+        got = recv_frame(b, MAX_BLOCK_BYTES)
+        assert got.type == FRAME_REQUEST
+        assert got.segment_offset == 4096
+        assert got.length == 262144
+        # 随后一帧数据帧能正常收到，证明请求帧没有误按 length 读载荷。
+        send_frame(a, Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA))
+        got = recv_frame(b, MAX_BLOCK_BYTES)
+        assert got.type == FRAME_DATA
+        assert got.data == DATA
+    finally:
+        a.close()
+        b.close()
+
+
 def test_recv_disconnect_mid_frame_raises_connection_error():
     a, b = socket.socketpair()
     a.settimeout(2.0)
@@ -217,3 +324,380 @@ def test_recv_disconnect_mid_frame_raises_connection_error():
             recv_frame(a, MAX_BLOCK_BYTES)
     finally:
         a.close()
+
+# ------------------------------------------------------------- 层段寻址
+
+
+def test_request_frame_carries_range_length():
+    # 层段请求帧形态：length 声明块内范围字节数，不带数据，Decode 往返还原；
+    # 与 Go 侧 frame_test.go TestFrameRequestCarriesRangeLength 对齐（D146）。
+    buf = encode(
+        Frame(type=FRAME_REQUEST, block_id="abc123", segment_offset=4096, length=262144)
+    )
+    assert len(buf) == FRAME_HEADER_SIZE
+    assert int.from_bytes(buf[80:84], "big") == 262144
+    got = decode_frame(buf, MAX_BLOCK_BYTES)
+    assert got.type == FRAME_REQUEST
+    assert got.segment_offset == 4096
+    assert got.length == 262144
+    assert got.data == b""
+    assert encode(got) == buf
+
+
+def test_ack_frame_carries_length_rejected():
+    # 确认帧带长度在编码与解码两侧仍拒绝（D58 口径不变）。
+    with pytest.raises(FrameError):
+        encode(Frame(type=FRAME_ACK, block_id="abc123", length=8))
+    buf = bytearray(encode(Frame(type=FRAME_ACK, block_id="abc123")))
+    buf[80:84] = (8).to_bytes(4, "big")
+    with pytest.raises(ShortFrameError):
+        decode_frame(bytes(buf), MAX_BLOCK_BYTES)
+
+
+def _stub_send(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        transfer_mod, "send_frame", lambda sock, frame: sent.append(frame)
+    )
+    return sent
+
+
+def test_send_request_segments_by_layer(monkeypatch):
+    # 块按层序连发层段帧（R73）：第 l 段寻址 = lookup 偏移 + l×层段字节，
+    # 长度取层段字节（D146）。
+    sent = _stub_send(monkeypatch)
+    engine = _make_engine(num_layers=4)
+    engine._offsets["hash-1"] = 8192
+    engine._ensure_connection = lambda: object()
+    engine._send_request([SimpleNamespace(block_id="hash-1")])
+    engine.flush_sends()
+    assert [f.segment_offset for f in sent] == [8192, 9216, 10240, 11264]
+    assert [f.length for f in sent] == [1024] * 4
+    assert all(f.type == FRAME_REQUEST and f.block_id == "hash-1" for f in sent)
+
+
+def test_send_request_single_layer_matches_whole_block(monkeypatch):
+    # 单层（L=1）时偏移即 lookup 偏移、长度即块字节，是整块请求的特例形态，
+    # 存储发送端路径不变（D148）。
+    sent = _stub_send(monkeypatch)
+    engine = _make_engine()
+    engine._offsets["hash-1"] = 8192
+    engine._ensure_connection = lambda: object()
+    engine._send_request([SimpleNamespace(block_id="hash-1")])
+    engine.flush_sends()
+    assert len(sent) == 1
+    assert sent[0].segment_offset == 8192
+    assert sent[0].length == BLOCK_BYTES
+
+
+def test_send_request_indivisible_layers_fallback_whole_block(monkeypatch):
+    # 块字节与层数非整除时层间流水降级整块交付（D113），段循环退化为单帧。
+    sent = _stub_send(monkeypatch)
+    engine = _make_engine(num_layers=3)
+    assert engine._num_layers == 1
+    engine._offsets["hash-1"] = 8192
+    engine._ensure_connection = lambda: object()
+    engine._send_request([SimpleNamespace(block_id="hash-1")])
+    engine.flush_sends()
+    assert len(sent) == 1
+    assert sent[0].segment_offset == 8192
+    assert sent[0].length == BLOCK_BYTES
+
+
+def test_send_request_segment_failure_fails_block(monkeypatch):
+    # 段发送失败按块级失败上报（R91），路径与既有单帧失败口径一致。
+    def boom(sock, frame):
+        raise ConnectionError("broken")
+
+    monkeypatch.setattr(transfer_mod, "send_frame", boom)
+    engine = _make_engine(num_layers=4)
+    engine._offsets["hash-1"] = 0
+    engine._ensure_connection = lambda: object()
+    failed = []
+    engine._scheduler = SimpleNamespace(
+        on_block_failed=lambda bid, reason: failed.append((bid, reason))
+    )
+    engine._send_request([SimpleNamespace(block_id="hash-1")])
+    engine.flush_sends()
+    assert failed == [("hash-1", "send_error:ConnectionError")]
+
+
+def test_send_request_orders_layers_across_batch(monkeypatch):
+    """批内层优先（R129）：先发全部块的 layer 0 段，再发 layer 1 段，不按
+    块序把单块各层连发。"""
+    sent = []
+    monkeypatch.setattr(
+        transfer_mod,
+        "send_frame",
+        lambda sock, frame: sent.append((frame.block_id, frame.segment_offset)),
+    )
+    engine = _make_engine(num_layers=2)
+    engine._offsets["A"] = 0
+    engine._offsets["B"] = 8192
+    engine._ensure_connection = lambda: object()
+    layer_bytes = BLOCK_BYTES // 2
+    engine._send_request(
+        [SimpleNamespace(block_id="A"), SimpleNamespace(block_id="B")]
+    )
+    engine.flush_sends()
+    assert sent == [
+        ("A", 0),
+        ("B", 8192),
+        ("A", layer_bytes),
+        ("B", 8192 + layer_bytes),
+    ]
+
+
+def test_flush_sends_interleaves_requests_by_layer(monkeypatch):
+    """同一 tick 两个请求各一批（各 2 块、2 层）：按层轮转发送，顺序为
+    A0,B0,A1,B1（请求粒度），不再把一个请求的全部层发完才轮到另一个
+    （M3/R130 层游标跨批）。"""
+    sent = []
+    monkeypatch.setattr(
+        transfer_mod,
+        "send_frame",
+        lambda sock, frame: sent.append((frame.block_id, frame.segment_offset)),
+    )
+    engine = _make_engine(num_layers=2)
+    engine._offsets.update(
+        {"a0": 0, "a1": 8192, "b0": 16384, "b1": 24576}
+    )
+    engine._ensure_connection = lambda: object()
+    engine._send_request(
+        [
+            SimpleNamespace(request_id="A", block_id="a0"),
+            SimpleNamespace(request_id="A", block_id="a1"),
+        ]
+    )
+    engine._send_request(
+        [
+            SimpleNamespace(request_id="B", block_id="b0"),
+            SimpleNamespace(request_id="B", block_id="b1"),
+        ]
+    )
+    engine.flush_sends()
+    layer_bytes = BLOCK_BYTES // 2
+    assert sent == [
+        ("a0", 0),
+        ("a1", 8192),
+        ("b0", 16384),
+        ("b1", 24576),
+        ("a0", layer_bytes),
+        ("a1", 8192 + layer_bytes),
+        ("b0", 16384 + layer_bytes),
+        ("b1", 24576 + layer_bytes),
+    ]
+
+
+def test_flush_sends_skips_request_aborted_before_flush(monkeypatch):
+    """flush 前撤读：请求的待发批次被移除，后续层段不再发送（M3）。"""
+    sent = []
+    monkeypatch.setattr(
+        transfer_mod,
+        "send_frame",
+        lambda sock, frame: sent.append((frame.block_id, frame.segment_offset)),
+    )
+    engine = _make_engine(num_layers=2)
+    engine._offsets.update(
+        {"a0": 0, "a1": 8192, "b0": 16384, "b1": 24576}
+    )
+    engine._ensure_connection = lambda: object()
+    engine._send_request(
+        [
+            SimpleNamespace(request_id="A", block_id="a0"),
+            SimpleNamespace(request_id="A", block_id="a1"),
+        ]
+    )
+    engine._send_request(
+        [
+            SimpleNamespace(request_id="B", block_id="b0"),
+            SimpleNamespace(request_id="B", block_id="b1"),
+        ]
+    )
+    engine._handle_abort(
+        AbortEvent(
+            request_id="A",
+            completed_block_ids=frozenset(),
+            prefix_depth=0,
+            transferred_bytes=0,
+            failed_block_ids=frozenset({"a0", "a1"}),
+        )
+    )
+    engine.flush_sends()
+    layer_bytes = BLOCK_BYTES // 2
+    assert sent == [
+        ("b0", 16384),
+        ("b1", 24576),
+        ("b0", 16384 + layer_bytes),
+        ("b1", 24576 + layer_bytes),
+    ]
+
+
+def test_timing_send_to_first_non_negative_when_receipt_precedes_send(
+    monkeypatch, caplog
+):
+    """首段回执可先于发送完成：send_to_first_ms 按 max(0, ...) 兜底，日志
+    读数非负（P10 分段计时口径）。"""
+    engine = _make_engine(num_layers=2)
+    engine._timing = True
+    engine._offsets["hash-1"] = 0
+    engine._ensure_connection = lambda: object()
+
+    def fake_send(sock, frame):
+        # 第一帧发出时同步触发该块两层段回执：回执嵌套在发送过程中到达。
+        engine._on_segment_assembled("r1", "hash-1", 0)
+        engine._on_segment_assembled("r1", "hash-1", 1)
+
+    monkeypatch.setattr(transfer_mod, "send_frame", fake_send)
+    with caplog.at_level(logging.INFO, logger="kvferry_connector.transfer"):
+        engine._send_request([SimpleNamespace(block_id="hash-1")])
+        engine.flush_sends()
+
+    records = [
+        record for record in caplog.records if "block timing" in record.getMessage()
+    ]
+    assert records, "timing log not emitted"
+    match = re.search(r"send_to_first_ms=(-?\d+\.\d+)", records[0].getMessage())
+    assert match is not None
+    assert float(match.group(1)) >= 0
+
+# ------------------------------------------------------- 视图段查询（D149）
+
+
+def test_engine_view_exposes_segment_queries():
+    # D149 视图段粒度访问口委托装配中心段账本：等待侧经 FetchView 段方法
+    # 读段就绪与槽视图切片；段收齐清账后返回未就绪，取数退块级整块字节。
+    engine = _make_engine(num_layers=2)
+    pool = engine._buffer
+    slot = pool.acquire()
+    seg_bytes = BLOCK_BYTES // 2
+    seg0 = bytes([0x31]) * seg_bytes
+    slot.view[:seg_bytes] = seg0
+    ledger = _SegmentLedger(slot)
+    ledger.received.add(0)
+    engine._assembly._segments["blk1"] = ledger
+    try:
+        assert engine.segment_received("blk1", 0) is True
+        assert engine.segment_received("blk1", 1) is False
+        assert bytes(engine.segment_data("blk1", 0)) == seg0
+        assert engine.segment_data("blk1", 1) is None
+        # 段收齐清账（块级数据面完成）：段查询返回未就绪。
+        engine._assembly._segments.pop("blk1")
+        assert engine.segment_received("blk1", 0) is False
+        assert engine.segment_data("blk1", 0) is None
+    finally:
+        pool.release(slot)
+
+
+def test_engine_view_segment_queries_without_assembly():
+    # 装配中心未建（块字节数未知，引擎未初始化）时段查询关闭返回 False/None。
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr="127.0.0.1:9101",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=0,
+    )
+    _engines.append(engine)
+    assert engine.segment_received("blk1", 0) is False
+    assert engine.segment_data("blk1", 0) is None
+
+def _ledger_records(path):
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
+    """首帧账本（M1）：同一请求只写一次，请求终态后清理，下一段生命周期重记。"""
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setattr(transfer_mod, "send_frame", lambda sock, frame: None)
+    engine = _make_engine(num_layers=2)
+    engine._offsets["h1"] = 0
+    engine._ensure_connection = lambda: object()
+    block = SimpleNamespace(block_id="h1", request_id="r1")
+
+    engine._send_request([block])
+    engine.flush_sends()
+    engine._send_request([block])
+    engine.flush_sends()
+    first_frames = [
+        record for record in _ledger_records(ledger_path) if record["event"] == "first_frame"
+    ]
+    assert len(first_frames) == 1
+    assert first_frames[0]["request_id"] == "r1"
+    assert first_frames[0]["blocks"] == 1
+
+    engine._handle_request_done(
+        RequestDoneEvent(
+            request_id="r1",
+            completed_block_ids=frozenset({"h1"}),
+            failed_block_ids=frozenset(),
+            prefix_depth=1,
+            transferred_bytes=BLOCK_BYTES,
+        )
+    )
+    engine._send_request([block])
+    engine.flush_sends()
+    first_frames = [
+        record for record in _ledger_records(ledger_path) if record["event"] == "first_frame"
+    ]
+    assert len(first_frames) == 2
+
+
+def test_done_and_abort_ledger_fields(tmp_path, monkeypatch):
+    """请求终态账本（M1）：done 记完成/失败/字节/耗时/结果，abort 记计数与原因。"""
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    engine = _make_engine()
+    engine._starts["r1"] = time.monotonic_ns() - 5_000_000
+    engine._handle_request_done(
+        RequestDoneEvent(
+            request_id="r1",
+            completed_block_ids=frozenset({"h1"}),
+            failed_block_ids=frozenset({"h2"}),
+            prefix_depth=1,
+            transferred_bytes=64,
+        )
+    )
+    engine._handle_abort(
+        AbortEvent(
+            request_id="r2",
+            completed_block_ids=frozenset({"h3"}),
+            prefix_depth=0,
+            transferred_bytes=32,
+            failed_block_ids=frozenset({"h4", "h5"}),
+        )
+    )
+    records = {record["event"]: record for record in _ledger_records(ledger_path)}
+    done = records["done"]
+    assert done["request_id"] == "r1"
+    assert done["blocks"] == 2
+    assert done["completed"] == 1
+    assert done["failed"] == 1
+    assert done["bytes"] == 64
+    assert done["result"] == "partial"
+    assert done["duration_ms"] >= 0
+    abort = records["abort"]
+    assert abort["request_id"] == "r2"
+    assert abort["completed"] == 1
+    assert abort["failed"] == 2
+    assert abort["bytes"] == 32
+    assert abort["reason"] is None
+
+
+def test_layer_ready_ledger_via_existing_subscription(tmp_path, monkeypatch):
+    """层就绪账本（M1）：层事件既有订阅回调处写 layer_ready，带层号。"""
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    engine = _make_engine()
+    engine.scheduler.layer_aggregator.register("r1", 0, 1)
+    engine.scheduler.on_segment_assembled("r1", "h1", 0)
+    records = _ledger_records(ledger_path)
+    layer_ready = [record for record in records if record["event"] == "layer_ready"]
+    assert layer_ready == [
+        {"t_ms": layer_ready[0]["t_ms"], "event": "layer_ready", "request_id": "r1", "layer_no": 0}
+    ]

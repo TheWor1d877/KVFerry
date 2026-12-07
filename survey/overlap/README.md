@@ -10,7 +10,7 @@ python survey/overlap/bench_overlap.py --size-mib 256 --iters 20
 
 参数 `--device` 指定显卡序号。没有可用 GPU 时脚本打印原因并退出。
 
-## 测什么
+## 测试范围
 
 | 项 | 含义 |
 |---|---|

@@ -22,6 +22,7 @@ def _make_provenance() -> config.Provenance:
         model="qwen3-4b",
         kv_precision="fp16",
         block_tokens=16,
+        acs_status="enabled",
     )
 
 
@@ -67,6 +68,7 @@ _TOP_LEVEL_KEYS = {
     "gpu_name",
     "nic",
     "pcie_topology",
+    "acs_status",
     "driver_version",
     "engine_version",
     "model",
@@ -90,6 +92,9 @@ def test_write_version_layout(tmp_path):
     manifest = json.loads((final / tables.MANIFEST_FILE).read_text(encoding="utf-8"))
     assert manifest["version"] == final.name
     assert set(manifest["files"]) == set(tables.TABLE_FILES)
+    t1_payload = json.loads((final / tables.T1_FILE).read_text(encoding="utf-8"))
+    assert t1_payload["acs_status"] == "enabled"
+    assert t1_payload["mr_registration"] is None
 
 
 def test_load_roundtrip(tmp_path):
@@ -106,6 +111,23 @@ def test_load_roundtrip(tmp_path):
     assert loaded.t3_reverse == source.t3_reverse
     assert loaded.t4 == source.t4
     assert loaded.tuned == source.tuned
+
+
+def test_mr_registration_roundtrip(tmp_path):
+    # D181：MR 注册耗时落 t1 表附加字段，加载后还原中位数与字节量
+    source = _make_tables()
+    source.mr_registration = tables.MrRegistration(
+        elapsed_s_median=2.5e-3, bytes=64 * 1024**2
+    )
+    root = tmp_path / "tables"
+    final = tables.write_version(root, source)
+    payload = json.loads((final / tables.T1_FILE).read_text(encoding="utf-8"))
+    assert payload["mr_registration"] == {
+        "elapsed_s_median": 2.5e-3,
+        "bytes": 64 * 1024**2,
+    }
+    loaded = tables.CostTables.load(root, final.name)
+    assert loaded.mr_registration == source.mr_registration
 
 
 def test_load_accepts_unknown_declaration(tmp_path):

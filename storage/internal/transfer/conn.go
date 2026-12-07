@@ -185,6 +185,9 @@ func (s *Server) readLoop(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(defaultKeepAlivePeriod)
+		// 层段数据帧前有独立的小请求帧，Nagle 会把小帧压到前一段被确认后；
+		// 单连接逐段流水需要小帧立即出站（D58）。
+		_ = tc.SetNoDelay(true)
 	}
 	// 需要写回数据帧的 Handler 通过这个可选接口拿连接；未实现时与既有行为一致。
 	if reg, ok := s.handler.(ConnRegistry); ok {

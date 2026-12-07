@@ -1,0 +1,15 @@
+# 真副本 Service：headless（clusterIP: None），per-Pod DNS 注册载体（D211、
+# D220）；网关探针与转发按 Pod DNS 地址直连副本 Pod，端口取 vLLM 服务口 8000。
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvferry-replica
+  namespace: kvferry
+spec:
+  clusterIP: None
+  selector:
+    app: kvferry-replica
+  ports:
+    - port: 8000
+      targetPort: 8000
+      name: http

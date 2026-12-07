@@ -55,8 +55,9 @@ type Frame struct {
 // 头取定长是为了让接收端只读 88 字节就能确定帧类型与后续数据长度，不必先探测
 // 变长字段，读循环可以按长度一次性读满数据区，也不会因为长度字段位置漂移而
 // 错位解析下一条帧。
-// 数据帧要求 Length 与 Data 长度一致，CRC32C 由 Data 现算；请求帧与确认帧要求
-// Length 为零且不带数据。
+// 数据帧要求 Length 与 Data 长度一致，CRC32C 由 Data 现算；请求帧不带数据，
+// Length 声明块内范围字节数（层段传输按偏移与长度定位层段），为零仍表示整块
+// 的既有形态；确认帧要求 Length 为零且不带数据。
 func (f Frame) Encode() ([]byte, error) {
 	if !isKnownFrameType(f.Type) {
 		return nil, fmt.Errorf("%w: %d", ErrUnknownFrameType, f.Type)
@@ -76,8 +77,14 @@ func (f Frame) Encode() ([]byte, error) {
 		body = f.Data
 		length = f.Length
 		crc = crc32.Checksum(body, crc32cTable)
+	} else if f.Type == FrameRequest {
+		// 请求帧可声明块内范围长度，不带数据；Length 为零的整块请求形态不变。
+		if len(f.Data) != 0 {
+			return nil, fmt.Errorf("request frame carries %d payload bytes", len(f.Data))
+		}
+		length = f.Length
 	} else if f.Length != 0 || len(f.Data) != 0 {
-		return nil, fmt.Errorf("non-data frame carries length %d and %d payload bytes", f.Length, len(f.Data))
+		return nil, fmt.Errorf("ack frame carries length %d and %d payload bytes", f.Length, len(f.Data))
 	}
 
 	buf := make([]byte, FrameHeaderSize+len(body))
@@ -95,15 +102,18 @@ func (f Frame) Encode() ([]byte, error) {
 
 // Decode 解析完整帧字节串（头加数据区）。maxBlockBytes 是块字节上限，长度超过
 // 上限直接拒绝，避免按对端伪造的长度分配内存。数据帧要求缓冲里已读满 length
-// 字节，不足按截断处理；请求帧与确认帧的 length 必须为零。
+// 字节，不足按截断处理；确认帧 length 必须为零，请求帧 Length 声明块内范围
+// 字节数或为零表示整块，范围是否落在块数据区内由发送端按段层口径校验。
 func Decode(buf []byte, maxBlockBytes uint32) (Frame, error) {
 	f, err := decodeHeader(buf)
 	if err != nil {
 		return Frame{}, err
 	}
 	if f.Type != FrameData {
-		if f.Length != 0 {
-			return Frame{}, fmt.Errorf("%w: non-data frame declares length %d", ErrShortFrame, f.Length)
+		// 确认帧不带长度；请求帧可声明块内范围长度（层段传输），Length 为零
+		// 的整块请求形态不变。
+		if f.Type == FrameAck && f.Length != 0 {
+			return Frame{}, fmt.Errorf("%w: ack frame declares length %d", ErrShortFrame, f.Length)
 		}
 		return f, nil
 	}

@@ -23,8 +23,11 @@ const (
 	KindOversized = "oversized"
 )
 
-// DefaultCapacity 是环形缓冲默认容量（D47）：容量固定，写满覆盖最旧并置 resync 标记。
-const DefaultCapacity = 4096
+// DefaultCapacity 是环形缓冲默认容量（D47、D171）：写满覆盖最旧并置 resync 标记。
+// 取值按正式跑最大单轮事件量乘安全系数（D171），默认容量下单轮事件量不触发覆盖；
+// 生产链路容量经配置键 event_buffer_capacity 注入（D42），本常量是缺省值与
+// NewBuffer 非正容量的兜底值，与 config.DefaultEventBufferCapacity 同值。
+const DefaultCapacity = 65536
 
 // watermarkFile 是事件 seq 高水位文件（D47）：独立小文件随段清单快照同频落盘，
 // 先写临时文件再原子改名，节点重启从高水位加一继续分配，不回退。
@@ -109,9 +112,21 @@ func (b *Buffer) appendLocked(ev *api.StorageEvent) {
 		ev.TsMs = b.now().UnixMilli()
 	}
 	if b.count == b.capacity {
+		oldest := b.ring[b.head]
 		b.head = (b.head + 1) % b.capacity
 		b.count--
 		b.resync = true
+		// 覆盖未确认事件即续传缺口（D47）：打 warn 记被覆盖事件的 seq 区间与条数，
+		// 单次覆盖一条即区间起止同值；覆盖已确认事件不产生缺口，不打点。
+		if oldest.Seq > b.acked {
+			b.log.Warn("event buffer overflow", telemetry.Fields{
+				NodeID: b.nodeID,
+				Result: "oldest_overwritten",
+				Reason: "ring full, oldest unacked event overwritten",
+				Seq:    oldest.Seq,
+				Count:  1,
+			})
+		}
 	}
 	b.ring[(b.head+b.count)%b.capacity] = ev
 	b.count++
@@ -186,6 +201,14 @@ func (b *Buffer) LastSeq() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.lastSeq
+}
+
+// EventLag 一次锁内取 lastSeq 与 acked 的差值（D159）：未确认 seq 数口径，供
+// gauge 抓取期采集；LastSeq 与 Acked 分次加锁非原子，不作为采集口径。
+func (b *Buffer) EventLag() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastSeq - b.acked
 }
 
 // SaveWatermark 把 seq 高水位落 dataDir（D47）：临时文件写全后原子改名。

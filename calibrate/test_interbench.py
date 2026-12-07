@@ -374,7 +374,7 @@ def test_sweep_selects_min_flip_hysteresis(monkeypatch, tmp_path):
 def test_sweep_tie_breaks_to_first_hysteresis(monkeypatch, tmp_path):
     monkeypatch.setattr(interbench, "_REPLAY_KV_BYTES_PER_TOKEN", 256 * 1024)
     tables_obj = _make_tables(
-        t3_forward=_full_grid(), t3_reverse=_full_reverse_grid(0.02)
+        t3_forward=_full_grid(), t3_reverse=_full_reverse_grid(1.02)
     )
     trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
     result = interbench.sweep_tuned(trace, tables_obj)
@@ -410,7 +410,7 @@ def test_concurrency_cap_limited_by_forward_grid(monkeypatch, tmp_path):
     # decode 批 16 与 32 下带宽折扣超出空载 90% 保底，正向拐点落在 decode 批 8；
     # 反向各行增幅都在闸门内，反向拐点为在飞块数 16，取较小值（D31、R19）
     forward = _full_grid(value_by_batch={16: 1.2, 32: 1.2})
-    reverse = _full_reverse_grid(0.02)
+    reverse = _full_reverse_grid(1.02)
     tables_obj = _make_tables(t3_forward=forward, t3_reverse=reverse)
     trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
     result = interbench.sweep_tuned(trace, tables_obj)
@@ -425,7 +425,7 @@ def test_concurrency_cap_limited_by_reverse_grid(monkeypatch, tmp_path):
     for blocks in interbench.INFIGHT_BLOCKS_LADDER:
         if blocks == 0:
             continue
-        value = 0.03 if blocks <= 4 else 0.08
+        value = 1.03 if blocks <= 4 else 1.08
         reverse[blocks] = {batch: value for batch in interbench.DECODE_BATCH_LADDER}
     tables_obj = _make_tables(t3_forward=forward, t3_reverse=reverse)
     trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
@@ -440,7 +440,7 @@ def test_concurrency_cap_skips_baseline_row(monkeypatch, tmp_path):
     reverse = {0: {batch: 1e-5 for batch in interbench.DECODE_BATCH_LADDER}}
     for blocks in interbench.INFIGHT_BLOCKS_LADDER:
         if blocks > 0:
-            reverse[blocks] = {batch: 0.08 for batch in interbench.DECODE_BATCH_LADDER}
+            reverse[blocks] = {batch: 1.08 for batch in interbench.DECODE_BATCH_LADDER}
     tables_obj = _make_tables(t3_forward=forward, t3_reverse=reverse)
     trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
     with pytest.raises(RuntimeError, match="闸门"):

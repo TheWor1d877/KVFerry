@@ -24,6 +24,17 @@ func (t *Tables) FetchPath(path arbitrate.Path) (bandwidthBytesPerSec, fixedOver
 	return fit.BandwidthGiBSP25 * giB, fit.FixedCostSP25, true
 }
 
+// FetchMinBlock 返回 T1 路径行的最小档字节数与 p25 直测耗时（秒）（D27）。
+// 块字节低于最小档时，取回耗时按该直测值线性折算，固定开销已含在直测值里，
+// 不再另加（D27）。最小档未标定返回 false。
+func (t *Tables) FetchMinBlock(path arbitrate.Path) (minBlockBytes int64, minBlockSec float64, ok bool) {
+	fit, has := t.t1[string(path)]
+	if !has || fit.MinBlockMib <= 0 || fit.MinBlockSP25 <= 0 {
+		return 0, 0, false
+	}
+	return int64(fit.MinBlockMib) << 20, fit.MinBlockSP25, true
+}
+
 // TokenTime 返回 T2 混批口径的 p25 每 token 时间（秒）（D27、R16）：
 // token 数落相邻档之间按 p25 线性插值，超过最大直测档按该档值不外推，
 // 低于最低档按最低档值，口径对齐 calibrate 的 lookup_recompute（6.1）。
@@ -66,10 +77,14 @@ func (t *Tables) ForwardDiscount(decodeBatch, prefillTokens int) float64 {
 	return gridValue(t.t3Forward, decodeBatch, prefillTokens, true)
 }
 
-// BackwardBoost 返回 T3 反向增幅（D28），坐标为拟发在飞块数与 decode 批。
+// BackwardBoost 返回 T3 反向增幅比值（D28），坐标为拟发在飞块数与 decode 批。
 // 坐标落格间时先向不占便宜方向取整到格点再取值，不插值（R17）：增幅取两邻格
-// 较高值一侧，偏差压向重算一侧。
+// 较高值一侧，偏差压向重算一侧。基线行已在加载时剔除（D94、R64），只剩下界
+// 增幅行时按它钳制；子表无增幅行时按无增幅 1 兜底。
 func (t *Tables) BackwardBoost(inflightBlocks, decodeBatch int) float64 {
+	if len(t.t3Reverse) == 0 {
+		return 1
+	}
 	return gridValue(t.t3Reverse, inflightBlocks, decodeBatch, false)
 }
 

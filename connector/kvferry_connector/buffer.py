@@ -202,6 +202,24 @@ class PinnedPool:
     def slot_count(self) -> int:
         return len(self._slots)
 
+    def slot_views(self) -> list[memoryview]:
+        """返回按槽序排列的槽视图，供 RDMA 路径对接收落点注册 MR（D185）。"""
+        return [slot.view for slot in self._slots]
+
+    def close(self) -> None:
+        """释放全部槽视图并清空槽位账本（D63）。
+
+        共享内存对象在导出指针清零前无法关闭，引擎关闭路径先释放各槽
+        memoryview 再关闭共享分配器；关闭后槽位不再可用，available 归零。
+        """
+        for slot in self._slots:
+            try:
+                slot.view.release()
+            except (ValueError, BufferError):
+                pass
+        self._slots.clear()
+        self._free.clear()
+
     @property
     def block_bytes(self) -> int:
         return self._block_bytes
@@ -244,15 +262,26 @@ class PinnedPool:
             )
         self._release(slot)
 
-    def recv_into(self, slot: Slot, sock: socket.socket, length: int) -> int:
-        """从 sock 读满 length 字节写进槽，返回实际读到的字节数。
+    def recv_into(
+        self,
+        slot: Slot,
+        sock: socket.socket,
+        length: int,
+        *,
+        offset: int = 0,
+        mark_ready: bool = True,
+    ) -> int:
+        """从 sock 读满 length 字节写进槽内 offset 偏移处，返回实际读到的字节数。
 
-        读满才把槽置为待拷贝；对端提前关闭时返回的字节数小于 length，调用方按
-        半块处理。length 超过块字节属于协议越界，直接拒绝。
+        读满且 mark_ready 时把槽置为待拷贝；对端提前关闭时返回的字节数小于
+        length，调用方按半块处理。length 加 offset 超过块字节属于协议越界，
+        直接拒绝。层段路径传 mark_ready=False：段数据按块内相对偏移落位，
+        槽在段收齐时由装配侧置待拷贝。
         """
-        if length < 0 or length > self._block_bytes:
+        if length < 0 or offset < 0 or offset + length > self._block_bytes:
             raise ValueError(
-                f"length {length} out of range for block_bytes {self._block_bytes}"
+                f"length {length} at offset {offset} out of range "
+                f"for block_bytes {self._block_bytes}"
             )
         if slot.state != SlotState.RECEIVING:
             raise ValueError(
@@ -262,13 +291,18 @@ class PinnedPool:
 
         total = 0
         while total < length:
-            got = sock.recv_into(slot.view[total:length], length - total)
+            got = sock.recv_into(
+                slot.view[offset + total : offset + length], length - total
+            )
             if got == 0:
                 break
             total += got
-        slot.filled = total
-        if total == length:
-            slot.state = SlotState.READY_TO_COPY
+        if mark_ready:
+            slot.filled = total
+            if total == length:
+                slot.state = SlotState.READY_TO_COPY
+        else:
+            slot.filled = max(slot.filled, offset + total)
         return total
 
     def _release(self, slot: Slot) -> None:

@@ -121,6 +121,8 @@ type Options struct {
 	Pins PinView
 	// WatermarkPct 为 NVMe 占用水位百分比，每轮写入后超过即触发驱逐；取 0 关闭驱逐（D42）。
 	WatermarkPct int
+	// Metrics 为 Prometheus 指标集合（D153），nil 时打点跳过。
+	Metrics *telemetry.StorageMetrics
 }
 
 // Store 是数据大文件与段层管理器（D43）。
@@ -146,6 +148,8 @@ type Store struct {
 	accessGen int64
 	// evicting 记录已摘键尚未回位图的段号，补登窗口内拒绝采纳，防止驱逐与对账竞态。
 	evicting map[int64]bool
+	// metrics 为 Prometheus 指标集合（D153），nil 时打点跳过。
+	metrics *telemetry.StorageMetrics
 }
 
 // Open 打开或建立数据大文件，扫描段区完成对账与映射重建（D43）。
@@ -230,6 +234,7 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		watermarkPct:  opts.WatermarkPct,
 		access:        make(map[string]int64),
 		evicting:      make(map[int64]bool),
+		metrics:       opts.Metrics,
 	}
 	s.reconcile()
 	return s, nil
@@ -672,6 +677,7 @@ func (s *Store) evictOldest(reason string) bool {
 		Layer:        "local",
 		WatermarkPct: s.watermarkPctLocked(),
 	})
+	s.metrics.IncEvict(reason)
 	s.bm.Release(seq)
 	if cnt != nil {
 		delete(s.inflight, seq)
@@ -720,6 +726,7 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 			Reason:     reason,
 			Layer:      "local",
 		})
+		s.metrics.IncEvict(reason)
 	}
 	s.bm.Release(seq)
 	if cnt != nil {

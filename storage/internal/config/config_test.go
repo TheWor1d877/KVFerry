@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 )
 
 func writeConfig(t *testing.T, content string) string {
@@ -76,6 +78,105 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.RateLimitMbps != 0 {
 		t.Errorf("rate_limit_mbps = %d, want 0 (disabled)", cfg.RateLimitMbps)
+	}
+	if cfg.EventBufferCapacity != DefaultEventBufferCapacity {
+		t.Errorf("event_buffer_capacity = %d, want %d", cfg.EventBufferCapacity, DefaultEventBufferCapacity)
+	}
+	if cfg.RDMAStagingPinPct != 50 {
+		t.Errorf("rdma_staging_pin_pct = %d, want 50", cfg.RDMAStagingPinPct)
+	}
+	if cfg.ProbeMode != DefaultProbeMode {
+		t.Errorf("probe_mode = %q, want %q", cfg.ProbeMode, DefaultProbeMode)
+	}
+	if cfg.ProbeIntervalS != DefaultProbeIntervalS {
+		t.Errorf("probe_interval_s = %d, want %d", cfg.ProbeIntervalS, DefaultProbeIntervalS)
+	}
+	if cfg.ProbeFailThreshold != DefaultProbeFailThreshold {
+		t.Errorf("probe_fail_threshold = %d, want %d", cfg.ProbeFailThreshold, DefaultProbeFailThreshold)
+	}
+	if cfg.ProbeSuccessThreshold != DefaultProbeSuccessThreshold {
+		t.Errorf("probe_success_threshold = %d, want %d", cfg.ProbeSuccessThreshold, DefaultProbeSuccessThreshold)
+	}
+	if DefaultEventBufferCapacity != event.DefaultCapacity {
+		t.Errorf("DefaultEventBufferCapacity = %d, want %d to match event.DefaultCapacity (D171)", DefaultEventBufferCapacity, event.DefaultCapacity)
+	}
+}
+
+// TestRDMAStagingPinPctExplicitAndInvalid 覆盖暂存比例键（D182）：显式取值生效，
+// 越界值拒绝，不静默兜底。
+func TestRDMAStagingPinPctExplicitAndInvalid(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: 30\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.RDMAStagingPinPct != 30 {
+		t.Errorf("rdma_staging_pin_pct = %d, want 30", cfg.RDMAStagingPinPct)
+	}
+	for _, value := range []string{"-1", "101"} {
+		_, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: "+value+"\n"))
+		if err == nil {
+			t.Errorf("rdma_staging_pin_pct %s should be rejected", value)
+		} else if !strings.Contains(err.Error(), "rdma_staging_pin_pct") {
+			t.Errorf("error %q should mention rdma_staging_pin_pct", err.Error())
+		}
+	}
+}
+
+// TestEventBufferCapacityExplicitAndInvalid 覆盖事件环形缓冲容量键（D171）：
+// 显式取值生效，0 与负值非法拒绝，不静默兜底。
+func TestEventBufferCapacityExplicitAndInvalid(t *testing.T) {
+	content := fullRequired + "\nevent_buffer_capacity: 32768\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.EventBufferCapacity != 32768 {
+		t.Errorf("event_buffer_capacity = %d, want 32768", cfg.EventBufferCapacity)
+	}
+	for _, value := range []string{"0", "-1"} {
+		bad := fullRequired + "\nevent_buffer_capacity: " + value + "\n"
+		_, err = Load(writeConfig(t, bad))
+		if err == nil {
+			t.Errorf("event_buffer_capacity %s should be rejected", value)
+		} else if !strings.Contains(err.Error(), "event_buffer_capacity") {
+			t.Errorf("error %q should mention event_buffer_capacity", err.Error())
+		}
+	}
+}
+
+// TestProbeKeysExplicitAndInvalid 覆盖盘探测四项键（D190）：显式取值生效，方式
+// 取值越界与周期、阈值的 0 与负值拒绝，不静默兜底。
+func TestProbeKeysExplicitAndInvalid(t *testing.T) {
+	content := fullRequired + "\nprobe_mode: stat\nprobe_interval_s: 60\nprobe_fail_threshold: 5\nprobe_success_threshold: 2\n"
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.ProbeMode != "stat" {
+		t.Errorf("probe_mode = %q, want stat", cfg.ProbeMode)
+	}
+	if cfg.ProbeIntervalS != 60 {
+		t.Errorf("probe_interval_s = %d, want 60", cfg.ProbeIntervalS)
+	}
+	if cfg.ProbeFailThreshold != 5 {
+		t.Errorf("probe_fail_threshold = %d, want 5", cfg.ProbeFailThreshold)
+	}
+	if cfg.ProbeSuccessThreshold != 2 {
+		t.Errorf("probe_success_threshold = %d, want 2", cfg.ProbeSuccessThreshold)
+	}
+	for _, bad := range []string{
+		"probe_mode: udp",
+		"probe_interval_s: 0",
+		"probe_interval_s: -1",
+		"probe_fail_threshold: 0",
+		"probe_fail_threshold: -3",
+		"probe_success_threshold: 0",
+		"probe_success_threshold: -3",
+	} {
+		_, err := Load(writeConfig(t, fullRequired+"\n"+bad+"\n"))
+		if err == nil {
+			t.Errorf("config with %q should be rejected", bad)
+		}
 	}
 }
 

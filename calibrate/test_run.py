@@ -60,6 +60,11 @@ def _patch_chain(monkeypatch, fail: str | None = None) -> config.Provenance:
         return {"nvme-direct": fit, "dram": fit}
 
     monkeypatch.setattr(fetchbench, "build_t1", build_t1)
+
+    def build_t1_with_mr(nominal=None):
+        return build_t1(nominal), None
+
+    monkeypatch.setattr(fetchbench, "build_t1_with_mr", build_t1_with_mr)
     # D39：写列标定经注入的假拟合替换，不触真实写盘
     monkeypatch.setattr(writebench, "build_write_fit", lambda nominal=None: _WRITE_FIT)
 

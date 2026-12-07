@@ -147,8 +147,8 @@ def test_initial_report_establishes_heartbeat_baseline():
 
 def test_change_report_enqueued_without_network_wait():
     reporter, sink, clock = _make_reporter()
-    # 调档路径只入队：桩未收到即返回，下发由泵单点执行（10.1 第 55 行，
-    # 调档路径不等网络返回）。
+    # 调档路径只入队：桩未收到即返回，下发由泵单点执行（调档路径不等
+    # 网络返回）。
     reporter.on_gear_change("down", 6, 8, 0.75)
     assert sink.count == 0
     reporter.run_pending()
@@ -192,7 +192,7 @@ def test_heartbeat_period_boundaries():
     assert sink.count == 1  # 距上次上报 999 < 1000：不补心跳
     clock.advance(1)
     reporter.run_pending()
-    assert sink.count == 2  # 到期补一条（10.1 主链路第 4 步）
+    assert sink.count == 2  # 到期补一条
     # 心跳重置基准：再过 999 不发，到 1000 再发。
     clock.advance(999)
     reporter.run_pending()
@@ -223,8 +223,8 @@ def test_no_heartbeat_before_first_report():
     reporter, sink, clock = _make_reporter()
     clock.advance(5000)
     reporter.run_pending()
-    # 无上次上报不判超期：首条消息由第一次变化即报建立基准（10.1 第 29 行
-    # 「距上次上报超过心跳间隔」须有上次上报参与判定）。
+    # 无上次上报不判超期：首条消息由第一次变化即报建立基准（「距上次上报
+    # 超过心跳间隔」须有上次上报参与判定）。
     assert sink.count == 0
 
 
@@ -240,13 +240,13 @@ def test_heartbeat_debug_log_fields(caplog):
     ]
     assert len(records) == 1
     message = records[0].getMessage()
-    # 10.1 打点表心跳行：档位块数、距上次变化时长。
+    # 心跳行打点字段：档位块数、距上次变化时长。
     assert "gear_blocks=6" in message
     assert "full_blocks=8" in message
     assert "since_change_ms=1000" in message
 
 
-# --------------------------------------------- 失败不重试与心跳补发（10.1）
+# --------------------------------------------- 失败不重试与心跳补发
 
 
 def test_failure_dropped_and_next_heartbeat_covers(caplog):
@@ -256,7 +256,7 @@ def test_failure_dropped_and_next_heartbeat_covers(caplog):
     with caplog.at_level("WARNING", logger="kvferry_connector.gear_reporter"):
         reporter.on_gear_change("down", 6, 8, 0.75)
         reporter.run_pending()
-    assert sink.count == 0  # 失败丢弃，不重试排队（10.1 第 55 行）
+    assert sink.count == 0  # 失败丢弃，不重试排队
     assert any("kvferry gear report failed" in m for m in caplog.messages)
     clock.advance(1000)
     reporter.run_pending()
@@ -265,7 +265,7 @@ def test_failure_dropped_and_next_heartbeat_covers(caplog):
     assert beats[0].gear_blocks == 6
 
 
-# --------------------------------------------- 上报线程独立（10.1 第 55 行）
+# --------------------------------------------- 上报线程独立
 
 
 def test_report_thread_does_not_block_gear_path():
@@ -283,7 +283,7 @@ def test_report_thread_does_not_block_gear_path():
         t0 = time.monotonic()
         reporter.on_gear_change("down", 6, 8, 0.75)
         elapsed = time.monotonic() - t0
-        # 桩阻塞中：调档路径不等网络返回（10.1 第 55 行）。
+        # 桩阻塞中：调档路径不等网络返回。
         assert elapsed < 0.5
         gate.set()
         deadline = time.monotonic() + 5.0

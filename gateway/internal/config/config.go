@@ -13,18 +13,24 @@ import (
 
 // Config 是网关运行配置，字段口径见 D16 与 D21。
 type Config struct {
-	Listen         string
-	Upstreams      []string
-	ProbeInterval  time.Duration
-	ProbeThreshold int
-	ProbeTimeout   time.Duration
-	ProbePath      string
+	Listen          string
+	Upstreams       []string
+	ProbeInterval   time.Duration
+	ProbeThreshold  int
+	ProbeTimeout    time.Duration
+	ProbePath       string
+	DrillEventsPath string
 }
 
 type fileConfig struct {
 	Listen    string          `yaml:"listen"`
 	Upstreams []string        `yaml:"upstreams"`
 	Probe     fileProbeConfig `yaml:"probe"`
+	Drill     fileDrillConfig `yaml:"drill"`
+}
+
+type fileDrillConfig struct {
+	EventsPath string `yaml:"events_path"`
 }
 
 type fileProbeConfig struct {
@@ -84,6 +90,9 @@ func Load(path string, overrides []string) (Config, error) {
 	if fc.Probe.Path != "" {
 		cfg.ProbePath = fc.Probe.Path
 	}
+	if fc.Drill.EventsPath != "" {
+		cfg.DrillEventsPath = fc.Drill.EventsPath
+	}
 
 	for _, ov := range overrides {
 		if err := applyOverride(&cfg, ov); err != nil {
@@ -96,6 +105,9 @@ func Load(path string, overrides []string) (Config, error) {
 	}
 	if cfg.ProbeThreshold <= 0 {
 		return Config{}, errors.New("probe.threshold must be greater than 0")
+	}
+	if cfg.DrillEventsPath == "" {
+		return Config{}, errors.New("drill.events_path is required")
 	}
 
 	return cfg, nil
@@ -142,6 +154,8 @@ func applyOverride(cfg *Config, raw string) error {
 		cfg.ProbeTimeout = d
 	case "probe.path":
 		cfg.ProbePath = value
+	case "drill.events_path":
+		cfg.DrillEventsPath = value
 	default:
 		return fmt.Errorf("unknown override key %q", key)
 	}

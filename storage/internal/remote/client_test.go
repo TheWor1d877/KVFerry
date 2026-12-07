@@ -41,6 +41,22 @@ func (f *failingPeer) LookupBlocks(ctx context.Context, in *api.LookupBlocksRequ
 	return nil, errors.New("peer lookup failed")
 }
 
+// SinkBlock 是 BlockStoreClient 新增方法的最小桩（D76）：远端传输桩不作为下沉
+// 触发目标，这里只满足接口，调用即失败。
+func (f *failingPeer) SinkBlock(ctx context.Context, in *api.SinkBlockRequest, opts ...grpc.CallOption) (*api.SinkBlockResponse, error) {
+	return nil, errors.New("peer sink failed")
+}
+
+// CompleteRead 与 AbortRead 是 RDMA 暂存回收端点的桩（D184）：远端读桩不参与
+// 暂存回收，只满足接口。
+func (f *failingPeer) CompleteRead(ctx context.Context, in *api.CompleteReadRequest, opts ...grpc.CallOption) (*api.CompleteReadResponse, error) {
+	return nil, errors.New("peer complete read failed")
+}
+
+func (f *failingPeer) AbortRead(ctx context.Context, in *api.AbortReadRequest, opts ...grpc.CallOption) (*api.AbortReadResponse, error) {
+	return nil, errors.New("peer abort read failed")
+}
+
 func (f *failingPeer) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -32,6 +32,10 @@ VERSION_UNKNOWN = "unknown"
 # 反向子表在飞块数 0 的行即基线行，行内存无干扰 decode 步时间，单位秒（D94）。
 BASELINE_ROW_BLOCKS = 0
 
+# 取回路径静态能力口径（D27、R16）：决策侧 local 来源映射到 tcp-loopback
+# （D91），准入与期限必须取同一行，否则两侧带宽口径不一致（P13）。
+FETCH_CAPACITY_PATH = "tcp-loopback"
+
 # 测量异常门槛（D98）：连续 3 个窗口对静态基线偏离超过 5 倍判测量异常；次数
 # 与倍数沿用决策开销健康检查现行取值（D90 overhead_anomaly_consecutive/ratio）。
 MEASURE_ANOMALY_CONSECUTIVE = 3
@@ -89,25 +93,82 @@ def load_static_baseline(
         # 表目录缺失、文件不可读、版本不一致与结构异常同归表不可用（D92 缺行
         # 口径）：退 None 不抛，只记缺行日志。
         logger.warning(
-            "kvferry baseline load target=t3_reverse result=table_missing error=%s",
+            "kvferry baseline load target=t3_reverse root=%s version=%s "
+            "result=table_missing error=%s",
+            root,
+            declared,
             exc,
         )
         return None
     if row is None:
         logger.warning(
-            "kvferry baseline load target=t3_reverse row=%d result=row_missing",
+            "kvferry baseline load target=t3_reverse root=%s version=%s row=%d "
+            "result=row_missing",
+            root,
+            declared,
             BASELINE_ROW_BLOCKS,
         )
         return None
     value = row.get(decode_batch)
     if value is None or value <= 0:
         logger.warning(
-            "kvferry baseline load target=t3_reverse decode_batch=%d "
-            "result=cell_missing",
+            "kvferry baseline load target=t3_reverse root=%s version=%s "
+            "decode_batch=%d result=cell_missing",
+            root,
+            declared,
             decode_batch,
         )
         return None
     return float(value)
+
+
+def load_fetch_capacity_bytes_per_ms(
+    path: str = FETCH_CAPACITY_PATH,
+    table_root: str | None = None,
+    version: str | None = None,
+) -> int | None:
+    """读 T1 该路径 p25 带宽作为静态能力上限，字节/毫秒（D27、R16、P13）。
+
+    P13 口径：准入排空时间必须与决策期限用同一份静态能力。决策侧取 T1 路径
+    行带宽（local 映射 tcp-loopback，D91）；本函数按同一行返回 p25 带宽，
+    调用方再减运行时窗口的聚合占用得到剩余资源。表库根未设置、表不可用或
+    路径缺行时返回 None，调用方退回运行时窗口与低端兜底（不挡引擎加载）。
+    """
+    root = table_root if table_root is not None else os.environ.get(COST_TABLE_ROOT_ENV)
+    if not root:
+        return None
+    declared = (
+        version
+        if version is not None
+        else os.environ.get(COST_TABLE_VERSION_ENV, VERSION_UNKNOWN)
+    )
+    try:
+        module = _tables_module()
+        tables = module.CostTables.load(Path(root), declared)
+        fit = tables.t1.get(path)
+    except Exception as exc:
+        logger.warning(
+            "kvferry admission capacity target=t1 root=%s version=%s path=%s "
+            "result=table_missing error=%s",
+            root,
+            declared,
+            path,
+            exc,
+        )
+        return None
+    if fit is None:
+        logger.warning(
+            "kvferry admission capacity target=t1 root=%s version=%s path=%s "
+            "result=row_missing",
+            root,
+            declared,
+            path,
+        )
+        return None
+    bandwidth_gib_s = float(fit.bandwidth_gib_s_p25)
+    if bandwidth_gib_s <= 0:
+        return None
+    return int(bandwidth_gib_s * (1024**3) / 1000)
 
 
 @dataclass(frozen=True)

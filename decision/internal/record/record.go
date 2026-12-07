@@ -70,10 +70,19 @@ type Writer struct {
 }
 
 // Open 建立决策记录写入器（D93）：path 为当轮 decision.jsonl 的完整文件路径。
+// 打开时以 O_TRUNC 截断一次，清掉同一轮目录复用时残留的旧轮记录（P11）；
+// 之后的 Add 仍按 O_APPEND 追加，Update 的整文件重写语义不变。
 func Open(path string, opts ...Option) (*Writer, error) {
 	w := &Writer{path: path, log: telemetry.New()}
 	for _, opt := range opts {
 		opt(w)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
 	}
 	return w, nil
 }

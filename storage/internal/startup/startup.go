@@ -67,6 +67,8 @@ type Options struct {
 	Pins segment.PinView
 	// WatermarkPct 为 NVMe 驱逐水位百分比（D42）。
 	WatermarkPct int
+	// Metrics 为 Prometheus 指标集合（D153），透传给段层。
+	Metrics *telemetry.StorageMetrics
 }
 
 // Open 装配段层并完成启动口径校验编排（D44、D55）：数据大文件不存在时按节点口径
@@ -84,6 +86,7 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		Log:          opts.Log,
 		Pins:         opts.Pins,
 		WatermarkPct: opts.WatermarkPct,
+		Metrics:      opts.Metrics,
 	})
 	if err == nil {
 		verdict := VerdictMatch
@@ -118,6 +121,7 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		Log:          opts.Log,
 		Pins:         opts.Pins,
 		WatermarkPct: opts.WatermarkPct,
+		Metrics:      opts.Metrics,
 	})
 	if err != nil {
 		return nil, VerdictRebuild, err

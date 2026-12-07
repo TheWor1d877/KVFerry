@@ -165,6 +165,8 @@ def test_start_decision_injects_round_env_and_command(
         "/fake/kvferry-decision",
         "-listen",
         ":9200",
+        "-admin-listen",
+        loadgen.config.DECISION_ADMIN_LISTEN_ADDR,
         "-nodes",
         "node-1",
     ]

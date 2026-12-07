@@ -175,6 +175,38 @@ func TestFrameDecodeRejectsBadHeader(t *testing.T) {
 	}
 }
 
+// TestFrameRequestCarriesRangeLength 断言层段传输的请求帧形态：请求帧可声明
+// 块内范围长度（编码进 80:84），不带数据，Decode 往返还原；确认帧带长度在
+// 编码与解码两侧仍拒绝。
+func TestFrameRequestCarriesRangeLength(t *testing.T) {
+	req := mustEncode(t, Frame{Type: FrameRequest, BlockID: "abc123", SegmentOffset: 4096, Length: 262144})
+	if len(req) != FrameHeaderSize {
+		t.Fatalf("request frame size = %d, want %d", len(req), FrameHeaderSize)
+	}
+	if got := binary.BigEndian.Uint32(req[80:84]); got != 262144 {
+		t.Fatalf("length = %d, want 262144", got)
+	}
+	if got := binary.BigEndian.Uint32(req[84:88]); got != 0 {
+		t.Fatalf("crc32c = %d, want 0", got)
+	}
+	got, err := Decode(req, 1<<20)
+	if err != nil {
+		t.Fatalf("decode request frame: %v", err)
+	}
+	if got.Type != FrameRequest || got.SegmentOffset != 4096 || got.Length != 262144 {
+		t.Fatalf("decoded frame = %+v", got)
+	}
+
+	if _, err := (Frame{Type: FrameAck, BlockID: "abc123", Length: 8}).Encode(); err == nil {
+		t.Fatal("encode ack with length must fail")
+	}
+	ack := append([]byte(nil), mustEncode(t, Frame{Type: FrameAck, BlockID: "abc123"})...)
+	binary.BigEndian.PutUint32(ack[80:84], 8)
+	if _, err := Decode(ack, 1<<20); err == nil {
+		t.Fatal("decode ack with length must fail")
+	}
+}
+
 // TestFrameBlockIDFullSlot 断言 64 字符块 id 可以满槽无终止符地往返，块哈希
 // 就是 64 字符十六进制，满槽是正常编码。
 func TestFrameBlockIDFullSlot(t *testing.T) {

@@ -32,11 +32,11 @@ import os
 import threading
 import time
 import weakref
-from pathlib import Path
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol
 
 import grpc
@@ -51,8 +51,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.v1.outputs import KVConnectorOutput
 
-from .baseline import StepTimeBaseline, load_static_baseline
-from .config import ConfigError, TransferConfig, validate_config
+from .baseline import (
+    StepTimeBaseline,
+    load_fetch_capacity_bytes_per_ms,
+    load_static_baseline,
+)
+from .buffer import AttachedPinnedRegion, SharedPinnedAllocator
+from .config import ConfigError, TransferConfig, merge_save_env, validate_config
 from .conn import StepStatsHub
 from .control import ControlLoop
 from .decision import (
@@ -70,8 +75,17 @@ from .hooks import (
     report_enabled,
 )
 from .layer import LayerAggregator
+from .ledger import get_ledger
 from .lookup import GrpcLookupClient, LookupResult
-from .path import select_path
+from .metrics import (
+    MODE_OVERLAP,
+    STAGING_PAGEABLE,
+    STAGING_PINNED,
+    OverlapMetrics,
+)
+from .path import RdmaUnavailable, select_path
+from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader, build_channel
+from .rdma import RdmaError
 from .report import (
     FETCH_FAILURE_KIND_BINDING_FAILED,
     FETCH_FAILURE_KIND_DEADLINE_MISSED,
@@ -94,6 +108,30 @@ DEFAULT_BLOCK_SIZE = 16
 # no_block 追踪集合上限：每请求首次 no_block 查询升 warning 用，超出挤掉最旧
 # request_id（LRU 口径），防长会话内存泄漏。
 _NO_BLOCK_TRACE_LIMIT = 8192
+# 决策结论为不可取回（重算、缺行、形态不支持、超时）时按请求登记一次，后续
+# 调度步不再查询决策服务（D67 命中查询只在该请求首次进入查询口时发生）。
+_DECISION_SETTLED_LIMIT = 8192
+
+# 准入预留账上限（D212、P15）：决策已放行未完成的请求占住传输能力，准入按请求
+# 预留块数；预留覆盖到完成、失败或撤读，登记只刷新块数与期限、不释放，上限防
+# 长会话内存泄漏。
+_ADMISSION_RESERVED_LIMIT = 8192
+# 准入核算安全系数（分子/分母）：实测聚合速率有窗口抖动，排空时间留四分之一
+# 余量，宁可少取回也不让请求卡在期限出口。
+_ADMISSION_SAFETY_NUM = 5
+_ADMISSION_SAFETY_DEN = 4
+# 速率兜底（字节/毫秒）：代价表不可用且窗口也没有样本时，准入仍需一个正速率
+# 才能算排空时间。该值只在两级依据都缺失时使用（P13：有表时按静态能力减占用
+# 估算，不再用单请求低端值顶替整条路径能力）。
+_ADMISSION_RATE_FLOOR_BYTES_PER_MS = 15 * 1024 * 1024 // 1000
+# 在途占用比例上限（P13，对齐决策侧 inflightRatioCap）：剩余能力保留至少
+# 一成，避免实测聚合速率瞬时超过表值 p25 时 1−ratio 归零或为负，把准入
+# 除数压到零。
+_ADMISSION_OCCUPANCY_RATIO_CAP = 0.9
+# 期限重锚后的绝对预算上限（D214）：登记时以查询锚点取出相对预算再重锚到
+# 登记时刻，重锚会拉长总等待；上限约束单次取回的预算，超出按失败处理，
+# 避免把期限推到分钟级。
+_MAX_DEADLINE_BUDGET_MS = 30_000
 
 # 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
@@ -106,6 +144,47 @@ POLICY_MUST_FETCH = "must_fetch"
 # 返回 None，引擎按空 stats 跳过聚合。
 STEP_STATS_ENABLED_KEY = "step_stats_enabled"
 DEFAULT_STEP_STATS_ENABLED = True
+
+# worker 侧异步拷贝传输 stream 数（D115）：connector 自有配置键，整数缺省 1，
+# 取 0 时按同步拷贝执行（不注入执行器），负数与非整数在解析期报错（配置错误
+# 早失败）。缺省单条 stream 逐块拷贝，多条按块槽位取模分摊。
+WORKER_COPY_STREAMS_KEY = "worker_copy_streams"
+DEFAULT_WORKER_COPY_STREAMS = 1
+
+# 三时刻采集开关键（D101 三时刻取点接线）：布尔，缺省 false。开启时调度角色
+# 构造期装配 OverlapMetrics，三个取点（请求入口查询、出队首发回调、D61 终态
+# 回调）开始记录；关闭时记录器不装配，取点调用直通零开销，无行为差异。重叠
+# 执行开关本身（组模式 overlap/serial）承载在 bench 组配置，不进 connector
+# 配置键（D102），本键只控采集旁路。
+OVERLAP_METRICS_ENABLED_KEY = "overlap_metrics_enabled"
+DEFAULT_OVERLAP_METRICS_ENABLED = False
+
+
+def _worker_copy_streams(extra: dict[str, Any]) -> int:
+    """从 connector extra_config 解析 worker_copy_streams（D115）。"""
+    raw = extra.get(WORKER_COPY_STREAMS_KEY, DEFAULT_WORKER_COPY_STREAMS)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            f"{WORKER_COPY_STREAMS_KEY} 必须为整数，got {raw!r}"
+        )
+    if raw < 0:
+        raise ValueError(
+            f"{WORKER_COPY_STREAMS_KEY} 不能为负（0 表示同步拷贝），got {raw}"
+        )
+    return raw
+
+
+def _overlap_metrics_enabled(extra: dict[str, Any]) -> bool:
+    """从 connector extra_config 解析三时刻采集开关（D101）：缺省 false。
+
+    显式配置非布尔按配置错误早失败，避免字符串真值误开采集。
+    """
+    raw = extra.get(OVERLAP_METRICS_ENABLED_KEY, DEFAULT_OVERLAP_METRICS_ENABLED)
+    if not isinstance(raw, bool):
+        raise ConfigError(
+            f"{OVERLAP_METRICS_ENABLED_KEY} must be a bool, got {raw!r}"
+        )
+    return raw
 
 # 回路口径七键（D97、10.2）：kv_connector_extra_config 解析，值类型按表转换，
 # 缺省按 TransferConfig 默认值；非法组合由 validate_config 在装配期报错。
@@ -120,7 +199,8 @@ _CONTROL_CFG_KEYS: dict[str, type] = {
 }
 
 # 运输引擎配置键（D60）：与回路口径七键分开解析，生产装配失败不牵连 stats
-# 旁路；非法值在装配期报错，由装配方按依赖未就绪拒绝命中。
+# 旁路；非法值在装配期报错，由装配方按依赖未就绪拒绝命中。RDMA 五键缺省
+# 取标定值，标定产出前 None 表示未标定，生效值回落 rdma 模块常量。
 _TRANSFER_CFG_KEYS: dict[str, type] = {
     "transfer_path": str,
     "inflight_blocks_cap": int,
@@ -129,6 +209,23 @@ _TRANSFER_CFG_KEYS: dict[str, type] = {
     "recv_buffer_mib": int,
     "pinned_fallback": bool,
     "rate_window_ms": int,
+    "rdma_qp_count": int,
+    "rdma_stripe_threshold_mib": int,
+    "rdma_cq_poll_batch": int,
+    "rdma_hbm_pool_mib": int,
+    "rdma_ack_timeout_ms": int,
+}
+
+# 写块通路配置键（D143）：与回路口径、运输引擎键分开解析；非法值装配期报
+# ConfigError，未配置存储地址或开关关闭时写块通路不装配。
+_SAVE_CFG_KEYS: dict[str, type] = {
+    "put_kv_enabled": bool,
+    "kv_spec_block_bytes": int,
+    "kv_spec_precision": str,
+    "kv_spec_bytes_per_token": int,
+    "kv_spec_alignment_pad": int,
+    "put_kv_concurrency": int,
+    "put_kv_timeout_ms": int,
 }
 
 
@@ -168,11 +265,36 @@ def _build_control_config(extra: dict[str, Any]) -> TransferConfig:
     return cfg
 
 
-def _build_transfer_config(extra: dict[str, Any]) -> TransferConfig:
+def _derive_recv_buffer_mib(
+    extra: dict[str, Any], kv_cache_config: Any
+) -> int | None:
+    """按引擎 KV 池容量推导接收中转区缺省容量（P14）。
+
+    中转区槽数必须覆盖单请求可能的最深前缀：层间流水要等一层在全部块上收齐
+    才放行，接收槽少一个块就有一批块进不了接收区，层等待到期后整请求 abort
+    （P14 冒烟：缺省 64MiB 对 7MiB 块只有 9 槽，前缀超过 9 块的请求 layer 0
+    等到期限）。单请求前缀块数上界就是引擎 KV 池块数，按 num_blocks × 块字节
+    折算 MiB 即所需容量；推导不出（无缓存布局、无块字节）时返回 None，保持
+    TransferConfig 既有缺省。
+    """
+    block_bytes = _transfer_block_bytes(extra, kv_cache_config)
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    if block_bytes <= 0 or num_blocks <= 0:
+        return None
+    total_bytes = block_bytes * num_blocks
+    mib = -(-total_bytes // (1024 * 1024))
+    # 不把缺省压到旧缺省以下：小块模型（池容量小于 64MiB）仍保留旧容量。
+    return mib if mib > 64 else 64
+
+
+def _build_transfer_config(
+    extra: dict[str, Any], kv_cache_config: Any = None
+) -> TransferConfig:
     """从 extra_config 解析运输引擎六键与回路口径七键（D60、D97）。
 
     运输引擎与回路口径共用 TransferConfig，但解析分开：运输键非法只让运输
-    装配失败，不影响 stats 旁路的既有装配口径。
+    装配失败，不影响 stats 旁路的既有装配口径。recv_buffer_mib 未显式配置时
+    按引擎 KV 池容量推导（P14），显式配置以显式值为准。
     """
     values: dict[str, Any] = {
         key: convert(extra[key])
@@ -189,6 +311,10 @@ def _build_transfer_config(extra: dict[str, Any]) -> TransferConfig:
             values[key] = raw
         else:
             values[key] = convert(raw)
+    if "recv_buffer_mib" not in extra:
+        derived_mib = _derive_recv_buffer_mib(extra, kv_cache_config)
+        if derived_mib is not None:
+            values["recv_buffer_mib"] = derived_mib
     cfg = TransferConfig(**values)
     validate_config(cfg)
     return cfg
@@ -242,6 +368,75 @@ def _transfer_addr(extra: dict[str, Any], storage_addr: str) -> str | None:
     if not 0 < value < 65535:
         return None
     return f"{host}:{value + 1}"
+
+
+@dataclass(frozen=True)
+class _SaveConfig:
+    """写块通路装配参数（D143）：口径四项、上传并发与超时。"""
+
+    spec: KVSpec
+    concurrency: int
+    timeout_ms: int
+
+
+def _build_save_config(
+    extra: dict[str, Any], block_size: int, kv_cache_config: Any
+) -> _SaveConfig | None:
+    """从 extra_config 解析写块通路七键（D143），开关关闭时返回 None。
+
+    非法值在装配期报 ConfigError（配置错误早失败），与回路口径七键同一
+    处理方式；口径四项缺省按 D143：block_bytes 从引擎缓存布局推导，
+    bytes_per_token 按调度块大小换算，precision 取 fp16，对齐修正取 0。
+    """
+    enabled = extra.get("put_kv_enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"put_kv_enabled must be a bool, got {enabled!r}")
+    if not enabled:
+        return None
+    configured_bytes = extra.get("kv_spec_block_bytes")
+    if configured_bytes is not None:
+        # 显式配置非法值装配期报错（配置错误早失败）。
+        block_bytes = int(configured_bytes)
+        if block_bytes <= 0:
+            raise ConfigError(
+                f"kv_spec_block_bytes must be positive, got {block_bytes}"
+            )
+    else:
+        block_bytes = _cache_block_bytes(kv_cache_config)
+        if block_bytes <= 0:
+            # 缓存布局推导不出块字节（配置缺席）：写块通路不装配，与未配置
+            # 存储地址同口径（依赖未就绪不装配），不在构造期硬报错。
+            return None
+    precision = str(extra.get("kv_spec_precision", "fp16"))
+    bytes_per_token = extra.get("kv_spec_bytes_per_token")
+    if bytes_per_token is None:
+        bytes_per_token = block_bytes // block_size
+    bytes_per_token = int(bytes_per_token)
+    if bytes_per_token <= 0:
+        raise ConfigError(
+            f"kv_spec_bytes_per_token must be positive, got {bytes_per_token}"
+        )
+    alignment_pad = int(extra.get("kv_spec_alignment_pad", 0))
+    if alignment_pad < 0:
+        raise ConfigError(
+            f"kv_spec_alignment_pad must be non-negative, got {alignment_pad}"
+        )
+    concurrency = int(extra.get("put_kv_concurrency", 2))
+    if concurrency <= 0:
+        raise ConfigError(f"put_kv_concurrency must be positive, got {concurrency}")
+    timeout_ms = int(extra.get("put_kv_timeout_ms", 5000))
+    if timeout_ms <= 0:
+        raise ConfigError(f"put_kv_timeout_ms must be positive, got {timeout_ms}")
+    return _SaveConfig(
+        spec=KVSpec(
+            block_bytes=block_bytes,
+            kv_precision=precision,
+            bytes_per_token=bytes_per_token,
+            alignment_pad=alignment_pad,
+        ),
+        concurrency=concurrency,
+        timeout_ms=timeout_ms,
+    )
 
 
 class LookupProtocol(Protocol):
@@ -306,14 +501,15 @@ class Binding:
     deadline_ms: int
     num_computed_tokens: int
     external_tokens: int
+    # 期限锚点（D214）：决策查询发起时刻的自钟读数（毫秒）。传输登记推迟到
+    # update_state_after_alloc，登记时以锚点取出相对预算再重锚到登记时刻，
+    # 决策与登记之间的调度等待不进取回预算。
+    deadline_anchor_ms: int = 0
     # 决策输出的逐块期限（D68）；空时统一用 deadline_ms（D56 同请求各块同值）。
     block_deadlines: tuple[int, ...] = ()
     # 决策输出的逐块来源节点（D68）；空串回退统一来源节点，跨节点拆条以此分组（D56）。
     block_nodes: tuple[str, ...] = ()
-    # D108 逐块层序号；空表示指令不带层序号字段（D113 关闭或请求未携带层号）。
-    block_layer_nos: tuple[int, ...] = ()
-    # D108 指令级层号基线，随指令批次刷新，批次之间不更新。
-    layer_no_baseline: int | None = None
+
     phase: BindingPhase = BindingPhase.PENDING
     mappings: list[BlockMapping] = field(default_factory=list)
     done_event: RequestDoneEvent | None = None
@@ -335,11 +531,29 @@ class LoadPlan:
     block_size: int
     done: bool = False
     failed_hashes: tuple[str, ...] = ()
-    # D108 逐块层序号，与 block_hashes 对齐；空表示主干形态（D113 关闭或
-    # 请求未携带层号），等待回调不等待。
-    block_layer_nos: tuple[int, ...] = ()
+    # 层段数（D148 层数本地推导）：0 表示主干形态（层间流水关闭），正数时
+    # 等待回调按层段等待（D112），每块参与全部层段。
+    num_layers: int = 0
     # D68 逐块期限毫秒，与 block_hashes 对齐，供等待回调判层期限（D112）。
     block_deadlines: tuple[int, ...] = ()
+    # D63 逐块槽字节偏移，与 block_hashes 对齐；-1 表示该块未收进共享中转区
+    # （在途或失败），worker 据此判定块状态并从共享区取数据。空表示调度侧
+    # 未走共享区形态（降级或单进程快照），worker 按既有接收视图路径装配。
+    block_offsets: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class SavePlan:
+    """一个请求的保存计划（D141），scheduler 侧经 meta 下发给 worker。
+
+    block_hashes 是请求满块的哈希文本，按块序排列；vllm_block_ids 与哈希
+    同序同长，是请求终局时调度器给出的块槽位；两列按序一一对应，长度取
+    两者中的较小值截断。worker 按计划逐块读整块字节上传（D141）。
+    """
+
+    request_id: str
+    block_hashes: tuple[str, ...]
+    vllm_block_ids: tuple[int, ...]
 
 
 @dataclass
@@ -367,6 +581,12 @@ class KVFerryConnectorMetadata(KVConnectorMetadata):
     """
 
     loads: tuple[LoadPlan, ...] = ()
+    # 写块通路的保存计划集合（D141）：与装配计划同一条 pickle 通道，下发
+    # 即从调度器侧待下发表移除。
+    saves: tuple[SavePlan, ...] = ()
+    # D63 共享 pinned 中转区名：worker 进程据此 mmap 同一共享对象只读消费
+    # 块数据。None 表示调度侧未建共享区（降级形态），worker 维持既有路径。
+    shared_region: str | None = None
 
 
 # KVFerryConnectorStats 的层号读数键（D135）：层号从 0 起计数，零值表示
@@ -390,7 +610,14 @@ class KVFerryConnectorStats(KVConnectorStats):
         self,
         step_time_s: float | None = None,
         layer_no: int | None = None,
+        assembly_receipts: tuple[tuple[str, str], ...] = (),
     ) -> None:
+        # D64 装配回执：worker 拷进 HBM 的 (request_id, block_hash) 列表，
+        # 随 stats 通道回流调度进程释放共享区槽；不进 data 字典，聚合链按
+        # 实例属性拼接。
+        self.assembly_receipts: tuple[tuple[str, str], ...] = tuple(
+            assembly_receipts
+        )
         data: dict[str, int | float] = {}
         if step_time_s is not None:
             data["decode_step_time_seconds_sum"] = float(step_time_s)
@@ -426,6 +653,9 @@ class KVFerryConnectorStats(KVConnectorStats):
             merged.data[LAYER_NO_STAT_KEY] = self.data[LAYER_NO_STAT_KEY]
         elif LAYER_NO_STAT_KEY in other.data:
             merged.data[LAYER_NO_STAT_KEY] = other.data[LAYER_NO_STAT_KEY]
+        merged.assembly_receipts = self.assembly_receipts + tuple(
+            getattr(other, "assembly_receipts", ()) or ()
+        )
         return merged
 
     def reduce(self) -> dict[str, int | float]:
@@ -456,12 +686,19 @@ WAIT_EXIT_DEADLINE = "deadline"
 # 等待轮询间隔：等待回调是 host 侧阻塞，按毫秒粒度轮询层事件快照与块状态。
 LAYER_WAIT_POLL_S = 0.0005
 
+# 期限出口收敛轮数（撤读时序闭合）：期限到期后先轮询固定轮数等待撤读置
+# 失败态，再按期限出口返回。撤读由传输调度器 tick 驱动（生产 tick 粒度约
+# 5ms），期限判定早于 tick 撤读至多一个 tick 粒度；轮数按轮询间隔折算取
+# 20（20 × LAYER_WAIT_POLL_S = 10ms ≥ tick 粒度）覆盖相位差，超时仍按
+# 期限出口返回，不挂死。
+_DEADLINE_CONVERGE_POLLS = 20
+
 
 @dataclass(frozen=True)
 class LayerWaitRecord:
     """单层等待读数（D114）：指标名 layer_wait_ms，单位毫秒，按层序号逐条
-    记录；等待时长为零的层不计（D114）。bench 侧聚合分布归后续里程碑
-    （11.4），connector 侧只落记录与打点。
+    记录；等待时长为零的层不计（D114）。bench 侧聚合分布归后续里程碑，
+    connector 侧只落记录与打点。
     """
 
     request_id: str
@@ -482,12 +719,30 @@ class BlockStateView(Protocol):
     def state(self, request_id: str, block_id: str) -> str | None: ...
 
 
+class _SchedulerBlockStates:
+    """传输调度器块表的等待侧视图（D112）：生产装配把调度器块表包成
+    BlockStateView 接进装配中心，等待回调读块状态与档位块数读数。"""
+
+    def __init__(self, scheduler: Scheduler) -> None:
+        self._scheduler = scheduler
+
+    def state(self, request_id: str, block_id: str) -> str | None:
+        record = self._scheduler.block_table.get(request_id, block_id)
+        return None if record is None else record.state.value
+
+    def gear_blocks(self) -> int:
+        return self._scheduler.gear()[0]
+
+
 class FetchView(Protocol):
     """传输引擎接收侧视图：worker 按 request_id 与块哈希查状态与数据。
 
     state 取 pending、done、failed；data 只在 done 时返回块字节。可选
     tick()：worker 每 step 驱动一次，供传输引擎做期限判定与撤读（R41，
-    上游只有每 step 轮询的请求级快照）。
+    上游只有每 step 轮询的请求级快照）。可选段粒度访问口（D149）：
+    segment_received(block_hash, layer_no) 查段就绪、segment_data(
+    block_hash, layer_no) 取段字节切片，两者齐备且计划层数大于 1 时等待
+    侧按段提前写，缺席时退整块路径。
     """
 
     def block_bytes(self) -> int: ...
@@ -495,6 +750,123 @@ class FetchView(Protocol):
     def state(self, request_id: str, block_hash: str) -> str: ...
 
     def data(self, block_hash: str) -> memoryview | None: ...
+
+
+class SharedRegionFetchView:
+    """worker 侧共享 pinned 中转区只读视图（D63/R48）。
+
+    账本由每步 meta 的装配计划喂入：block_offsets 记已收块的槽字节偏移，
+    failed_hashes 记终态失败集合；state 按「偏移已登记」判 done。data 从
+    附着视图按偏移切片返回只读块字节，拷进 HBM 后记装配回执，回执随 stats
+    通道回流调度进程释放槽并推进块状态（D64）。
+
+    段粒度访问口（D149）：段字节数按块字节与层数本地推导（D148），层数随
+    计划喂入；偏移按块级数据面完成登记（段收齐才有偏移），段就绪查询等价
+    块级 done 判定，段数据按块内相对偏移 × 段字节切段。
+    """
+
+    def __init__(
+        self,
+        region: AttachedPinnedRegion,
+        block_bytes: int,
+        offset_provider: Callable[[str], int | None] | None = None,
+        segment_received_provider: Callable[[str, int], bool] | None = None,
+        segment_data_provider: Callable[[str, int], memoryview | None] | None = None,
+    ) -> None:
+        self._region = region
+        self._block_bytes = block_bytes
+        # 同进程引擎的实时槽偏移来源：单进程形态下块在 forward 等待期间到达，
+        # 计划账本要等下一步 meta 才刷新，实时来源让等待侧当场看到已收块。
+        self._offset_provider = offset_provider
+        # 同进程段账本来源：单进程下 worker 与调度侧共享装配中心，段就绪可
+        # 按层提前查；多进程 worker 侧无段账本，调用方不传，保持块级兜底。
+        self._segment_received_provider = segment_received_provider
+        self._segment_data_provider = segment_data_provider
+        self._num_layers = 1
+        self._offsets: dict[str, int] = {}
+        self._failed: set[str] = set()
+        self._receipts: list[tuple[str, str]] = []
+        self._receipt_seen: set[tuple[str, str]] = set()
+
+    def block_bytes(self) -> int:
+        return self._block_bytes
+
+    def update_plan(self, plan: LoadPlan) -> None:
+        """喂入本步装配计划：登记已收块偏移、终态失败集合与层数（D148）。"""
+        if plan.num_layers > 1:
+            self._num_layers = plan.num_layers
+        if not plan.block_offsets:
+            return
+        for index, block_hash in enumerate(plan.block_hashes):
+            offset = (
+                plan.block_offsets[index]
+                if index < len(plan.block_offsets)
+                else -1
+            )
+            if offset >= 0:
+                self._offsets[block_hash] = offset
+        self._failed.update(plan.failed_hashes)
+
+    def _offset_of(self, block_hash: str) -> int | None:
+        """块在共享区的槽偏移：实时来源优先，其次计划账本。"""
+        if self._offset_provider is not None:
+            offset = self._offset_provider(block_hash)
+            if offset is not None:
+                return offset
+        return self._offsets.get(block_hash)
+
+    def state(self, request_id: str, block_hash: str) -> str:
+        if block_hash in self._failed:
+            return "failed"
+        if self._offset_of(block_hash) is not None:
+            return "done"
+        return "pending"
+
+    def data(self, block_hash: str) -> memoryview | None:
+        offset = self._offset_of(block_hash)
+        if offset is None:
+            return None
+        return self._region.view[offset : offset + self._block_bytes]
+
+    def segment_received(self, block_hash: str, layer_no: int) -> bool:
+        """段就绪查询（D149）：同进程段账本优先，块级 done 蕴含全部段就绪。"""
+        if self._segment_received_provider is not None and (
+            self._segment_received_provider(block_hash, layer_no)
+        ):
+            return True
+        return self._offset_of(block_hash) is not None
+
+    def segment_data(self, block_hash: str, layer_no: int) -> memoryview | None:
+        """段数据切片（D149）：段账本槽视图优先，其次按块内相对偏移切段。"""
+        if self._segment_data_provider is not None:
+            data = self._segment_data_provider(block_hash, layer_no)
+            if data is not None:
+                return data
+        offset = self._offset_of(block_hash)
+        if offset is None:
+            return None
+        segment_bytes = self._block_bytes // self._num_layers
+        lo = offset + layer_no * segment_bytes
+        return self._region.view[lo : lo + segment_bytes]
+
+    def note_assembled(self, request_id: str, block_hash: str) -> None:
+        """拷进 HBM 后记装配回执（D64），随 stats 通道回流调度进程。"""
+        key = (request_id, block_hash)
+        if key not in self._receipt_seen:
+            self._receipt_seen.add(key)
+            self._receipts.append(key)
+
+    def take_receipts(self) -> tuple[tuple[str, str], ...]:
+        receipts = tuple(self._receipts)
+        self._receipts.clear()
+        return receipts
+
+    def tick(self) -> None:
+        # 期限判定与撤读在调度进程的传输引擎内驱动，worker 侧无动作。
+        pass
+
+    def close(self) -> None:
+        self._region.close()
 
 
 class _Region:
@@ -506,6 +878,108 @@ class _Region:
     def __init__(self, tensor: torch.Tensor, base: int) -> None:
         self.tensor = tensor
         self.base = base
+
+
+class StreamCopyExecutor:
+    """worker 侧传输 stream 异步拷贝执行器（D115、R49）。
+
+    拷贝提交在按块槽位取模选中的传输 stream 上执行，不占用计算 stream；
+    每次提交记 CUDA event，poll 轮询 event 完成后回调装配中心（CPU 侧非阻
+    塞感知完成，R48 槽位记账单点在取回组件的装配回调）。stream 与 event 对
+    象经工厂注入，生产装配用 torch.cuda.Stream/Event，测试注入 fake 驱动
+    回调时序，不依赖 CUDA 设备。
+    """
+
+    def __init__(
+        self,
+        regions_provider: Callable[[], list[Any]],
+        n_streams: int,
+        stream_factory: Callable[[], Any],
+        event_factory: Callable[[], Any],
+    ) -> None:
+        self._regions_provider = regions_provider
+        self._streams = [stream_factory() for _ in range(n_streams)]
+        self._event_factory = event_factory
+        self._inflight: list[tuple[Any, int, Callable[[int, bool], None]]] = []
+        self._submitted = 0
+
+    @property
+    def n_streams(self) -> int:
+        return len(self._streams)
+
+    @property
+    def pending(self) -> int:
+        return len(self._inflight)
+
+    def __call__(
+        self,
+        vllm_block_id: int,
+        data: memoryview | bytes,
+        on_done: Callable[[int, bool], None],
+    ) -> Any:
+        """把一块数据提交进传输 stream，返回在途句柄（无在途追踪需求时 None）。
+
+        提交前同步校验区域布局与载荷长度，不符直接回调失败不占 stream；校验
+        过的块按区域切片在选中 stream 上非阻塞拷贝，随后记 event 入在途表，
+        完成感知统一由 poll 驱动。"""
+        self.poll()
+        regions = self._regions_provider()
+        if not regions:
+            on_done(vllm_block_id, False)
+            return None
+        payload = memoryview(data)
+        span_total = max(region.base + region.tensor.shape[1] for region in regions)
+        if len(payload) != span_total:
+            on_done(vllm_block_id, False)
+            return None
+        stream = self._streams[self._submitted % len(self._streams)]
+        self._submitted += 1
+        with torch.cuda.stream(stream):
+            for region in regions:
+                segment = payload[region.base : region.base + region.tensor.shape[1]]
+                src = torch.frombuffer(bytearray(segment), dtype=torch.int8)
+                region.tensor[vllm_block_id].copy_(src, non_blocking=True)
+        event = self._event_factory()
+        event.record(stream)
+        self._inflight.append((event, vllm_block_id, on_done))
+        return event
+
+    def poll(self) -> None:
+        """轮询在途 event，已完成项回调装配中心（成功口径，R49）。
+
+        event 查询异常按拷贝失败回调，不中断其余在途项。"""
+        remaining: list[tuple[Any, int, Callable[[int, bool], None]]] = []
+        for event, vllm_block_id, on_done in self._inflight:
+            try:
+                done = event.query()
+            except Exception:
+                done = True
+                on_done(vllm_block_id, False)
+                continue
+            if done:
+                on_done(vllm_block_id, True)
+            else:
+                remaining.append((event, vllm_block_id, on_done))
+        self._inflight = remaining
+
+
+def _cuda_streams_available() -> bool:
+    """worker 进程 CUDA stream 可用性（D115 注入前置）：无 CUDA 设备时装配
+    维持同步拷贝并告警，不在无 GPU 环境构造执行器。"""
+    return bool(torch.cuda.is_available())
+
+
+def _make_stream_executor(
+    regions_provider: Callable[[], list[Any]], n_streams: int
+) -> StreamCopyExecutor:
+    """生产装配的执行器工厂（D115）：torch.cuda.Stream 与 Event 工厂注入
+    执行器，测试经 monkeypatch 本函数或 StreamCopyExecutor 驱动 fake 时序。"""
+    return StreamCopyExecutor(
+        regions_provider,
+        n_streams,
+        stream_factory=torch.cuda.Stream,
+        event_factory=torch.cuda.Event,
+    )
 
 
 class AssemblyHub:
@@ -528,7 +1002,7 @@ class AssemblyHub:
         # 回落读取，调度器、聚合器与等待回调同实例贯通。
         self._layer_aggregator: LayerAggregator | None = None
         self._block_states: BlockStateView | None = None
-        self._layer_provider: Callable[[Any, int], tuple[int, ...] | None] | None = None
+
         self._scheduler_connector: weakref.ref | None = None
         self._worker_connector: weakref.ref | None = None
         self._copy_executor: Callable[..., Any] | None = None
@@ -545,7 +1019,6 @@ class AssemblyHub:
         lookup: LookupProtocol | None = None,
         layer_aggregator: LayerAggregator | None = None,
         block_states: BlockStateView | None = None,
-        layer_provider: Callable[[Any, int], tuple[int, ...] | None] | None = None,
     ) -> None:
         """传输引擎装配方接线（demo 与联调装置使用）。"""
         with self._lock:
@@ -559,8 +1032,6 @@ class AssemblyHub:
                 self._layer_aggregator = layer_aggregator
             if block_states is not None:
                 self._block_states = block_states
-            if layer_provider is not None:
-                self._layer_provider = layer_provider
 
     def unbind_transfer(self) -> None:
         with self._lock:
@@ -569,7 +1040,6 @@ class AssemblyHub:
             self._lookup = None
             self._layer_aggregator = None
             self._block_states = None
-            self._layer_provider = None
 
     def bind_worker(
         self, kv_caches: dict[str, torch.Tensor], kv_cache_config: Any
@@ -596,7 +1066,7 @@ class AssemblyHub:
             self._lookup = None
             self._layer_aggregator = None
             self._block_states = None
-            self._layer_provider = None
+
             self._scheduler_connector = None
             self._worker_connector = None
             self._copy_executor = None
@@ -634,6 +1104,12 @@ class AssemblyHub:
         with self._lock:
             return self._shared_region_name is not None
 
+    @property
+    def shared_region_name(self) -> str | None:
+        """共享 pinned 中转区名（D63）；未登记时为 None。"""
+        with self._lock:
+            return self._shared_region_name
+
     def note_shared_region(self, name: str) -> None:
         """登记共享 pinned 中转区名，供命中守卫判定装配前置就绪。"""
         with self._lock:
@@ -668,6 +1144,14 @@ class AssemblyHub:
         with self._lock:
             return self._copy_executor
 
+    def poll_copy_executor(self) -> None:
+        """驱动异步拷贝执行器的事件轮询（D115）：执行器未注入或无 poll 出口
+        时为空操作，装配路径每 step 调用一次。"""
+        executor = self._copy_executor
+        poll = getattr(executor, "poll", None)
+        if callable(poll):
+            poll()
+
     @property
     def registrar(self) -> Callable[[Binding], None] | None:
         with self._lock:
@@ -696,12 +1180,7 @@ class AssemblyHub:
             return self._block_states
 
     @property
-    def layer_provider(self) -> Callable[[Any, int], tuple[int, ...] | None] | None:
-        """层号注入源读数（D108）：命中指令逐块层号经装配中心回落读取。"""
-        with self._lock:
-            return self._layer_provider
 
-    @property
     def scheduler_connector(self) -> KVFerryConnector | None:
         ref = self._scheduler_connector
         return ref() if ref is not None else None
@@ -763,6 +1242,68 @@ class AssemblyHub:
             on_done(vllm_block_id, ok)
             return None
         return executor(vllm_block_id, memoryview(data), on_done)
+
+    def write_segment(self, vllm_block_id: int, offset: int, data: memoryview | bytes) -> bool:
+        """把一个层段字节按块内相对偏移写进 HBM 块槽位（D149）。
+
+        段号 l 的块内相对偏移 = l × 段字节数（块字节整除层数，D148）；区域
+        解析与长度校验口径与 write_block 同一解析链，越界或空段拒绝写入，
+        段区间与各区域区间取交集逐区域落位。异步执行器版（R49 传输 stream
+        提交）后续接入时复用本解析链，等待回调路径当前同步写。
+        """
+        with self._lock:
+            regions = list(self._regions)
+        if not regions:
+            return False
+        payload = memoryview(data)
+        span_total = max(region.base + region.tensor.shape[1] for region in regions)
+        if offset < 0 or not len(payload) or offset + len(payload) > span_total:
+            logger.warning(
+                "assembly write_segment block_id=%d offset=%d bytes=%d want=%d "
+                "result=length_mismatch",
+                vllm_block_id,
+                offset,
+                len(payload),
+                span_total,
+            )
+            return False
+        seg_end = offset + len(payload)
+        for region in regions:
+            lo = max(offset, region.base)
+            hi = min(seg_end, region.base + region.tensor.shape[1])
+            if lo >= hi:
+                # 段区间与本区域无交集，跳过。
+                continue
+            src = torch.frombuffer(
+                bytearray(payload[lo - offset : hi - offset]), dtype=torch.int8
+            )
+            region.tensor[vllm_block_id][lo - region.base : hi - region.base].copy_(src)
+        return True
+
+    def read_block(self, vllm_block_id: int) -> bytes | None:
+        """读一个 vLLM 块的全部 KV 字节，布局与 write_block 同一解析链。
+
+        层主导布局每层一个区域，整块字节按区域 base 偏移拼接；打包布局单
+        区域整读。区域未绑定或槽位越界返回 None；拷贝在调用线程执行，写块
+        通路上传池在上传线程调用本方法（R104），GPU 张量在拷贝时转主存。
+        """
+        with self._lock:
+            regions = list(self._regions)
+        if not regions:
+            return None
+        span_total = max(region.base + region.tensor.shape[1] for region in regions)
+        num_blocks = regions[0].tensor.shape[0]
+        if vllm_block_id < 0 or vllm_block_id >= num_blocks:
+            return None
+        payload = bytearray(span_total)
+        for region in regions:
+            segment = region.tensor[vllm_block_id]
+            if segment.is_cuda:
+                segment = segment.cpu()
+            payload[region.base : region.base + region.tensor.shape[1]] = (
+                segment.numpy().tobytes()
+            )
+        return bytes(payload)
 
     def _block_span(self) -> int | None:
         if not self._regions:
@@ -872,6 +1413,16 @@ class _DeferredGearScheduler:
         scheduler = self._hub.transfer_scheduler
         return scheduler.full_cap() if scheduler is not None else 0
 
+    def inflight_blocks(self) -> int:
+        """在飞块数读数（D98、D212）：调度器未登记时按 0 处理。
+
+        档位回路的基线融进判定只在在飞为零时融进窗口均值，读数缺失会把
+        所有窗口都当成无负载，基线跟随负载的口径失效；本方法把调度器的
+        在飞块数经延迟解析接到回路。
+        """
+        scheduler = self._hub.transfer_scheduler
+        return scheduler.inflight_block_count() if scheduler is not None else 0
+
 
 class SchedulerRegistrar:
     """把外部命中块登记进调度器，作为 connector 的登记回调。
@@ -888,15 +1439,7 @@ class SchedulerRegistrar:
         end = binding.start_block + binding.matched_blocks
         deadlines = binding.block_deadlines
         nodes = binding.block_nodes
-        layer_nos = binding.block_layer_nos
-        baseline = binding.layer_no_baseline
         source_node = self._source_node or binding.source_node
-        # D108 层号整批携带：块数对齐才带层序号字段，否则按主干形态发指令（D113）。
-        layered = len(layer_nos) == binding.matched_blocks
-        # D108 基线随指令批次传递；主干形态（基线缺席）不带基线参数（D113）。
-        baseline_kw = (
-            {"layer_no_baseline": baseline} if baseline is not None else {}
-        )
         if not nodes:
             # 未配置决策地址的占位路径：单来源节点一条指令（D56）。
             blocks = []
@@ -905,13 +1448,8 @@ class SchedulerRegistrar:
                     deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
                 )
                 # 块序即前缀深度顺序，逐块期限随块下发（D56、D68）。
-                if layered:
-                    blocks.append(
-                        (binding.block_hashes[seq], seq, deadline, layer_nos[offset])
-                    )
-                else:
-                    blocks.append((binding.block_hashes[seq], seq, deadline))
-            self._scheduler.enqueue(binding.request_id, blocks, source_node, **baseline_kw)
+                blocks.append((binding.block_hashes[seq], seq, deadline))
+            self._scheduler.enqueue(binding.request_id, blocks, source_node)
             self._scheduler.tick()
             return
         # 决策输出逐块带来源节点（D68）：按节点拆成多条指令，request_id 与各块
@@ -922,16 +1460,11 @@ class SchedulerRegistrar:
             deadline = (
                 deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
             )
-            if layered:
-                groups.setdefault(node, []).append(
-                    (binding.block_hashes[seq], seq, deadline, layer_nos[offset])
-                )
-            else:
-                groups.setdefault(node, []).append(
-                    (binding.block_hashes[seq], seq, deadline)
-                )
+            groups.setdefault(node, []).append(
+                (binding.block_hashes[seq], seq, deadline)
+            )
         for node, blocks in groups.items():
-            self._scheduler.enqueue(binding.request_id, blocks, node, **baseline_kw)
+            self._scheduler.enqueue(binding.request_id, blocks, node)
         self._scheduler.tick()
 
 
@@ -973,15 +1506,18 @@ class KVFerryConnector(KVConnectorBase_V1):
         block_size: int | None = None,
         hash_to_id: Callable[[object], str] | None = None,
         stats: StepStatsHub | None = None,
-        layer_provider: Callable[[Any, int], tuple[int, ...] | None] | None = None,
+
         layer_aggregator: LayerAggregator | None = None,
         block_states: BlockStateView | None = None,
         layer_wait_poll: Callable[[], None] | None = None,
+        put_client: GrpcPutBlockClient | None = None,
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
 
         self._hub = _ASSEMBLY_HUB
-        extra: dict[str, Any] = dict(
+        # 写块通路七键（D143、D221）：KVFERRY_* 环境变量在装配期合并进
+        # extra_config，同名键 env 优先；未设置的键保留 extra_config 原值。
+        extra: dict[str, Any] = merge_save_env(
             getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
         )
         self._clock = clock or _monotonic_ms
@@ -990,12 +1526,23 @@ class KVFerryConnector(KVConnectorBase_V1):
         # （step_stats_enabled，缺省启用）在构造期生产装配，worker 角色实例
         # 不装配，get_kv_connector_stats 返回 None。
         self._stats_call_ms: int | None = None
+        # 上一拍是否为纯 decode 步（D212）：步时间只取连续两个 decode 步的间隔，
+        # prefill 步或混批步会拉长墙钟差，不能当作 decode 步时间喂档位回路。
+        self._stats_call_decode = False
         if stats is not None:
             self._stats = stats
         elif role == KVConnectorRole.SCHEDULER and _step_stats_enabled(extra):
             self._stats = self._build_step_stats_hub(extra)
         else:
             self._stats = None
+        # 三时刻记录器（D101）：采集开关开启且调度角色时构造，时钟与传输
+        # 引擎同源（self._clock，R71 三点同源单调时钟可直接相减）；行 mode
+        # 按重叠口径落（组模式开关承载在 bench 组配置不进 connector 配置键，
+        # D102）。未开启保持 None，三处取点调用按 None 直通，无行为差异。
+        if role == KVConnectorRole.SCHEDULER and _overlap_metrics_enabled(extra):
+            self._overlap = OverlapMetrics(mode=MODE_OVERLAP, clock=self._clock)
+        else:
+            self._overlap = None
         self._hash_to_id = hash_to_id or _hash_to_text
         self._deadline_ms = int(extra.get("deadline_ms", DEFAULT_DEADLINE_MS))
         self._source_node = str(extra.get("source_node", ""))
@@ -1015,6 +1562,19 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._block_size = self._resolve_block_size(block_size, extra, vllm_config)
         self._hash_block_size = self._resolve_hash_block_size()
         self._num_groups = self._resolve_num_groups()
+        # D148 层数本地推导（D148 裁决）：配置键 kv_spec_num_layers 显式声明
+        # 优先，未声明时按 kv_cache_tensors 的层名记录累计推导；推导不出或
+        # 块字节与层数非整除时层间流水降级整块交付（D113，层数按 1 处理）。
+        derived = self._derive_num_layers(extra)
+        self._num_layers = derived if derived is not None else 1
+        # 单块字节本地留存（D212 准入排队校验）：调度进程内的装配中心没有
+        # worker 侧绑定，hub.block_bytes 在多进程形态恒为空；块字节按配置键
+        # 或缓存布局在构造期推导，供准入折算队列排空时间。
+        self._block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
+        # 准入静态能力上限（P13）：取代价表 T1 tcp-loopback p25 带宽，与决策
+        # 侧期限同一行（local 映射 tcp-loopback，D91）。表不可用时为 None，
+        # 准入退回窗口实测与低端兜底（既有降级路径）。
+        self._fetch_capacity_bytes_per_ms = self._load_fetch_capacity()
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
         # force_action 旁路动作（D125）：强制对照组由 bench 装配层经
         # kv_connector_extra_config 的 force_action 键下发，vLLM 加载路径与显式
@@ -1040,20 +1600,14 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._hook_reporter = HookReporter(
             sink=self._hooks.feed, enabled=report_enabled(extra), clock=self._clock
         )
-        self._queue_length = queue_length_provider or (lambda: 0)
+        # 期限等待项的队列长度（D67、D212）：显式注入优先；生产装配取本进程
+        # 调度器的待发块数代理——connector 回调不携带引擎等待队列读数。
+        self._queue_length = queue_length_provider or self._scheduler_queue_length
         self._decide = decide or self._default_decide
-        # D108 层号注入源：返回逐块层号或 None（请求未携带层号，D113 回主干）；
-        # 层号基线不在此注入，构造指令时取决策侧最新层号读数（D108、D110）。
-        self._layer_provider = layer_provider
         # D111 等待回调的调度侧读数注入：层事件聚合器（LayerAggregator，
         # D109）与块状态视图（D112 改判与失败出口判定）经构造注入，生产
         # 装配接传输调度器，联调与测试注入替身；未注入时等待回调无等待量
         # 直接返回。轮询间隔注入供测试推进时钟，缺省微秒级 sleep。
-        self._layer_provider = (
-            layer_provider
-            if layer_provider is not None
-            else self._hub.layer_provider
-        )
         # D111 等待回调的调度侧读数注入：构造参数缺省时回落装配中心接线
         # （vLLM 经模块路径构造 connector，无构造注入机会；demo 与联调装置
         # 经 bind_transfer 接线，调度器、聚合器与块状态视图同实例贯通）；
@@ -1071,6 +1625,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         # D114 每层等待读数（layer_wait_ms）：等待出口逐条落记录，零等待
         # 不计（D114），drain_layer_waits 供 bench 侧聚合消费。
         self._layer_waits: list[LayerWaitRecord] = []
+        # 防静默失效缺口去重标志（D111）：gap warning 每实例至多一条。
+        self._wait_gap_logged = False
         # 注册期层名表（D111）：register_kv_caches 按 kv_caches 键序登记，键序
         # 即层序，等待回调经它换算层号（D111），供等待接入复用。
         self._layer_names: tuple[str, ...] = ()
@@ -1084,6 +1640,29 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 未装配，由命中守卫按原语义拒绝（依赖未就绪拒绝拉起口径）。
         self._transfer_engine = self._assemble_transfer(extra, role, registrar, fetch)
 
+        # 写块通路装配（D143）：口径七键解析，开关关闭或口径非法在此报错或
+        # 降级。客户端与上传池只在 worker 角色装配（上传在 worker 进程执行，
+        # R104）；未配置存储地址时两侧都保持未装配，request_finished 不接管
+        # 块释放（D142），行为与未启用一致。
+        self._save_cfg = _build_save_config(
+            extra, self._block_size, self._kv_cache_config
+        )
+        save_storage_addr = str(extra.get("storage_addr", "") or "")
+        self._save_ready = bool(self._save_cfg is not None and save_storage_addr)
+        self._put_client: GrpcPutBlockClient | None = None
+        self._uploader: SaveUploader | None = None
+        if self._save_ready and role == KVConnectorRole.WORKER:
+            # put 客户端注入口供测试替身使用；生产装配按 storage_addr 建通道。
+            self._put_client = put_client or GrpcPutBlockClient(
+                build_channel(save_storage_addr), timeout_ms=self._save_cfg.timeout_ms
+            )
+            self._uploader = self._build_uploader(self._save_cfg)
+        # 保存计划登记（D141）：scheduler 角色在 request_finished 登记，
+        # build_connector_meta 下发即移除；_delay_freed 记已声明接管的请求，
+        # 防重复调用二次接管（D142）。
+        self._save_plans: dict[str, SavePlan] = {}
+        self._delay_freed: set[str] = set()
+
         # scheduler 侧状态：一次命中登记的生命周期，全部留在本实例内。
         self._bindings: dict[str, Binding] = {}
         self._bindings_lock = threading.Lock()
@@ -1091,12 +1670,33 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._completion_reported: set[str] = set()
         # no_block 查询追踪：每请求首次查询升 warning，有界集合防内存泄漏。
         self._no_block_seen: OrderedDict[str, None] = OrderedDict()
+        # 已给出不可取回结论的请求：chunked prefill 每步都会进查询口，同请求
+        # 重复查询只会重复得到同一结论，登记后直接按重算放行。
+        self._decision_settled: OrderedDict[str, None] = OrderedDict()
+        # 准入预留账（D212、P15）：request_id → (预留块数, 刷新时刻, 块期限)。
+        # 预留覆盖放行到完成、失败或撤读的整个生命周期，其他请求的准入核算
+        # 按它扣减能力占用；传输登记只刷新块数与期限，不释放。块期限用于把
+        # 预留块折算成速率份额（P15）。
+        self._admission_reserved: OrderedDict[str, tuple[int, int, int]] = (
+            OrderedDict()
+        )
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
         self._finished_recving: set[str] = set()
         self._failed_reqs: set[str] = set()
         self._failed_blocks: set[int] = set()
+        # D61 撤读失败块已同步上报的请求（撤读时序闭合）：终态计划
+        # _finalize 据此跳过同批槽位的重复收集，重复 invalid_block_ids
+        # 会把重算请求再次截断。
+        self._retract_sync_reported: set[str] = set()
         self._async: dict[str, _AsyncLoad] = {}
+        # 等待侧已按段写齐的块（D149 段粒度提前写防双写）：键 (请求 id,
+        # 块哈希)，请求级完成路径据此跳过整块重写，请求级终态落定时清理。
+        self._segment_written_blocks: set[tuple[str, str]] = set()
+        # worker 侧共享中转区接线（D63）：attached 视图与区名，首条带区名
+        # 的 meta 触发映射，视图挂进接收视图位供装配路径消费。
+        self._shared_region: str | None = None
+        self._shared_view: SharedRegionFetchView | None = None
 
         if role == KVConnectorRole.SCHEDULER:
             self._hub.note_scheduler_connector(self)
@@ -1152,6 +1752,53 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 测试注入的 kv_cache_config 不带组信息，按单组处理。
             return None
         return len(groups)
+
+    @staticmethod
+    def _resolve_num_layers(extra: dict[str, Any], layout_layers: int | None) -> int | None:
+        """层数本地推导（D148）：显式配置键优先，缓存布局推导兜底。
+
+        kv_spec_num_layers 显式声明直接采用；未声明时用布局推导值。推导不出
+        返回 None；层数与块字节非整除同样返回 None，调用方降级整块交付（D113）。
+        """
+        configured = extra.get("kv_spec_num_layers")
+        if configured is not None:
+            try:
+                num_layers = int(configured)
+            except (TypeError, ValueError):
+                return None
+            if num_layers <= 0:
+                return None
+            return num_layers
+        return layout_layers
+
+    def _derive_num_layers(self, extra: dict[str, Any]) -> int | None:
+        """构造期层数推导（D148）：显式键优先、布局兜底、非整除降级。"""
+        layout_layers = self._derive_num_layers_from_layout()
+        num_layers = self._resolve_num_layers(extra, layout_layers)
+        if num_layers is None:
+            return None
+        # 段寻址按块字节切层段（D146/D148）：整除判据必须用块字节，hash_block_size
+        # 是命中粒度（令牌数），用它判定会在层数不整除令牌数时误降级整块交付。
+        block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
+        if block_bytes <= 0 or block_bytes % num_layers != 0:
+            return None
+        return num_layers
+
+    def _derive_num_layers_from_layout(self) -> int | None:
+        """按 kv_cache_tensors 布局推导层数（D148 兜底路径）。"""
+        kv_cache_config = self._kv_cache_config
+        tensors = getattr(kv_cache_config, "kv_cache_tensors", None)
+        if not tensors:
+            return None
+        total = 0
+        for record in tensors:
+            layers = getattr(record, "layers", None)
+            if not layers:
+                return None
+            total += len(layers)
+        if total <= 0:
+            return None
+        return total
 
     def _declare_piecewise_capture(self, vllm_config: Any) -> None:
         """R74 分段捕获声明：挂载组件在引擎捕获配置声明分段捕获，把等待
@@ -1269,17 +1916,27 @@ class KVFerryConnector(KVConnectorBase_V1):
         （D92、R68），可观测旁路不挡引擎加载；回路口径七键按 extra_config
         解析（D97）；档位回路对调度器的依赖经装配中心延迟解析
         （_DeferredGearScheduler），调度器登记前窗口判定按档位不动降级。
-        在飞块数读数装配方暂缺，按无负载窗口口径（0）处理，与 10.3 注入
-        装置一致。
+        在飞块数经同一延迟解析接调度器读数（D212）：缺读数时基线把所有窗口
+        当无负载，自估会跟随任意窗口漂移。
         """
         cfg = _build_control_config(extra)
         static_s = self._load_baseline_static_s()
+        gear_scheduler = _DeferredGearScheduler(self._hub)
         loop = ControlLoop(
-            _DeferredGearScheduler(self._hub),
+            gear_scheduler,
             StepTimeBaseline(static_s, cfg.decode_recover_pct),
             cfg,
-            inflight_provider=lambda: 0,
+            inflight_provider=gear_scheduler.inflight_blocks,
         )
+        if static_s is None:
+            # 0 行缺行或表不可用时静态初值缺席（D94/D98）：启动期显式告警，
+            # 退纯自估不是静默降级，运维需能看到基线锚点缺失。
+            logger.warning(
+                "kvferry stats hub baseline unavailable root=%s version=%s "
+                "result=self_estimate_only",
+                os.environ.get("KVFERRY_COST_TABLE_ROOT", ""),
+                os.environ.get("KVFERRY_COST_TABLE_VERSION", "unknown"),
+            )
         logger.info(
             "kvferry stats hub assembled window_steps=%d debounce=%d baseline=%s "
             "result=ready",
@@ -1307,18 +1964,36 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return None
 
+    @staticmethod
+    def _load_fetch_capacity() -> int | None:
+        """读准入静态能力上限（P13）：T1 tcp-loopback p25 带宽，字节/毫秒。
+
+        表库根未配置或表不可用时返回 None，准入退回运行时窗口与低端兜底；
+        该接口只服务准入估算，不挡引擎加载。
+        """
+        return load_fetch_capacity_bytes_per_ms()
+
     def _step_interval_s(self) -> float | None:
-        """引擎 decode 计时的 connector 侧读数：相邻两次 stats 钩子的时钟差。
+        """引擎 decode 计时的 connector 侧读数：相邻两个纯 decode 步的时钟差。
 
         vLLM 调度循环每步恰好调用一次 get_kv_connector_stats（stats 汇总点，
         在 connector 状态更新之后），步间隔与引擎 step 推进同频同相；首步无
         前值返回 None，时钟未推进的非正间隔同样返回 None——0 不是实测读数，
         本步不喂窗不上报，引擎按空 stats 跳过聚合。
+
+        步时间只取 decode 步（D212）：钩子聚合按每步上报的批构成记「本步是否
+        纯 decode」，prefill 段量非零即该步含 prefill，墙钟差里混着 prefill 计算
+        时间，喂进档位回路会把负载抬升误判成 decode 变慢。要求本拍与上一拍都
+        是纯 decode（decode_batch 非 0 且 prefill_tokens 为 0），中间夹了任何
+        非 decode 步就重开基准，不跨步累加。
         """
         now = self._clock()
         last = self._stats_call_ms
+        decode_step = self._hooks.step_is_decode()
+        was_decode = self._stats_call_decode
         self._stats_call_ms = now
-        if last is None:
+        self._stats_call_decode = decode_step
+        if last is None or not (decode_step and was_decode):
             return None
         interval_s = (now - last) / 1000.0
         return interval_s if interval_s > 0 else None
@@ -1326,6 +2001,26 @@ class KVFerryConnector(KVConnectorBase_V1):
     def set_registrar(self, registrar: Callable[[Binding], None] | None) -> None:
         """构造后接入调度器，避免 connector 与 scheduler 的构造顺序成环。"""
         self._registrar = registrar
+
+    def _note_fetch_start(self, request_id: str) -> None:
+        """出队首发回调取点（R71 取回发起）：该请求首批块出队时刻。
+
+        回调经传输引擎出队下发触点逐块触发，该请求首个取点落点为准，后续
+        块不覆盖（D101，记录器首次落点为准）。记录器未装配时直通返回（生产
+        装配经 _assemble_transfer 的 None 注入跳过回调）。"""
+        if self._overlap is None:
+            return
+        self._overlap.record_fetch_start(request_id)
+
+    def overlap_rows(self) -> tuple[dict[str, Any], ...]:
+        """三时刻落盘行读数（D101 逐请求落盘）：未启用采集返回空元组。
+
+        三时刻齐备的请求才落行（未放行请求不落行，metrics.rows 口径），供
+        落盘通路与 bench 侧解析消费。
+        """
+        if self._overlap is None:
+            return ()
+        return tuple(self._overlap.rows())
 
     def _assemble_transfer(
         self,
@@ -1370,18 +2065,34 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return None
         try:
-            cfg = _build_transfer_config(extra)
+            cfg = _build_transfer_config(extra, self._kv_cache_config)
             block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
-            engine = TransferEngine(
+            engine_cls: Any = TransferEngine
+            if cfg.transfer_path == "rdma":
+                # RDMA 路径装配独立引擎（D185）：数据面换成 RDMA READ，调度
+                # 与落点缓冲复用。装配失败上抛退出，不回退 TCP（D121）。
+                from .rdma import RdmaTransferEngine
+
+                engine_cls = RdmaTransferEngine
+            engine = engine_cls(
                 storage_addr=str(storage_addr),
                 transfer_addr=transfer_addr,
                 lookup=self._lookup,
                 cfg=cfg,
                 block_bytes=block_bytes,
+                num_layers=self._num_layers if self._layered_prefill else 1,
                 clock=self._clock,
                 on_abort=self.on_request_abort,
                 on_request_done=self.on_request_done,
+                on_fetch_start=(
+                    self._note_fetch_start if self._overlap is not None else None
+                ),
+                tick_interval_s=0.005,
             )
+        except (RdmaUnavailable, RdmaError):
+            # rdma 装配失败上抛退出：verbs 不可用与注册失败同一待遇，不回退
+            # TCP（D121）。
+            raise
         except Exception as exc:
             logger.warning(
                 "kvferry transfer assembly failed storage_addr=%s reason=%s "
@@ -1401,10 +2112,28 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             engine.close()
             return None
-        self._hub.bind_transfer(registrar=engine.register, fetch=engine)
-        if engine.scheduler is not None:
+        scheduler = engine.scheduler
+        self._hub.bind_transfer(
+            registrar=engine.register,
+            fetch=engine,
+            # D111 等待回调读数接线：层事件聚合器与块状态视图随生产装配
+            # 接进装配中心，等待回调消费点经装配中心回落读取（构造期快照
+            # 缺席不短路等待）。
+            layer_aggregator=(
+                None if scheduler is None else scheduler.layer_aggregator
+            ),
+            block_states=(
+                None if scheduler is None else _SchedulerBlockStates(scheduler)
+            ),
+        )
+        if scheduler is not None:
             # 档位回路延迟解析经装配中心读取真实调度器（D96/D97）。
-            self._hub.note_transfer_scheduler(engine.scheduler)
+            self._hub.note_transfer_scheduler(scheduler)
+        region_name = engine.shared_region_name
+        if region_name:
+            # D63 共享中转区登记：命中守卫按 shared_ready 放行跨进程装配，
+            # 区名随每步 meta 下发，worker 进程据此映射同一共享对象。
+            self._hub.note_shared_region(region_name)
         return engine
 
     # ---------------------------------------------------------- scheduler 侧
@@ -1454,7 +2183,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         num_tokens = getattr(request, "num_tokens", None)
         if isinstance(num_tokens, int) and num_tokens > 0:
             remaining = max(0, num_tokens - num_computed_tokens)
-            matched = min(matched, remaining // block_size)
+            # 外部命中留尾（D139）：与决策路径同口径，按 remaining-1 截断，
+            # 尾块交本地 prefill；全量命中会把请求顶进 vLLM 调度的
+            # num_new_tokens>0 断言。
+            matched = min(matched, max(0, (remaining - 1) // block_size))
 
         if matched <= 0:
             logger.info(
@@ -1520,6 +2252,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             force_action=self._force_action,
             must_fetch=must_fetch,
             last_layer_no=self._hooks.last_layer_no(),
+            # 在途取回的窗口聚合速率随查询携带（D88 快照随查询携带、D100 窗口
+            # 实测口径）：零值表示无数据，决策侧保持现状口径。
+            inflight_bytes_per_ms=self._inflight_bytes_per_ms(),
         )
         if outcome.action != ACTION_RETRIEVE:
             logger.info(
@@ -1561,7 +2296,120 @@ class KVFerryConnector(KVConnectorBase_V1):
             return None
         deadlines = tuple(b.deadline_ms for b in blocks)
         nodes = tuple(b.node_id for b in blocks)
+        # 准入排队校验（D100 速率窗口、D215 队列口径）：决策按表行稳态带宽
+        # 估的取回成本不含并发积压，批量请求同时放行时后到请求排在已有块流
+        # 之后，期限到点仍收不齐。用调度器积压块数、其他请求的已放行未登记
+        # 预留与本请求块字节折算排空时间，超过期限即改走重算，避免层间等待
+        # 被超期取回拖住。强制动作与承诺取回不受此限（D125、D126）。
+        if self._force_action == 0 and not must_fetch:
+            overrun = self._admission_overrun(len(blocks), deadlines)
+            if overrun is not None:
+                queue_blocks, est_ms, remaining_ms, rate_bytes_per_ms = overrun
+                get_ledger().record(
+                    "admission",
+                    request_id=request_id,
+                    result="reject",
+                    blocks=len(blocks),
+                    queue_blocks=queue_blocks,
+                    rate_bytes_per_ms=rate_bytes_per_ms,
+                    est_ms=est_ms,
+                    remaining_ms=remaining_ms,
+                    rate_source=self._admission_rate_source(),
+                    reason="queue_overrun",
+                )
+                logger.info(
+                    "kvferry upstream decision request_id=%s blocks=%d "
+                    "prefix_depth=%d queue_blocks=%d est_ms=%d remaining_ms=%d "
+                    "rate_bytes_per_ms=%d result=queue_overrun",
+                    request_id,
+                    len(blocks),
+                    start_block,
+                    queue_blocks,
+                    est_ms,
+                    remaining_ms,
+                    rate_bytes_per_ms,
+                )
+                return None
+            # 放行分支同样落账（M1）：est_ms/remaining_ms 按拒绝分支同一口径，
+            # 速率或块字节不可算时记空值，速率与队列块数仍照常写。
+            (
+                queue_blocks,
+                est_ms,
+                remaining_ms,
+                rate_bytes_per_ms,
+            ) = self._admission_reading(len(blocks), deadlines)
+            get_ledger().record(
+                "admission",
+                request_id=request_id,
+                result="admit",
+                blocks=len(blocks),
+                queue_blocks=queue_blocks,
+                rate_bytes_per_ms=rate_bytes_per_ms,
+                est_ms=est_ms,
+                remaining_ms=remaining_ms,
+                rate_source=self._admission_rate_source(),
+                reason=None,
+            )
+        # 放行即预留：加上本请求块数，覆盖到请求完成、失败或撤读（D212）。
+        # 传输登记只刷新块数与期限，不释放；否则预留只在 PENDING 的几毫秒内
+        # 存在，后续请求的准入核算读不到任何在途请求（P15）。
+        self._note_admission_grant(request_id, len(blocks), min(deadlines))
         return len(blocks), deadlines, nodes, min(deadlines)
+
+    def _admission_overrun(
+        self, blocks: int, deadlines: tuple[int, ...]
+    ) -> tuple[int, int, int, int] | None:
+        """取回准入的排队排空校验：返回 (积压块数, 预估毫秒, 剩余毫秒,
+        速率读数)。
+
+        积压块数只作观测与账本口径，分子只按本请求 `blocks` 折算排空时间；
+        其他请求的能力占用（含已放行到完成整个生命周期的预留请求）统一走
+        `_admission_rate` 的分母预留需求，不再计这里的分母块数。同一批块
+        若既压分母又进分子，估算会被放大两次（P15）。
+        期限已过期时不看速率样本直接拒绝：拥塞期窗口常读零，放过过期取回只会
+        把层等待拖到分钟级。排空时间乘安全系数后向上取整；期限缺失时不拦截。
+        """
+        if not deadlines:
+            return None
+        queue_blocks = int(self._queue_length())
+        remaining_ms = min(deadlines) - self._clock()
+        if remaining_ms <= 0:
+            # 过期不看速率样本，日志侧速率读数记 0。
+            return queue_blocks, 0, remaining_ms, 0
+        rate = self._admission_rate()
+        block_bytes = self._admission_block_bytes()
+        if block_bytes <= 0:
+            return None
+        scaled = blocks * block_bytes * _ADMISSION_SAFETY_NUM
+        transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
+        if transfer_ms <= remaining_ms:
+            return None
+        return queue_blocks, transfer_ms, remaining_ms, rate
+
+    def _admission_reading(
+        self, blocks: int, deadlines: tuple[int, ...]
+    ) -> tuple[int, int | None, int | None, int]:
+        """准入放行分支的观测读数（M1）：不参与放行判定，口径与
+        _admission_overrun 一致。
+
+        积压块数只作观测值写入返回元组与账本；分子只按本请求 `blocks`
+        折算，其他请求的能力占用走 `_admission_rate` 的分母预留需求。
+        返回 (积压块数, 预估毫秒, 剩余毫秒, 速率读数)；速率或块字节不可算时
+        预估毫秒记 None，期限缺失时剩余毫秒记 None。
+        """
+        queue_blocks = int(self._queue_length())
+        rate = self._admission_rate()
+        if not deadlines:
+            return queue_blocks, None, None, rate
+        remaining_ms = min(deadlines) - self._clock()
+        if remaining_ms <= 0:
+            return queue_blocks, 0, remaining_ms, rate
+        block_bytes = self._admission_block_bytes()
+        if block_bytes <= 0:
+            return queue_blocks, None, remaining_ms, rate
+        scaled = blocks * block_bytes * _ADMISSION_SAFETY_NUM
+        transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
+        return queue_blocks, transfer_ms, remaining_ms, rate
 
     @staticmethod
     def _dump_lookup_hashes(request_id: str, prefix: tuple[str, ...]) -> None:
@@ -1606,6 +2454,167 @@ class KVFerryConnector(KVConnectorBase_V1):
         """接收侧视图读数：显式注入优先，其次装配中心接线（D111 同口径）。"""
         return self._fetch if self._fetch is not None else self._hub.fetch
 
+    def _inflight_bytes_per_ms(self) -> int:
+        """在途取回的窗口聚合速率读数，字节/毫秒（D100 窗口实测口径）：经接收
+        视图持有链读传输引擎的速率窗口出口（D88 快照随查询携带），传输引擎与
+        决策查询同进程，窗口可直接读。速率窗口记录全部请求的聚合搬运速率，即
+        「在途占用」分母口径，不做按请求拆分。视图无该出口（测试替身或降级
+        形态）、调度器未就绪或窗口无数据返回 0，决策侧保持现状口径。
+
+        读 0 的实际成因（P15 核实）：生产调度进程里装配中心 fetch 位挂的就是
+        TransferEngine，出口链路完整（TransferEngine.inflight_bytes_per_ms →
+        Scheduler.inflight_bytes_per_ms → RateWindow）；worker 侧把 `_fetch`
+        换成 SharedRegionFetchView 只影响 worker 实例，调度侧读的是装配中心
+        位。RateWindow 只在块首次收满时记样本（scheduler._handle_block_done），
+        且要求窗口内至少两个样本、跨度非零；突发批次在前几秒没有任何块完成，
+        准入口读到的必然是 None→0。因此 0 值表示「还没有完成样本」，不是速率
+        出口缺失；跨进程回传窗口读数没有必要性（窗口在调度进程内）。
+        """
+        view = self._fetch_view()
+        reader = getattr(view, "inflight_bytes_per_ms", None)
+        if not callable(reader):
+            # 单进程引擎里接收视图换成共享区视图后没有速率出口，传输引擎
+            # 仍在同进程，窗口读数从引擎读，避免决策侧恒收 0。
+            reader = getattr(
+                getattr(self, "_transfer_engine", None), "inflight_bytes_per_ms", None
+            )
+        if not callable(reader):
+            return 0
+        return reader()
+
+    def _admission_block_bytes(self) -> int:
+        """准入折算用的单块字节：配置/缓存布局推导值优先，其次装配中心读数。"""
+        block_bytes = int(self._block_bytes or 0)
+        if block_bytes <= 0:
+            raw_bytes = self._hub.block_bytes
+            block_bytes = int(raw_bytes) if raw_bytes else 0
+        return block_bytes
+
+    def _reserved_rate_demand(self) -> int:
+        """已放行未完成请求按剩余期限折算的速率需求份额，字节/毫秒（P15）。
+
+        预留从决策放行持续到请求完成、失败或撤读，传输登记只刷新块数与
+        期限，不释放，因此在途请求同样计入。每个预留请求的块字节除以它的
+        剩余期限，即该请求按期交付至少需要的速率；加总得到路径必须留出的
+        能力。剩余期限按预留账的块期限算，已过期的按 1ms 计（需求顶上能力
+        上限，由比例钳位兜住）。这部分只进 `_admission_rate` 的分母占用，
+        不进 `_admission_overrun` 的排队分子，同一批块不会既压分母又进分子。
+        """
+        block_bytes = self._admission_block_bytes()
+        if block_bytes <= 0:
+            return 0
+        now = self._clock()
+        demand = 0
+        for blocks, _, deadline_ms in self._admission_reserved.values():
+            remaining_ms = deadline_ms - now
+            if remaining_ms <= 0:
+                remaining_ms = 1
+            nbytes = int(blocks) * block_bytes
+            demand += -(-nbytes // remaining_ms)
+        return demand
+
+    def _admission_rate(self) -> int:
+        """准入排空估算的剩余能力，字节/毫秒（P13、P15）。
+
+        口径：静态能力上限（T1 该路径 p25 带宽）减去占用比例，占用比例按决策
+        侧同一上限钳到 0.9，剩余至少保留一成。占用由两项相加（P15）：
+        1. 窗口实测聚合速率（已登记在飞请求的完成吞吐）；
+        2. 已放行未完成请求按剩余期限折算的速率需求（`_reserved_rate_demand`）。
+        两项覆盖不同口径（窗口是在飞请求的完成吞吐读数，预留账是按剩余
+        期限折算的全部已放行未完成请求），相加不重复；A 轮突发起点窗口无
+        完成样本，只看窗口会把路径当空载，准入按 0.9GiB/s 估，实际共享
+        速率约 0.44GiB/s（P15 根因）。
+
+        其他请求的能力占用全部在这里按速率份额扣减：`_admission_overrun`
+        与 `_admission_reading` 的分子只算本请求块数，同一块只算一次。
+        表不可用时退回窗口实测（有预留需求按同一比例扣减），窗口也无样本
+        再退回低端兜底（保持既有降级路径）。
+        """
+        capacity = self._fetch_capacity_bytes_per_ms
+        window = int(self._inflight_bytes_per_ms())
+        demand = self._reserved_rate_demand()
+        if capacity and capacity > 0:
+            occupancy = window + demand
+            ratio = occupancy / capacity if occupancy > 0 else 0.0
+            if ratio > _ADMISSION_OCCUPANCY_RATIO_CAP:
+                ratio = _ADMISSION_OCCUPANCY_RATIO_CAP
+            remaining = int(capacity * (1.0 - ratio))
+            return remaining if remaining > 0 else 1
+        if window > 0:
+            if demand > 0:
+                ratio = demand / window
+                if ratio > _ADMISSION_OCCUPANCY_RATIO_CAP:
+                    ratio = _ADMISSION_OCCUPANCY_RATIO_CAP
+                remaining = int(window * (1.0 - ratio))
+                return remaining if remaining > 0 else 1
+            return window
+        return _ADMISSION_RATE_FLOOR_BYTES_PER_MS
+
+    def _admission_rate_source(self) -> str:
+        """准入速率来源（P13、P15）：table_capacity 空载表值、table_remaining
+        表值减窗口占用、table_reserved 表值减「窗口加预留需求」占用、window
+        表不可用退回窗口、window_reserved 表不可用时窗口扣预留需求、floor
+        两级都缺。"""
+        capacity = self._fetch_capacity_bytes_per_ms
+        window = int(self._inflight_bytes_per_ms())
+        demand = self._reserved_rate_demand()
+        if capacity and capacity > 0:
+            if demand > 0:
+                return "table_reserved"
+            return "table_remaining" if window > 0 else "table_capacity"
+        if window > 0:
+            return "window_reserved" if demand > 0 else "window"
+        return "floor"
+
+    def _scheduler_queue_length(self) -> int:
+        """期限等待项的队列长度代理（D212）：调度器积压块数。
+
+        引擎等待队列长度在 connector 回调里不可读（D67 语义的来源在取回
+        组件）；生产装配取调度器「已登记未出队」的待发块数加「已出队未装配」
+        的在飞块数。满额档下瓶颈是已在飞的整批块，单连接一次只送一批，只数
+        待发会漏掉占着传输队列的前一批（2026-12-04 第八跑实测：待发接近零、
+        39 块在飞，期限只剩 2.4 秒，取回零块完成）。调度器未登记（传输未
+        装配或命中守卫拒绝命中）返回 0，期限退回只含传输项。
+        """
+        scheduler = self._hub.transfer_scheduler
+        if scheduler is None:
+            return 0
+        return scheduler.pending_block_count() + scheduler.inflight_block_count()
+
+    def _reserved_blocks(self) -> int:
+        """已放行未完成请求占用的预留块数（D212、P15）。
+
+        这部分块随请求进度进入调度器队列前 `_scheduler_queue_length` 读
+        不到；它们的资源需求由 `_reserved_rate_demand` 压准入分母（P15），
+        本读数只作观测口径保留。预留从放行持续到完成、失败或撤读，登记只
+        刷新块数与期限、不释放，账本随请求数有界。
+        """
+        return sum(blocks for blocks, _, _ in self._admission_reserved.values())
+
+    def _note_admission_grant(
+        self, request_id: str, blocks: int, deadline_ms: int
+    ) -> None:
+        """登记放行预留的块数与块期限（D212、P15）。
+
+        预留从决策放行持续到请求完成、失败或撤读，覆盖整个请求生命周期。
+        传输登记时再次调用刷新实际登记块数与重锚后的期限，不释放；只有
+        请求确实不再取回时才由 `_release_admission_grant` 清账。
+        """
+        reserved = self._admission_reserved
+        reserved[request_id] = (int(blocks), self._clock(), int(deadline_ms))
+        reserved.move_to_end(request_id)
+        while len(reserved) > _ADMISSION_RESERVED_LIMIT:
+            reserved.popitem(last=False)
+
+    def _release_admission_grant(self, request_id: str) -> None:
+        """释放准入预留（D212、P15）。
+
+        只在请求确实不再取回时调用：撤读、映射失败、期限预算非法、abort、
+        请求结束与终态回报。传输登记不释放，登记只刷新块数与期限；预留
+        覆盖请求整个生命周期，供其他请求的准入核算扣减能力占用。
+        """
+        self._admission_reserved.pop(request_id, None)
+
     def _note_no_block(self, request_id: str) -> bool:
         """登记 no_block 查询并返回是否该请求首次；集合有界防内存泄漏。
 
@@ -1621,6 +2630,22 @@ class KVFerryConnector(KVConnectorBase_V1):
             seen.popitem(last=False)
         return True
 
+    def _decision_settled_before(self, request_id: str) -> bool:
+        """返回该请求是否已得到不可取回的决策结论；集合有界防内存泄漏。"""
+        seen = self._decision_settled
+        if request_id in seen:
+            seen.move_to_end(request_id)
+            return True
+        return False
+
+    def _note_decision_settled(self, request_id: str) -> None:
+        """登记不可取回的决策结论，后续调度步不再查询决策服务。"""
+        seen = self._decision_settled
+        seen[request_id] = None
+        seen.move_to_end(request_id)
+        while len(seen) > _DECISION_SETTLED_LIMIT:
+            seen.popitem(last=False)
+
     def get_num_new_matched_tokens(
         self, request: Any, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -1631,14 +2656,76 @@ class KVFerryConnector(KVConnectorBase_V1):
         0 时必须是同步语义 (0, False)，避免调度器等待一个不会到来的完成
         事件。同一请求重复查询按幂等回放原结果，不重复查询、不重复登记。
 
-        真正的传输登记推迟到 update_state_after_alloc：上游回退时清理候选
-        登记，不产孤儿传输。
+        门禁形态（D137 async 口径）命中请求停在 WAITING_FOR_REMOTE_KVS，
+        不进 prefill 批次，worker 侧 start_load_kv 的每步 tick 驱动不会
+        发生；调度器每步扫描 WAITING 请求必经本入口，在此驱动传输调度器
+        tick，出队与期限判定不因门禁停滞（tick 持调度互斥锁，vLLM 调度
+        循环单线程，与 registrar 入队驱动串行，无并发风险）。
         """
+        view = self._fetch_view()
+        if view is not None:
+            tick = getattr(view, "tick", None)
+            if callable(tick):
+                tick()
         request_id = self._request_id(request)
+        if self._overlap is not None:
+            # R71 请求到达取点：引擎请求入口时刻，调度器首次查询该请求即
+            # 记，重复查询不覆盖（D101，记录器首次落点为准）。
+            self._overlap.record_arrival(request_id)
         with self._bindings_lock:
             binding = self._bindings.get(request_id)
         if binding is not None:
             if binding.phase in (BindingPhase.PENDING, BindingPhase.TRANSFERRING):
+                # 记账守卫（D137/D138）：绑定创建后，调度器可能以已推进的本地前缀
+                # 再次查询同一请求（热态共享前缀被其它请求补齐、装配部分失败回滚
+                # 后本地前缀变化等）。若仍按建绑时的旧起点回放 external_tokens，
+                # 外部命中窗口会与当前本地前缀重叠，local + external 重复记账，触发
+                # vLLM 调度器 `num_computed_tokens <= request.num_tokens` 断言
+                # （vllm/v1/core/sched/scheduler.py:1259）。PENDING 阶段尚未映射槽位
+                # 与登记传输，按本次 num_computed_tokens 把命中窗口前移裁剪；推进到
+                # 窗口之外则按已结算返回 0，由本地重算兜底。同一步内重复查询
+                # （num_computed_tokens 不变）仍按原样幂等回放。
+                cur_start_block = max(0, num_computed_tokens // binding.block_size)
+                if (
+                    binding.phase is BindingPhase.PENDING
+                    and cur_start_block > binding.start_block
+                ):
+                    with self._bindings_lock:
+                        binding = self._bindings.get(request_id)
+                        if binding is None or (
+                            binding.phase is not BindingPhase.PENDING
+                        ):
+                            return 0, False
+                        drop = cur_start_block - binding.start_block
+                        if drop >= binding.matched_blocks:
+                            logger.warning(
+                                "kvferry upstream lookup request_id=%s "
+                                "start_block=%d matched_blocks=%d "
+                                "advanced_start_block=%d result=covered_by_local",
+                                request_id,
+                                binding.start_block,
+                                binding.matched_blocks,
+                                cur_start_block,
+                            )
+                            return 0, False
+                        binding.start_block = cur_start_block
+                        binding.matched_blocks -= drop
+                        binding.external_tokens = (
+                            binding.matched_blocks * binding.block_size
+                        )
+                        if binding.block_deadlines:
+                            binding.block_deadlines = binding.block_deadlines[drop:]
+                        if binding.block_nodes:
+                            binding.block_nodes = binding.block_nodes[drop:]
+
+                    logger.warning(
+                        "kvferry upstream lookup request_id=%s start_block=%d "
+                        "matched_blocks=%d external_tokens=%d result=realigned",
+                        request_id,
+                        binding.start_block,
+                        binding.matched_blocks,
+                        binding.external_tokens,
+                    )
                 logger.info(
                     "kvferry upstream lookup request_id=%s external_tokens=%d "
                     "phase=%s result=idempotent",
@@ -1693,7 +2780,20 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return 0, False
 
+        # 期限锚点（D71）：两条命中路径统一取查询发起时刻。占位路径在
+        # _lookup_plan 里生成期限，决策路径期限来自决策服务；锚点差值在
+        # update_state_after_alloc 平移，锚点偏晚只让期限偏紧（毫秒级），无碍。
+        queried_ms = self._clock()
         if self._decision is not None:
+            # 同一请求在同一前缀上只查询一次决策服务：重算、缺行、形态不支持
+            # 与超时都是该请求的终局结论，chunked prefill 后续调度步直接按
+            # 重算放行（D67、D69、R58）。
+            if self._decision_settled_before(request_id):
+                logger.debug(
+                    "kvferry upstream lookup request_id=%s result=decision_settled_skip",
+                    request_id,
+                )
+                return 0, False
             # 配置 decision_addr：命中查询先调决策服务（D67），决策输出替代
             # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。must_fetch
             # 承诺标记随查询携带（D126）。
@@ -1711,27 +2811,10 @@ class KVFerryConnector(KVConnectorBase_V1):
                 request, request_id, hashes, start_block, block_size, num_computed_tokens
             )
         if plan is None:
+            if self._decision is not None:
+                self._note_decision_settled(request_id)
             return 0, False
         matched, deadlines, nodes, deadline_ms = plan
-        layer_nos: tuple[int, ...] = ()
-        baseline: int | None = None
-        if self._layered_prefill and self._layer_provider is not None:
-            provided = self._layer_provider(request, matched)
-            if provided is not None:
-                if len(provided) == matched:
-                    layer_nos = provided
-                    # D108 层号基线取下发时刻决策侧最新的计算层号读数（D110），
-                    # 随指令批次刷新，批次之间不更新。
-                    baseline = self._hooks.last_layer_no()
-                else:
-                    # D108 层号须逐块对齐命中块，不符按未携带层号回主干（D113）。
-                    logger.warning(
-                        "kvferry upstream layer plan request_id=%s blocks=%d "
-                        "layer_nos=%d result=layer_mismatch",
-                        request_id,
-                        matched,
-                        len(provided),
-                    )
         external_tokens = matched * block_size
         binding = Binding(
             request_id=request_id,
@@ -1741,10 +2824,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             matched_blocks=matched,
             source_node=self._source_node,
             deadline_ms=deadline_ms,
+            deadline_anchor_ms=queried_ms,
             block_deadlines=deadlines,
             block_nodes=nodes,
-            block_layer_nos=layer_nos,
-            layer_no_baseline=baseline,
             num_computed_tokens=num_computed_tokens,
             external_tokens=external_tokens,
         )
@@ -1787,9 +2869,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             if binding is None:
                 return
             if num_external_tokens <= 0:
-                # 上游回退（partial_tail 分支等）：清理候选登记。
+                # 上游回退（partial_tail 分支等）：清理候选登记与准入预留，
+                # 不产孤儿传输，也不把回退间隔喂进 EWMA。
                 if binding.phase is BindingPhase.PENDING:
                     del self._bindings[request_id]
+                    self._release_admission_grant(request_id)
                     logger.info(
                         "kvferry upstream alloc request_id=%s external_tokens=%d "
                         "result=retracted",
@@ -1807,6 +2891,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             if count <= 0:
                 del self._bindings[request_id]
+                self._release_admission_grant(request_id)
                 logger.warning(
                     "kvferry upstream alloc request_id=%s external_tokens=%d "
                     "result=retracted",
@@ -1817,14 +2902,62 @@ class KVFerryConnector(KVConnectorBase_V1):
 
             mappings, mismatch = self._map_blocks(binding, blocks, count)
             if mismatch is not None:
+                self._release_admission_grant(request_id)
                 self._settle_failed_locked(binding, mismatch)
                 return
             # 先落映射与占位状态再放锁：登记回调可能同步触发 D61 回调
             # （期限立即到期时撤读链路会回到 on_request_done），回调需要
             # 重新拿本锁，不能在锁内调用。
+            # 期限重锚到登记时刻（D214）：决策期限锚在决策查询时刻，查询与
+            # 传输登记之间隔着引擎调度与槽位等待，等待期内传输与重算都未
+            # 开始。先以锚点取出相对预算，再以登记时刻重锚，期限只覆盖传输
+            # 与重算，不被调度等待吃掉；绝对预算超上限时按失败处理（见
+            # _MAX_DEADLINE_BUDGET_MS）。
+            anchor = binding.deadline_anchor_ms
+            now = self._clock()
+            budget_ms = binding.deadline_ms - anchor
+            block_budgets = tuple(
+                deadline - anchor for deadline in binding.block_deadlines
+            )
+            if budget_ms <= 0 or (
+                block_budgets and max(block_budgets) > _MAX_DEADLINE_BUDGET_MS
+            ):
+                self._release_admission_grant(request_id)
+                reason = (
+                    "deadline_budget_nonpositive"
+                    if budget_ms <= 0
+                    else "deadline_budget_exceeds_cap"
+                )
+                # 保留 FAILED 登记：失败计划经 build_connector_meta 下发给
+                # worker 才会触发重算；删登记会让已放行外部令牌的请求永远
+                # 等不到装载或失败回调。与映射校验失败路径同口径。
+                self._settle_failed_locked(binding, reason)
+                logger.warning(
+                    "kvferry upstream alloc request_id=%s budget_ms=%d "
+                    "result=budget_rejected reason=%s",
+                    request_id,
+                    budget_ms,
+                    reason,
+                )
+                return
+            binding.deadline_ms = now + budget_ms
+            binding.block_deadlines = tuple(now + b for b in block_budgets)
             binding.mappings = mappings
             binding.phase = BindingPhase.TRANSFERRING
 
+        # 传输登记只刷新预留块数与重锚后的期限，不释放（P15）：预留要覆盖
+        # 整个请求生命周期，在途请求的能力占用继续由 `_reserved_rate_demand`
+        # 计入准入分母；释放只在请求确实不再取回时发生。
+        self._note_admission_grant(request_id, len(mappings), binding.deadline_ms)
+        get_ledger().record(
+            "register",
+            request_id=request_id,
+            blocks=len(mappings),
+            deadline_ms=binding.deadline_ms,
+            remaining_ms=binding.deadline_ms - self._clock(),
+            budget_ms=budget_ms,
+            reanchored=True,
+        )
         registrar = self._registrar or self._hub.registrar
         try:
             registrar(binding)
@@ -1843,10 +2976,11 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         logger.info(
             "kvferry upstream alloc request_id=%s mapped_blocks=%d "
-            "prefix_depth=%d result=mapped",
+            "prefix_depth=%d budget_ms=%d reanchored=true result=mapped",
             request_id,
             len(mappings),
             binding.start_block,
+            budget_ms,
         )
 
     def _settle_failed_locked(self, binding: Binding, reason: str) -> None:
@@ -1915,7 +3049,15 @@ class KVFerryConnector(KVConnectorBase_V1):
                 if binding.phase is BindingPhase.PENDING:
                     continue
                 plans.append(self._plan_of(binding))
-        return KVFerryConnectorMetadata(loads=tuple(plans))
+            # 保存计划随本步 meta 下发，下发即移除（D141）；重复下发由 worker
+            # 侧上传幂等兜底（PutBlock 同哈希覆盖）。
+            saves = tuple(self._save_plans.values())
+            self._save_plans.clear()
+        return KVFerryConnectorMetadata(
+            loads=tuple(plans),
+            saves=saves,
+            shared_region=self._hub.shared_region_name,
+        )
 
     def _plan_of(self, binding: Binding) -> LoadPlan:
         mapped = bool(binding.mappings)
@@ -1923,15 +3065,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         if mapped:
             hashes = tuple(m.block_hash for m in binding.mappings)
             ids = tuple(m.vllm_block_id for m in binding.mappings)
-            # D108 逐块层号与 D68 逐块期限按映射块序回填：binding 侧序号
-            # 从命中起点起对齐，越界块按主干形态（层号缺席）与指令级统一
-            # 期限（D56）兜底。
-            offsets = (m.block_seq - start for m in binding.mappings)
-            layer_nos = tuple(
-                binding.block_layer_nos[offset]
-                for offset in offsets
-                if 0 <= offset < len(binding.block_layer_nos)
-            )
+            # D68 逐块期限按映射块序回填：binding 侧序号从命中起点起对齐，
+            # 越界块按指令级统一期限（D56）兜底。
             offsets = (m.block_seq - start for m in binding.mappings)
             deadlines = tuple(
                 binding.block_deadlines[offset]
@@ -1946,7 +3081,6 @@ class KVFerryConnector(KVConnectorBase_V1):
                 ]
             )
             ids = ()
-            layer_nos = binding.block_layer_nos
             deadlines = tuple(
                 binding.block_deadlines[index]
                 if index < len(binding.block_deadlines)
@@ -1960,6 +3094,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         elif binding.phase is BindingPhase.DONE:
             event = binding.done_event
             failed = tuple(event.failed_block_ids) if event else ()
+        offsets = self._block_offsets_of(hashes)
         return LoadPlan(
             request_id=binding.request_id,
             block_hashes=hashes,
@@ -1968,9 +3103,29 @@ class KVFerryConnector(KVConnectorBase_V1):
             block_size=binding.block_size,
             done=binding.phase in (BindingPhase.DONE, BindingPhase.FAILED),
             failed_hashes=failed,
-            block_layer_nos=layer_nos,
+            num_layers=self._num_layers if self._layered_prefill else 0,
             block_deadlines=deadlines,
+            block_offsets=offsets,
         )
+
+    def _block_offsets_of(self, hashes: tuple[str, ...]) -> tuple[int, ...]:
+        """已收块的共享区槽字节偏移（D63）；非共享区形态返回空。
+
+        接收侧视图挂共享中转区引擎时逐块读槽偏移，未收块记 -1；挂单进程
+        快照视图或未接线时不带偏移，worker 维持既有装配路径。
+        """
+        reader = getattr(self._fetch_view(), "received_offset", None)
+        if not callable(reader):
+            # 单进程引擎里 worker 接线把接收视图换成共享区视图（_ensure_shared_view），
+            # 该视图没有槽偏移出口；传输引擎仍在同进程，调度侧偏移从引擎读。
+            reader = getattr(getattr(self, "_transfer_engine", None), "received_offset", None)
+        if not callable(reader):
+            return ()
+        offsets: list[int] = []
+        for block_hash in hashes:
+            offset = reader(block_hash)
+            offsets.append(int(offset) if offset is not None else -1)
+        return tuple(offsets)
 
     def _report_completion(
         self,
@@ -2044,6 +3199,18 @@ class KVFerryConnector(KVConnectorBase_V1):
             event.prefix_depth,
             event.transferred_bytes,
         )
+        if self._overlap is not None:
+            # R71 装配完成放行取点（D101）：请求级终态时刻；staging 按装配
+            # 中心登记的共享 pinned 中转区形态落口径（未登记区名即降级
+            # pageable，D102 分报）。
+            self._overlap.record_release(
+                event.request_id,
+                staging=(
+                    STAGING_PINNED
+                    if self._hub.shared_region_name is not None
+                    else STAGING_PAGEABLE
+                ),
+            )
         # 请求级事件（D61）后触发回填（D85）：completed_ms 取终态落定时刻，
         # 取回产出标记按完成块集合是否非空取值（D107）。完成集合为空且失败
         # 集合非空是终态失败（期限错过撤读等，D85、D126），成败随报文携带
@@ -2062,6 +3229,10 @@ class KVFerryConnector(KVConnectorBase_V1):
                 if self._clock() >= deadline
                 else FETCH_FAILURE_KIND_OTHER
             )
+        # 撤读失败块同步收进 worker 上报集合（撤读时序闭合）：先于完成
+        # 上报执行，保证 prefill 步 post_forward 的 get_block_ids_with_
+        # load_errors 能拿到本步失败块。
+        self._sync_retract_failed_blocks(binding, event)
         self._report_completion(
             event.request_id,
             self._clock(),
@@ -2072,6 +3243,48 @@ class KVFerryConnector(KVConnectorBase_V1):
                 else None
             ),
             fetch_failure_kind=failure_kind,
+        )
+
+    def _sync_retract_failed_blocks(
+        self, binding: Binding, event: RequestDoneEvent
+    ) -> None:
+        """撤读失败块同步收进 worker 上报集合（撤读时序缺口方案 A）。
+
+        D61 事件到达时把失败块哈希经 binding.mappings 映射回 vLLM 块槽位，
+        经 worker 角色实例直收进 get_block_ids_with_load_errors 的本步上报
+        集合：等待回调按失败态出口返回后，prefill 步 post_forward 即上报
+        invalid_block_ids 截断重算，不再等 worker 侧终态计划装配推进的晚
+        一步上报——晚一步时 vLLM 只截 num_computed_tokens 不清已产出输出，
+        重算输出混入截断前 token。
+
+        多进程可达性：D61 事件在调度进程回调（传输调度器在调度进程驱动
+        tick 与撤读），worker 角色实例只在 worker 进程登记进装配中心
+        （register_kv_caches → note_worker_connector），装配中心不做 IPC，
+        调度进程内的 hub 拿不到 worker 实例，本入口按不可达静默返回，多
+        进程撤读维持 worker 侧终态计划 _finalize 的既有上报通道不回归。
+        单进程引擎下两侧实例同进程齐备，本入口可达。集合操作在 GIL 下
+        原子，post_forward 的取走清空与跨线程直收并发只可能把新收块顺延
+        一轮上报，不丢失。
+        """
+        worker = self._hub.worker_connector
+        if worker is None or not event.failed_block_ids:
+            return
+        mappings = {m.block_hash: m.vllm_block_id for m in binding.mappings}
+        failed_ids = {
+            mappings[block_hash]
+            for block_hash in event.failed_block_ids
+            if block_hash in mappings
+        }
+        if not failed_ids:
+            return
+        worker.note_retract_failed_blocks(binding.request_id, failed_ids)
+        logger.warning(
+            "kvferry upstream retract request_id=%s failed_blocks=%d "
+            "prefix_depth=%d result=sync_reported wall=%s",
+            binding.request_id,
+            len(failed_ids),
+            event.prefix_depth,
+            time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}",
         )
 
     def on_request_abort(self, event: AbortEvent) -> None:
@@ -2088,6 +3301,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         if self._layer_aggregator is not None:
             self._layer_aggregator.clear_request(event.request_id)
+        # abort 路径同样释放准入预留（D212）：撤读后该请求不再发起传输，
+        # 账上残留会永久压低其他请求的准入。
+        self._release_admission_grant(event.request_id)
         self._hooks.set_layer_no(0)
         logger.warning(
             "kvferry upstream abort request_id=%s result=layer_state_cleared",
@@ -2106,7 +3322,13 @@ class KVFerryConnector(KVConnectorBase_V1):
         零值（prefill 未推进，D110）同样回流。
         """
         if self.role is KVConnectorRole.WORKER:
-            return KVFerryConnectorStats(layer_no=self._hooks.last_layer_no())
+            receipts = (
+                self._shared_view.take_receipts() if self._shared_view else ()
+            )
+            return KVFerryConnectorStats(
+                layer_no=self._hooks.last_layer_no(),
+                assembly_receipts=receipts,
+            )
         if self._stats is None:
             return None
         try:
@@ -2118,6 +3340,22 @@ class KVFerryConnector(KVConnectorBase_V1):
             return None
         return KVFerryConnectorStats(step_s)
 
+    def _consume_assembly_receipts(self, stats: KVFerryConnectorStats) -> None:
+        """装配回执消费（D64）：转发接收端释放共享区槽并置已装配。
+
+        回执随 worker stats 经引擎既有通道回流，接收侧视图挂传输引擎时逐条
+        调装配回执入口；重复或迟到回执由接收端按既有口径忽略。无回执或视图
+        未挂传输引擎时不动作。
+        """
+        receipts = getattr(stats, "assembly_receipts", ()) or ()
+        if not receipts:
+            return
+        consumer = getattr(self._hub.fetch, "complete_assembly_receipt", None)
+        if not callable(consumer):
+            return
+        for request_id, block_hash in receipts:
+            consumer(request_id, block_hash)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """消费 worker 回流：把已上报终态的请求在 scheduler 侧落终态。
 
@@ -2126,12 +3364,18 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         # D135 层号读数消费点：引擎既有 stats 汇总链把 worker 回流的
         # KVConnectorOutput 交到本方法，读数回填调度侧钩子聚合器；此后随
-        # 决策查询上报与随指令下发的基线取更新后的读数（D110、D108）。
+        # 决策查询上报取更新后的读数（D110）。
         stats = getattr(connector_output, "kv_connector_stats", None)
         if isinstance(stats, KVFerryConnectorStats):
             reading = stats.data.get(LAYER_NO_STAT_KEY)
             if reading is not None:
                 self._hooks.set_layer_no(int(reading))
+            self._consume_assembly_receipts(stats)
+        # 写块通路的收尾回流（D142）：收尾请求解除接管标记，重复终局不再
+        # 二次接管。
+        self._delay_freed.difference_update(
+            set(getattr(connector_output, "finished_sending", None) or ())
+        )
         recved = set(connector_output.finished_recving or ())
         failed = set(connector_output.failed_recving or ())
         for request_id in recved:
@@ -2180,18 +3424,88 @@ class KVFerryConnector(KVConnectorBase_V1):
     def request_finished(
         self, request: Any, block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
-        """请求结束，释放登记；不接管块释放，重复调用幂等。"""
+        """请求结束：释放取回登记；写块通路就绪时登记保存计划并接管块释放。
+
+        接管（D142）后调度器把块保留到 worker 上传收尾，完成回流经
+        finished_sending 释放；未就绪或无满块可保存时不接管，块释放与未启用
+        一致。重复调用幂等：已声明接管的请求不再重复登记（D141）。
+        """
         request_id = self._request_id(request)
         with self._bindings_lock:
             self._bindings.pop(request_id, None)
         self._async.pop(request_id, None)
         self._completion_reported.discard(request_id)
+        # 请求结束即清除重算登记（D67）：登记只约束本请求的后续调度步，跨请求
+        # 复用同一请求号时不得沿用上一请求的结论。
+        self._decision_settled.pop(request_id, None)
+        # 准入预留与收尾同口径释放（D212）：槽位未分配的放行不经登记，请求
+        # 结束时不得把预留块留在账上。
+        self._release_admission_grant(request_id)
+        accepted = self._register_save_plan(request_id, request, block_ids)
         logger.info(
-            "kvferry upstream request finished request_id=%s blocks=%d result=cleanup",
+            "kvferry upstream request finished request_id=%s blocks=%d result=%s",
             request_id,
             len(block_ids or ()),
+            "save_registered" if accepted else "cleanup",
         )
-        return False, None
+        return accepted, None
+
+    def _register_save_plan(
+        self, request_id: str, request: Any, block_ids: list[int] | None
+    ) -> bool:
+        """构建并登记保存计划（D141），返回是否声明接管块释放（D142）。
+
+        槽位与满块哈希按序一一对应，长度取较小值截断；无满块可保存时不
+        接管，调度器立即释放块。
+        """
+        if not self._save_ready or request_id in self._delay_freed:
+            return False
+        raw_hashes = list(getattr(request, "block_hashes", None) or [])
+        hashes = tuple(self._hash_to_id(block_hash) for block_hash in raw_hashes)
+        slots = tuple(int(block_id) for block_id in (block_ids or ()))
+        count = min(len(hashes), len(slots))
+        if count == 0:
+            return False
+        with self._bindings_lock:
+            if request_id in self._save_plans:
+                return True
+            self._save_plans[request_id] = SavePlan(
+                request_id=request_id,
+                block_hashes=hashes[:count],
+                vllm_block_ids=slots[:count],
+            )
+        self._delay_freed.add(request_id)
+        return True
+
+    def _build_uploader(self, cfg: _SaveConfig) -> SaveUploader | None:
+        """worker 角色装配上传池（R104）：put 回调绑定节点与口径并打点。
+
+        单块打点字段按写块通路日志节：请求 id、块哈希、字节、耗时毫秒与
+        结果，打点不改变业务行为。
+        """
+        if self._put_client is None:
+            return None
+        node_id = self._source_node
+        client = self._put_client
+
+        def _put(request_id: str, block_hash: str, data: bytes) -> bool:
+            started = time.monotonic_ns()
+            ok = client.put(node_id, block_hash, cfg.spec, data)
+            duration_ms = (time.monotonic_ns() - started) // 1_000_000
+            logger.log(
+                logging.INFO if ok else logging.WARNING,
+                "kvferry put block request_id=%s block_id=%s bytes=%d "
+                "duration_ms=%d result=%s",
+                request_id,
+                block_hash,
+                len(data),
+                duration_ms,
+                "ok" if ok else "rpc_error",
+            )
+            return ok
+
+        return SaveUploader(_put, concurrency=cfg.concurrency)
+
 
     # ------------------------------------------------------------- worker 侧
 
@@ -2199,11 +3513,37 @@ class KVFerryConnector(KVConnectorBase_V1):
         """worker 侧 HBM 绑定：把 vLLM 的 KV 张量暴露给装配中心。
 
         登记注册期层名表：kv_caches 键序即层序（D111），等待回调的 layer_name
-        经本表换算层号（D111）。
+        经本表换算层号（D111）。绑定后按 worker_copy_streams（D115）装配异步
+        拷贝执行器：大于 0 且 CUDA 可用时注入传输 stream 执行器，取 0 或
+        CUDA 不可用时维持同步拷贝（write_block 直写），装配口径不静默漂移。
         """
         self._layer_names = tuple(kv_caches.keys())
         self._hub.bind_worker(kv_caches, self._kv_cache_config)
         self._hub.note_worker_connector(self)
+        extra = dict(
+            getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
+        )
+        n_streams = _worker_copy_streams(extra)
+        if n_streams == 0:
+            logger.info(
+                "kvferry upstream worker copy_streams=0 result=sync_assembly"
+            )
+        elif _cuda_streams_available():
+            self._hub.set_copy_executor(
+                _make_stream_executor(
+                    lambda: list(self._hub._regions), n_streams
+                )
+            )
+            logger.info(
+                "kvferry upstream worker copy_streams=%d result=executor_ready",
+                n_streams,
+            )
+        else:
+            logger.warning(
+                "kvferry upstream worker copy_streams=%d result=sync_fallback "
+                "reason=cuda_unavailable",
+                n_streams,
+            )
         logger.info(
             "kvferry upstream worker registered kv_caches=%d regions_ready=%s",
             len(kv_caches or {}),
@@ -2212,12 +3552,90 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     def unregister_kv_caches(self) -> None:
         self._hub.unbind_worker()
+        self._hub.set_copy_executor(None)
+        self._close_shared_view()
+
+    def _ensure_shared_view(self, meta: KVFerryConnectorMetadata) -> None:
+        """worker 侧共享中转区接线（D63）：首条带区名的 meta 触发映射。
+
+        映射成功后视图挂进本实例接收视图位，装配路径经 _fetch_view() 统一
+        走共享区；块字节数解析失败或映射失败按降级记 warning，本进程维持
+        无接收视图形态（命中装配由调度侧守卫拒绝）。区名变更按重建处理，
+        兜住引擎重启换区的场景。
+        """
+        region_name = meta.shared_region
+        if region_name is None:
+            return
+        if self._shared_view is not None and self._shared_region == region_name:
+            return
+        self._close_shared_view()
+        block_bytes = self._hub.block_bytes
+        if block_bytes is None:
+            logger.warning(
+                "kvferry worker shared attach skipped name=%s "
+                "reason=block_bytes_unknown result=unattached",
+                region_name,
+            )
+            return
+        try:
+            region = SharedPinnedAllocator.worker_attach(
+                region_name, pinned_fallback=True
+            )
+        except (RuntimeError, ValueError) as exc:
+            logger.warning(
+                "kvferry worker shared attach failed name=%s reason=%s "
+                "result=unattached",
+                region_name,
+                exc,
+            )
+            return
+        self._shared_region = region_name
+        # 单进程形态 worker 侧不装配传输引擎（装配在调度侧），引擎经装配中
+        # 心接线可见；槽偏移实时来源据此补全，否则等待侧只能读本步计划快照
+        # （块在 forward 等待期间到达时计划偏移仍为 -1，段收齐后账本清空，
+        # 块永远读 pending，层等待到期后整批重算）。
+        engine = getattr(self, "_transfer_engine", None) or self._hub.fetch
+        provider = getattr(engine, "received_offset", None)
+        # 同进程段账本在装配中心一侧：单进程形态 worker 与调度侧共享
+        # AssemblyHub，段查询走已接线的接收视图，层等待可在块收齐前放行；
+        # 多进程 worker 侧 hub 无段账本，保持块级兜底。
+        segment_source = self._hub.fetch
+        segment_received = getattr(segment_source, "segment_received", None)
+        segment_data = getattr(segment_source, "segment_data", None)
+        self._shared_view = SharedRegionFetchView(
+            region,
+            block_bytes,
+            offset_provider=provider if callable(provider) else None,
+            segment_received_provider=(
+                segment_received if callable(segment_received) else None
+            ),
+            segment_data_provider=segment_data if callable(segment_data) else None,
+        )
+        self._fetch = self._shared_view
+        logger.info(
+            "kvferry worker shared attach name=%s block_bytes=%d result=ready",
+            region_name,
+            block_bytes,
+        )
+
+    def _close_shared_view(self) -> None:
+        if self._shared_view is None:
+            return
+        if self._fetch is self._shared_view:
+            self._fetch = None
+        self._shared_view.close()
+        self._shared_view = None
+        self._shared_region = None
 
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
         """按 meta 装配计划，把接收缓冲里的块数据写进 vLLM 块槽位。
 
         每 step 轮询：请求级快照未终态时本 step 不上报，等下一 step（R41）。
+        异步拷贝执行器的事件轮询同点驱动（D115），已完成块在本 step 前回调
+        落定。带区名的 meta 先触发共享中转区映射（D63），计划偏移喂入视图
+        账本后逐计划装配。
         """
+        self._hub.poll_copy_executor()
         fetch = self._fetch_view()
         if fetch is not None:
             tick = getattr(fetch, "tick", None)
@@ -2229,7 +3647,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         meta = self._get_connector_metadata()
         if not isinstance(meta, KVFerryConnectorMetadata):
             return
+        self._ensure_shared_view(meta)
         for plan in meta.loads:
+            if self._shared_view is not None:
+                self._shared_view.update_plan(plan)
             self._process_plan(plan)
         executor = self._hub.copy_executor
         poll = getattr(executor, "poll", None)
@@ -2244,11 +3665,13 @@ class KVFerryConnector(KVConnectorBase_V1):
         if self._hub.copy_executor is not None:
             self._process_plan_async(plan)
             return
-        if plan.done:
-            # scheduler 侧已知的请求级终态（D61 或装配前置失败），直接上报。
+        fetch = self._fetch_view()
+        if plan.done and not self._plan_has_shared_data(plan, fetch):
+            # scheduler 侧已知的请求级终态（D61 或装配前置失败）且共享区无
+            # 待拷数据，直接上报；两段式下终态计划仍可能挂着共享区块数据，
+            # 先逐块拷进 HBM 再上报（D63/D64）。
             self._finalize(plan, plan.failed_hashes)
             return
-        fetch = self._fetch_view()
         if fetch is None:
             # 装配层未就绪：本 step 不上报，等下一 step 轮询。
             return
@@ -2258,9 +3681,16 @@ class KVFerryConnector(KVConnectorBase_V1):
         ):
             state = fetch.state(request_id, block_hash)
             if state == "done":
+                if (request_id, block_hash) in self._segment_written_blocks:
+                    # 等待侧已按段写齐该块（D149 段粒度提前写）：不整块重写，
+                    # 装配回执照记（D64），槽释放链路不变。
+                    self._note_shared_assembled(fetch, request_id, block_hash)
+                    continue
                 data = fetch.data(block_hash)
                 if data is None or not self._hub.write_block(vllm_block_id, data):
                     failed.append(block_hash)
+                else:
+                    self._note_shared_assembled(fetch, request_id, block_hash)
             elif state == "failed":
                 failed.append(block_hash)
             else:
@@ -2268,15 +3698,40 @@ class KVFerryConnector(KVConnectorBase_V1):
                 return
         self._finalize(plan, tuple(failed))
 
+    @staticmethod
+    def _plan_has_shared_data(plan: LoadPlan, fetch: FetchView | None) -> bool:
+        """终态计划是否还挂着共享区数据待拷（D63）。
+
+        共享视图的装配计划携带逐块槽偏移，任一块已收进共享区即视为有待拷
+        数据；非共享区形态（无偏移列或视图无回执出口）返回 False，终态计划
+        维持直报口径。
+        """
+        if fetch is None or not plan.block_offsets:
+            return False
+        return (
+            getattr(fetch, "note_assembled", None) is not None
+            and any(offset >= 0 for offset in plan.block_offsets)
+        )
+
+    @staticmethod
+    def _note_shared_assembled(
+        fetch: FetchView, request_id: str, block_hash: str
+    ) -> None:
+        """写块成功后记装配回执（D64）；仅共享区视图有回执出口。"""
+        note = getattr(fetch, "note_assembled", None)
+        if callable(note):
+            note(request_id, block_hash)
+
     def _process_plan_async(self, plan: LoadPlan) -> None:
         """异步装配分支：逐块提交传输 stream 拷贝，回调到齐后落定请求。"""
         request_id = plan.request_id
-        if plan.done:
-            # 请求级终态先到：丢弃未完成异步记录，避免迟到回调重复落定。
+        fetch = self._fetch_view()
+        if plan.done and not self._plan_has_shared_data(plan, fetch):
+            # 请求级终态先到：丢弃未完成异步记录，避免迟到回调重复落定；
+            # 终态计划仍挂共享区数据时走下方逐块提交，拷齐后再落定（D63）。
             self._async.pop(request_id, None)
             self._finalize(plan, plan.failed_hashes)
             return
-        fetch = self._fetch_view()
         if fetch is None:
             return
         record = self._async.get(request_id)
@@ -2293,6 +3748,11 @@ class KVFerryConnector(KVConnectorBase_V1):
                 continue
             state = fetch.state(request_id, block_hash)
             if state == "done":
+                if (request_id, block_hash) in self._segment_written_blocks:
+                    # 等待侧已按段写齐该块（D149 段粒度提前写）：跳过异步
+                    # 提交防整块重写，装配回执照记（D64）。
+                    self._note_shared_assembled(fetch, request_id, block_hash)
+                    continue
                 data = fetch.data(block_hash)
                 if data is None:
                     record.submitted.add(vllm_block_id)
@@ -2322,13 +3782,16 @@ class KVFerryConnector(KVConnectorBase_V1):
             if record is None:
                 return
             record.remaining -= 1
+            block_hash = next(
+                (h for h, slot in record.index.items() if slot == vllm_block_id),
+                None,
+            )
             if not ok:
-                block_hash = next(
-                    (h for h, slot in record.index.items() if slot == vllm_block_id),
-                    None,
-                )
                 if block_hash is not None:
                     record.failed.append(block_hash)
+            elif block_hash is not None and self._shared_view is not None:
+                # 拷贝成功即记装配回执（D64），随 stats 回流释放共享区槽。
+                self._shared_view.note_assembled(request_id, block_hash)
             self._maybe_finalize_async(request_id)
 
         return _done
@@ -2343,6 +3806,13 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._finalize(
             record.plan, tuple(record.failed), index=record.index
         )
+
+    def note_retract_failed_blocks(self, request_id: str, block_ids: set[int]) -> None:
+        """D61 撤读失败块直收（撤读时序闭合）：同进程 scheduler 实例在
+        D61 回调线程写入本步 post_forward 上报集合，并登记请求标记，终态
+        计划 _finalize 据此跳过同批槽位的重复收集。"""
+        self._failed_blocks.update(block_ids)
+        self._retract_sync_reported.add(request_id)
 
     def _finalize(
         self,
@@ -2361,10 +3831,25 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         request_id = plan.request_id
         self._reported.add(request_id)
+        # 段粒度提前写的防双写记账随请求终态清理（D149）。
+        self._segment_written_blocks = {
+            key for key in self._segment_written_blocks if key[0] != request_id
+        }
         if not self._layered_prefill:
             self._finished_recving.add(request_id)
         if failed_hashes:
             self._failed_reqs.add(request_id)
+            if request_id in self._retract_sync_reported:
+                # 撤读失败块已由 D61 回调直收上报（note_retract_failed_blocks）：
+                # 这里不再重复收同批槽位，重复 invalid_block_ids 会把重算请求
+                # 再次截断。
+                logger.info(
+                    "kvferry upstream load request_id=%s blocks=%d "
+                    "result=sync_reported",
+                    request_id,
+                    len(plan.block_hashes),
+                )
+                return
             mapping = (
                 index
                 if index is not None
@@ -2404,16 +3889,54 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._hook_reporter.on_layer_advance(layer_no=layer_no)
         self._await_layer(layer_no)
 
+    def _wait_aggregator(self) -> LayerAggregator | None:
+        """等待回调的层事件聚合器读数（D111）：构造注入优先，缺省回落装配
+        中心接线。生产装配的接线完成晚于 connector 构造（引擎装配时序），
+        构造期快照缺席不阻塞消费点读数，回落按当前接线动态取值。"""
+        if self._layer_aggregator is not None:
+            return self._layer_aggregator
+        return self._hub.layer_aggregator
+
+    def _wait_block_states(self) -> BlockStateView | None:
+        """等待回调的块状态视图读数（D112）：构造注入优先，缺省回落装配
+        中心接线（同 _wait_aggregator 口径）。"""
+        if self._block_states is not None:
+            return self._block_states
+        return self._hub.block_states
+
+    def _log_wait_gap(self, layer_no: int) -> None:
+        """等待视图缺口打点（D111 防静默失效）：层间流水开启且本步 meta 带
+        未终态装配计划而聚合器缺席时打 warning，生产装配漏接不再静默。
+        每个实例至多一条，重复回调不刷屏。"""
+        if self._wait_gap_logged or not self.has_connector_metadata():
+            return
+        meta = self._get_connector_metadata()
+        if not isinstance(meta, KVFerryConnectorMetadata):
+            return
+        pending = sum(1 for plan in meta.loads if not plan.done)
+        if not pending:
+            return
+        self._wait_gap_logged = True
+        logger.warning(
+            "kvferry layer wait gap layer_no=%d pending_loads=%d "
+            "result=wait_skipped reason=aggregator_unset",
+            layer_no,
+            pending,
+        )
+
     def _await_layer(self, layer_no: int) -> None:
         """单层等待出口（D112）。
 
-        等待回调无请求级上下文（引擎按层调用），等待集合取本步 meta 里
-        该层的未终态装配计划。等待视图未接线（生产多进程装配下 worker 侧
-        无调度器对象）、层间流水开关关闭（D113）或本步无该层等待项时无
-        等待量，直接返回。
+        等待回调入参只有层名（引擎按层调用），等待集合取本步 meta 里
+        该层的未终态装配计划。层间流水开关关闭（D113）或本步无该层等待项
+        时无等待量，直接返回。聚合器读数构造注入优先，缺省回落装配中心
+        接线（生产多进程装配下 worker 侧无调度器对象时回落仍缺席）。
         """
-        aggregator = self._layer_aggregator
-        if aggregator is None or not self._layered_prefill:
+        if not self._layered_prefill:
+            return
+        aggregator = self._wait_aggregator()
+        if aggregator is None:
+            self._log_wait_gap(layer_no)
             return
         if not self.has_connector_metadata():
             return
@@ -2423,12 +3946,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 回调先判请求状态（D112）：终态计划（D61 已到或装配前置失败，
         # 撤读同样落终态）不再等待，请求按既有撤读口径收尾。
         waits = [plan for plan in meta.loads if not plan.done]
-        waits = [
-            plan
-            for plan in waits
-            if plan.block_layer_nos
-            and any(layer == layer_no for layer in plan.block_layer_nos)
-        ]
+        # D148 层数本地推导后每块参与全部层段（D109）：层段数覆盖层号才等待，
+        # num_layers 为 0 的主干形态计划不等待。
+        waits = [plan for plan in waits if plan.num_layers > layer_no]
         if not waits:
             # decode 步直接返回（R75）：decode 步没有 prefill 装配计划，
             # 该请求 KV 在 prefill 结束时已全部 resident（R75、11.1）。
@@ -2465,7 +3985,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         poll = self._layer_wait_poll or (lambda: time.sleep(LAYER_WAIT_POLL_S))
         deadline_ms = self._layer_deadline(waits, layer_no)
-        written: set[tuple[str, str]] = set()
+        written: set[tuple[str, str, int]] = set()
         while True:
             if not self._assemble_ready_blocks(waits, written):
                 return WAIT_EXIT_FAILED
@@ -2476,25 +3996,55 @@ class KVFerryConnector(KVConnectorBase_V1):
             if self._wait_blocks_failed(waits, layer_no):
                 return WAIT_EXIT_FAILED
             if deadline_ms is not None and self._clock() >= deadline_ms:
+                # 期限出口收敛等待（撤读时序闭合）：期限判定早于 tick 撤读
+                # 至多一个 tick 粒度，先收敛轮询观察失败态，观察到按失败
+                # 出口承接撤读；超时仍按期限出口返回，不挂死。
+                if self._converge_deadline_exit(waits, layer_no, poll):
+                    return WAIT_EXIT_FAILED
                 return WAIT_EXIT_DEADLINE
             poll()
 
+    def _converge_deadline_exit(
+        self, waits: list[LoadPlan], layer_no: int, poll: Callable[[], None]
+    ) -> bool:
+        """期限出口收敛轮询（撤读时序闭合）：期限到期后再轮询固定轮数等待
+        块置失败态。轮数 _DEADLINE_CONVERGE_POLLS 按轮询间隔折算覆盖传输
+        调度器的 tick 粒度，期间观察到失败态返回 True（按失败出口承接撤读），
+        超时返回 False（期限出口，撤读未发生或未观察到）。"""
+        for _ in range(_DEADLINE_CONVERGE_POLLS):
+            poll()
+            if self._wait_blocks_failed(waits, layer_no):
+                return True
+        return False
+
     def _assemble_ready_blocks(
-        self, waits: list[LoadPlan], written: set[tuple[str, str]]
+        self, waits: list[LoadPlan], written: set[tuple[str, str, int]]
     ) -> bool:
         """驱动本步计划块的装配写块（D64 装配回执语义）：传输完成（接收
         缓冲就绪）的块就地写进 HBM 块槽位，等待出口的装配齐蕴含数据
-        resident。D115 异步拷贝执行器接入后此路径改为提交异步拷贝（R49），
-        当前同步写。写失败（长度不符或数据面异常）返回 False 按失败出口
-        返回，请求级收尾由后续 step 的既有装配路径兜底（同块再次写块失败
-        进 invalid_block_ids 重算通道）。"""
+        resident。写确认按层段展开（D109：每块参与全部层段）。计划层数
+        大于 1 且接收侧视图具备段粒度访问口时按段提前写（D149/R49 同步段
+        写）：已收齐的层段即拷进 HBM 并单层记 (请求 id, 块哈希, 层号)，不
+        等块内全部段收齐；其余形态整块写完逐层展开记账，主干形态
+        num_layers=1/0 记层 0 哨兵，保证跳过判定与记账键一致，重复驱动不
+        重写。写失败（长度不符或数据面异常）返回 False 按失败出口返回，
+        请求级收尾由后续 step 的既有装配路径兜底（同块再次写块失败进
+        invalid_block_ids 重算通道）。"""
         fetch = self._fetch_view()
         if fetch is None:
             return True
+        segment_access = callable(getattr(fetch, "segment_received", None)) and (
+            callable(getattr(fetch, "segment_data", None))
+        )
         for plan in waits:
+            if segment_access and plan.num_layers > 1:
+                if not self._assemble_ready_segments(fetch, plan, written):
+                    return False
+                continue
             for index, block_hash in enumerate(plan.block_hashes):
-                key = (plan.request_id, block_hash)
-                if key in written or index >= len(plan.vllm_block_ids):
+                if (plan.request_id, block_hash, 0) in written or index >= len(
+                    plan.vllm_block_ids
+                ):
                     continue
                 if fetch.state(plan.request_id, block_hash) != "done":
                     continue
@@ -2503,30 +4053,121 @@ class KVFerryConnector(KVConnectorBase_V1):
                     plan.vllm_block_ids[index], data
                 ):
                     return False
-                written.add(key)
+                # 写确认按层段展开记账（D109）：主干形态 num_layers=0 也记
+                # 层 0 哨兵，保证跳过判定与记账键一致，重复驱动不重写。
+                for layer_no in range(max(plan.num_layers, 1)):
+                    written.add((plan.request_id, block_hash, layer_no))
         return True
+
+    def _assemble_ready_segments(
+        self, fetch: FetchView, plan: LoadPlan, written: set[tuple[str, str, int]]
+    ) -> bool:
+        """单计划段粒度提前写（D149/R49 同步段写）：逐段查就绪、切段拷进
+        HBM 块槽位并单层记账，先到的段先写先确认，等待出口按段提前放行。
+
+        段字节数按块字节与计划层数本地推导（D148），段号 l 的块内相对偏移
+        = l × 段字节数；段数据从装配中心段账本槽视图切片，段未就绪而块已
+        收齐时退整块字节切片。段失败（R91）经块状态表进失败出口，写路径
+        不重复判定。块内全部段写齐时登记防双写键，请求级完成路径据此跳过
+        整块重写（D64 回执照记）。
+        """
+        request_id = plan.request_id
+        span = self._hub.block_bytes
+        if span is None:
+            return False
+        segment_bytes = span // plan.num_layers
+        for index, block_hash in enumerate(plan.block_hashes):
+            if index >= len(plan.vllm_block_ids):
+                continue
+            vllm_block_id = plan.vllm_block_ids[index]
+            if (request_id, block_hash) in self._segment_written_blocks:
+                for layer_no in range(plan.num_layers):
+                    written.add((request_id, block_hash, layer_no))
+                continue
+            state = fetch.state(request_id, block_hash)
+            if state == "failed":
+                continue
+            if state == "done":
+                # 块已收齐：段账本随块级完成清空，逐层切片会把整块字节重拷
+                # 每层一遍（28 倍拷贝，层等待逐层超期后整批重算）。整块写
+                # 一次并登记全部层段，后续层等待按防双写键直接放行。
+                whole = fetch.data(block_hash)
+                if whole is None or not self._hub.write_block(
+                    vllm_block_id, whole
+                ):
+                    return False
+                for layer_no in range(plan.num_layers):
+                    written.add((request_id, block_hash, layer_no))
+                self._segment_written_blocks.add((request_id, block_hash))
+                continue
+            for layer_no in range(plan.num_layers):
+                if (request_id, block_hash, layer_no) in written:
+                    continue
+                data = self._segment_payload(
+                    fetch, state, block_hash, layer_no, segment_bytes
+                )
+                if data is None:
+                    if state == "done":
+                        # 块已收齐却取不到段字节：数据面异常，与整块路径
+                        # data 缺席同口径按失败出口返回。
+                        return False
+                    continue
+                if not self._hub.write_segment(
+                    vllm_block_id, layer_no * segment_bytes, data
+                ):
+                    return False
+                written.add((request_id, block_hash, layer_no))
+            if all(
+                (request_id, block_hash, layer_no) in written
+                for layer_no in range(plan.num_layers)
+            ):
+                self._segment_written_blocks.add((request_id, block_hash))
+        return True
+
+    @staticmethod
+    def _segment_payload(
+        fetch: FetchView,
+        state: str,
+        block_hash: str,
+        layer_no: int,
+        segment_bytes: int,
+    ) -> memoryview | None:
+        """段字节取数（D149）：段就绪查询优先走段账本槽视图切片，段未就绪
+        而块已收齐时退整块字节切片（单段式快照与共享区视图口径）。"""
+        if fetch.segment_received(block_hash, layer_no):
+            return fetch.segment_data(block_hash, layer_no)
+        if state == "done":
+            whole = fetch.data(block_hash)
+            if whole is not None:
+                lo = layer_no * segment_bytes
+                return whole[lo : lo + segment_bytes]
+        return None
 
     def _layer_blocks_written(
         self,
         waits: list[LoadPlan],
         layer_no: int,
-        written: set[tuple[str, str]],
+        written: set[tuple[str, str, int]],
     ) -> bool:
-        """该层块写块确认判定（D64）：接收侧视图未接线时退层事件口径。"""
+        """该层段写块确认判定（D64）：接收侧视图未接线时退层事件口径。
+
+        层段化后每块参与全部层段（D109），写确认按 (请求 id, 块哈希, 层号)
+        记账；等待侧段粒度提前写已接入（D149 同步段写），段就绪即逐段
+        记账，层出口按段提前放行，不再等块尾整块写完。
+        """
         fetch = self._fetch_view()
         if fetch is None:
             return True
         return all(
-            (plan.request_id, plan.block_hashes[index]) in written
+            (plan.request_id, plan.block_hashes[index], layer_no) in written
             for plan in waits
-            for index, layer in enumerate(plan.block_layer_nos)
-            if layer == layer_no and index < len(plan.block_hashes)
+            for index in range(len(plan.block_hashes))
         )
 
     def _layer_ready(self, waits: list[LoadPlan], layer_no: int) -> bool:
         """层事件聚合齐判定（D112）：每个等待项的请求在该层都已产生层事件
-        （D109 层内全部块装配齐才产生层事件）。"""
-        aggregator = self._layer_aggregator
+        （D109 层内全部命中块的第 l 段装配齐才产生层 l 事件）。"""
+        aggregator = self._wait_aggregator()
         if aggregator is None:
             return False
         return all(
@@ -2538,30 +4179,30 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
 
     def _wait_blocks_failed(self, waits: list[LoadPlan], layer_no: int) -> bool:
-        """等待集合内块进失败态判定（D112）：轮询块状态视图。"""
-        view = self._block_states
+        """等待集合内块进失败态判定（D112）：轮询块状态视图。
+
+        层段化后段失败按块级失败上报（R91），块失败判定不按层过滤。
+        """
+        view = self._wait_block_states()
         if view is None:
             return False
         for plan in waits:
-            for index, layer in enumerate(plan.block_layer_nos):
-                if layer != layer_no or index >= len(plan.block_hashes):
-                    continue
-                state = view.state(plan.request_id, plan.block_hashes[index])
+            for block_hash in plan.block_hashes:
+                state = view.state(plan.request_id, block_hash)
                 if state == BlockState.FAILED.value:
                     return True
         return False
 
     @staticmethod
     def _layer_deadline(waits: list[LoadPlan], layer_no: int) -> int | None:
-        """层期限（D112）：等待集合内该层各块期限的最小值（D68 逐块期限）；
-        全部块未设期限时返回 None，不设期限出口。"""
+        """层期限（D112）：等待集合内各块期限的最小值（D68 逐块期限）；
+        全部块未设期限时返回 None，不设期限出口。层段化后块粒度期限即
+        层段期限，不按层过滤。"""
         deadlines = [
             plan.block_deadlines[index]
             for plan in waits
-            for index, layer in enumerate(plan.block_layer_nos)
-            if layer == layer_no
-            and index < len(plan.block_deadlines)
-            and plan.block_deadlines[index] is not None
+            for index in range(min(len(plan.block_hashes), len(plan.block_deadlines)))
+            if plan.block_deadlines[index] is not None
         ]
         return min(deadlines) if deadlines else None
 
@@ -2573,19 +4214,20 @@ class KVFerryConnector(KVConnectorBase_V1):
         exit_type: str,
     ) -> None:
         """等待回调返回打点（11.1 日志节）：请求 id、层号、等待时长毫秒、
-        出口类型与档位块数。打点在 worker 进程引擎回调内产生，无请求级
-        上下文（11.1 修订说明句）：单请求等待项记请求 id，多请求合并记
-        none；档位块数经块状态视图可选读数，未接线记 0。打点不改变业务
-        行为。"""
-        gear_blocks = getattr(self._block_states, "gear_blocks", None)
+        出口类型与档位块数。打点在 worker 进程引擎回调内产生，请求 id
+        取自等待回调入参：单请求等待项记该请求 id，多请求合并记 none，
+        回调入参不含完整请求对象。档位块数经块状态视图可选读数，未接线
+        记 0。打点不改变业务行为。"""
+        gear_blocks = getattr(self._wait_block_states(), "gear_blocks", None)
         logger.info(
             "kvferry layer wait request_id=%s layer_no=%d wait_ms=%d "
-            "exit=%s gear_blocks=%d",
+            "exit=%s gear_blocks=%d wall=%s",
             waits[0].request_id if len(waits) == 1 else "none",
             layer_no,
             wait_ms,
             exit_type,
             gear_blocks() if callable(gear_blocks) else 0,
+            time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}",
         )
 
     def drain_layer_waits(self) -> list[LayerWaitRecord]:
@@ -2610,11 +4252,26 @@ class KVFerryConnector(KVConnectorBase_V1):
     def save_kv_layer(
         self, layer_name: str, kv_layer: Any, attn_metadata: Any, **kwargs: Any
     ) -> None:
-        # 消费端不保存 KV。
+        # 保存提交全部挂在 wait_for_save（R101）：capture 期间逐层钩子被禁用，
+        # 逐层保存会丢层。
         return
 
     def wait_for_save(self) -> None:
-        return
+        """每步一次、含空步（R101）：saves 非空时把保存计划交上传池（R104）。
+
+        提交后即返回，不阻塞推理计算；源块持有由调度器侧 delay_free 承接
+        （D142）。空步与无计划步直接返回，逻辑不依赖空步。
+        """
+        uploader = self._uploader
+        if uploader is None or not self.has_connector_metadata():
+            return
+        meta = self._get_connector_metadata()
+        if not isinstance(meta, KVFerryConnectorMetadata):
+            return
+        for plan in getattr(meta, "saves", ()) or ():
+            blocks = tuple(zip(plan.block_hashes, plan.vllm_block_ids, strict=False))
+            if blocks:
+                uploader.submit(plan.request_id, blocks, self._hub.read_block)
 
     def on_blocks_evicted(
         self,
@@ -2629,10 +4286,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         通知，本连接器的这两个钩子一直是空实现；驱逐点由装置或后续 vLLM 驱逐
         钩子接线后调用本方法。查询携带会话编号、逐出块哈希清单与近层当前占用
         比例（D129），逐块处置指令的对应动作是留近层跳过驱逐、沉远层触发下沉、
-        丢弃放行驱逐（D129）；下沉流程（D76）在存储节点侧执行，连接器没有 HBM
-        块写远层的通道，跳过驱逐也没有驱逐拦截点，动作逐块打点记录，真实执行
-        留接线（R86）。查询失败或超时客户端按 D79 逐块沉远层返回，不阻塞驱逐
-        路径。未配置决策地址时没有决策服务也就没有保留决策（D76），直接返回。
+        丢弃放行驱逐（D129）。connector 侧职责按 R86 止于查询发送与逐块指令
+        解析，动作逐块打点记录；sink_remote 的真实下发由决策服务在保留查询
+        响应外主动派发（D76），连接器没有 HBM 块写远层的通道。查询失败或超时
+        客户端按 D79 逐块沉远层返回，不阻塞驱逐路径。未配置决策地址时没有
+        决策服务也就没有保留决策（D76），直接返回。
         """
         if self._decision is None or not session or not block_hashes:
             return
@@ -2644,7 +4302,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         for d in outcome.directives:
             logger.info(
                 "kvferry retention directive session=%s block_hash=%s action=%s "
-                "confidence=%s layer=%s result=dispatched",
+                "confidence=%s layer=%s result=parsed",
                 session,
                 d.block_hash,
                 d.action,
@@ -2658,14 +4316,34 @@ class KVFerryConnector(KVConnectorBase_V1):
         """返回 (finished_sending, finished_recving)。
 
         D61 请求级事件或接收侧快照终态一到就把请求放进 finished_recving，
-        即使含失败块；重复终态计划由 _reported 去重，绝不重复上报。
+        即使含失败块；重复终态计划由 _reported 去重，绝不重复上报。写块通路
+        的收尾集合（成功与失败皆收尾，D145）进 finished_sending，调度器按
+        回流释放 delay_free 块（D142）。
+
+        本入口由 KVOutputAggregator 每步调用（引擎空转也调），在此驱动传输
+        调度器 tick：取回中请求已过 get_num_new_matched_tokens 查询口，门禁
+        期出队与期限判定改由本口每步驱动（无查询口调用可借的 idle 场景，
+        如单请求取回，若缺驱动则首拍发满槽位后静止，期限判定不执行）。
         """
+        view = self._fetch_view()
+        if view is not None:
+            tick = getattr(view, "tick", None)
+            if callable(tick):
+                tick()
         recving = set(self._finished_recving)
         self._finished_recving.clear()
         for request_id in finished_req_ids or ():
             self._reported.discard(request_id)
             self._failed_reqs.discard(request_id)
-        return set(), recving
+            self._retract_sync_reported.discard(request_id)
+            # 终态回报同样清除重算登记（D67）：request_finished 缺席的收尾路径
+            # 也从这里放行，避免请求号复用时沿用上一请求的结论。
+            self._decision_settled.pop(request_id, None)
+            self._release_admission_grant(request_id)
+        sending = set()
+        if self._uploader is not None:
+            sending = self._uploader.take_finished()
+        return sending, recving
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
@@ -2694,8 +4372,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._failed_blocks.clear()
         if errors:
             logger.warning(
-                "kvferry upstream block errors blocks=%d result=load_error",
+                "kvferry upstream block errors blocks=%d result=load_error "
+                "wall=%s",
                 len(errors),
+                time.strftime("%H:%M:%S")
+                + f".{int(time.time() * 1000) % 1000:03d}",
             )
         return errors
 
@@ -2704,4 +4385,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         engine = getattr(self, "_transfer_engine", None)
         if engine is not None:
             engine.close()
+        uploader = getattr(self, "_uploader", None)
+        if uploader is not None:
+            # 上传池等在飞任务收尾，delay_free 块对应的请求 id 进完成集合。
+            uploader.shutdown()
         self._hub.unbind_worker()

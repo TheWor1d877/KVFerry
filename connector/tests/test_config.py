@@ -64,3 +64,35 @@ def test_layered_prefill_must_be_bool():
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(layered_prefill_enabled="on"))  # type: ignore[arg-type]
 
+def test_rdma_keys_defaults():
+    """RDMA 五键缺省（D60）：未标定键 None，阈值与轮询批量取缺省值。"""
+    cfg = TransferConfig()
+    assert cfg.rdma_qp_count is None
+    assert cfg.rdma_stripe_threshold_mib == 64
+    assert cfg.rdma_cq_poll_batch == 32
+    assert cfg.rdma_hbm_pool_mib is None
+    assert cfg.rdma_ack_timeout_ms is None
+    validate_config(cfg)
+
+
+def test_rdma_keys_validation():
+    validate_config(
+        TransferConfig(
+            rdma_qp_count=4,
+            rdma_stripe_threshold_mib=0,
+            rdma_cq_poll_batch=1,
+            rdma_hbm_pool_mib=256,
+            rdma_ack_timeout_ms=75000,
+        )
+    )
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rdma_qp_count=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rdma_stripe_threshold_mib=-1))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rdma_cq_poll_batch=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rdma_hbm_pool_mib=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(rdma_ack_timeout_ms=0))
+

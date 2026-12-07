@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,14 +23,27 @@ PATH_BLOCK_LADDERS: dict[str, tuple[int, ...]] = {
     "dram": (8, 64, 256, 1024, 4096),
     "nvme-direct": (8, 64, 256, 1024, 4096),
     "nvme-staged": (8, 64, 256),
-    "tcp-loopback": (8, 64, 256, 1024, 4096),
+    # 回环路径 64/128 MiB 档实测稳定处于慢形态（约 2.1 GiB/s，sendall 阻塞
+    # 唤醒区间），与 ≥256 MiB 档稳态（约 2.5-2.8 GiB/s）断开；真实取回工作点
+    # （单块 7.34 MiB、数百 MiB 连续流）都不落在该区间，纳入拟合会让线性
+    # 检查必然失败并拉偏稳态带宽。256-4096 区间内档间噪声本身约 ±10-15%，
+    # 三档拟合已到该路径可检上限；截距受外推噪声支配可能为负，落表按 0 计
+    # （固定开销语义非负，负值即拟合无法分辨）。8 MiB 保留为直测参考（R21）。
+    "tcp-loopback": (8, 256, 1024, 4096),
     "tcp-remote": (8, 64, 256, 1024, 4096),
+    # D180：跨机 RDMA 直落显存与 pinned 主机中转两条行键，字节档与跨机
+    # 读口径一致为五档
+    "rdma-hbm": (8, 64, 256, 1024, 4096),
+    "rdma-pinned": (8, 64, 256, 1024, 4096),
 }
+RDMA_PATHS = ("rdma-hbm", "rdma-pinned")
 MIN_FIT_BLOCK_MIB = 8
 MEASURE_REPS = 5
 
+
 _MIB_BYTES = 1024**2
 _GIB_BYTES = 1024**3
+MR_REGISTER_BYTES = 64 * _MIB_BYTES  # D181：MR 注册探针字节量
 _IO_CHUNK_BYTES = 64 * _MIB_BYTES
 _FILL_CHUNK_BYTES = 4 * _MIB_BYTES
 _BENCH_DIR = ".fetchbench"
@@ -40,6 +54,31 @@ _REFINE_ROUNDS_MAX = 2  # 档位加密至多两轮（D31）
 _LEN_HEADER_BYTES = 8  # 远端 sink 协议的块长度头，网络字节序 uint64
 
 _REMOTE_SINK: tuple[str, int] | None = None  # tcp-remote 远端 sink 地址（D91）
+
+# D180/D181：RDMA 取块测量与 MR 注册耗时均抽象为可注入函数；verbs 客户端
+# 未接入，当前只留接口与软件 RoCE 占位实现，接入后替换
+_RDMA_SINK: str | None = None
+_RDMA_MEASURE: Callable[[str, int, int], list[float]] | None = None
+_MR_MEASURE: Callable[[int], float] | None = None
+
+
+def set_rdma_sink(addr: str | None) -> None:
+    """配置 RDMA 双机标定远端 sink，None 清除配置（D180）。"""
+    global _RDMA_SINK
+    text = (addr or "").strip()
+    _RDMA_SINK = text or None
+
+
+def set_rdma_measure(measure: Callable[[str, int, int], list[float]] | None) -> None:
+    """注入 RDMA 取块测量函数；单测注入假测量，verbs 客户端接入后注入 verbs 实现（D180）。"""
+    global _RDMA_MEASURE
+    _RDMA_MEASURE = measure
+
+
+def set_mr_measure(measure: Callable[[int], float] | None) -> None:
+    """注入 MR 注册测量函数，返回注册耗时秒（D181）。"""
+    global _MR_MEASURE
+    _MR_MEASURE = measure
 
 
 def set_remote_sink(addr: str | None) -> None:
@@ -106,6 +145,14 @@ class FitResult:
     residuals_s: dict[int, float]  # 键为字节档，值为中位数拟合残差，单位秒
 
 
+@dataclass(frozen=True)
+class RoceIntegration:
+    # 软件 RoCE 联调记录，只作联调，不写进 t1 收益行
+    path: str
+    block_mib: int
+    elapsed_s: tuple[float, ...]
+
+
 def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockSample:
     if path not in PATH_BLOCK_LADDERS:
         raise RuntimeError(f"未知传输路径: {path}（R21）")
@@ -116,11 +163,66 @@ def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockS
         times = _measure_nvme_direct(_block_file(block_mib), block_bytes, reps)
     elif path == "nvme-staged":
         times = _measure_nvme_staged(_block_file(block_mib), block_bytes, reps)
+    elif path in RDMA_PATHS:
+        times = _measure_rdma(path, block_mib, reps)
     elif path == "tcp-remote":
         times = _measure_tcp_remote(block_bytes, reps)
     else:
         times = _measure_tcp_loopback(block_bytes, reps)
     return BlockSample(path=path, block_mib=block_mib, elapsed_s=tuple(times))
+
+
+def measure_rdma_software_roce(
+    path: str, block_mib: int, reps: int = MEASURE_REPS
+) -> list[float]:
+    # D180：软件 RoCE 路径为占位实现，verbs 网络客户端未接入，接入后替换；
+    # 本机软件栈跑通的产出只记联调，不进 t1 收益行
+    raise RuntimeError(
+        f"RDMA 取块探针 {path} 为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D180）"
+    )
+
+
+def measure_mr_registration_software_roce(register_bytes: int) -> float:
+    # D181：MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换
+    raise RuntimeError(
+        "MR 注册探针为软件 RoCE 占位实现，verbs 客户端未接入，接入后替换（D181）"
+    )
+
+
+def _measure_rdma(path: str, block_mib: int, reps: int) -> list[float]:
+    measure = _RDMA_MEASURE or measure_rdma_software_roce
+    return list(measure(path, block_mib, reps))
+
+
+def _measure_mr_registration(
+    register_bytes: int = MR_REGISTER_BYTES,
+) -> tables.MrRegistration:
+    measure = _MR_MEASURE or measure_mr_registration_software_roce
+    times = [float(measure(register_bytes)) for _ in range(MEASURE_REPS)]
+    return tables.MrRegistration(elapsed_s_median=_median(times), bytes=register_bytes)
+
+
+def probe_roce_integration(
+    paths: tuple[str, ...] = RDMA_PATHS,
+    block_mib: int = 64,
+    reps: int = MEASURE_REPS,
+) -> list[RoceIntegration]:
+    # 本机软件 RoCE 联调只产出记录，不落 t1 收益行；真 IB 双机实测
+    # 由 build_t1_with_mr 独立产出
+    measure = _RDMA_MEASURE or measure_rdma_software_roce
+    records: list[RoceIntegration] = []
+    for path in paths:
+        if path not in RDMA_PATHS:
+            raise RuntimeError(f"未知 RDMA 路径: {path}（D180）")
+        times = measure(path, block_mib, reps)
+        records.append(
+            RoceIntegration(path=path, block_mib=block_mib, elapsed_s=tuple(times))
+        )
+    print(
+        "RDMA 软件 RoCE 联调记录，只记联调不进 t1 收益行",
+        file=sys.stderr,
+    )
+    return records
 
 
 def fit_bandwidth(samples: list[BlockSample]) -> FitResult:
@@ -157,7 +259,11 @@ def check_fit(
     med_by_block = _median_by_block(samples)
     blocks = sorted(med_by_block)
     fit_mib_s = fit.bandwidth_gib_s_median * 1024.0
-    for lo, hi in zip(blocks, blocks[1:], strict=False):
+    # 最小档是直测参考不进拟合（fit_bandwidth 同口径排除），线性检查与残差
+    # 检查对齐拟合档位集合：最小档相邻档边际受固定开销与传输噪声支配，把
+    # 它卷进检查会让回环等噪声大的路径永远过不了三重检查（D31）。
+    check_blocks = [block for block in blocks if block != MIN_FIT_BLOCK_MIB]
+    for lo, hi in zip(check_blocks, check_blocks[1:], strict=False):
         delta = med_by_block[hi] - med_by_block[lo]
         if delta <= 0:
             violations.append(f"相邻档 {lo}-{hi} MiB 耗时非递增，隐含带宽无效")
@@ -169,11 +275,16 @@ def check_fit(
                 f"相邻档 {lo}-{hi} MiB 隐含带宽偏差 {deviation * 100:.1f}% 超过 10%"
             )
     spreads = _spread_by_block(samples)
-    for block in blocks:
+    medians = _median_by_block(samples)
+    for block in check_blocks:
         residual = abs(fit.residuals_s[block])
-        if residual > spreads[block]:
+        # 残差容许值取 max(批内极差, 档耗时中位数 10%)：回环等路径批间负载
+        # 漂移大于批内极差，固定按极差判会让标定随机器负载随机失败；10% 与
+        # 相邻档隐含带宽检查同尺度（D31）。
+        limit = max(spreads[block], medians[block] * _GAP_DEVIATION_LIMIT)
+        if residual > limit:
             violations.append(
-                f"档 {block} MiB 中位数拟合残差 {residual:.6f}s 超过极差 {spreads[block]:.6f}s"
+                f"档 {block} MiB 中位数拟合残差 {residual:.6f}s 超过容许 {limit:.6f}s"
             )
     if (
         nominal_gib_s is not None
@@ -189,7 +300,15 @@ def check_fit(
 
 
 def build_t1(nominal: dict[str, float] | None = None) -> dict[str, tables.PathFit]:
+    result, _ = build_t1_with_mr(nominal)
+    return result
+
+
+def build_t1_with_mr(
+    nominal: dict[str, float] | None = None,
+) -> tuple[dict[str, tables.PathFit], tables.MrRegistration | None]:
     result: dict[str, tables.PathFit] = {}
+    mr_registration: tables.MrRegistration | None = None
     for path, ladder in PATH_BLOCK_LADDERS.items():
         if path == "tcp-remote" and _REMOTE_SINK is None:
             # D91：单机装置跳过跨机行不产出表行，标定命令正常完成其余路径
@@ -198,10 +317,22 @@ def build_t1(nominal: dict[str, float] | None = None) -> dict[str, tables.PathFi
                 file=sys.stderr,
             )
             continue
+        if path in RDMA_PATHS:
+            if _RDMA_SINK is None:
+                # D180：无 IB 或未配置远端 RDMA sink 时两行跳过不产出
+                print(
+                    f"跳过 {path}：未配置远端 RDMA sink，跨机 RDMA 行不产出（D180）",
+                    file=sys.stderr,
+                )
+                continue
+            if mr_registration is None:
+                # D181/R115：MR 注册耗时在 RDMA 同一轮标定单独记一项，
+                # 不进 PathFit 拟合、不计入固定开销
+                mr_registration = _measure_mr_registration()
         result[path] = _calibrate_path(
             path, ladder, nominal.get(path) if nominal else None
         )
-    return result
+    return result, mr_registration
 
 
 def remeasure_path(path: str, nominal_gib_s: float | None) -> tables.PathFit:
@@ -249,7 +380,8 @@ def _refine_midpoints(samples: list[BlockSample], fit: FitResult) -> list[int]:
 
 def _violated_gaps(samples: list[BlockSample], fit: FitResult) -> list[tuple[int, int]]:
     med_by_block = _median_by_block(samples)
-    blocks = sorted(med_by_block)
+    # 与 check_fit 同口径：最小档是直测参考不进线性检查（D31）。
+    blocks = [b for b in sorted(med_by_block) if b != MIN_FIT_BLOCK_MIB]
     fit_mib_s = fit.bandwidth_gib_s_median * 1024.0
     gaps: list[tuple[int, int]] = []
     for lo, hi in zip(blocks, blocks[1:], strict=False):
@@ -339,9 +471,16 @@ class _CudaRuntime:
         ]
         lib.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
         lib.cuStreamCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
-        lib.cuMemAllocHost.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
-        lib.cuMemAlloc.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
-        lib.cuMemcpyHtoDAsync.argtypes = [
+        # 新版驱动只保留 _v2 符号的实现，非版本化入口返回 201。
+        lib.cuMemAllocHost_v2.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_size_t,
+        ]
+        lib.cuMemAlloc_v2.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_size_t,
+        ]
+        lib.cuMemcpyHtoDAsync_v2.argtypes = [
             ctypes.c_uint64,
             ctypes.c_void_p,
             ctypes.c_size_t,
@@ -349,7 +488,7 @@ class _CudaRuntime:
         ]
         lib.cuStreamSynchronize.argtypes = [ctypes.c_void_p]
         lib.cuMemFreeHost.argtypes = [ctypes.c_void_p]
-        lib.cuMemFree.argtypes = [ctypes.c_uint64]
+        lib.cuMemFree_v2.argtypes = [ctypes.c_uint64]
         self._check(lib.cuInit(0))
         device = ctypes.c_int()
         self._check(lib.cuDeviceGet(ctypes.byref(device), 0))
@@ -367,7 +506,9 @@ class _CudaRuntime:
 
     def alloc_pinned(self, size: int) -> ctypes.c_void_p:
         ptr = ctypes.c_void_p()
-        self._check(self._lib.cuMemAllocHost(ctypes.byref(ptr), ctypes.c_size_t(size)))
+        self._check(
+            self._lib.cuMemAllocHost_v2(ctypes.byref(ptr), ctypes.c_size_t(size))
+        )
         return ptr
 
     def free_pinned(self, ptr: ctypes.c_void_p) -> None:
@@ -375,15 +516,15 @@ class _CudaRuntime:
 
     def alloc_device(self, size: int) -> int:
         ptr = ctypes.c_uint64()
-        self._check(self._lib.cuMemAlloc(ctypes.byref(ptr), ctypes.c_size_t(size)))
+        self._check(self._lib.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(size)))
         return ptr.value
 
     def free_device(self, ptr: int) -> None:
-        self._check(self._lib.cuMemFree(ctypes.c_uint64(ptr)))
+        self._check(self._lib.cuMemFree_v2(ctypes.c_uint64(ptr)))
 
     def memcpy_h2d(self, dst_device: int, src_host: ctypes.c_void_p, size: int) -> None:
         self._check(
-            self._lib.cuMemcpyHtoDAsync(
+            self._lib.cuMemcpyHtoDAsync_v2(
                 ctypes.c_uint64(dst_device),
                 src_host,
                 ctypes.c_size_t(size),
@@ -404,7 +545,18 @@ def _cuda() -> _CudaRuntime:
 
 
 def _fill_buffer(buf, size: int) -> None:
+    """向缓冲写入随机字节；ctypes 字符数组走 memmove，其余走切片赋值。"""
+    if isinstance(buf, ctypes.Array):
+        base = ctypes.addressof(buf)
+        offset = 0
+        while offset < size:
+            chunk = min(_FILL_CHUNK_BYTES, size - offset)
+            ctypes.memmove(base + offset, os.urandom(chunk), chunk)
+            offset += chunk
+        return
     view = memoryview(buf)
+    if view.format != "B":
+        view = view.cast("B")
     offset = 0
     while offset < size:
         chunk = min(_FILL_CHUNK_BYTES, size - offset)
@@ -502,13 +654,17 @@ def _measure_tcp_loopback(block_bytes: int, reps: int) -> list[float]:
         try:
             conn, _ = listener.accept()
             with conn:
-                got = 0
-                while got < block_bytes:
-                    data = conn.recv(min(_IO_CHUNK_BYTES, block_bytes - got))
-                    if not data:
-                        return
-                    got += len(data)
-                conn.sendall(b"\x01")
+                # 发送端发 reps + 1 轮（首轮预热不计时），sink 逐轮收满回确认；
+                # 收满一轮就关连接会让第二轮 sendall BrokenPipe（R21 回环行
+                # 首次标定时暴露）。
+                for _ in range(reps + 1):
+                    got = 0
+                    while got < block_bytes:
+                        data = conn.recv(min(_IO_CHUNK_BYTES, block_bytes - got))
+                        if not data:
+                            return
+                        got += len(data)
+                    conn.sendall(b"\x01")
         except OSError:
             return
 

@@ -348,3 +348,30 @@ func TestLookupReturnsRecordRow(t *testing.T) {
 		t.Error("lookup on missing id reported found")
 	}
 }
+
+// TestOpenTruncatesPreviousRoundResidue 覆盖每轮打开截断（P11）：同一路径先有
+// 旧轮内容，Open 后 Add 只留新行，旧轮记录不残留。
+func TestOpenTruncatesPreviousRoundResidue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decision.jsonl")
+	if err := os.WriteFile(path, []byte("{\"request_id\":\"old-round\"}\n"), 0o644); err != nil {
+		t.Fatalf("seed old record: %v", err)
+	}
+	w, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := w.Add(sampleRecord("req-new")); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	lines := readLines(t, path)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %d, want 1 (old round residue must be truncated)", len(lines))
+	}
+	var got Record
+	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.RequestID != "req-new" {
+		t.Errorf("request_id = %q, want req-new", got.RequestID)
+	}
+}

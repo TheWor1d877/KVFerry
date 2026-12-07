@@ -156,6 +156,29 @@ func TestContiguousBufferNoResync(t *testing.T) {
 	}
 }
 
+// TestSingleRoundVolumeNoResync 覆盖默认容量下单轮事件量不触发覆盖置 resync（D171）：
+// 按正式跑最大单轮事件量上界 15000 条灌缓冲，不置 resync，出网事件完整且 seq 连续。
+func TestSingleRoundVolumeNoResync(t *testing.T) {
+	b := NewBuffer("node-1", DefaultCapacity, t.TempDir(), nil)
+	const roundVolume = 15000
+	for i := 0; i < roundVolume; i++ {
+		b.Consume(segment.Event{Kind: KindRegister, BlockHash: "h", SegmentSeq: int64(i)})
+	}
+	if b.ResyncPending() {
+		t.Fatal("resync must not be set when a single round of events fits the default capacity")
+	}
+	pending, flagged := b.Take()
+	if len(pending) != roundVolume {
+		t.Fatalf("pending = %d events, want %d", len(pending), roundVolume)
+	}
+	if flagged {
+		t.Fatal("take must not report resync without overflow")
+	}
+	if pending[0].Seq != 1 || pending[roundVolume-1].Seq != roundVolume {
+		t.Fatalf("seq range = [%d, %d], want [1, %d]", pending[0].Seq, pending[roundVolume-1].Seq, roundVolume)
+	}
+}
+
 // TestWatermarkSurvivesMissingFile 覆盖高水位文件缺失从零开始（D47）。
 func TestWatermarkSurvivesMissingFile(t *testing.T) {
 	b := NewBuffer("node-1", 0, t.TempDir(), nil)

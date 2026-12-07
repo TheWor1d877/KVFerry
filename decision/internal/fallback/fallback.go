@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
@@ -125,6 +127,16 @@ func WithNowMs(f func() int64) Option {
 	return func(m *Machine) { m.nowMs = f }
 }
 
+// WithMetrics 注入指标注册器（D166）：退回进入计数经它登记，reason 标签取触发
+// 原因（D74），未注入时不计数，状态机行为不变。
+func WithMetrics(m *telemetry.Metrics) Option {
+	return func(machine *Machine) {
+		machine.metrics = m
+		machine.enterTotal = m.NewCounter("fallback_enter_total",
+			"退回进入计数（D74），reason 标签取触发原因（docs/metrics.md）", "reason")
+	}
+}
+
 // Machine 是退回状态机（D74）：状态在正常与退回之间迁移，三类触发判据每次
 // 决策推进一次，恢复条件随判据回落即时判定，事件经注入的写入器进退回与降级
 // 事件表（D86）。
@@ -147,6 +159,9 @@ type Machine struct {
 	log      *telemetry.Logger
 	nowMs    func() int64
 	cfg      Config
+
+	enterTotal *prometheus.CounterVec // 退回进入计数（D166），reason 标签
+	metrics    *telemetry.Metrics     // 指标注册器（D166），计数登记来源
 }
 
 // New 建立退回状态机（D74），初始为正常态，判据参数零值取 D32、D90 缺省。
@@ -301,12 +316,15 @@ func (m *Machine) clearTrigger(reason string) bool {
 }
 
 // enter 进入退回窗口（D74）：记退回进入事件与 warn 打点（9.1 状态切换日志，
-// 带状态前后值与原因）。
+// 带状态前后值与原因），退回进入计数按触发原因累加（D166）。
 func (m *Machine) enter(reason string) {
 	m.state = StateFallback
 	m.enteredAt = m.nowMs()
 	if reason == "" {
 		reason = m.lastReason
+	}
+	if m.enterTotal != nil {
+		m.enterTotal.WithLabelValues(reason).Inc()
 	}
 	m.writeEvent(Event{
 		TimestampMs: m.enteredAt,
@@ -385,7 +403,8 @@ func (m *Machine) Fallbacked() bool {
 }
 
 // Override 把仲裁结果经退回状态机仲裁（D74）：退回窗口内一律覆盖为重算并填
-// 当前触发原因，块列表随重算清空（D68）；窗口外透传原响应。构造新响应不改写
+// 当前触发原因，块列表随重算清空（D68）；命中块数与两笔账随原响应透传（D67、
+// D84），决策记录行仍记当次仲裁的账；窗口外透传原响应。构造新响应不改写
 // 原对象：已下发的取回指令继续执行到期限或完成，状态机不撤回在飞（R61）。
 func (m *Machine) Override(resp *api.DecisionQueryResponse) *api.DecisionQueryResponse {
 	if resp == nil {
@@ -397,8 +416,11 @@ func (m *Machine) Override(resp *api.DecisionQueryResponse) *api.DecisionQueryRe
 		return resp
 	}
 	return &api.DecisionQueryResponse{
-		Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE,
-		Reason: m.lastReason,
+		Action:       api.DecisionAction_DECISION_ACTION_RECOMPUTE,
+		Reason:       m.lastReason,
+		HitDepth:     resp.GetHitDepth(),
+		RetrieveSec:  resp.GetRetrieveSec(),
+		RecomputeSec: resp.GetRecomputeSec(),
 	}
 }
 

@@ -7,13 +7,14 @@
 
 重叠窗口取取回发起至装配完成放行；窗口内计算步推进的累计时长为重叠时长，
 重叠占比为重叠时长除以窗口时长（D101）。分子由引擎逐步落盘的步时间聚合而
-来，按每请求窗口切分求和（10.1 度量与 bench 对照节）；占比逐请求落盘，轮级
+来，按每请求窗口切分求和；占比逐请求落盘，轮级
 按窗口时长加权聚合成轮值进 bench 报告（D101）。
 
-接线经既有事件接口，本模块不改 scheduler.py 与 upstream.py（与并行线
-占用）：请求到达挂引擎请求入口（upstream 的请求首次命中查询），取回发起挂
-调度出队 send_request 回调（首批块出队即首发块），装配完成放行挂请求级终态
-事件 RequestDoneEvent（D61）。三取点都经本模块记录器落点。
+接线落点在 upstream.py：请求到达挂引擎请求入口（upstream 的请求首次命中
+查询），取回发起挂调度出队 send_request 回调（首批块出队即首发块，回调由
+传输引擎的出队下发触点转发），装配完成放行挂请求级终态事件 RequestDoneEvent
+（D61）。三取点都经本模块记录器落点，采集经 upstream 的 overlap_metrics_
+enabled 开关装配，未装配时取点直通零开销。
 
 串行口径（D102）：bench 串行组关闭重叠执行，等待窗口内不推进其他请求的
 计算步；本模块对 mode=serial 的行占比恒返回零，防脏步数据混进对照点。
@@ -96,11 +97,13 @@ class OverlapMetrics:
         self._records: dict[str, dict[str, Any]] = {}
 
     def record_arrival(self, request_id: str, *, now_ms: int | None = None) -> int:
-        """请求到达取点（R71：引擎请求入口时刻）。"""
+        """请求到达取点（R71：引擎请求入口时刻）；重复调用不覆盖（调度器
+        每步重复查询同请求，首次落点为准）。"""
         return self._record(request_id, "arrived_ms", now_ms)
 
     def record_fetch_start(self, request_id: str, *, now_ms: int | None = None) -> int:
-        """取回发起取点（R71：该请求首批块出队时刻）。"""
+        """取回发起取点（R71：该请求首批块出队时刻）；回调逐块触发，重复
+        调用不覆盖（首发块落点为准）。"""
         return self._record(request_id, "fetch_start_ms", now_ms)
 
     def record_release(
@@ -112,7 +115,9 @@ class OverlapMetrics:
     ) -> int:
         """装配完成放行取点（R71：请求级终态时刻），staging 记中转区口径。
 
-        staging 取 pinned 或 pageable（D102 分报字段），pinned 为主口径。
+        staging 取 pinned 或 pageable（D102 分报字段），pinned 为主口径；
+        时刻重复调用不覆盖（终态回调幂等）。staging 取最后一次放行调用的
+        口径（D61 与 worker 回执终态互斥，不构成重复放行）。
         """
         if staging not in VALID_STAGING:
             raise ValueError(f"staging must be one of {VALID_STAGING}, got {staging!r}")
@@ -125,8 +130,9 @@ class OverlapMetrics:
         now = self._clock() if now_ms is None else int(now_ms)
         with self._lock:
             record = self._records.setdefault(request_id, {"staging": STAGING_PINNED})
-            record[field] = now
-        return now
+            if field not in record:
+                record[field] = now
+        return int(record[field])
 
     def timestamps(self, request_id: str) -> RequestTimestamps | None:
         """三时刻快照；该请求没有任何取点时返回 None。"""
@@ -174,7 +180,7 @@ class OverlapMetrics:
         return rows
 
 
-# 步区间：半开区间 [start_ms, end_ms)，由逐步落盘的步时间换算（10.1）。
+# 步区间：半开区间 [start_ms, end_ms)，由逐步落盘的步时间换算（D88）。
 StepSpan = tuple[int, int]
 
 

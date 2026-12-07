@@ -2,6 +2,7 @@ package event
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,12 @@ func NewStream(nodeID string, buf *Buffer, client api.StorageReporterClient, log
 	}
 }
 
+// ErrOpenFailed 是连接从未建立（open event stream 失败）的哨兵：Run 据此跳过
+// offline 入缓冲（D47 offline 是断线语义，连接未建立时无断线可言；装置轮转
+// 期间决策按轮重启，重试窗口可达数十秒，逐秒写 offline 会挤占环形缓冲把
+// 未确认事件覆盖丢失，触发不必要的 resync）。
+var ErrOpenFailed = errors.New("event stream open failed")
+
 // Run 驱动事件流（D47）：断线后写 offline 事件、记日志并按 backoff 重连，重连先补传事件；
 // ctx 取消即退出，退出不写 offline。
 func (s *Stream) Run(ctx context.Context) {
@@ -70,7 +77,10 @@ func (s *Stream) Run(ctx context.Context) {
 		if err != nil {
 			reason = err.Error()
 		}
-		s.buf.Offline(reason)
+		// offline 只承载断线语义：连接建立后中断才写，open 失败的重试不写。
+		if err == nil || !errors.Is(err, ErrOpenFailed) {
+			s.buf.Offline(reason)
+		}
 		s.log.Warn("event stream disconnected", telemetry.Fields{
 			NodeID: s.nodeID,
 			Seq:    s.buf.Acked(),
@@ -93,7 +103,7 @@ func (s *Stream) connectOnce(ctx context.Context, retry int64) error {
 	defer cancel()
 	stream, err := s.client.StreamEvents(streamCtx)
 	if err != nil {
-		return fmt.Errorf("open event stream: %w", err)
+		return fmt.Errorf("%w: open event stream: %v", ErrOpenFailed, err)
 	}
 	s.buf.ResetSent()
 	// 首次补传未完成前心跳不报清单，保证重连后先补传事件再上报清单（D47）。
@@ -123,12 +133,22 @@ func (s *Stream) sendLoop(stream api.StorageReporter_StreamEventsClient, ctx con
 	ticker := time.NewTicker(s.tick)
 	defer ticker.Stop()
 	first := true
+	lastResync := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			pending, resync := s.buf.Take()
+			if resync != lastResync {
+				s.log.Info("debug resync changed", telemetry.Fields{
+					NodeID: s.nodeID,
+					Seq:    s.buf.Acked(),
+					Reason: fmt.Sprintf("resync=%v pending=%d", resync, len(pending)),
+					Result: "ok",
+				})
+				lastResync = resync
+			}
 			for _, ev := range pending {
 				// Take 返回的指针对象由发送方独占，resync 标志按当前缓冲状态写入（D47）。
 				ev.Resync = resync

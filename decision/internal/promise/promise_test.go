@@ -54,12 +54,12 @@ func TestFileWriterAppendsFullFields(t *testing.T) {
 		t.Fatalf("append: %v", err)
 	}
 	if err := w.Append(Event{
-		TimestampMs: 2000,
-		Kind:        KindMissed,
-		SessionID:   "sess-2",
-		RequestID:   "req-2",
-		Promise:     PromiseMustFetch,
-		Reason:      ReasonTableMissing,
+		TimestampMs:  2000,
+		Kind:         KindMissed,
+		SessionID:    "sess-2",
+		RequestID:    "req-2",
+		Promise:      PromiseMustFetch,
+		Reason:       ReasonTableMissing,
 		TableVersion: "t-2026",
 	}); err != nil {
 		t.Fatalf("append second: %v", err)

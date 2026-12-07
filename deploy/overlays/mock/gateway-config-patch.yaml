@@ -1,0 +1,23 @@
+# 网关配置 overlay patch（D202、D204、D211）：config.yaml 整体替换，upstreams
+# 取 mock 副本两个 Pod 的 per-Pod DNS 地址，两副本两地址（D211），探针周期与
+# 失败阈值显式化进配置文件（D198、D21），检测延迟等于周期乘阈值（D21）；摘除、
+# 恢复与改路按 upstream 地址粒度生效（D21、D20）；drill.events_path 是网关
+# 启动必填键（D204）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvferry-gateway-config
+  namespace: kvferry
+data:
+  config.yaml: |
+    listen: :9000
+    upstreams:
+      - kvferry-replica-mock-0.kvferry-replica-mock.kvferry.svc.cluster.local:8080
+      - kvferry-replica-mock-1.kvferry-replica-mock.kvferry.svc.cluster.local:8080
+    probe:
+      interval: 500ms
+      threshold: 3
+      timeout: 1s
+      path: /health
+    drill:
+      events_path: /tmp/kvferry-gateway-drill-events.jsonl

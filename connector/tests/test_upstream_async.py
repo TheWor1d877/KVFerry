@@ -229,3 +229,34 @@ def test_async_waits_for_pending_block(hub):
 
     _, recving = connector.get_finished(set())
     assert recving == {"r1"}
+
+def test_async_path_skips_rewrite_for_segment_written_blocks(hub):
+    # D149 防双写（异步提交路径）：等待侧已按段写齐的块在请求级完成路径
+    # 跳过整块异步提交，未写块照常提交，回调到齐后请求正常落定，已段写
+    # 块槽位内容不被整块重写覆盖。
+    keys = [bytes([0]).hex(), bytes([1]).hex()]
+    span = 64
+    fetch = FakeFetch(
+        span, {k: "done" for k in keys}, {k: bytes([0x5A]) * span for k in keys}
+    )
+    _arm_hub(hub, fetch)
+    cache = torch.zeros(8, span, dtype=torch.uint8)
+    connector = _worker_connector(hub, _worker_kv_cache_config())
+    connector.register_kv_caches({"layer0": cache})
+    executor = RecordingExecutor(hub)
+    hub.set_copy_executor(executor)
+    connector.bind_connector_metadata(_meta(keys, (2, 5)))
+    # 模拟等待侧段写完成块 keys[0]（槽位 2），槽位预写标记字节防重写覆盖。
+    connector._segment_written_blocks.add(("r1", keys[0]))
+    cache[2][0] = 0x11
+
+    connector.start_load_kv(None)
+
+    # 已段写块不再整块提交，未写块照常提交。
+    assert executor.calls == [5]
+    executor.complete_all()
+
+    _, recving = connector.get_finished(set())
+    assert recving == {"r1"}
+    assert cache[2][0].item() == 0x11
+    assert cache[5][0].item() == 0x5A

@@ -59,7 +59,7 @@ def _hashes(count: int) -> list[bytes]:
 def _real_request(request_id: str, hashes: list[bytes]) -> Request:
     return Request(
         request_id=request_id,
-        prompt_token_ids=list(range(len(hashes) * BLOCK_SIZE)),
+        prompt_token_ids=list(range(len(hashes) * BLOCK_SIZE + 1)),
         sampling_params=SamplingParams(max_tokens=2),
         pooling_params=None,
         block_hashes=list(hashes),
@@ -146,7 +146,7 @@ class Harness:
             self.table,
             self.buffer,
             self.clock,
-            self.sent.append,
+            lambda batch: self.sent.extend(batch),
             self.aborts.append,
             on_done,
             4,

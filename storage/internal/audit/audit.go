@@ -41,6 +41,8 @@ type Options struct {
 	Clock Clock
 	// RandSeed 固定抽样随机源，取 0 用时间种子（D54）。
 	RandSeed int64
+	// Metrics 为 Prometheus 指标集合（D153），nil 时打点跳过。
+	Metrics *telemetry.StorageMetrics
 }
 
 // Result 是一轮对账的统计（D54）。
@@ -99,6 +101,7 @@ func (a *Auditor) RunOnce() (Result, error) {
 			Reason:     "audit_corrupt",
 			Layer:      "local",
 		})
+		a.opts.Metrics.IncEvict(segment.ReasonAuditHash)
 		res.CorruptReleased++
 	}
 	for _, o := range orphans {
@@ -166,6 +169,7 @@ func (a *Auditor) sample() (sampled, deregistered int) {
 					Reason:     segment.ReasonAuditHash,
 					Layer:      "local",
 				})
+				a.opts.Metrics.IncEvict(segment.ReasonAuditHash)
 			}
 			continue
 		}

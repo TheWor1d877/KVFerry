@@ -3,7 +3,7 @@
 # Go module 代理经 ARG GOPROXY 注入，默认公共代理。
 ARG GOPROXY=https://goproxy.cn,direct
 
-FROM golang:1.22-alpine AS build
+FROM golang:1.23-alpine AS build
 ARG GOPROXY
 ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}
@@ -11,7 +11,7 @@ WORKDIR /src
 COPY storage/ storage/
 # 构建上下文只含 storage/，go.work 单独生成只含本模块，避免引用未进
 # 上下文的兄弟模块（go.work 的 use 列表校验要求全部模块在场）。
-RUN printf 'go 1.22\n\nuse ./storage\n' > go.work \
+RUN printf 'go 1.23.0\n\nuse ./storage\n' > go.work \
     && cd storage && go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/kvferry-storage ./cmd/kvferry-storage
 
 FROM alpine:3.20

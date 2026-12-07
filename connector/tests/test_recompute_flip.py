@@ -51,7 +51,7 @@ def _make(
         table,
         buffer,
         now,
-        sent.append,
+        lambda batch: sent.extend(batch),
         aborts.append,
         dones.append,
         cap,
@@ -269,7 +269,7 @@ def test_flip_logs_single_warn_with_flip_fields(caplog):
     caplog.set_level(logging.WARNING, logger="kvferry_connector.scheduler")
     sched, table, buffer, sent, aborts, dones, clock = _flip_setup()
     records = [r for r in caplog.records if "flip-ahead" in r.getMessage()]
-    # 每次改判一条 warn 日志，字段沿用 10.1 打点表口径。
+    # 每次改判一条 warn 日志，字段即日志行自身字段。
     expected = 1500 + math.ceil(128 / 0.128)
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
