@@ -411,6 +411,80 @@ func TestResyncEventTriggersFullRereportFlow(t *testing.T) {
 	}
 }
 
+// reporterClock 是可推进的注入时钟：心跳驱动失联恢复用注入时钟验证滞回边界（D257）。
+type reporterClock struct{ cur time.Time }
+
+func (c *reporterClock) Now() time.Time          { return c.cur }
+func (c *reporterClock) Advance(d time.Duration) { c.cur = c.cur.Add(d) }
+
+// TestHeartbeatRecoversSilentReconnect 覆盖静默重连恢复（D257）：节点断流进疑似后
+// 不建事件流，心跳直接驱动失联状态机迁滞回，滞回期满回正常。
+func TestHeartbeatRecoversSilentReconnect(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"})
+	clk := &reporterClock{cur: time.Unix(0, 0)}
+	tracker := health.NewTrackerWithClock(30*time.Second, 30*time.Second, clk.Now)
+	client, _ := startReporter(t, rb, WithHealth(tracker))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 静默重连：节点无块写入事件可报，服务端等不到事件流首条事件。
+	tracker.Disconnected("node-1")
+	if !tracker.Unhealthy() {
+		t.Fatal("suspect node must count as unhealthy")
+	}
+
+	// 心跳到达驱动恢复：迁滞回（D257）。
+	if _, err := client.Heartbeat(ctx, &api.HeartbeatRequest{NodeId: "node-1", ShardIndex: 0, ShardTotal: 1}); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if got := tracker.State("node-1"); got != health.StateHysteresis {
+		t.Fatalf("state after heartbeat = %s, want hysteresis", got)
+	}
+
+	// 时钟推进超过滞回周期：回正常，健康。
+	clk.Advance(30 * time.Second)
+	if got := tracker.State("node-1"); got != health.StateNormal {
+		t.Fatalf("state after hysteresis = %s, want normal", got)
+	}
+	if tracker.Unhealthy() {
+		t.Fatal("recovered node must not count as unhealthy")
+	}
+}
+
+// TestHeartbeatReconnectThenStreamBreakReturnsSuspect 覆盖心跳恢复与流断开的时序
+// 对称（D257）：心跳驱动 Reconnected 进滞回后事件流建立再断开，defer 的
+// Disconnected 按到达序覆盖恢复，节点回疑似。
+func TestHeartbeatReconnectThenStreamBreakReturnsSuspect(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"})
+	tracker := health.NewTracker(30*time.Second, 30*time.Second)
+	client, _ := startReporter(t, rb, WithHealth(tracker))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tracker.Disconnected("node-1")
+	if _, err := client.Heartbeat(ctx, &api.HeartbeatRequest{NodeId: "node-1", ShardIndex: 0, ShardTotal: 1}); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if got := tracker.State("node-1"); got != health.StateHysteresis {
+		t.Fatalf("state after heartbeat = %s, want hysteresis", got)
+	}
+
+	// 事件流绑定节点后断开：流 defer 的 Disconnected 按到达序生效（D257）。
+	stream, err := client.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 1, BlockHash: "hash-a", Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+		t.Fatalf("send event: %v", err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("close send: %v", err)
+	}
+	waitFor(t, "suspect after stream break", func() bool { return tracker.State("node-1") == health.StateSuspect })
+}
+
 // TestHeartbeatFullRereportOnGap 覆盖决策观测跳号后下一次心跳响应回全量重报请求（D47）：
 // 跳号由应用器自置 resync，心跳响应据此逐节点判定回全量重报请求。
 func TestHeartbeatFullRereportOnGap(t *testing.T) {

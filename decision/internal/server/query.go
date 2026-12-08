@@ -211,7 +211,7 @@ func WithStepTimeCache(c *StepTimeCache) QueryOption {
 
 // WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：收益里的
 // 远层取回耗时按装配期 transfer_path 行取值（R117），搬运耗时按升温所走 TCP 路
-// 径的 tcp-remote 行取值（R117），近层按本机 NVMe 直读路径行（D89 本机口径、
+// 径的 tcp-remote 行取值（R117），近层按同主机 NVMe 直读路径行（D89 同主机口径、
 // R57），整批字节按线性加固定开销计秒；缺行返回 false（D92）。tables 为表快照
 // 源（D186），每次查询取当前快照表；快照无表时各路查询都缺行。
 func WarmupCosts(tables CostSnapshotSource, tp arbitrate.TransferPath, topo arbitrate.Topology) warmup.CostSource {
@@ -550,7 +550,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if req.GetMustFetch() {
 		s.missOnQuery(req, resp, bypass, bypassMissed, trigger, tableVersion)
 	}
-	// 会话 pin 状态变更登记（D255）：动作取回时以本机层命中块差分登记进 pin 变更
+	// 会话 pin 状态变更登记（D255）：动作取回时以同主机层命中块差分登记进 pin 变更
 	// 账本，变更随下一次心跳响应下发（R25）。
 	s.registerPins(req, resp)
 	// prefix_depth 以 Entries 记命中深度块数（D67）；档位读数从仲裁取当次算账
@@ -960,7 +960,7 @@ type pinSnapshotEntry struct {
 	seen   time.Time
 }
 
-// registerPins 按会话登记 pin 状态变更（D255）：动作是取回时本轮响应的本机层
+// registerPins 按会话登记 pin 状态变更（D255）：动作是取回时本轮响应的同主机层
 // 命中块构成会话期望 pin 快照，与该会话上轮快照差分——新增块登记 pin、退出块
 // 登记 release；快照表同步更新，PinLedger 登记在独立执行体执行，不阻塞决策响
 // 应路径。must_fetch 只落决策记录与违约清单（D126），不产 pin 变更。未注入账
@@ -1269,7 +1269,7 @@ func actionFromArbitration(a arbitrate.Action) api.DecisionAction {
 	}
 }
 
-// layerFromArbitration 把来源层路径转成块层位（D68）：本机路径记近层，跨机路径
+// layerFromArbitration 把来源层路径转成块层位（D68）：同主机路径记近层，跨机路径
 // 记远层——tcp-remote 与两条跨机 RDMA 行（rdma-hbm、rdma-pinned）都是跨机路径
 // （D183）。
 func layerFromArbitration(p arbitrate.Path) storageapi.BlockLayer {

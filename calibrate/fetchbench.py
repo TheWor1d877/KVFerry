@@ -135,7 +135,7 @@ def set_remote_sink(addr: str | None) -> None:
 def serve_remote_sink(port: int) -> None:
     """tcp-remote 远端 sink：监听 TCP，收满一块回一次确认，常驻服务多块连接（D91）。
 
-    双机标定时在远端机器运行本入口：发送端经 --remote-sink 指向本机端口，
+    双机标定时在远端机器运行本入口：发送端经 --remote-sink 指向运行本入口的机器的端口，
     协议为先 8 字节块长度（网络字节序）再块体，收满回 1 字节确认。
     """
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

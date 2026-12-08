@@ -71,7 +71,7 @@ def classify_caliber(gid: str) -> str:
     except OSError:
         return CALIBER_HARDWARE
     # 真机 RoCE v2 网卡的 GID 也常为 IPv4 mapped 形态，只有 IPv4 部分落在
-    # 127.0.0.0/8（本机回环，rxe 挂 lo）才判 soft-roce，其余一律 hardware
+    # 127.0.0.0/8（本机环回地址，rxe 挂 lo）才判 soft-roce，其余一律 hardware
     if raw[:12] == _IPV4_MAPPED_PREFIX and raw[12] == 0x7F:
         return CALIBER_SOFT_ROCE
     return CALIBER_HARDWARE

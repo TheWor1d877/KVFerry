@@ -34,7 +34,7 @@ type Deps struct {
 	// Pins 是 pin 表实例，请求带 pin 时块写入完成后把键写进清单并落盘（R34）；
 	// 取 nil 时 pin 请求被忽略，写入照常成功。
 	Pins *pin.Table
-	// Remote 是远端块服务客户端（D50）：本机未命中时按环取远端，远端不可达或读失败
+	// Remote 是远端块服务客户端（D50）：本地未命中时按环取远端，远端不可达或读失败
 	// 按未命中返回（D51）；取 nil 时行为与不启用远端块服务一致（D42）。
 	Remote *remote.Client
 	// Sink 是下沉触发编排入口（D76）：保留决策指定的块哈希到达时同步执行节点侧
@@ -237,7 +237,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 
 	data, seq, err := s.deps.Store.Get(hash)
 	if err != nil {
-		// 本机未命中且启用远端块服务时按环取远端（D50）：远端不可达或读失败按未命中返回，
+		// 本地未命中且启用远端块服务时按环取远端（D50）：远端不可达或读失败按未命中返回，
 		// 不重试其他节点（D51）；CRC 失败与段损坏类数据错误不转远端（D46）。
 		if s.deps.Remote != nil && isLocalMiss(err) {
 			if rdata, ok := s.deps.Remote.GetRemote(ctx, hash); ok {
@@ -287,7 +287,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 }
 
 // SinkBlock 触发节点侧下沉流程（D76）：入口把请求携带的块哈希交给下沉编排（D50），
-// 同步执行完成后按受理完成返回；本机无该块或下沉失败不回传错误，结果经既有事件
+// 同步执行完成后按受理完成返回；本地无该块或下沉失败不回传错误，结果经既有事件
 // 链路上报（D47、D51）。编排未接线时同样按受理完成返回（D42）。
 func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api.SinkBlockResponse, error) {
 	start := time.Now()
@@ -308,7 +308,7 @@ func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api
 	return &api.SinkBlockResponse{}, nil
 }
 
-// isLocalMiss 判定本机读失败是否为未命中（D50）：映射无键与段被回收复用两类转远端，
+// isLocalMiss 判定本地读失败是否为未命中（D50）：映射无键与段被回收复用两类转远端，
 // CRC 失败与段损坏等数据错误不转（D46、D51）。
 func isLocalMiss(err error) bool {
 	return errors.Is(err, segment.ErrNotFound) || errors.Is(err, segment.ErrHashMismatch)

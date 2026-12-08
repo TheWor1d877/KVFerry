@@ -21,7 +21,7 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// D48：层位取本机或远端。
+// D48：层位取同主机或远端。
 type BlockLayer int32
 
 const (
@@ -894,7 +894,7 @@ func (x *SinkBlockRequest) GetBlockHash() string {
 	return ""
 }
 
-// D76：下沉受理响应。受理即同步执行完节点侧下沉流程（D50），本机无该块或下沉
+// D76：下沉受理响应。受理即同步执行完节点侧下沉流程（D50），本地无该块或下沉
 // 失败按受理完成返回，结果经既有事件链路上报（D47、D51）。
 type SinkBlockResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`

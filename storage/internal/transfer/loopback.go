@@ -12,7 +12,7 @@ import (
 const loopbackBaseAddr = uint64(1) << 20
 
 // LoopbackAssembler 是回环 verbs 装配器（D121）：Assemble 按暂存字节数建立
-// 配额并回区级地址，块级注册经 LoopbackVerbs 走注册契约（D184）。本机回环
+// 配额并回区级地址，块级注册经 LoopbackVerbs 走注册契约（D184）。回环路径
 // 形态无 IB 网卡，注册内存按块驻留（内存占用跟随实际暂存字节，不按配额
 // 预分配），字节搬运由接收端回环桩按注册地址模拟（D185）。
 type LoopbackAssembler struct{}

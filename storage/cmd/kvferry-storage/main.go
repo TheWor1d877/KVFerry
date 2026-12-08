@@ -31,7 +31,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/transfer"
 )
 
-// reasonSinkDemoted 是下沉成功后本机段回收的原因取值（D50）。
+// reasonSinkDemoted 是下沉成功后同主机段回收的原因取值（D50）。
 const reasonSinkDemoted = "sink_demoted"
 
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
@@ -248,8 +248,8 @@ func run(args []string) int {
 	}
 
 	// 下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。决策侧保留决策输出
-	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读本机块字节按环推远端，
-	// 下沉成功后本机段按普通驱逐流程回收（D50）。pin 变更仅走 pin 语义（R25），
+	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读同主机块字节按环推远端，
+	// 下沉成功后同主机段按普通驱逐流程回收（D50）。pin 变更仅走 pin 语义（R25），
 	// 不触发下沉。
 	sink := &sinkRunner{
 		getBlock: func(blockHash string) ([]byte, bool) {
@@ -507,9 +507,9 @@ func adminResetHandler(store *segment.Store, nodeID string, log *telemetry.Logge
 	})
 }
 
-// sinkRunner 是下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。读本机块
-// 字节按环推远端，下沉成功后本机段按普通驱逐流程回收（D50）；远端写失败回退落本机
-// 由远端客户端处理（D51），该结果不回收本机段。pin 变更仅走 pin 语义（R25），
+// sinkRunner 是下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。读同主机块
+// 字节按环推远端，下沉成功后同主机段按普通驱逐流程回收（D50）；远端写失败回退落同主机
+// 由远端客户端处理（D51），该结果不回收同主机段。pin 变更仅走 pin 语义（R25），
 // 不进本编排。
 type sinkRunner struct {
 	getBlock func(blockHash string) ([]byte, bool)
@@ -517,7 +517,7 @@ type sinkRunner struct {
 	drop     func(blockHash string)
 }
 
-// Sink 处理一次保留决策指定的下沉（D76）：sink 未接线（未启用远端块服务）或本机
+// Sink 处理一次保留决策指定的下沉（D76）：sink 未接线（未启用远端块服务）或本地
 // 无该块时直接返回。
 func (r *sinkRunner) Sink(blockHash string) {
 	if r.sink == nil {

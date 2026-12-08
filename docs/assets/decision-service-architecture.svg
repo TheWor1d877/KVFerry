@@ -120,8 +120,8 @@
 
     <rect x="1232" y="250" width="268" height="108" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
     <text x="1250" y="278" class="card-title">存储节点</text>
-    <text x="1250" y="304" class="card-body">本机 NVMe 近层</text>
-    <text x="1250" y="326" class="card-body">本机 DRAM 读缓存与写缓冲</text>
+    <text x="1250" y="304" class="card-body">同主机 NVMe 近层</text>
+    <text x="1250" y="326" class="card-body">同主机 DRAM 读缓存与写缓冲</text>
     <text x="1250" y="348" class="card-body">下沉远层按保留决策</text>
 
     <rect x="1232" y="388" width="268" height="84" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
@@ -148,7 +148,7 @@
     <rect x="1040" y="612" width="460" height="180" rx="10" fill="#FFFFFF" stroke="#DB2777" stroke-width="1.2"/>
     <text x="1060" y="642" class="card-title">③ 会话再活跃 · 升温</text>
     <text x="1060" y="674" class="card-body">触发：会话请求到达，判断嵌在决策响应</text>
-    <text x="1060" y="702" class="card-body">动作：远端块搬进本机 NVMe 近层</text>
+    <text x="1060" y="702" class="card-body">动作：远端块搬进同主机 NVMe 近层</text>
     <text x="1060" y="730" class="card-body">闸门：收益大于搬运耗时一半才搬</text>
     <text x="1060" y="758" class="card-body">落空中止，记误判与浪费字节</text>
   </g>

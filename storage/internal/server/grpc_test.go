@@ -538,7 +538,7 @@ func startServerWithRemote(t *testing.T, nodeSpec spec.KVCacheSpec, rc *remote.C
 	}
 }
 
-// TestGetBlockRemoteHit 覆盖本机未命中按环取远端命中（D50）：远端读回字节进响应并进读缓存。
+// TestGetBlockRemoteHit 覆盖本地未命中按环取远端命中（D50）：远端读回字节进响应并进读缓存。
 func TestGetBlockRemoteHit(t *testing.T) {
 	nodeSpec := baseSpec()
 	peer := &fakePeer{data: map[string][]byte{"hash-remote": bytes.Repeat([]byte{0xCD}, 64)}}
@@ -712,7 +712,7 @@ func TestSinkBlockInvokesSinkOrchestration(t *testing.T) {
 	}
 }
 
-// TestSinkBlockAcceptsUnregisteredBlock 覆盖本机无该块的受理语义（D76、D50）：
+// TestSinkBlockAcceptsUnregisteredBlock 覆盖本地无该块的受理语义（D76、D50）：
 // 端点不校验块存在性，哈希仍转交编排，响应按受理完成返回（D47）。
 func TestSinkBlockAcceptsUnregisteredBlock(t *testing.T) {
 	nodeSpec := baseSpec()

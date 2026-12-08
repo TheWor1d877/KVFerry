@@ -222,7 +222,7 @@ type Entry struct {
 	BlockBytes int64
 }
 
-// BuildEntries 从哈希到段号的映射生成清单条目（D48）：层位本机、偏移按布局、块字节取口径，
+// BuildEntries 从哈希到段号的映射生成清单条目（D48）：层位同主机、偏移按布局、块字节取口径，
 // 按段序号升序输出。
 func BuildEntries(hashes map[string]int64, segmentSize, blockBytes int64) []Entry {
 	entries := make([]Entry, 0, len(hashes))

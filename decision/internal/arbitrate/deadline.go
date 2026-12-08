@@ -28,7 +28,7 @@ const deadlineTailGraceMs = 1200
 // 调用方填实测值覆盖。
 const defaultDecodeStepSec = 0.100
 
-// monotonicMs 返回本机单调时钟毫秒（R54）：基准为 CLOCK_MONOTONIC，与传输引擎
+// monotonicMs 返回进程内单调时钟毫秒（R54）：基准为 CLOCK_MONOTONIC，与传输引擎
 // 指令期限基准同源（D56），避免墙钟跳变。内核单调时钟源恒存在，读失败时按
 // 墙钟毫秒兜底，正常路径不发生。
 func monotonicMs() int64 {

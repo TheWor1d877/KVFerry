@@ -10,7 +10,7 @@ import (
 )
 
 // Path 是 T1 取回带宽表的来源路径行键（D27），取值与标定产出的路径键逐字一致；
-// 本机回环行只用于传输机制验证，不进决策查询（D91）。
+// 回环路径行只用于传输机制验证，不进决策查询（D91）。
 type Path string
 
 // T1 来源路径行键（D27、D91、D180）。
@@ -222,7 +222,7 @@ type Arbiter struct {
 	gears    GearSource   // 档位读数源（D117），未注入时按满额缺省（D116）
 	lastGear atomic.Value // 最近一次算账用的 GearReading，供打点对账（D116）
 	hyst     *hysteresis
-	nowMs    func() int64 // 决策时刻读数，单调毫秒（R54）；测试注入固定值，缺省读本机单调时钟
+	nowMs    func() int64 // 决策时刻读数，单调毫秒（R54）；测试注入固定值，缺省读进程内单调时钟
 }
 
 // New 建立算术器：tables 为代价表装载后的表值入口（D27），依赖经 Option 注入。

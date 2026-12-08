@@ -76,7 +76,7 @@ func TestArbiterServiceFormNotChunkedOutputsNotRetrievable(t *testing.T) {
 }
 
 // TestArbiterServiceLocatesBlocksOutputsRetrieve 覆盖命中块定位与来源层选路：
-// 未注入装配期路径按 tcp 缺省，本机登记选 tcp-loopback 行、远端登记选 tcp-remote
+// 未注入装配期路径按 tcp 缺省，同主机登记选 tcp-loopback 行、远端登记选 tcp-remote
 // 行（D89、D183），动作输出取回且块列表按层分组携带来源节点（D68）。
 func TestArbiterServiceLocatesBlocksOutputsRetrieve(t *testing.T) {
 	ix := index.New()
@@ -348,7 +348,7 @@ func TestArbiterServiceEnumerateRetrieveMissedUnlisted(t *testing.T) {
 }
 
 // TestArbiterServiceInflightRateShiftsCosts 覆盖请求携带的窗口聚合速率经仲裁
-// 换算进取回账（D88 快照随查询携带、D173 keep 项）：stub 表本机行带宽 5e8 字节/秒、
+// 换算进取回账（D88 快照随查询携带、D173 keep 项）：stub 表同主机行带宽 5e8 字节/秒、
 // 折扣 0.8、固定开销 2e-4，块字节 64。零值账 = 2e-4 + 64 ÷ 4e8 = 2.0016e-4；
 // 上报 500 字节/毫秒即 5e5 字节/秒，比例 1e-3，keep = 0.999，账 =
 // 2e-4 + 64 ÷ 3.996e8 ≈ 2.0016016e-4，账变大且与手算一致；零值用例锁定现状口径。

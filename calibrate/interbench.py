@@ -37,7 +37,7 @@ _LOOKUP_LOOP_N = 100000  # lookup_s 的查表循环轮数（D28）
 _RPC_PROBE_N = 100  # rpc_s 的探测次数（D28）
 _RPC_TIMEOUT_S = 2
 _RPC_PROBE_HASH = "kvferry-calib-rpc-probe"  # 探测块哈希，固定键幂等覆盖（D38）
-_RPC_PROBE_NODE_ID = "calib"  # 探测块写入的节点 id，探测块仅本机标定用
+_RPC_PROBE_NODE_ID = "calib"  # 探测块写入的节点 id，探测块仅单机标定用
 _RPC_PROBE_PIN_TTL_S = 600  # 探测块 pin 时长，保证探测期间不被水位驱逐
 _rpc_probe_spec: tuple[int, str, int, int] | None = None
 # rpc_s 探测块口径 (block_bytes, kv_precision, bytes_per_token, alignment_pad)，

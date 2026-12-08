@@ -586,7 +586,7 @@ func TestVerbsStagingReleaseAfterDelaysDeregister(t *testing.T) {
 
 // TestVerbsExchangeParamFramesAndMoves 覆盖地址交换与三迁参数（D184、D185）：
 // 被动方收帧迁 RTR（对端 qpn、gid、起始 psn）、回帧置零占位；发起方迁 RTR 后
-// 再迁 RTS（本机重传参数），被动方不迁 RTS，帧序列按 QP 数逐帧对齐。
+// 再迁 RTS（本地重传参数），被动方不迁 RTS，帧序列按 QP 数逐帧对齐。
 func TestVerbsExchangeParamFramesAndMoves(t *testing.T) {
 	apiS := newFakeVerbsAPI()
 	apiR := newFakeVerbsAPI()

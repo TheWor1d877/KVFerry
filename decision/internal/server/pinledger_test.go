@@ -89,7 +89,7 @@ func TestHeartbeatDeliversPinLedgerChanges(t *testing.T) {
 }
 
 // TestQueryRegistersSessionPinChanges 覆盖会话 pin 状态差分登记（D255）：动作
-// 取回时本机层命中块构成会话快照并登记 pin，下一轮快照缩水差分登记 release，
+// 取回时同主机层命中块构成会话快照并登记 pin，下一轮快照缩水差分登记 release，
 // 非取回轮不更新快照，登记异步执行不阻塞响应路径。
 func TestQueryRegistersSessionPinChanges(t *testing.T) {
 	s := NewDecisionService(WithPinLedger(NewPinLedger()))
