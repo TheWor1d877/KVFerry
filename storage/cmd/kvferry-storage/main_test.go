@@ -83,7 +83,7 @@ func newTestSinkRunner(segs *fakeSegments, rem *fakeRemote) *sinkRunner {
 }
 
 // TestSinkSpecifiedBlockSinksAndDrops 覆盖保留决策指定的块触发下沉（D76、D50）：
-// 指定块哈希读本机字节按环推远端，下沉成功后本机段按普通驱逐流程回收（D50）。
+// 指定块哈希读同主机块字节按环推远端，下沉成功后同主机段按普通驱逐流程回收（D50）。
 func TestSinkSpecifiedBlockSinksAndDrops(t *testing.T) {
 	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
 	rem := &fakeRemote{outcome: remote.SinkRemote}
@@ -99,8 +99,8 @@ func TestSinkSpecifiedBlockSinksAndDrops(t *testing.T) {
 	}
 }
 
-// TestSinkKeepsSegmentOnFallback 覆盖远端写失败回退落本机（D51）：回退落本机与
-// 双方写失败两种结果都不回收本机段（D50）。
+// TestSinkKeepsSegmentOnFallback 覆盖远端写失败回退落同主机（D51）：回退落同主机与
+// 双方写失败两种结果都不回收同主机段（D50）。
 func TestSinkKeepsSegmentOnFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -125,7 +125,7 @@ func TestSinkKeepsSegmentOnFallback(t *testing.T) {
 	}
 }
 
-// TestSinkSkipsUnregisteredBlock 覆盖本机无该块时不下沉（D76）：指定块未登记时
+// TestSinkSkipsUnregisteredBlock 覆盖本地无该块时不下沉（D76）：指定块未登记时
 // 不读远端不回收段。
 func TestSinkSkipsUnregisteredBlock(t *testing.T) {
 	segs := newFakeSegments(nil)

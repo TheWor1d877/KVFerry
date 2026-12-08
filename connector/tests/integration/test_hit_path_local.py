@@ -321,7 +321,6 @@ def test_deadline_retract_recomputes_and_matches_prefill(monkeypatch):
         lookup=lookup,
         layer_aggregator=LayerAggregator(),
         block_states=engine,
-
     )
 
     llm = _build_llm({"deadline_ms": 300, "layered_prefill_enabled": False})

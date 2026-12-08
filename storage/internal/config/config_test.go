@@ -46,8 +46,13 @@ func TestDefaults(t *testing.T) {
 	if cfg.DownAfterS != 30 {
 		t.Errorf("down_after_s = %d, want 30", cfg.DownAfterS)
 	}
-	if cfg.SaveRateRatio != 0.5 {
-		t.Errorf("save_rate_ratio = %v, want 0.5", cfg.SaveRateRatio)
+	// save_rate_ratio 未配置取 0 限速关闭（D253），写入按盘能力执行。
+	if cfg.SaveRateRatio != 0 {
+		t.Errorf("save_rate_ratio = %v, want 0 (limiter off)", cfg.SaveRateRatio)
+	}
+	// 段 pin 超期宽限缺省 30s（D254）。
+	if cfg.PinGracePeriod != DefaultPinGracePeriod {
+		t.Errorf("pin_grace_period = %s, want %s", cfg.PinGracePeriod, DefaultPinGracePeriod)
 	}
 	if cfg.PinQuotaBytes != 0 {
 		t.Errorf("pin_quota_bytes = %d, want 0", cfg.PinQuotaBytes)
@@ -358,5 +363,45 @@ func TestRateLimitMbpsExplicitAndNegative(t *testing.T) {
 		t.Error("negative rate_limit_mbps should be rejected")
 	} else if !strings.Contains(err.Error(), "rate_limit_mbps") {
 		t.Errorf("error %q should mention rate_limit_mbps", err.Error())
+	}
+}
+
+// TestLoadT1WriteBandwidth 覆盖 T1 产物写方向 p25 装载（D253、D39）：t1_write 列组
+// nvme-write 行的 bandwidth_gib_s_p25 可读，缺文件与缺行按错误返回。
+func TestLoadT1WriteBandwidth(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t1_fetch.json")
+	body := `{"t1_write": {"nvme-write": {"bandwidth_gib_s_p25": 0.65, "fixed_cost_s_p25": 0.001}}}`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write t1 fixture: %v", err)
+	}
+	p25, err := LoadT1WriteBandwidth(path)
+	if err != nil {
+		t.Fatalf("load t1 write bandwidth: %v", err)
+	}
+	if p25 != 0.65 {
+		t.Errorf("p25 = %v, want 0.65", p25)
+	}
+	if _, err := LoadT1WriteBandwidth(filepath.Join(dir, "missing.json")); err == nil {
+		t.Error("missing t1 file accepted, want error")
+	}
+	noRow := filepath.Join(dir, "no-row.json")
+	if err := os.WriteFile(noRow, []byte(`{"t1_write": {}}`), 0o644); err != nil {
+		t.Fatalf("write no-row fixture: %v", err)
+	}
+	if _, err := LoadT1WriteBandwidth(noRow); err == nil {
+		t.Error("t1 table without nvme-write row accepted, want error")
+	}
+}
+
+// TestSaveRateMbps 覆盖写方向 p25 与比例的限速速率折算（D253）：GiB/s 按二进制
+// 进制换算 Mbps 后乘比例四舍五入，比例关闭折算为 0。
+func TestSaveRateMbps(t *testing.T) {
+	// 0.65 GiB/s × 0.5 = 0.325 GiB/s ≈ 2791.73 Mbps，四舍五入取 2792。
+	if got := SaveRateMbps(0.65, 0.5); got != 2792 {
+		t.Errorf("SaveRateMbps(0.65, 0.5) = %d, want 2792", got)
+	}
+	if got := SaveRateMbps(0.65, 0); got != 0 {
+		t.Errorf("SaveRateMbps with closed ratio = %d, want 0", got)
 	}
 }

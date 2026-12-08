@@ -69,8 +69,21 @@ def _plan(recheck, reps: int = 3):
     )
 
 
-def _art(recheck, group, rep, *, ttft=None, actions=None, source="bypass", sha="trace-0", n_planned=6, n_completed=6):
-    ttft_ms = {rid: (ttft[rid] if ttft else 100.0 + 10.0 * i) for i, rid in enumerate(IDS)}
+def _art(
+    recheck,
+    group,
+    rep,
+    *,
+    ttft=None,
+    actions=None,
+    source="bypass",
+    sha="trace-0",
+    n_planned=6,
+    n_completed=6,
+):
+    ttft_ms = {
+        rid: (ttft[rid] if ttft else 100.0 + 10.0 * i) for i, rid in enumerate(IDS)
+    }
     decisions = {
         rid: {"action": (actions[rid] if actions else "retrieve"), "source": source}
         for rid in IDS
@@ -89,8 +102,22 @@ def _art(recheck, group, rep, *, ttft=None, actions=None, source="bypass", sha="
 def _happy_script(recheck):
     """全齐基线：req-000 决策选错边（损失 100ms）、req-004 两强制中位相等
     记 tie、req-005 三轮决策动作无唯一众数记不稳定。"""
-    fetch = {"req-000": 50.0, "req-001": 200.0, "req-002": 200.0, "req-003": 200.0, "req-004": 80.0, "req-005": 60.0}
-    recompute = {"req-000": 150.0, "req-001": 100.0, "req-002": 100.0, "req-003": 100.0, "req-004": 80.0, "req-005": 90.0}
+    fetch = {
+        "req-000": 50.0,
+        "req-001": 200.0,
+        "req-002": 200.0,
+        "req-003": 200.0,
+        "req-004": 80.0,
+        "req-005": 60.0,
+    }
+    recompute = {
+        "req-000": 150.0,
+        "req-001": 100.0,
+        "req-002": 100.0,
+        "req-003": 100.0,
+        "req-004": 80.0,
+        "req-005": 90.0,
+    }
     actions = {
         "req-000": ["recompute", "recompute", "recompute"],
         "req-001": ["recompute", "recompute", "recompute"],
@@ -102,15 +129,24 @@ def _happy_script(recheck):
     script = {}
     for rep in (1, 2, 3):
         script[("kvferry", rep)] = _art(
-            recheck, "kvferry", rep,
+            recheck,
+            "kvferry",
+            rep,
             actions={rid: actions[rid][rep - 1] for rid in IDS},
             source="arbiter",
         )
         script[("fetch-all", rep)] = _art(
-            recheck, "fetch-all", rep, ttft=fetch, actions={rid: "retrieve" for rid in IDS}
+            recheck,
+            "fetch-all",
+            rep,
+            ttft=fetch,
+            actions={rid: "retrieve" for rid in IDS},
         )
         script[("recompute-all", rep)] = _art(
-            recheck, "recompute-all", rep, ttft=recompute,
+            recheck,
+            "recompute-all",
+            rep,
+            ttft=recompute,
             actions={rid: "recompute" for rid in IDS},
         )
     return script
@@ -169,7 +205,9 @@ def test_run_recheck_happy_path_writes_report(recheck, tmp_path):
     report_dir = Path(summary["report_dir"])
     rows = [
         json.loads(line)
-        for line in (report_dir / "alignment.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in (report_dir / "alignment.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
     ]
     assert len(rows) == 6
     by_id = {row["request_id"]: row for row in rows}
@@ -198,7 +236,9 @@ def test_run_recheck_happy_path_writes_report(recheck, tmp_path):
 def test_conservation_violation_terminates(recheck, tmp_path):
     script = _happy_script(recheck)
     script[("kvferry", 1)] = replace(script[("kvferry", 1)], n_completed=4)
-    hook_calls, _ = _run_expect_hard(recheck, tmp_path, script, recheck.ASSERT_CONSERVATION)
+    hook_calls, _ = _run_expect_hard(
+        recheck, tmp_path, script, recheck.ASSERT_CONSERVATION
+    )
     assert hook_calls == [("kvferry", 1)]
     assert not (tmp_path / "recheck").exists()
 
@@ -224,7 +264,9 @@ def test_missing_alignment_row_terminates(recheck, tmp_path):
     script = _happy_script(recheck)
     ttft = {k: v for k, v in script[("fetch-all", 2)].ttft_ms.items() if k != "req-004"}
     script[("fetch-all", 2)] = replace(script[("fetch-all", 2)], ttft_ms=ttft)
-    hook_calls, _ = _run_expect_hard(recheck, tmp_path, script, recheck.ASSERT_ALIGNMENT_COMPLETE)
+    hook_calls, _ = _run_expect_hard(
+        recheck, tmp_path, script, recheck.ASSERT_ALIGNMENT_COMPLETE
+    )
     assert len(hook_calls) == 9
     assert not (tmp_path / "recheck").exists()
 
@@ -233,7 +275,9 @@ def test_alignment_missing_normal_rep_terminates(recheck, tmp_path):
     script = _happy_script(recheck)
     ttft = {k: v for k, v in script[("kvferry", 2)].ttft_ms.items() if k != "req-003"}
     script[("kvferry", 2)] = replace(script[("kvferry", 2)], ttft_ms=ttft)
-    hook_calls, _ = _run_expect_hard(recheck, tmp_path, script, recheck.ASSERT_ALIGNMENT_COMPLETE)
+    hook_calls, _ = _run_expect_hard(
+        recheck, tmp_path, script, recheck.ASSERT_ALIGNMENT_COMPLETE
+    )
     assert len(hook_calls) == 9
 
 
@@ -243,7 +287,9 @@ def test_decision_missing_row_terminates(recheck, tmp_path):
         k: v for k, v in script[("kvferry", 3)].decisions.items() if k != "req-002"
     }
     script[("kvferry", 3)] = replace(script[("kvferry", 3)], decisions=decisions)
-    hook_calls, _ = _run_expect_hard(recheck, tmp_path, script, recheck.ASSERT_ALIGNMENT_COMPLETE)
+    hook_calls, _ = _run_expect_hard(
+        recheck, tmp_path, script, recheck.ASSERT_ALIGNMENT_COMPLETE
+    )
     assert len(hook_calls) == 9
 
 
@@ -255,7 +301,9 @@ def test_negative_ttft_terminates(recheck, tmp_path):
     ttft = dict(script[("recompute-all", 2)].ttft_ms)
     ttft["req-000"] = -5.0
     script[("recompute-all", 2)] = replace(script[("recompute-all", 2)], ttft_ms=ttft)
-    hook_calls, _ = _run_expect_hard(recheck, tmp_path, script, recheck.ASSERT_TTFT_SANE)
+    hook_calls, _ = _run_expect_hard(
+        recheck, tmp_path, script, recheck.ASSERT_TTFT_SANE
+    )
     assert len(hook_calls) == 6
 
 
@@ -267,14 +315,18 @@ def test_bypass_coverage_insufficient_terminates(recheck, tmp_path):
     decisions = dict(script[("fetch-all", 1)].decisions)
     decisions["req-001"] = {"action": "retrieve", "source": "arbiter"}
     script[("fetch-all", 1)] = replace(script[("fetch-all", 1)], decisions=decisions)
-    hook_calls, _ = _run_expect_hard(recheck, tmp_path, script, recheck.ASSERT_BYPASS_COVERAGE)
+    hook_calls, _ = _run_expect_hard(
+        recheck, tmp_path, script, recheck.ASSERT_BYPASS_COVERAGE
+    )
     assert len(hook_calls) == 2
 
 
 def test_bypass_empty_decisions_terminates(recheck, tmp_path):
     script = _happy_script(recheck)
     script[("recompute-all", 3)] = replace(script[("recompute-all", 3)], decisions={})
-    hook_calls, _ = _run_expect_hard(recheck, tmp_path, script, recheck.ASSERT_BYPASS_COVERAGE)
+    hook_calls, _ = _run_expect_hard(
+        recheck, tmp_path, script, recheck.ASSERT_BYPASS_COVERAGE
+    )
     assert len(hook_calls) == 9
 
 
@@ -379,8 +431,11 @@ def test_stage_root_env_default(recheck, monkeypatch, tmp_path):
     monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
     monkeypatch.delenv(recheck.config.ENV_RECHECK_STAGE, raising=False)
     assert recheck.config.stage_root() == tmp_path / "prod"
-    monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
+    monkeypatch.setenv(
+        recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE
+    )
     assert recheck.config.stage_root() == tmp_path / "smoke"
+
 
 # ---- 守恒缺口：run_meta 失败分类进产物视图与断言明细 ----
 
@@ -428,10 +483,14 @@ def test_run_recheck_conservation_detail_carries_cause(recheck, tmp_path):
 
     with pytest.raises(recheck.HardAssertionError) as excinfo:
         recheck.run_recheck(
-            _plan(recheck), engine_hook=hook, round_runner=_ScriptedRunner(script), root=tmp_path
+            _plan(recheck),
+            engine_hook=hook,
+            round_runner=_ScriptedRunner(script),
+            root=tmp_path,
         )
     assert "gateway_no_healthy_upstream" in str(excinfo.value)
     assert hook_calls == [("kvferry", 1)]
+
 
 # ---- 对齐键归一：{mode}{rep}- 轮前缀剥除（D125） ----
 
@@ -511,8 +570,16 @@ def _write_round_files(recheck, run_dir, *, rep, ttfts, decisions):
         )
 
 
-_FETCH_TTFTS = {1: [50.0, 100.0, 200.0], 2: [60.0, 100.0, 210.0], 3: [70.0, 100.0, 220.0]}
-_RECOMPUTE_TTFTS = {1: [150.0, 100.0, 80.0], 2: [160.0, 100.0, 90.0], 3: [170.0, 100.0, 100.0]}
+_FETCH_TTFTS = {
+    1: [50.0, 100.0, 200.0],
+    2: [60.0, 100.0, 210.0],
+    3: [70.0, 100.0, 220.0],
+}
+_RECOMPUTE_TTFTS = {
+    1: [150.0, 100.0, 80.0],
+    2: [160.0, 100.0, 90.0],
+    3: [170.0, 100.0, 100.0],
+}
 _KVFERRY_TTFTS = {rep: [100.0, 110.0, 120.0] for rep in (1, 2, 3)}
 
 
@@ -537,9 +604,7 @@ class _CollectRunner:
         _write_round_files(
             self._recheck, run_dir, rep=rep, ttfts=ttfts, decisions=decisions
         )
-        return self._recheck.collect_rep_artifacts(
-            run_dir, group, rep, mode="warm"
-        )
+        return self._recheck.collect_rep_artifacts(run_dir, group, rep, mode="warm")
 
 
 def test_run_recheck_aligns_round_prefixed_ids_across_reps(recheck, tmp_path):
@@ -559,7 +624,9 @@ def test_run_recheck_aligns_round_prefixed_ids_across_reps(recheck, tmp_path):
     report_dir = Path(summary["report_dir"])
     rows = [
         json.loads(line)
-        for line in (report_dir / "alignment.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in (report_dir / "alignment.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
     ]
     by_id = {row["request_id"]: row for row in rows}
     # alignment 输出行用归一后键。
@@ -579,7 +646,9 @@ def test_run_recheck_aligns_round_prefixed_ids_across_reps(recheck, tmp_path):
 
 def test_local_hit_request_ids_strips_round_prefix(recheck, monkeypatch, tmp_path):
     monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
-    monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
+    monkeypatch.setenv(
+        recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE
+    )
     log_dir = tmp_path / "smoke" / "logs" / "S"
     log_dir.mkdir(parents=True)
     lines = [
@@ -600,13 +669,17 @@ def test_local_hit_request_ids_strips_round_prefix(recheck, monkeypatch, tmp_pat
     assert hits == {"000000", "000005", "keep-shape"}
 
 
-def test_run_recheck_exempts_local_hits_from_decision_missing(recheck, monkeypatch, tmp_path):
+def test_run_recheck_exempts_local_hits_from_decision_missing(
+    recheck, monkeypatch, tmp_path
+):
     # 000001 在 kvferry rep2 无决策行（引擎日志判定本地全命中，D67）：按 rep
     # 豁免使其不触发硬断言 2；该请求在 rep1/rep3 进过决策查询，跨 rep 豁免集
     # 交集不含它，仍进对照行，决策 action 按多数（retrieve）计，不因单 rep 缺
     # 行炸键。
     monkeypatch.setenv(recheck.config.ENV_DATA_ROOT, str(tmp_path / "data"))
-    monkeypatch.setenv(recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE)
+    monkeypatch.setenv(
+        recheck.config.ENV_RECHECK_STAGE, recheck.config.RECHECK_STAGE_SMOKE
+    )
     log_dir = tmp_path / "smoke" / "logs" / "M"
     log_dir.mkdir(parents=True)
     (log_dir / "engine-8001.log").write_text(
@@ -631,6 +704,7 @@ def test_run_recheck_exempts_local_hits_from_decision_missing(recheck, monkeypat
     )
     assert summary["n_requests"] == 3
     assert summary["n_mismatch"] == 1
+
 
 # ---- --mode 取值统一 cold/warm：缺省与 choices 校验（D235） ----
 

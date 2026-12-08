@@ -103,9 +103,7 @@ def test_request_frame_header_layout():
 
 
 def test_data_frame_header_layout():
-    buf = encode(
-        Frame(type=FRAME_DATA, block_id="abc123", length=len(DATA), data=DATA)
-    )
+    buf = encode(Frame(type=FRAME_DATA, block_id="abc123", length=len(DATA), data=DATA))
     assert len(buf) == FRAME_HEADER_SIZE + len(DATA)
     assert buf[4] == FRAME_DATA
     assert int.from_bytes(buf[80:84], "big") == len(DATA)
@@ -166,7 +164,9 @@ def test_crc32c_extension_matches_pure_reference():
 
 
 def test_tampered_data_fails_crc():
-    buf = bytearray(encode(Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA)))
+    buf = bytearray(
+        encode(Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA))
+    )
     buf[-1] ^= 0xFF
     with pytest.raises(CRCMismatchError):
         decode_frame(bytes(buf), MAX_BLOCK_BYTES)
@@ -206,7 +206,6 @@ def test_length_over_limit():
 
 def test_bad_block_id():
     base = bytearray(encode(Frame(type=FRAME_REQUEST, block_id="aa")))
-
 
     # 含非 ASCII 字节。
     non_ascii = bytearray(base)
@@ -305,7 +304,9 @@ def test_recv_frame_skips_payload_for_request_with_range_length():
         assert got.segment_offset == 4096
         assert got.length == 262144
         # 随后一帧数据帧能正常收到，证明请求帧没有误按 length 读载荷。
-        send_frame(a, Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA))
+        send_frame(
+            a, Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA)
+        )
         got = recv_frame(b, MAX_BLOCK_BYTES)
         assert got.type == FRAME_DATA
         assert got.data == DATA
@@ -324,6 +325,7 @@ def test_recv_disconnect_mid_frame_raises_connection_error():
             recv_frame(a, MAX_BLOCK_BYTES)
     finally:
         a.close()
+
 
 # ------------------------------------------------------------- 层段寻址
 
@@ -436,9 +438,7 @@ def test_send_request_orders_layers_across_batch(monkeypatch):
     engine._offsets["B"] = 8192
     engine._ensure_connection = lambda: object()
     layer_bytes = BLOCK_BYTES // 2
-    engine._send_request(
-        [SimpleNamespace(block_id="A"), SimpleNamespace(block_id="B")]
-    )
+    engine._send_request([SimpleNamespace(block_id="A"), SimpleNamespace(block_id="B")])
     engine.flush_sends()
     assert sent == [
         ("A", 0),
@@ -459,9 +459,7 @@ def test_flush_sends_interleaves_requests_by_layer(monkeypatch):
         lambda sock, frame: sent.append((frame.block_id, frame.segment_offset)),
     )
     engine = _make_engine(num_layers=2)
-    engine._offsets.update(
-        {"a0": 0, "a1": 8192, "b0": 16384, "b1": 24576}
-    )
+    engine._offsets.update({"a0": 0, "a1": 8192, "b0": 16384, "b1": 24576})
     engine._ensure_connection = lambda: object()
     engine._send_request(
         [
@@ -498,9 +496,7 @@ def test_flush_sends_skips_request_aborted_before_flush(monkeypatch):
         lambda sock, frame: sent.append((frame.block_id, frame.segment_offset)),
     )
     engine = _make_engine(num_layers=2)
-    engine._offsets.update(
-        {"a0": 0, "a1": 8192, "b0": 16384, "b1": 24576}
-    )
+    engine._offsets.update({"a0": 0, "a1": 8192, "b0": 16384, "b1": 24576})
     engine._ensure_connection = lambda: object()
     engine._send_request(
         [
@@ -561,6 +557,7 @@ def test_timing_send_to_first_non_negative_when_receipt_precedes_send(
     assert match is not None
     assert float(match.group(1)) >= 0
 
+
 # ------------------------------------------------------- 视图段查询（D149）
 
 
@@ -602,6 +599,7 @@ def test_engine_view_segment_queries_without_assembly():
     assert engine.segment_received("blk1", 0) is False
     assert engine.segment_data("blk1", 0) is None
 
+
 def _ledger_records(path):
     return [
         json.loads(line)
@@ -625,7 +623,9 @@ def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
     engine._send_request([block])
     engine.flush_sends()
     first_frames = [
-        record for record in _ledger_records(ledger_path) if record["event"] == "first_frame"
+        record
+        for record in _ledger_records(ledger_path)
+        if record["event"] == "first_frame"
     ]
     assert len(first_frames) == 1
     assert first_frames[0]["request_id"] == "r1"
@@ -643,7 +643,9 @@ def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
     engine._send_request([block])
     engine.flush_sends()
     first_frames = [
-        record for record in _ledger_records(ledger_path) if record["event"] == "first_frame"
+        record
+        for record in _ledger_records(ledger_path)
+        if record["event"] == "first_frame"
     ]
     assert len(first_frames) == 2
 
@@ -699,5 +701,10 @@ def test_layer_ready_ledger_via_existing_subscription(tmp_path, monkeypatch):
     records = _ledger_records(ledger_path)
     layer_ready = [record for record in records if record["event"] == "layer_ready"]
     assert layer_ready == [
-        {"t_ms": layer_ready[0]["t_ms"], "event": "layer_ready", "request_id": "r1", "layer_no": 0}
+        {
+            "t_ms": layer_ready[0]["t_ms"],
+            "event": "layer_ready",
+            "request_id": "r1",
+            "layer_no": 0,
+        }
     ]

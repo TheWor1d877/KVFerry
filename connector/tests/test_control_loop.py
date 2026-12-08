@@ -29,7 +29,6 @@ def _make_loop(
     sched = Scheduler(
         cfg,
         table,
-
         buffer,
         lambda: 0,
         lambda block: None,

@@ -235,9 +235,7 @@ def test_heartbeat_debug_log_fields(caplog):
     clock.advance(1000)
     with caplog.at_level("DEBUG", logger="kvferry_connector.gear_reporter"):
         reporter.run_pending()
-    records = [
-        r for r in caplog.records if "changed=False" in r.getMessage()
-    ]
+    records = [r for r in caplog.records if "changed=False" in r.getMessage()]
     assert len(records) == 1
     message = records[0].getMessage()
     # 心跳行打点字段：档位块数、距上次变化时长。

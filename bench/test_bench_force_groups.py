@@ -153,28 +153,28 @@ def test_build_vllm_command_connector_still_uses_offloading(loadgen, monkeypatch
 def test_build_vllm_command_kvferry_requires_decision_endpoint(loadgen, monkeypatch):
     monkeypatch.delenv(loadgen.config.ENV_DECISION_ENDPOINT, raising=False)
     monkeypatch.setenv(loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
-    with pytest.raises(loadgen.DependencyError, match="依赖组件未就绪.*DECISION_ENDPOINT"):
-        loadgen.build_vllm_command(
-            "M", Path("/models/qwen3-4b"), 8001, 4, "kvferry"
-        )
+    with pytest.raises(
+        loadgen.DependencyError, match="依赖组件未就绪.*DECISION_ENDPOINT"
+    ):
+        loadgen.build_vllm_command("M", Path("/models/qwen3-4b"), 8001, 4, "kvferry")
 
 
 def test_build_vllm_command_kvferry_requires_storage_endpoint(loadgen, monkeypatch):
     monkeypatch.setenv(loadgen.config.ENV_DECISION_ENDPOINT, "127.0.0.1:9200")
     monkeypatch.delenv(loadgen.config.ENV_STORAGE_ENDPOINT, raising=False)
-    with pytest.raises(loadgen.DependencyError, match="依赖组件未就绪.*STORAGE_ENDPOINT"):
-        loadgen.build_vllm_command(
-            "M", Path("/models/qwen3-4b"), 8001, 4, "kvferry"
-        )
+    with pytest.raises(
+        loadgen.DependencyError, match="依赖组件未就绪.*STORAGE_ENDPOINT"
+    ):
+        loadgen.build_vllm_command("M", Path("/models/qwen3-4b"), 8001, 4, "kvferry")
 
 
-def test_build_vllm_command_force_group_requires_decision_endpoint(loadgen, monkeypatch):
+def test_build_vllm_command_force_group_requires_decision_endpoint(
+    loadgen, monkeypatch
+):
     monkeypatch.delenv(loadgen.config.ENV_DECISION_ENDPOINT, raising=False)
     monkeypatch.setenv(loadgen.config.ENV_STORAGE_ENDPOINT, "127.0.0.1:9100")
     with pytest.raises(loadgen.DependencyError, match="DECISION_ENDPOINT"):
-        loadgen.build_vllm_command(
-            "M", Path("/models/qwen3-4b"), 8001, 4, "fetch-all"
-        )
+        loadgen.build_vllm_command("M", Path("/models/qwen3-4b"), 8001, 4, "fetch-all")
 
 
 def test_build_vllm_command_force_group_requires_storage_endpoint(loadgen, monkeypatch):

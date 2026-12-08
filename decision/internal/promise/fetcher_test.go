@@ -248,16 +248,22 @@ loop:
 		if len(events) == 0 && next == cursor {
 			select {
 			case <-done:
-				// 写入方全部结束后确认无残余增量，连续拉取收敛。
+				// 写入方全部结束后继续拉取直至收敛：本次读空与 done 关闭之间
+				// 写入方可能刚好落账最后一笔，不能把尚未消费的增量误判为残留；
+				// done 关闭后文件不再新增，重读为空且游标不动才是收敛，非空则
+				// 消费后继续轮询，退出前仍严格断言无残留增量。
 				evs, again, err := f.ReadFrom(cursor)
 				if err != nil {
 					t.Fatalf("final read: %v", err)
 				}
-				if len(evs) != 0 || again != cursor {
-					t.Fatalf("residual increment after writers done: %d events, cursor %d -> %d",
-						len(evs), cursor, again)
+				if len(evs) == 0 && again == cursor {
+					break loop
 				}
-				break loop
+				cursor = again
+				for _, e := range evs {
+					seen[e.RequestID] = true
+				}
+				continue
 			case <-time.After(time.Millisecond):
 				continue
 			case <-deadline:

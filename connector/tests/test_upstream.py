@@ -93,9 +93,7 @@ def _real_request(request_id: str, hashes: list[bytes]) -> Request:
 
 def _real_blocks(block_ids: list[int]) -> KVCacheBlocks:
     """构造真实 KVCacheBlocks：单组，块序即传入顺序。"""
-    return KVCacheBlocks(
-        ([KVCacheBlock(block_id=block_id) for block_id in block_ids],)
-    )
+    return KVCacheBlocks(([KVCacheBlock(block_id=block_id) for block_id in block_ids],))
 
 
 @pytest.fixture()
@@ -144,9 +142,7 @@ def _arm_hub(
             ],
         ),
     )
-    hub.bind_transfer(
-        registrar=registrar, fetch=fetch or _DummyFetch(), lookup=lookup
-    )
+    hub.bind_transfer(registrar=registrar, fetch=fetch or _DummyFetch(), lookup=lookup)
 
 
 def _make_connector(
@@ -305,9 +301,7 @@ def test_guard_blocks_hit_without_fetch(hub):
 
 
 def test_guard_blocks_hit_without_worker_binding(hub):
-    hub.bind_transfer(
-        registrar=lambda binding: None, fetch=_DummyFetch()
-    )
+    hub.bind_transfer(registrar=lambda binding: None, fetch=_DummyFetch())
     request = _real_request("r1", _hashes(2))
     connector, _ = _make_connector(set(), kv_cache_config=None)
 
@@ -474,9 +468,7 @@ def test_update_state_maps_with_real_block_seq(hub):
     request = _real_request("r1", hashes)
     connector.get_num_new_matched_tokens(request, BLOCK_SIZE)
 
-    connector.update_state_after_alloc(
-        request, _real_blocks([50, 51, 52, 53]), 12
-    )
+    connector.update_state_after_alloc(request, _real_blocks([50, 51, 52, 53]), 12)
 
     binding = connector._bindings["r1"]
     assert [m.vllm_block_id for m in binding.mappings] == [51, 52, 53]
@@ -576,7 +568,9 @@ def test_worker_output_settles_binding(hub):
 class FakeFetch:
     """传输引擎接收侧的最小实现：哈希到状态与字节。"""
 
-    def __init__(self, block_bytes: int, blocks: dict[str, str], data: dict[str, bytes]):
+    def __init__(
+        self, block_bytes: int, blocks: dict[str, str], data: dict[str, bytes]
+    ):
         self._block_bytes = block_bytes
         self._blocks = blocks
         self._data = data
@@ -594,7 +588,6 @@ class FakeFetch:
 
     def tick(self) -> None:
         self.ticks += 1
-
 
 
 def test_worker_assembles_blocks_into_kv_caches(hub):
@@ -647,7 +640,9 @@ def test_worker_does_not_report_until_all_blocks_terminal(hub):
     connector = _worker_connector(hub, _worker_kv_cache_config())
     from kvferry_connector.upstream import KVFerryConnectorMetadata, LoadPlan
 
-    connector.register_kv_caches({"layer0": torch.zeros(8, block_span, dtype=torch.uint8)})
+    connector.register_kv_caches(
+        {"layer0": torch.zeros(8, block_span, dtype=torch.uint8)}
+    )
     connector.bind_connector_metadata(
         KVFerryConnectorMetadata(
             loads=(
@@ -743,7 +738,9 @@ def test_failed_request_goes_to_failed_recving_and_invalid_blocks(hub):
     connector = _worker_connector(hub, _worker_kv_cache_config())
     from kvferry_connector.upstream import KVFerryConnectorMetadata, LoadPlan
 
-    connector.register_kv_caches({"layer0": torch.zeros(8, block_span, dtype=torch.uint8)})
+    connector.register_kv_caches(
+        {"layer0": torch.zeros(8, block_span, dtype=torch.uint8)}
+    )
     connector.bind_connector_metadata(
         KVFerryConnectorMetadata(
             loads=(
@@ -867,6 +864,7 @@ def test_miss_lookup_records_calls():
     assert lookup.lookup(["aa"]) == [LookupResult(block_hash="aa", found=False)]
     assert lookup.calls == [["aa"]]
 
+
 # --------------------------------------------------------------- 完成上报（D85）
 
 
@@ -889,7 +887,14 @@ class FakeReport:
         fetch_failure_kind=None,
     ):
         self.calls.append(
-            (request_id, completed_ms, ttft_ms, fetch_ok, fetch_status, fetch_failure_kind)
+            (
+                request_id,
+                completed_ms,
+                ttft_ms,
+                fetch_ok,
+                fetch_status,
+                fetch_failure_kind,
+            )
         )
         if self.error is not None:
             raise self.error
@@ -911,7 +916,10 @@ def _d61(
 def _hit_and_register(connector: KVFerryConnector, request, block_ids: list[int]):
     """命中查询并确认块槽位映射，回到 TRANSFERRING。"""
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
-    assert (tokens, is_async) == (len(block_ids) * BLOCK_SIZE, False)  # D112 同步放行口径
+    assert (tokens, is_async) == (
+        len(block_ids) * BLOCK_SIZE,
+        False,
+    )  # D112 同步放行口径
     connector.update_state_after_alloc(request, _real_blocks(block_ids), tokens)
 
 
@@ -1072,7 +1080,14 @@ def test_worker_failed_settle_reports_fetch_status_failed(hub):
     assert connector._bindings["r1"].phase is BindingPhase.FAILED
     # TRANSFERRING 回流失败细分按 worker 回执失败携带（D128）。
     assert report.calls == [
-        ("r1", 6000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_WORKER_REPORT_FAILED)
+        (
+            "r1",
+            6000,
+            0,
+            False,
+            FETCH_STATUS_FAILED,
+            FETCH_FAILURE_KIND_WORKER_REPORT_FAILED,
+        )
     ]
 
 
@@ -1151,9 +1166,7 @@ def test_production_assembly_wires_step_stats_hub(hub):
 def test_production_stats_hub_disabled_by_extra_switch(hub):
     """step_stats_enabled=False 时不装配（开关键缺省启用，D88 同模式）。"""
     _arm_hub(hub)
-    connector, _ = _make_connector(
-        set(), extra={"step_stats_enabled": False}
-    )
+    connector, _ = _make_connector(set(), extra={"step_stats_enabled": False})
 
     assert connector._stats is None
     assert connector.get_kv_connector_stats() is None
@@ -1231,7 +1244,6 @@ def test_get_kv_connector_stats_no_reading_returns_none(hub):
 # --------------------------------------------------------------- 决策挂接（9.3 计划 test_upstream 行）
 
 
-
 def _decision_response(action, groups=()):
     resp = decision_pb2.DecisionQueryResponse(action=action)
     for layer, blocks in groups:
@@ -1264,7 +1276,10 @@ def test_hit_query_goes_through_decision_client(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        4,
+        False,
+    )  # D112 层间流水同步放行口径
 
     assert lookup.calls == []
     assert call.requests[0].prefix_hashes == keys
@@ -1290,7 +1305,10 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, BLOCK_SIZE) == (8, False)  # D112 层间流水同步放行口径
+    assert connector.get_num_new_matched_tokens(request, BLOCK_SIZE) == (
+        8,
+        False,
+    )  # D112 层间流水同步放行口径
 
     assert call.requests[0].prefix_hashes == keys[1:]
 
@@ -1577,9 +1595,7 @@ def test_admission_reading_excludes_enqueue_interval(hub):
     second = _real_request("r2", _hashes(1))
     assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
     assert not hasattr(connector, "_enqueue_lag_ms")
-    queue_blocks, est_ms, remaining_ms, rate = connector._admission_reading(
-        1, (65000,)
-    )
+    queue_blocks, est_ms, remaining_ms, rate = connector._admission_reading(1, (65000,))
     assert (remaining_ms, rate) == (59000, 1)
     # 折算只含本请求块字节；积压块数只作观测，放行到登记间隔不叠加。
     assert est_ms == 1 * 64 * upstream._ADMISSION_SAFETY_NUM // (
@@ -1706,9 +1722,7 @@ def test_registered_request_keeps_reserved_rate_for_later_admission(
     assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
 
     admission = [
-        event
-        for event in _ledger_events(ledger_path)
-        if event["event"] == "admission"
+        event for event in _ledger_events(ledger_path) if event["event"] == "admission"
     ]
     assert [event["request_id"] for event in admission] == ["r1", "r2"]
     assert admission[0]["rate_source"] == "table_capacity"
@@ -1757,9 +1771,7 @@ def test_reserved_rate_returns_to_capacity_after_request_finishes(
     second = _real_request("r2", _hashes(1))
     assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
     admission = [
-        event
-        for event in _ledger_events(ledger_path)
-        if event["event"] == "admission"
+        event for event in _ledger_events(ledger_path) if event["event"] == "admission"
     ]
     assert admission[-1]["request_id"] == "r2"
     assert admission[-1]["rate_source"] == "table_capacity"
@@ -1814,9 +1826,7 @@ def test_recompute_decision_queried_once_per_request(hub):
     """重算结论按请求登记一次，后续调度步不再查询决策服务（D67）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
-    call = FakeDecisionCall(
-        _decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE)
-    )
+    call = FakeDecisionCall(_decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set()),
@@ -1839,9 +1849,7 @@ def test_recompute_decision_cleared_after_request_finished(hub):
     """
     _arm_hub(hub)
     hashes = _hashes(2)
-    call = FakeDecisionCall(
-        _decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE)
-    )
+    call = FakeDecisionCall(_decision_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set()),
@@ -1960,7 +1968,9 @@ def test_deadline_expiry_retract_flows_to_recompute(hub):
     # worker 对 done 计划直报失败：进 failed_recving 与 invalid_block_ids，
     # 引擎按 kv_load_failure_policy=recompute 从截断点重算。
     worker = _worker_connector(hub, _worker_kv_cache_config())
-    worker.register_kv_caches({"layer0": torch.zeros(8, block_bytes, dtype=torch.uint8)})
+    worker.register_kv_caches(
+        {"layer0": torch.zeros(8, block_bytes, dtype=torch.uint8)}
+    )
     worker.bind_connector_metadata(KVFerryConnectorMetadata(loads=(plan,)))
     worker.start_load_kv(None)
 
@@ -2003,7 +2013,9 @@ def test_deadline_abort_waits_at_least_one_transfer_step(hub):
     keys = [h.hex() for h in hashes]
     clock = FakeClock(1000)
     # 决策期限 9900：锚点差值 3000 平移后为 12900，相对预算 8900ms，恒为正。
-    response = decision_pb2.DecisionQueryResponse(action=decision_pb2.DECISION_ACTION_RETRIEVE)
+    response = decision_pb2.DecisionQueryResponse(
+        action=decision_pb2.DECISION_ACTION_RETRIEVE
+    )
     group = response.layer_blocks.add(layer=storage_pb2.BLOCK_LAYER_LOCAL)
     for key in keys:
         entry = group.blocks.add()
@@ -2062,6 +2074,7 @@ def test_deadline_abort_waits_at_least_one_transfer_step(hub):
         ("r1", 10000, 0, False, FETCH_STATUS_FAILED, FETCH_FAILURE_KIND_DEADLINE_MISSED)
     ]
 
+
 # --------------------------------------------------------------- 路径装配
 
 
@@ -2093,6 +2106,7 @@ def test_assembly_rejects_rdma_path(hub):
             lookup=FakeLookup(set()),
             block_size=BLOCK_SIZE,
         )
+
 
 # --------------------------------------------------------------- no_block 观测
 
@@ -2175,6 +2189,7 @@ def test_no_block_tracker_bounded(hub):
     assert len(connector._no_block_seen) == upstream._NO_BLOCK_TRACE_LIMIT
     assert "r0" not in connector._no_block_seen
     assert f"r{total - 1}" in connector._no_block_seen
+
 
 def _ledger_events(path):
     return [
@@ -2390,9 +2405,7 @@ def test_admission_ledger_marks_reserved_rate_source(hub, tmp_path, monkeypatch)
     assert connector.get_num_new_matched_tokens(second, 0) == (4, False)
 
     admission = [
-        event
-        for event in _ledger_events(ledger_path)
-        if event["event"] == "admission"
+        event for event in _ledger_events(ledger_path) if event["event"] == "admission"
     ]
     assert [event["request_id"] for event in admission] == ["r1", "r2"]
     assert admission[0]["rate_source"] == "table_capacity"
@@ -2430,8 +2443,203 @@ def test_recv_buffer_explicit_config_wins_over_kv_pool():
     """P14：显式配置 recv_buffer_mib 时以显式值为准，不按池容量覆盖。"""
     kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
 
-    cfg = upstream._build_transfer_config(
-        {"recv_buffer_mib": 7}, kv_cache_config
-    )
+    cfg = upstream._build_transfer_config({"recv_buffer_mib": 7}, kv_cache_config)
 
     assert cfg.recv_buffer_mib == 7
+
+
+def test_direct_keys_reach_transfer_config():
+    """GDS 直连两键经 kv_connector_extra_config 进 TransferConfig（D244、
+    D245）：开关与池容量按显式值生效。"""
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+
+    cfg = upstream._build_transfer_config(
+        {
+            "direct_read_enabled": False,
+            "direct_hbm_pool_mib": 128,
+            "recv_buffer_mib": 7,
+        },
+        kv_cache_config,
+    )
+
+    assert cfg.direct_read_enabled is False
+    assert cfg.direct_hbm_pool_mib == 128
+
+
+def test_direct_keys_default_when_absent():
+    """直连两键未注入时按缺省生效（D244、D245）：开关 true、池容量走推导。"""
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+
+    cfg = upstream._build_transfer_config({}, kv_cache_config)
+
+    assert cfg.direct_read_enabled is True
+    assert cfg.direct_hbm_pool_mib is None
+
+
+def test_direct_keys_invalid_rejected():
+    """直连两键非法值装配期拒绝（D244、D245）：非布尔与池容量零值。"""
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+
+    with pytest.raises(upstream.ConfigError):
+        upstream._build_transfer_config(
+            {"direct_read_enabled": "true"}, kv_cache_config
+        )
+    with pytest.raises(upstream.ConfigError):
+        upstream._build_transfer_config({"direct_hbm_pool_mib": 0}, kv_cache_config)
+
+
+class _StubReceiptClient:
+    """段 pin 回执客户端桩（D246）：with_addr 记录地址供断言对接。"""
+
+    recorded_addr: str | None = None
+
+    @classmethod
+    def with_addr(cls, addr: str, *, timeout_ms: int = 500) -> "_StubReceiptClient":
+        cls.recorded_addr = addr
+        return cls()
+
+
+def test_assemble_direct_channel_success(monkeypatch):
+    """直连通道装配成功（D245、D247、D251）：定档 gds、判据跳过、读通道与
+    段 pin 回执客户端组装成 DirectChannel。"""
+    monkeypatch.setattr(upstream, "detect_mode", lambda: "gds")
+    reader, pool = object(), object()
+    monkeypatch.setattr(
+        upstream, "assemble_direct_reader", lambda *args, **kwargs: (reader, pool)
+    )
+    monkeypatch.setattr(
+        "kvferry_connector.rdma.StagingReceiptClient", _StubReceiptClient
+    )
+    channel = upstream._assemble_direct_channel(
+        {}, upstream.TransferConfig(), "127.0.0.1:9100", 4096, 8
+    )
+    assert isinstance(channel, upstream.DirectChannel)
+    assert channel.mode == "gds"
+    assert channel.reader is reader
+    assert channel.pool is pool
+    assert channel.receipt is not None
+    assert _StubReceiptClient.recorded_addr == "127.0.0.1:9100"
+
+
+def test_assemble_direct_channel_gate_no_gain(monkeypatch):
+    """判据判无收益退 pinned（D251）：两行 p25 比对不通过返回 None。"""
+    monkeypatch.setattr(upstream, "detect_mode", lambda: "gds")
+    monkeypatch.setattr(
+        upstream,
+        "load_gate_rows",
+        lambda _path: {
+            "nvme-direct": {"bandwidth_gib_s_p25": 1.0},
+            "nvme-staged": {"bandwidth_gib_s_p25": 2.0},
+        },
+    )
+    channel = upstream._assemble_direct_channel(
+        {}, upstream.TransferConfig(), "127.0.0.1:9100", 4096, 8
+    )
+    assert channel is None
+
+
+def test_assemble_direct_channel_mode_unavailable(monkeypatch):
+    """定档 unavailable 退 pinned（D243、D245）：返回 None 记原因。"""
+    monkeypatch.setattr(upstream, "detect_mode", lambda: "unavailable")
+    channel = upstream._assemble_direct_channel(
+        {}, upstream.TransferConfig(), "127.0.0.1:9100", 4096, 8
+    )
+    assert channel is None
+
+
+def test_assemble_direct_channel_disabled_skips_probe(monkeypatch):
+    """开关关闭不探测（D244）：直接返回 None，detect_mode 不被调用。"""
+    monkeypatch.setattr(
+        upstream, "detect_mode", lambda: pytest.fail("detect_mode should not run")
+    )
+    cfg = upstream.TransferConfig(direct_read_enabled=False)
+    assert upstream._assemble_direct_channel({}, cfg, "127.0.0.1:9100", 4096, 8) is None
+
+
+def test_production_assembly_wires_direct_channel(monkeypatch, hub):
+    """生产装配接线（D245、D247、D251）：extra 两键与定档注入下直连通道
+    装配成功进 TransferEngine。"""
+    monkeypatch.setattr(upstream, "detect_mode", lambda: "gds")
+    reader = SimpleNamespace(close=lambda: None)
+    pool = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(
+        upstream, "assemble_direct_reader", lambda *args, **kwargs: (reader, pool)
+    )
+    monkeypatch.setattr(
+        "kvferry_connector.rdma.StagingReceiptClient", _StubReceiptClient
+    )
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+    connector, _ = _make_connector(
+        {"h1"},
+        kv_cache_config=kv_cache_config,
+        extra={
+            "storage_addr": "127.0.0.1:9100",
+            "transfer_addr": "127.0.0.1:9101",
+            "direct_read_enabled": True,
+            "direct_hbm_pool_mib": 1,
+            "recv_buffer_mib": 7,
+        },
+    )
+    engine = connector._transfer_engine
+    try:
+        assert engine is not None
+        assert engine._direct is not None
+        assert engine._direct.mode == "gds"
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_production_assembly_falls_back_on_gate_no_gain(monkeypatch, hub):
+    """生产装配判无收益退 pinned（D251）：引擎装配成功但直连通道为 None。"""
+    monkeypatch.setattr(upstream, "detect_mode", lambda: "gds")
+    monkeypatch.setattr(
+        upstream,
+        "load_gate_rows",
+        lambda _path: {
+            "nvme-direct": {"bandwidth_gib_s_p25": 1.0},
+            "nvme-staged": {"bandwidth_gib_s_p25": 2.0},
+        },
+    )
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+    connector, _ = _make_connector(
+        {"h1"},
+        kv_cache_config=kv_cache_config,
+        extra={
+            "storage_addr": "127.0.0.1:9100",
+            "transfer_addr": "127.0.0.1:9101",
+            "direct_read_enabled": True,
+            "direct_t1_table_path": "/tmp/gate.json",
+            "recv_buffer_mib": 7,
+        },
+    )
+    engine = connector._transfer_engine
+    try:
+        assert engine is not None
+        assert engine._direct is None
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_production_assembly_falls_back_on_mode_unavailable(monkeypatch, hub):
+    """生产装配定档 unavailable 退 pinned（D243、D245）：引擎走既有通路。"""
+    monkeypatch.setattr(upstream, "detect_mode", lambda: "unavailable")
+    kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
+    connector, _ = _make_connector(
+        {"h1"},
+        kv_cache_config=kv_cache_config,
+        extra={
+            "storage_addr": "127.0.0.1:9100",
+            "transfer_addr": "127.0.0.1:9101",
+            "direct_read_enabled": True,
+            "recv_buffer_mib": 7,
+        },
+    )
+    engine = connector._transfer_engine
+    try:
+        assert engine is not None
+        assert engine._direct is None
+    finally:
+        if engine is not None:
+            engine.close()

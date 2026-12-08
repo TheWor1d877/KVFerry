@@ -169,9 +169,7 @@ def summarize_round(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     """
     metrics = _metrics()
     pinned = [
-        row
-        for row in rows
-        if str(row.get("staging", STAGING_PINNED)) == STAGING_PINNED
+        row for row in rows if str(row.get("staging", STAGING_PINNED)) == STAGING_PINNED
     ]
     pageable = [
         row

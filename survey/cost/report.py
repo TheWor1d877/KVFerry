@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """把 cost.json 汇总成 Markdown，换算 3.8 GiB 与 30K token。"""
+
 import argparse
 import json
 from pathlib import Path
@@ -11,14 +12,17 @@ TARGET_TOKENS = 30000
 
 
 def latest_cost(base):
-    files = sorted(base.rglob("cost.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted(
+        base.rglob("cost.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    )
     return files[0] if files else None
 
 
 def main():
     ap = argparse.ArgumentParser(description="代价表汇总")
-    ap.add_argument("--input", default=str(ROOT / "survey/results"),
-                    help="搜索 cost.json 的根目录")
+    ap.add_argument(
+        "--input", default=str(ROOT / "survey/results"), help="搜索 cost.json 的根目录"
+    )
     ap.add_argument("--kv-gib", type=float, default=TARGET_GIB)
     ap.add_argument("--tokens", type=int, default=TARGET_TOKENS)
     args = ap.parse_args()
@@ -62,7 +66,11 @@ def main():
     else:
         lines.append(f"- 未测：{nvme.get('原因', '未提供 --nvme-path')}")
 
-    recompute = round(2.0 * params_b * 1e9 * args.tokens / (tflops * 1e12), 2) if tflops else None
+    recompute = (
+        round(2.0 * params_b * 1e9 * args.tokens / (tflops * 1e12), 2)
+        if tflops
+        else None
+    )
     lines += [
         "",
         "## 重算",

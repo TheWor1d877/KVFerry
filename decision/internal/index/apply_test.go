@@ -56,7 +56,7 @@ func TestFiveKindsUpdateIndex(t *testing.T) {
 	if _, ok := ix.Lookup("node-1", "hash-c"); ok {
 		t.Fatal("hash-c must be removed after local evict")
 	}
-	// hash-a 登记已是远端，本机段回收的 evict(local) 不注销远端登记（D50）。
+	// hash-a 登记已是远端，同主机段回收的 evict(local) 不注销远端登记（D50）。
 	if !ap.Apply(ev(KindEvict, "node-1", 7, "hash-a", api.BlockLayer_BLOCK_LAYER_LOCAL)) {
 		t.Fatal("evict must be applied")
 	}
@@ -69,7 +69,7 @@ func TestFiveKindsUpdateIndex(t *testing.T) {
 }
 
 // TestEvictDifferentLayerKeepsRecord 覆盖 evict 只注销与事件 layer 同层的登记（D47、D50）：
-// demote(remote) 把登记层位转远端后，本机段回收的 evict(local) 保留远端登记，查询仍命中。
+// demote(remote) 把登记层位转远端后，同主机段回收的 evict(local) 保留远端登记，查询仍命中。
 func TestEvictDifferentLayerKeepsRecord(t *testing.T) {
 	ix := New()
 	ap := NewApplier(ix)
@@ -91,7 +91,7 @@ func TestEvictDifferentLayerKeepsRecord(t *testing.T) {
 	}
 }
 
-// TestEvictSameLayerDeletesRecord 覆盖普通本机驱逐删 local 登记（D47，防回归）。
+// TestEvictSameLayerDeletesRecord 覆盖普通本地驱逐删 local 登记（D47，防回归）。
 func TestEvictSameLayerDeletesRecord(t *testing.T) {
 	ix := New()
 	ap := NewApplier(ix)

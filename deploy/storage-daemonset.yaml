@@ -115,8 +115,8 @@ spec:
         - name: config-out
           emptyDir: {}
         - name: data-dir
-          # hostPath 直挂本机 NVMe 挂载点下的数据目录：部署时把该目录建在 NVMe 分区的
-          # 挂载点内（如 /mnt/nvme0/kvferry），保证段文件写在本机 NVMe（D55）。
+          # hostPath 直挂同主机 NVMe 挂载点下的数据目录：部署时把该目录建在 NVMe 分区的
+          # 挂载点内（如 /mnt/nvme0/kvferry），保证段文件写在同主机 NVMe（D55）。
           # 滚动升级重挂同一目录，口径一致时段区保留（D55，见清单头注）。
           hostPath:
             path: /var/lib/kvferry

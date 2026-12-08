@@ -161,8 +161,10 @@ def base_group_of(group: str) -> str:
 
 
 def _iso(timestamp: float | None = None) -> str:
-    return datetime.fromtimestamp(timestamp or time.time()).astimezone().isoformat(
-        timespec="milliseconds"
+    return (
+        datetime.fromtimestamp(timestamp or time.time())
+        .astimezone()
+        .isoformat(timespec="milliseconds")
     )
 
 
@@ -175,7 +177,9 @@ def check_gateway(endpoint: str | None) -> str:
     try:
         response = __import__("httpx").get(f"{base}/health", timeout=5.0)
     except Exception as exc:
-        raise GatewayError(f"网关端点不可达: {base}（{type(exc).__name__}: {exc}）") from exc
+        raise GatewayError(
+            f"网关端点不可达: {base}（{type(exc).__name__}: {exc}）"
+        ) from exc
     if response.status_code >= 400:
         raise GatewayError(
             f"网关端点健康检查失败: {base}/health 返回 HTTP {response.status_code}"
@@ -343,9 +347,7 @@ def _group_transfer_config(
             "kv_connector_extra_config": {"cpu_bytes_to_use": budget},
         }
     if group in KVFERRY_CONNECTOR_GROUPS:
-        return _kvferry_connector_transfer(
-            group, kv_pool_gib=kv_pool_gib, tier=tier
-        )
+        return _kvferry_connector_transfer(group, kv_pool_gib=kv_pool_gib, tier=tier)
     return None
 
 
@@ -662,7 +664,9 @@ def start_engine(
     save_registry(tier, registry)
     try:
         for proc in procs:
-            _wait_health(int(proc["port"]), int(proc["pid"]), config.DEFAULT_HEALTH_TIMEOUT_S)
+            _wait_health(
+                int(proc["port"]), int(proc["pid"]), config.DEFAULT_HEALTH_TIMEOUT_S
+            )
     except Exception:
         _stop_pids(procs)
         try:
@@ -682,9 +686,7 @@ def reset_storage(endpoint: str) -> None:
     import httpx
 
     try:
-        response = httpx.post(
-            f"{endpoint.rstrip('/')}/admin/reset", timeout=30.0
-        )
+        response = httpx.post(f"{endpoint.rstrip('/')}/admin/reset", timeout=30.0)
     except Exception as exc:
         raise DependencyError(
             f"存储层复位失败: {endpoint}（{type(exc).__name__}: {exc}）"
@@ -758,7 +760,9 @@ def reset_engine(
     save_registry(tier, registry)
     try:
         for proc in procs:
-            _wait_health(int(proc["port"]), int(proc["pid"]), config.DEFAULT_HEALTH_TIMEOUT_S)
+            _wait_health(
+                int(proc["port"]), int(proc["pid"]), config.DEFAULT_HEALTH_TIMEOUT_S
+            )
     except Exception:
         _stop_pids(procs)
         raise
@@ -885,9 +889,7 @@ async def _send_one(
         ) as response:
             if response.status_code >= 400:
                 body = await response.aread()
-                raise RuntimeError(
-                    f"HTTP {response.status_code}: {body[:200]!r}"
-                )
+                raise RuntimeError(f"HTTP {response.status_code}: {body[:200]!r}")
             async for raw_line in response.aiter_lines():
                 if not raw_line or not raw_line.startswith("data:"):
                     continue
@@ -962,9 +964,7 @@ async def _replay(
     t0 = sampler.t0
     stop = asyncio.Event()
     sample_task = asyncio.create_task(_sample_loop(sampler, logger, samples, stop))
-    semaphore = (
-        asyncio.Semaphore(spec.max_inflight) if spec.max_inflight > 0 else None
-    )
+    semaphore = asyncio.Semaphore(spec.max_inflight) if spec.max_inflight > 0 else None
     limits = __import__("httpx").Limits(
         max_connections=None, max_keepalive_connections=None
     )
@@ -1293,9 +1293,7 @@ def _summarize(
     }
 
 
-def judge_pressure(
-    samples: list[dict[str, Any]], load_tier: str
-) -> dict[str, Any]:
+def judge_pressure(samples: list[dict[str, Any]], load_tier: str) -> dict[str, Any]:
     engine_start = None
     for sample in samples:
         queue = sample.get("queue_len")
@@ -1313,13 +1311,13 @@ def judge_pressure(
         sample
         for sample in samples
         if engine_start is None
-        or engine_start <= float(sample.get("t_rel_s", 0.0)) <= engine_start + window_len
+        or engine_start
+        <= float(sample.get("t_rel_s", 0.0))
+        <= engine_start + window_len
     ]
     if not window:
         return {"ok": False, "reason": "没有采样", "window_samples": 0}
-    valid = [
-        sample for sample in window if sample.get("queue_len") is not None
-    ]
+    valid = [sample for sample in window if sample.get("queue_len") is not None]
     missing_samples = len(window) - len(valid)
     if not valid:
         # 采样抓取全失败不判整轮无效（P12）：标注为过程检查，busy_ratio 与
@@ -1376,10 +1374,7 @@ def judge_pressure(
         and compressed
         and busy_ratio < config.HIGH_LOAD_MIN_BUSY_RATIO
     ):
-        note = (
-            f"压缩切片：窗口 {actual:.1f} 秒，队列非空占比 "
-            f"{busy_ratio * 100:.1f}%"
-        )
+        note = f"压缩切片：窗口 {actual:.1f} 秒，队列非空占比 {busy_ratio * 100:.1f}%"
         existing = result.get("process_check")
         result["process_check"] = f"{existing}；{note}" if existing else note
     return result
@@ -1417,7 +1412,7 @@ def judge_saturation(samples: list[dict[str, Any]]) -> dict[str, Any]:
             connections is not None
             and float(connections) >= config.LOADGEN_CONNECTION_SAT
         )
-        if (cpu_sat or conn_sat):
+        if cpu_sat or conn_sat:
             sat_streak = sat_streak + 1
             if sat_streak == 1:
                 sat_first = moment
@@ -1499,7 +1494,9 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         raise EngineError(
             f"轨迹模型档 {meta.get('model_tier')} 与本次 {spec.tier} 不一致，重新生成轨迹"
         )
-    run_dir = config.round_dir(spec.tier, spec.group, spec.cell.cell_id, spec.mode, spec.rep)
+    run_dir = config.round_dir(
+        spec.tier, spec.group, spec.cell.cell_id, spec.mode, spec.rep
+    )
     ensure_round_dir_available(run_dir)
     record.init_round_tables(run_dir)
     identity = {
@@ -1550,9 +1547,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
     )
     # 重叠执行度量（D101/D102）：三时刻落盘表有行时逐请求标注占比并出
     # 轮级聚合与 pinned/pageable 分报；无行时字段不进 metrics（未采集）。
-    ttft_by_request = {
-        str(item["request_id"]): item.get("ttft_ms") for item in results
-    }
+    ttft_by_request = {str(item["request_id"]): item.get("ttft_ms") for item in results}
     metrics.update(overlap_groups.collect_round_metrics(run_dir, ttft_by_request))
     planned_ids = {_request_id(spec, index) for index in range(len(requests))}
     drill = collect_drill_events(gateway, run_dir, planned_ids, logger)
@@ -1611,7 +1606,6 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         "cost_table_signature": signature_check,
         "hit_recovery_params": config.hit_recovery_params(),
         "bench_code_version": config.bench_code_version(),
-
         "machine": machine,
         "baseline": config.baseline_snapshot(spec.kv_pool_gib),
         "gateway": gateway,

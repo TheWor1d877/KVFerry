@@ -114,7 +114,7 @@ latest_cost_table_version() { # latest_cost_table_version <表库源目录>
   ls -1 "$1" 2>/dev/null | sort | tail -1 || true
 }
 
-# port_listening 判断本机端口是否已有监听：优先 ss 查 LISTEN 套接字，无 ss
+# port_listening 判断本地端口是否已有监听：优先 ss 查 LISTEN 套接字，无 ss
 # 时退回 /proc/net/tcp 与 tcp6 的状态 0A（LISTEN），返回 0 即占用。
 port_listening() { # port_listening <端口>
   local port="$1"
@@ -386,7 +386,7 @@ stage_gpu() {
     build_device_plugin_image
   fi
   echo "cluster: 安装 GPU device plugin（D223）"
-  # 镜像先导入集群节点再 apply：nvidia/k8s-device-plugin:v0.20.2 是本机构建
+  # 镜像先导入集群节点再 apply：nvidia/k8s-device-plugin:v0.20.2 是宿主机构建
   # 的非上游发布 tag，节点拉不到远端镜像，漏导入即 ImagePullBackOff。
   kind load docker-image "$DEVICE_PLUGIN_IMAGE" --name "$CLUSTER_NAME" \
     || die_stage "GPU 装置" "kind load device plugin 镜像失败"

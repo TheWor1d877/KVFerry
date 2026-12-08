@@ -84,14 +84,15 @@ class LayeredPlan:
             raise ValueError(f"未知跑法: {self.mode}（取值 cold/warm）")
 
 
-
 def assert_group_counts_equal(
     counts: dict[str, int], *, cell_id: str, rep: int
 ) -> None:
     """两臂同 rep 的请求完成数一致：同一轨迹同一起点，完成数不一致说明
     装配或负载异常，对照不成立。"""
     if len(set(counts.values())) > 1:
-        detail = "、".join(f"{group}={count}" for group, count in sorted(counts.items()))
+        detail = "、".join(
+            f"{group}={count}" for group, count in sorted(counts.items())
+        )
         raise LayeredCheckError(
             f"两臂 rep {rep} 请求完成数不一致（格 {cell_id}）: {detail}"
         )
@@ -127,9 +128,7 @@ def _last_lifecycle(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     已结束，不再向前取。
     """
     register_indexes = [
-        index
-        for index, event in enumerate(events)
-        if event.get("event") == "register"
+        index for index, event in enumerate(events) if event.get("event") == "register"
     ]
     if register_indexes:
         start = register_indexes[-1]
@@ -142,11 +141,9 @@ def _last_lifecycle(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 break
         return events[start:]
     admission_indexes = [
-        index
-        for index, event in enumerate(events)
-        if event.get("event") == "admission"
+        index for index, event in enumerate(events) if event.get("event") == "admission"
     ]
-    return events[admission_indexes[-1]:] if admission_indexes else events
+    return events[admission_indexes[-1] :] if admission_indexes else events
 
 
 def summarize_ledger(
@@ -515,9 +512,7 @@ def make_engine_hook(plan: LayeredPlan) -> ENGINE_HOOK:
 
     def hook(cell: config.Cell, group: str, rep: int) -> None:
         keep_storage = plan.share_warmup and group != first_group
-        run_dir = config.round_dir(
-            plan.tier, group, cell.cell_id, plan.mode, rep
-        )
+        run_dir = config.round_dir(plan.tier, group, cell.cell_id, plan.mode, rep)
         ledger_path = run_dir / "connector_ledger.jsonl"
         if rep == 1:
             loadgen.start_engine(
@@ -735,9 +730,9 @@ def build_estimate_section(plan: LayeredPlan) -> dict[str, Any]:
     try:
         requests_by_cell: dict[str, list[dict[str, Any]]] = {}
         for cell in plan.cells:
-            trace_file = plan.trace_overrides.get(
-                cell.cell_id
-            ) or config.trace_path(plan.tier, cell.cell_id)
+            trace_file = plan.trace_overrides.get(cell.cell_id) or config.trace_path(
+                plan.tier, cell.cell_id
+            )
             _, requests = loadgen.load_trace(trace_file)
             requests_by_cell[cell.cell_id] = requests
         return layer_estimate.build_estimate_section(requests_by_cell)

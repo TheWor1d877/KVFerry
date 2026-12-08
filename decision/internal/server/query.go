@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -97,6 +98,12 @@ func WithPassive(a passive.Aggregator) QueryOption {
 // WithRecorder 注入决策记录写入器（D84、D93），回填报文写回对应记录行（D85、R55）。
 func WithRecorder(r *record.Writer) QueryOption {
 	return func(s *DecisionService) { s.rec = r }
+}
+
+// WithPinLedger 注入 pin 变更账本（D255）：决策算账产出 pin 状态变更时经它登记，
+// 变更随下一次心跳响应下发（R25）。未注入时不登记。
+func WithPinLedger(l *PinLedger) QueryOption {
+	return func(s *DecisionService) { s.pins = l }
 }
 
 // WithFallback 注入退回状态机（D74）：仲裁结果经状态机仲裁后返回，退回窗口内
@@ -204,7 +211,7 @@ func WithStepTimeCache(c *StepTimeCache) QueryOption {
 
 // WarmupCosts 把代价表取回耗时查询适配成升温收益算式注入点（D81）：收益里的
 // 远层取回耗时按装配期 transfer_path 行取值（R117），搬运耗时按升温所走 TCP 路
-// 径的 tcp-remote 行取值（R117），近层按本机 NVMe 直读路径行（D89 本机口径、
+// 径的 tcp-remote 行取值（R117），近层按同主机 NVMe 直读路径行（D89 同主机口径、
 // R57），整批字节按线性加固定开销计秒；缺行返回 false（D92）。tables 为表快照
 // 源（D186），每次查询取当前快照表；快照无表时各路查询都缺行。
 func WarmupCosts(tables CostSnapshotSource, tp arbitrate.TransferPath, topo arbitrate.Topology) warmup.CostSource {
@@ -233,9 +240,10 @@ func (w warmupTables) fetch(path arbitrate.Path, totalBytes int64) (float64, boo
 }
 
 // RemoteFetchSec 返回收益算式的远层取回耗时（D81），按装配期 transfer_path 行
-// 取值（R117）：跨机登记块的取回表行随装配期路径与拓扑映射（D183）。
+// 取值（R117）：跨机登记块的取回表行随装配期路径与拓扑映射（D183），映射不随
+// 直连定档改变（D249），direct 参数传装配缺省 disabled。
 func (w warmupTables) RemoteFetchSec(totalBytes int64) (float64, bool) {
-	return w.fetch(arbitrate.PathOfLayer(true, w.tp, w.topo), totalBytes)
+	return w.fetch(arbitrate.PathOfLayer(true, w.tp, w.topo, arbitrate.DirectDisabled), totalBytes)
 }
 
 // MoveFetchSec 返回升温搬运所走 TCP 路径的整批取回耗时（D105），搬运耗时按
@@ -327,6 +335,11 @@ type DecisionService struct {
 	retEvents      retention.Writer   // 驱逐事件表写入器（D86），未注入时事件只打点不落盘
 	sink           *SinkDispatcher    // sink_remote 指令下发模块（D76），保留查询沉远层块哈希经它发到存储节点端点
 	retDefault     bool               // 保留决策入口是否为缺省自建，供样本源归一
+	pins           *PinLedger         // pin 变更账本（D255），未注入时不登记
+	pinMu          sync.Mutex
+	pinSnapshots   map[string]*pinSnapshotEntry // 会话期望 pin 快照（D255），差分登记用，按最后登记时刻清理（D256）
+	pinNow         func() time.Time             // 快照清理时钟（D256），缺省 time.Now，测试注入假时钟
+	pinLastSweep   time.Time                    // 上次快照清扫时刻（D256），登记路径限频触发用
 
 	queryTotal    *prometheus.CounterVec // 决策查询计数（D162），action 标签
 	queryDuration prometheus.Histogram   // 决策查询耗时分布（D163）
@@ -349,6 +362,8 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 		ret:          retention.NewDecider(retention.Options{}),
 		retDefault:   true,
 		passiveMeter: passive.NewMeter(nil),
+		pinSnapshots: make(map[string]*pinSnapshotEntry),
+		pinNow:       time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -535,6 +550,9 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if req.GetMustFetch() {
 		s.missOnQuery(req, resp, bypass, bypassMissed, trigger, tableVersion)
 	}
+	// 会话 pin 状态变更登记（D255）：动作取回时以同主机层命中块差分登记进 pin 变更
+	// 账本，变更随下一次心跳响应下发（R25）。
+	s.registerPins(req, resp)
 	// prefix_depth 以 Entries 记命中深度块数（D67）；档位读数从仲裁取当次算账
 	// 用的读数（D116），占位裁决未提供 GearCostSource 时不带档位字段。
 	logFields := telemetry.Fields{
@@ -924,6 +942,134 @@ func fetchStatusLabel(v api.FetchStatus) string {
 	}
 }
 
+// pinSnapshotTTL 是会话快照条目自最后登记起的保留时长（D256）：超期无更新的
+// 会话快照从表内清除。
+const pinSnapshotTTL = 10 * time.Minute
+
+// pinSnapshotCap 是快照会话数上限（D256）：超出时按最久未更新清理到上限内。
+const pinSnapshotCap = 10000
+
+// pinSnapshotSweepInterval 是快照清扫的触发间隔（D256）：登记路径按该间隔限频
+// 发起异步清扫，避免逐请求遍历全表。
+const pinSnapshotSweepInterval = time.Minute
+
+// pinSnapshotEntry 是单会话快照：期望 pin 块集合与最后登记时刻（D256 的 TTL 与
+// 上限清理按该时刻判定，差分登记每轮刷新）。
+type pinSnapshotEntry struct {
+	blocks map[string]struct{}
+	seen   time.Time
+}
+
+// registerPins 按会话登记 pin 状态变更（D255）：动作是取回时本轮响应的同主机层
+// 命中块构成会话期望 pin 快照，与该会话上轮快照差分——新增块登记 pin、退出块
+// 登记 release；快照表同步更新，PinLedger 登记在独立执行体执行，不阻塞决策响
+// 应路径。must_fetch 只落决策记录与违约清单（D126），不产 pin 变更。未注入账
+// 本或会话为空时不登记。
+func (s *DecisionService) registerPins(req *api.DecisionQueryRequest, resp *api.DecisionQueryResponse) {
+	if s.pins == nil || req.GetSession() == "" {
+		return
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		return
+	}
+	snapshot := make(map[string]struct{})
+	for _, lb := range resp.GetLayerBlocks() {
+		if lb.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
+			continue
+		}
+		for _, e := range lb.GetBlocks() {
+			snapshot[e.GetBlockHash()] = struct{}{}
+		}
+	}
+	session := req.GetSession()
+	now := s.pinNow()
+	s.pinMu.Lock()
+	prev := s.pinSnapshots[session]
+	var prevBlocks map[string]struct{}
+	if prev != nil {
+		prevBlocks = prev.blocks
+	}
+	var added, removed []string
+	for hash := range snapshot {
+		if _, ok := prevBlocks[hash]; !ok {
+			added = append(added, hash)
+		}
+	}
+	for hash := range prevBlocks {
+		if _, ok := snapshot[hash]; !ok {
+			removed = append(removed, hash)
+		}
+	}
+	s.pinSnapshots[session] = &pinSnapshotEntry{blocks: snapshot, seen: now}
+	// 清扫限频触发（D256）：距上次清扫超过间隔才在本次登记的异步路径发起清扫，
+	// 判定与上次清扫时刻的更新在同一临界区完成，并发登记只触发一个清扫执行体。
+	sweep := now.Sub(s.pinLastSweep) >= pinSnapshotSweepInterval
+	if sweep {
+		s.pinLastSweep = now
+	}
+	s.pinMu.Unlock()
+	// 差分登记异步执行（D255）：登记不阻塞决策响应路径，pin 变更随下一次心跳
+	// 响应下发（R25）。PinTtlS 取 0，节点按 pin_ttl_s 缺省口径给有效期。快照
+	// 清扫同在异步路径执行（D256），不阻塞决策响应。
+	go func() {
+		for _, hash := range added {
+			s.pins.Pin(hash, 0)
+		}
+		for _, hash := range removed {
+			s.pins.Unpin(hash)
+		}
+		if sweep {
+			s.sweepPinSnapshots()
+		}
+	}()
+}
+
+// sweepPinSnapshots 清理会话快照（D256）：最后登记超过 TTL 的条目删除；余量超
+// 上限时按最后登记时刻从最旧删到上限内。由登记路径在异步执行体触发，不阻塞决策
+// 响应；有清理产出时按清理动作打点。
+func (s *DecisionService) sweepPinSnapshots() {
+	now := s.pinNow()
+	s.pinMu.Lock()
+	expired := 0
+	for session, e := range s.pinSnapshots {
+		if now.Sub(e.seen) >= pinSnapshotTTL {
+			delete(s.pinSnapshots, session)
+			expired++
+		}
+	}
+	capped := 0
+	if len(s.pinSnapshots) > pinSnapshotCap {
+		type seenEntry struct {
+			session string
+			seen    time.Time
+		}
+		all := make([]seenEntry, 0, len(s.pinSnapshots))
+		for session, e := range s.pinSnapshots {
+			all = append(all, seenEntry{session: session, seen: e.seen})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].seen.Before(all[j].seen) })
+		for i := 0; i < len(all)-pinSnapshotCap; i++ {
+			delete(s.pinSnapshots, all[i].session)
+			capped++
+		}
+	}
+	s.pinMu.Unlock()
+	if expired > 0 {
+		s.log.Info("pin snapshot ttl sweep", telemetry.Fields{
+			Entries: int64(expired),
+			Reason:  "snapshot_ttl_expired",
+			Result:  "cleared",
+		})
+	}
+	if capped > 0 {
+		s.log.Info("pin snapshot cap sweep", telemetry.Fields{
+			Entries: int64(capped),
+			Reason:  "snapshot_cap_lru",
+			Result:  "cleared",
+		})
+	}
+}
+
 // missOnQuery 判 must_fetch 请求本次决策的承诺违约并落违约事件清单（D126）：
 // 旁路注入重算与旁路取回枚举不可行退回重算同记 bypass 注入，表缺失退回覆盖
 // 次之，形态不可取回第三；重算代价按命中段块数乘单块 token 数折算，档位记
@@ -1123,7 +1269,7 @@ func actionFromArbitration(a arbitrate.Action) api.DecisionAction {
 	}
 }
 
-// layerFromArbitration 把来源层路径转成块层位（D68）：本机路径记近层，跨机路径
+// layerFromArbitration 把来源层路径转成块层位（D68）：同主机路径记近层，跨机路径
 // 记远层——tcp-remote 与两条跨机 RDMA 行（rdma-hbm、rdma-pinned）都是跨机路径
 // （D183）。
 func layerFromArbitration(p arbitrate.Path) storageapi.BlockLayer {

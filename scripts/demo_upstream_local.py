@@ -228,10 +228,10 @@ def main() -> int:
         engine = DemoEngine(
             send_delay_s=0.0 if args.scenario == "hit" else args.send_delay
         )
-        hub.bind_transfer(
-            registrar=DemoRegistrar(engine), fetch=engine, lookup=lookup
-        )
-        extra_config = {"deadline_ms": 30000 if args.scenario == "hit" else args.deadline_ms}
+        hub.bind_transfer(registrar=DemoRegistrar(engine), fetch=engine, lookup=lookup)
+        extra_config = {
+            "deadline_ms": 30000 if args.scenario == "hit" else args.deadline_ms
+        }
 
     llm = LLM(
         model=args.model,
@@ -284,7 +284,9 @@ def main() -> int:
     print(f"transfer_sent={len(engine.sent)} done_events={len(engine.dones)}")
 
     if args.scenario == "hit":
-        failed = [event.failed_block_ids for event in engine.dones if event.failed_block_ids]
+        failed = [
+            event.failed_block_ids for event in engine.dones if event.failed_block_ids
+        ]
         assert lookup.hit_prefixes and max(lookup.hit_prefixes) > 0, "命中未发生"
         assert engine.sent, "命中块未登记传输"
         assert not failed, f"命中路径出现失败集合: {failed}"
@@ -295,7 +297,9 @@ def main() -> int:
     assert engine.dones, "撤读路径没有产出 D61 事件"
     event = engine.dones[-1]
     assert event.failed_block_ids, "撤读未把在飞块置失败"
-    assert event.prefix_depth == 0, f"截断点应为第一个失败块，prefix_depth={event.prefix_depth}"
+    assert event.prefix_depth == 0, (
+        f"截断点应为第一个失败块，prefix_depth={event.prefix_depth}"
+    )
     same = out1[0].outputs[0].text == out2[0].outputs[0].text
     print(
         f"result=retract_path_ok failed_blocks={len(event.failed_block_ids)} "

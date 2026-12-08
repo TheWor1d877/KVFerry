@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """代价表基准：本地拷贝、NVMe 取回、重算代理、并发干扰。"""
+
 import argparse
 import csv
 import json
@@ -99,7 +100,9 @@ def main():
                     f.close()
 
             nvme_s = timed(torch, nvme_round, args.iters)
-            nvme_gib_s = (read_total * args.iters) / nvme_s / 1024**3 if nvme_s else None
+            nvme_gib_s = (
+                (read_total * args.iters) / nvme_s / 1024**3 if nvme_s else None
+            )
             nvme = {
                 "状态": "实测",
                 "文件": str(path),
@@ -149,14 +152,22 @@ def main():
         "主机名": socket.gethostname(),
         "设备": torch.cuda.get_device_name(args.device),
         "参数": {
-            "kv_gib": args.kv_gib, "block_mib": args.block_mib, "iters": args.iters,
-            "matmul": side, "params_b": args.params_b, "tokens": args.tokens,
+            "kv_gib": args.kv_gib,
+            "block_mib": args.block_mib,
+            "iters": args.iters,
+            "matmul": side,
+            "params_b": args.params_b,
+            "tokens": args.tokens,
         },
-        "local_copy": {"gib_s": round(copy_gib_s, 3), "sec_per_gib": round(copy_sec_per_gib, 3)
-                       if copy_sec_per_gib else None},
+        "local_copy": {
+            "gib_s": round(copy_gib_s, 3),
+            "sec_per_gib": round(copy_sec_per_gib, 3) if copy_sec_per_gib else None,
+        },
         "nvme": nvme,
-        "recompute": {"tflops": round(tflops, 2), "recompute_s": round(recompute_s, 2)
-                      if recompute_s else None},
+        "recompute": {
+            "tflops": round(tflops, 2),
+            "recompute_s": round(recompute_s, 2) if recompute_s else None,
+        },
         "interference": {
             "copy_alone_s": round(calc_alone_s, 4),
             "calc_alone_s": round(calc_n_s, 4),
@@ -167,7 +178,11 @@ def main():
     }
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = Path(args.out) if args.out else ROOT / "survey/results" / socket.gethostname() / stamp / "cost"
+    out = (
+        Path(args.out)
+        if args.out
+        else ROOT / "survey/results" / socket.gethostname() / stamp / "cost"
+    )
     out.mkdir(parents=True, exist_ok=True)
     (out / "cost.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
 

@@ -36,9 +36,7 @@ def bench():
     sys.modules["config"] = bench_config
     try:
         record = _load_bench_module("bench_record_m5", "record.py")
-        overlap_groups = _load_bench_module(
-            "bench_overlap_groups", "overlap_groups.py"
-        )
+        overlap_groups = _load_bench_module("bench_overlap_groups", "overlap_groups.py")
         run = _load_bench_module("bench_run_m5", "run.py")
         yield SimpleNamespace(
             config=bench_config,
@@ -114,7 +112,9 @@ def test_groups_share_same_trace(bench):
     # 两组共用同一批轨迹（D102）：轨迹按 tier 与格生成，不按组区分。
     og = bench.overlap_groups
     cell = "p0-lenshort-low"
-    assert og.shared_trace_path("overlap", "S", cell) == bench.config.trace_path("S", cell)
+    assert og.shared_trace_path("overlap", "S", cell) == bench.config.trace_path(
+        "S", cell
+    )
     assert og.shared_trace_path("overlap", "S", cell) == og.shared_trace_path(
         "serial", "S", cell
     )
@@ -284,9 +284,7 @@ def test_collect_round_metrics_end_to_end(bench, tmp_path):
     bench.record.append_jsonl(
         run_dir / "steps.jsonl", {"monotonic_ms": 340, "step_ms": 60}
     )
-    summary = og.collect_round_metrics(
-        run_dir, {"r1": 120.0, "r2": 240.0, "r3": 90.0}
-    )
+    summary = og.collect_round_metrics(run_dir, {"r1": 120.0, "r2": 240.0, "r3": 90.0})
     assert summary["overlap_collected"] is True
     # pinned 口径两行按窗口时长加权（D101）：r1 重叠行 140/200=0.7 与 r2 串行
     # 行 0/200=0，轮值 (140+0)/(200+200)=0.35；pageable 行单行 0.7。

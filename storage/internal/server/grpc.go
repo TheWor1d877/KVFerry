@@ -17,6 +17,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
+	"github.com/TheWor1d877/KVFerry/storage/internal/transfer"
 )
 
 // Deps 聚合 BlockStore 服务依赖，main 装配注入（D40）。
@@ -33,12 +34,22 @@ type Deps struct {
 	// Pins 是 pin 表实例，请求带 pin 时块写入完成后把键写进清单并落盘（R34）；
 	// 取 nil 时 pin 请求被忽略，写入照常成功。
 	Pins *pin.Table
-	// Remote 是远端块服务客户端（D50）：本机未命中时按环取远端，远端不可达或读失败
+	// Remote 是远端块服务客户端（D50）：本地未命中时按环取远端，远端不可达或读失败
 	// 按未命中返回（D51）；取 nil 时行为与不启用远端块服务一致（D42）。
 	Remote *remote.Client
 	// Sink 是下沉触发编排入口（D76）：保留决策指定的块哈希到达时同步执行节点侧
 	// 下沉流程（D50）；取 nil 时端点按受理完成返回，不触发下沉（D42）。
 	Sink func(blockHash string)
+	// SaveLimiter 是 save 写入限速器（R33）：save 写速率按静态能力表写方向
+	// p25 带宽乘 save_rate_ratio 的比例口径受限，速率由装配按该口径折算注入；
+	// 取 nil 或限速关闭时写入按盘能力执行。
+	SaveLimiter *transfer.Limiter
+	// Direct 是直读定档开关（D252）：true 时 LookupBlocks 直读命中项携 segment_path
+	// 与现算 source_crc 并对段加读 pin；false 时命中项不携两字段不 pin 段。
+	Direct bool
+	// PinGrace 是段 pin 超期宽限（D254）：直读命中的段 pin 以该宽限为 TTL，
+	// 超期由 pin 清扫释放。
+	PinGrace time.Duration
 	// Staging 为 true 时 LookupBlocks 命中块先暂存进读缓存并 pin，暂存完成才回注册
 	// 地址与 rkey（D182、D184）；false 时按 TCP 口径只回偏移与长度。
 	Staging bool
@@ -132,6 +143,12 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 		return nil, status.Error(block.MapError(err), err.Error())
 	}
 
+	// 写入限速（R33）：save 写速率按比例口径受限，取令牌在校验之后落盘之前，
+	// 校验失败的块不占限速配额；限速器未注入或关闭时写入按盘能力执行。
+	if s.deps.SaveLimiter != nil {
+		s.deps.SaveLimiter.Take(len(data))
+	}
+
 	seq, isNew, err := s.deps.Store.Put(hash, data)
 	if err != nil {
 		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), err.Error(), traceID))
@@ -220,7 +237,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 
 	data, seq, err := s.deps.Store.Get(hash)
 	if err != nil {
-		// 本机未命中且启用远端块服务时按环取远端（D50）：远端不可达或读失败按未命中返回，
+		// 本地未命中且启用远端块服务时按环取远端（D50）：远端不可达或读失败按未命中返回，
 		// 不重试其他节点（D51）；CRC 失败与段损坏类数据错误不转远端（D46）。
 		if s.deps.Remote != nil && isLocalMiss(err) {
 			if rdata, ok := s.deps.Remote.GetRemote(ctx, hash); ok {
@@ -270,7 +287,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 }
 
 // SinkBlock 触发节点侧下沉流程（D76）：入口把请求携带的块哈希交给下沉编排（D50），
-// 同步执行完成后按受理完成返回；本机无该块或下沉失败不回传错误，结果经既有事件
+// 同步执行完成后按受理完成返回；本地无该块或下沉失败不回传错误，结果经既有事件
 // 链路上报（D47、D51）。编排未接线时同样按受理完成返回（D42）。
 func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api.SinkBlockResponse, error) {
 	start := time.Now()
@@ -291,7 +308,7 @@ func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api
 	return &api.SinkBlockResponse{}, nil
 }
 
-// isLocalMiss 判定本机读失败是否为未命中（D50）：映射无键与段被回收复用两类转远端，
+// isLocalMiss 判定本地读失败是否为未命中（D50）：映射无键与段被回收复用两类转远端，
 // CRC 失败与段损坏等数据错误不转（D46、D51）。
 func isLocalMiss(err error) bool {
 	return errors.Is(err, segment.ErrNotFound) || errors.Is(err, segment.ErrHashMismatch)

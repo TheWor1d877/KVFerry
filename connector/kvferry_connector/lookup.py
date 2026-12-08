@@ -24,7 +24,8 @@ class LookupResult:
     RDMA 路径命中项另携注册内存地址与 rkey，暂存完成才回地址（D184）；
     source_crc 是随地址交换捎带的源端 CRC（D200），主机中转档在落点完成时对
     整块比对一次，直落显存档 CPU 不接触数据不做整块比对，链路层 CRC 兜底
-    （R118）。
+    （R118）。segment_path 是直读命中项的段文件路径（D246），非直读定档或
+    开关关闭时不携带（空串），登记侧据此按块选面。
     """
 
     block_hash: str
@@ -34,12 +35,17 @@ class LookupResult:
     mem_addr: int = 0
     rkey: int = 0
     source_crc: int | None = None
+    segment_path: str = ""
 
 
 class LookupClient:
     """批量查询客户端，call 可注入，便于测试与替换传输层。"""
 
-    def __init__(self, call: Callable[[list[str], float], list[LookupResult]], timeout_ms: int = 500) -> None:
+    def __init__(
+        self,
+        call: Callable[[list[str], float], list[LookupResult]],
+        timeout_ms: int = 500,
+    ) -> None:
         self._call = call
         self._timeout = timeout_ms / 1000.0
 
@@ -52,11 +58,16 @@ class LookupClient:
             return list(self._call(hashes, self._timeout))
         except TimeoutError:
             # 整次超时按全未命中，调用方按未命中块改重算，不逐块重查（D57）。
-            logger.warning("lookup timed out, treat all as miss: blocks=%d", len(hashes))
+            logger.warning(
+                "lookup timed out, treat all as miss: blocks=%d", len(hashes)
+            )
             return self._all_miss(hashes)
         except grpc.RpcError as exc:
             if exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
-                logger.warning("lookup deadline exceeded, treat all as miss: blocks=%d", len(hashes))
+                logger.warning(
+                    "lookup deadline exceeded, treat all as miss: blocks=%d",
+                    len(hashes),
+                )
                 return self._all_miss(hashes)
             raise
 
@@ -102,6 +113,9 @@ class GrpcLookupClient(LookupClient):
                 rkey=entry.rkey,
                 # proto3 整型零值不区分未携带：source_crc 为 0 按 None 上抛（D200）。
                 source_crc=entry.source_crc or None,
+                # proto3 字符串零值即空串：segment_path 空串表示未携带（D246），
+                # 登记侧按空串保守走帧面。
+                segment_path=entry.segment_path,
             )
             for entry in response.entries
         ]

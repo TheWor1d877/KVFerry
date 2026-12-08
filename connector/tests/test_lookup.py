@@ -74,7 +74,9 @@ def test_timeout_treats_all_as_miss_and_calls_once():
     results = LookupClient(call).lookup(["a", "b"])
 
     assert calls == 1
-    assert [(r.block_hash, r.found, r.segment_offset, r.block_bytes) for r in results] == [
+    assert [
+        (r.block_hash, r.found, r.segment_offset, r.block_bytes) for r in results
+    ] == [
         ("a", False, 0, 0),
         ("b", False, 0, 0),
     ]
@@ -114,6 +116,7 @@ def test_empty_list_returns_empty_without_calling():
     assert LookupClient(call).lookup([]) == []
     assert calls == []
 
+
 def test_grpc_lookup_reads_source_crc_from_entry():
     """gRPC 应答的 source_crc 透传进结果；零值按未携带处理（D200）。"""
     response = storage_pb2.LookupBlocksResponse(
@@ -137,3 +140,36 @@ def test_grpc_lookup_reads_source_crc_from_entry():
     assert results[0].source_crc == 0x1A2B3C4D
     assert results[1].found is False
     assert results[1].source_crc is None
+
+
+def test_grpc_lookup_reads_segment_path_from_entry():
+    """直读命中项回传段文件路径（D246）：非直读定档不携带（空串），登记侧
+    据此按块选面。"""
+    response = storage_pb2.LookupBlocksResponse(
+        entries=[
+            storage_pb2.LookupEntry(
+                block_hash="a",
+                found=True,
+                segment_offset=64,
+                block_bytes=256,
+                source_crc=0x1A2B3C4D,
+                segment_path="/data/segments/seg-7.bin",
+            ),
+            storage_pb2.LookupEntry(block_hash="b"),
+        ]
+    )
+    results = GrpcLookupClient(_FakeChannel(response)).lookup(["a", "b"])
+
+    assert results[0].segment_path == "/data/segments/seg-7.bin"
+    assert results[0].source_crc == 0x1A2B3C4D
+    assert results[1].segment_path == ""
+    assert results[1].source_crc is None
+
+
+def test_lookup_result_defaults_keep_frame_path():
+    """LookupResult 缺省形态（D246）：segment_path 空串与 source_crc None 时
+    登记侧按既有帧面记账，不误入直连面。"""
+    result = LookupResult("a", True, 100, 64)
+
+    assert result.segment_path == ""
+    assert result.source_crc is None

@@ -75,8 +75,9 @@ func NewTrackerWithClock(downAfter, hysteresis time.Duration, now func() time.Ti
 	}
 }
 
-// Reconnected 记录节点连接建立（D51）：疑似与判死进滞回，正常与滞回保持；
-// 连接建立打 info，字段含 node_id、状态前后值与持续时长。
+// Reconnected 记录节点连接建立（D51）：疑似与判死进滞回，正常与滞回保持；仅状态
+// 迁移时打 info，字段含 node_id、状态前后值与持续时长（D257），正常与滞回保持静默，
+// 心跳按周期调用不刷日志。
 func (t *Tracker) Reconnected(node string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -85,24 +86,19 @@ func (t *Tracker) Reconnected(node string) {
 	if nh == nil {
 		nh = &nodeHealth{state: StateNormal, since: now}
 		t.nodes[node] = nh
-	} else if nh.state == StateSuspect || nh.state == StateDead {
-		prev := nh.state
-		nh.state = StateHysteresis
-		nh.since = now
-		t.log.Info("node connected", telemetry.Fields{
-			NodeID:     node,
-			FromState:  prev.String(),
-			ToState:    nh.state.String(),
-			DurationMs: now.Sub(nh.downSince).Milliseconds(),
-			Result:     "connected",
-		})
 		return
 	}
+	if nh.state != StateSuspect && nh.state != StateDead {
+		return
+	}
+	prev := nh.state
+	nh.state = StateHysteresis
+	nh.since = now
 	t.log.Info("node connected", telemetry.Fields{
 		NodeID:     node,
-		FromState:  nh.state.String(),
+		FromState:  prev.String(),
 		ToState:    nh.state.String(),
-		DurationMs: 0,
+		DurationMs: now.Sub(nh.downSince).Milliseconds(),
 		Result:     "connected",
 	})
 }

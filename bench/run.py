@@ -56,8 +56,12 @@ def _add_run_knobs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--cell", default=config.DEFAULT_CELL, help="格 ID，或 all 表示该族格集串行"
     )
-    parser.add_argument("--kv-pool-gib", type=int, default=None, help="KV 池容量（GiB），全族同值")
-    parser.add_argument("--replicas", type=int, default=None, help="引擎副本数，全族同值")
+    parser.add_argument(
+        "--kv-pool-gib", type=int, default=None, help="KV 池容量（GiB），全族同值"
+    )
+    parser.add_argument(
+        "--replicas", type=int, default=None, help="引擎副本数，全族同值"
+    )
     parser.add_argument(
         "--reps", type=int, default=config.DEFAULT_REPS, help="每格跑的轮数"
     )
@@ -80,8 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
     tracegen.add_argument("--cell", default=config.DEFAULT_CELL, help="格 ID，或 all")
     tracegen.add_argument("--base-trace", default=None, help="Mooncake 底稿 JSONL")
     tracegen.add_argument("--corpus", default=None, help="本地语料文本文件")
-    tracegen.add_argument("--baseline-rate", type=float, default=None, help="基线完成速率（req/s）")
-    tracegen.add_argument("--seed", type=int, default=config.DEFAULT_SEED, help="随机种子")
+    tracegen.add_argument(
+        "--baseline-rate", type=float, default=None, help="基线完成速率（req/s）"
+    )
+    tracegen.add_argument(
+        "--seed", type=int, default=config.DEFAULT_SEED, help="随机种子"
+    )
     tracegen.add_argument("--n-requests", type=int, default=None, help="每格请求数")
     _add_model_runtime(tracegen)
     tracegen.add_argument("--dry-run", action="store_true", help="只打印计划，不落盘")
@@ -156,7 +164,9 @@ def cmd_tracegen(args: argparse.Namespace) -> int:
 
     tier = config.normalize_tier(args.tier)
     model_path = (
-        Path(args.model_path).expanduser() if args.model_path else config.default_model_path(tier)
+        Path(args.model_path).expanduser()
+        if args.model_path
+        else config.default_model_path(tier)
     )
     base_trace = Path(args.base_trace).expanduser() if args.base_trace else None
     corpus = Path(args.corpus).expanduser() if args.corpus else None
@@ -185,7 +195,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         _print_error(dependency_error)
         return 2
     model_path = (
-        Path(args.model_path).expanduser() if args.model_path else config.default_model_path(tier)
+        Path(args.model_path).expanduser()
+        if args.model_path
+        else config.default_model_path(tier)
     )
     port = args.port if args.port is not None else config.DEFAULT_PORT
     params = config.group_launch_params(group)
@@ -432,11 +444,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 2
     registry = loadgen.load_registry(tier)
     if args.dry_run:
-        kv_pool_gib = args.kv_pool_gib or (registry["kv_pool_gib"] if registry else "未定")
-        replicas = args.replicas or (registry["replicas"] if registry else "未定")
-        family_text = (
-            f" family={args.family}" if getattr(args, "family", None) else ""
+        kv_pool_gib = args.kv_pool_gib or (
+            registry["kv_pool_gib"] if registry else "未定"
         )
+        replicas = args.replicas or (registry["replicas"] if registry else "未定")
+        family_text = f" family={args.family}" if getattr(args, "family", None) else ""
         print(
             f"run stage={stage} tier={tier}{family_text}"
             f" configs={','.join(name for name, _, _ in parsed_configs)}"
@@ -468,7 +480,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
     loadgen.check_gateway(gateway)
     model_path = (
-        Path(args.model_path).expanduser() if args.model_path else Path(registry["model_path"])
+        Path(args.model_path).expanduser()
+        if args.model_path
+        else Path(registry["model_path"])
     )
 
     failures = 0
@@ -671,16 +685,17 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
             bucket["hit_collected"] = True
             bucket["cached"] += int(metrics["cached_tokens"])
             bucket["hit_input"] += int(metrics.get("input_tokens") or 0)
-        if metrics.get("fetch_bytes_collected") and metrics.get("fetch_bytes") is not None:
+        if (
+            metrics.get("fetch_bytes_collected")
+            and metrics.get("fetch_bytes") is not None
+        ):
             bucket["fetch_collected"] = True
             bucket["fetch"] += int(metrics["fetch_bytes"])
         # 恢复请求数（D192）：收各有效轮恢复判定结果取均值，非演练轮无该
         # 判定不收。
         recovery = metrics.get("hit_recovery")
         if isinstance(recovery, dict) and recovery.get("recovery_requests") is not None:
-            bucket["hit_recovery_requests"].append(
-                float(recovery["recovery_requests"])
-            )
+            bucket["hit_recovery_requests"].append(float(recovery["recovery_requests"]))
 
     rows: list[dict[str, Any]] = []
     for (group_name, cell_id, mode), bucket in sorted(
@@ -703,7 +718,9 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "ttft_p50_ms": _percentile(ttft, 50),
                 "ttft_p90_ms": _percentile(ttft, 90),
                 "prefix_hit_rate": hit_rate,
-                "prompt_tokens": bucket["hit_input"] if bucket["hit_collected"] else None,
+                "prompt_tokens": bucket["hit_input"]
+                if bucket["hit_collected"]
+                else None,
                 "cached_tokens": bucket["cached"] if bucket["hit_collected"] else None,
                 "fetch_bytes": bucket["fetch"] if bucket["fetch_collected"] else None,
                 "overlap_ratio": _mean(bucket["overlap_ratio"]),

@@ -57,15 +57,29 @@ from .baseline import (
     load_static_baseline,
 )
 from .buffer import AttachedPinnedRegion, SharedPinnedAllocator
-from .config import ConfigError, TransferConfig, merge_save_env, validate_config
+from .config import (
+    DIRECT_CFG_KEYS,
+    ConfigError,
+    TransferConfig,
+    direct_config_from_extra,
+    merge_save_env,
+    validate_config,
+)
 from .conn import StepStatsHub
 from .control import ControlLoop
+from .cufile import MODE_COMPAT, MODE_GDS, detect_mode
 from .decision import (
     ACTION_RETRIEVE,
     DEFAULT_DECISION_RPC_TIMEOUT_MS,
     FORCE_ACTION_UNSPECIFIED,
     DecisionClient,
     GrpcDecisionClient,
+)
+from .direct import (
+    DirectChannel,
+    assemble_direct_reader,
+    load_gate_rows,
+    performance_gate,
 )
 from .hooks import (
     HookAggregator,
@@ -164,9 +178,7 @@ def _worker_copy_streams(extra: dict[str, Any]) -> int:
     """从 connector extra_config 解析 worker_copy_streams（D115）。"""
     raw = extra.get(WORKER_COPY_STREAMS_KEY, DEFAULT_WORKER_COPY_STREAMS)
     if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ValueError(
-            f"{WORKER_COPY_STREAMS_KEY} 必须为整数，got {raw!r}"
-        )
+        raise ValueError(f"{WORKER_COPY_STREAMS_KEY} 必须为整数，got {raw!r}")
     if raw < 0:
         raise ValueError(
             f"{WORKER_COPY_STREAMS_KEY} 不能为负（0 表示同步拷贝），got {raw}"
@@ -181,10 +193,9 @@ def _overlap_metrics_enabled(extra: dict[str, Any]) -> bool:
     """
     raw = extra.get(OVERLAP_METRICS_ENABLED_KEY, DEFAULT_OVERLAP_METRICS_ENABLED)
     if not isinstance(raw, bool):
-        raise ConfigError(
-            f"{OVERLAP_METRICS_ENABLED_KEY} must be a bool, got {raw!r}"
-        )
+        raise ConfigError(f"{OVERLAP_METRICS_ENABLED_KEY} must be a bool, got {raw!r}")
     return raw
+
 
 # 回路口径七键（D97、10.2）：kv_connector_extra_config 解析，值类型按表转换，
 # 缺省按 TransferConfig 默认值；非法组合由 validate_config 在装配期报错。
@@ -200,7 +211,8 @@ _CONTROL_CFG_KEYS: dict[str, type] = {
 
 # 运输引擎配置键（D60）：与回路口径七键分开解析，生产装配失败不牵连 stats
 # 旁路；非法值在装配期报错，由装配方按依赖未就绪拒绝命中。RDMA 五键缺省
-# 取标定值，标定产出前 None 表示未标定，生效值回落 rdma 模块常量。
+# 取标定值，标定产出前 None 表示未标定，生效值回落 rdma 模块常量。GDS 直连
+# 两键（D244、D245）经 config.direct_config_from_extra 解析。
 _TRANSFER_CFG_KEYS: dict[str, type] = {
     "transfer_path": str,
     "inflight_blocks_cap": int,
@@ -214,6 +226,8 @@ _TRANSFER_CFG_KEYS: dict[str, type] = {
     "rdma_cq_poll_batch": int,
     "rdma_hbm_pool_mib": int,
     "rdma_ack_timeout_ms": int,
+    "direct_read_enabled": bool,
+    "direct_hbm_pool_mib": int,
 }
 
 # 写块通路配置键（D143）：与回路口径、运输引擎键分开解析；非法值装配期报
@@ -265,9 +279,7 @@ def _build_control_config(extra: dict[str, Any]) -> TransferConfig:
     return cfg
 
 
-def _derive_recv_buffer_mib(
-    extra: dict[str, Any], kv_cache_config: Any
-) -> int | None:
+def _derive_recv_buffer_mib(extra: dict[str, Any], kv_cache_config: Any) -> int | None:
     """按引擎 KV 池容量推导接收中转区缺省容量（P14）。
 
     中转区槽数必须覆盖单请求可能的最深前缀：层间流水要等一层在全部块上收齐
@@ -290,11 +302,13 @@ def _derive_recv_buffer_mib(
 def _build_transfer_config(
     extra: dict[str, Any], kv_cache_config: Any = None
 ) -> TransferConfig:
-    """从 extra_config 解析运输引擎六键与回路口径七键（D60、D97）。
+    """从 extra_config 解析运输引擎六键、回路口径七键与直连两键（D60、D97、
+    D244、D245）。
 
     运输引擎与回路口径共用 TransferConfig，但解析分开：运输键非法只让运输
     装配失败，不影响 stats 旁路的既有装配口径。recv_buffer_mib 未显式配置时
-    按引擎 KV 池容量推导（P14），显式配置以显式值为准。
+    按引擎 KV 池容量推导（P14），显式配置以显式值为准。直连两键经
+    direct_config_from_extra 解析（D244、D245），非法值装配期报 ConfigError。
     """
     values: dict[str, Any] = {
         key: convert(extra[key])
@@ -302,7 +316,7 @@ def _build_transfer_config(
         if key in extra
     }
     for key, convert in _TRANSFER_CFG_KEYS.items():
-        if key not in extra:
+        if key in DIRECT_CFG_KEYS or key not in extra:
             continue
         raw = extra[key]
         if convert is bool:
@@ -311,6 +325,7 @@ def _build_transfer_config(
             values[key] = raw
         else:
             values[key] = convert(raw)
+    values.update(direct_config_from_extra(extra))
     if "recv_buffer_mib" not in extra:
         derived_mib = _derive_recv_buffer_mib(extra, kv_cache_config)
         if derived_mib is not None:
@@ -318,6 +333,57 @@ def _build_transfer_config(
     cfg = TransferConfig(**values)
     validate_config(cfg)
     return cfg
+
+
+def _assemble_direct_channel(
+    extra: dict[str, Any],
+    cfg: TransferConfig,
+    storage_addr: str,
+    block_bytes: int,
+    num_blocks: int,
+) -> Any | None:
+    """装配直连读通道与段 pin 回执客户端（D245、D246、D247、D251）。
+
+    装配顺序按取回组件装配期口径：开关与定档判定（D244、D243）、性能判据
+    （D251，T1 产物路径取 extra_config 的 direct_t1_table_path 键，未配置或
+    装载失败按缺行跳过口径处理并记原因）、读通道与显存中转池构造（D245、
+    D247）、段 pin 回执客户端对接存储节点（D246）。任一步失败返回 None，取
+    回落既有 pinned 通路并记原因；通道的设备内拷贝回调由生产装配另行接线，
+    完成先走调度账本。直连装配失败不牵连运输引擎装配。
+    """
+    try:
+        if not cfg.direct_read_enabled:
+            return None
+        mode = detect_mode()
+        if mode not in (MODE_GDS, MODE_COMPAT):
+            logger.info(
+                "kvferry direct channel unassembled reason=mode_%s "
+                "result=fallback_pinned",
+                mode,
+            )
+            return None
+        gate_rows = load_gate_rows(extra.get("direct_t1_table_path"))
+        if gate_rows is not None and not performance_gate(gate_rows, block_bytes):
+            logger.warning(
+                "kvferry direct channel unassembled reason=performance_gate "
+                "block_bytes=%d result=fallback_pinned",
+                block_bytes,
+            )
+            return None
+        assembled = assemble_direct_reader(cfg, block_bytes, num_blocks, mode=mode)
+        if assembled is None:
+            return None
+        reader, pool = assembled
+        from .rdma import StagingReceiptClient
+
+        receipt = StagingReceiptClient.with_addr(storage_addr)
+        return DirectChannel(mode=mode, reader=reader, pool=pool, receipt=receipt)
+    except Exception as exc:
+        logger.warning(
+            "kvferry direct channel unassembled reason=%s result=fallback_pinned",
+            exc,
+        )
+        return None
 
 
 def _cache_block_bytes(kv_cache_config: Any) -> int:
@@ -615,9 +681,7 @@ class KVFerryConnectorStats(KVConnectorStats):
         # D64 装配回执：worker 拷进 HBM 的 (request_id, block_hash) 列表，
         # 随 stats 通道回流调度进程释放共享区槽；不进 data 字典，聚合链按
         # 实例属性拼接。
-        self.assembly_receipts: tuple[tuple[str, str], ...] = tuple(
-            assembly_receipts
-        )
+        self.assembly_receipts: tuple[tuple[str, str], ...] = tuple(assembly_receipts)
         data: dict[str, int | float] = {}
         if step_time_s is not None:
             data["decode_step_time_seconds_sum"] = float(step_time_s)
@@ -799,9 +863,7 @@ class SharedRegionFetchView:
             return
         for index, block_hash in enumerate(plan.block_hashes):
             offset = (
-                plan.block_offsets[index]
-                if index < len(plan.block_offsets)
-                else -1
+                plan.block_offsets[index] if index < len(plan.block_offsets) else -1
             )
             if offset >= 0:
                 self._offsets[block_hash] = offset
@@ -1180,7 +1242,6 @@ class AssemblyHub:
             return self._block_states
 
     @property
-
     def scheduler_connector(self) -> KVFerryConnector | None:
         ref = self._scheduler_connector
         return ref() if ref is not None else None
@@ -1243,7 +1304,9 @@ class AssemblyHub:
             return None
         return executor(vllm_block_id, memoryview(data), on_done)
 
-    def write_segment(self, vllm_block_id: int, offset: int, data: memoryview | bytes) -> bool:
+    def write_segment(
+        self, vllm_block_id: int, offset: int, data: memoryview | bytes
+    ) -> bool:
         """把一个层段字节按块内相对偏移写进 HBM 块槽位（D149）。
 
         段号 l 的块内相对偏移 = l × 段字节数（块字节整除层数，D148）；区域
@@ -1445,7 +1508,9 @@ class SchedulerRegistrar:
             blocks = []
             for offset, seq in enumerate(range(binding.start_block, end)):
                 deadline = (
-                    deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
+                    deadlines[offset]
+                    if offset < len(deadlines)
+                    else binding.deadline_ms
                 )
                 # 块序即前缀深度顺序，逐块期限随块下发（D56、D68）。
                 blocks.append((binding.block_hashes[seq], seq, deadline))
@@ -1506,7 +1571,6 @@ class KVFerryConnector(KVConnectorBase_V1):
         block_size: int | None = None,
         hash_to_id: Callable[[object], str] | None = None,
         stats: StepStatsHub | None = None,
-
         layer_aggregator: LayerAggregator | None = None,
         block_states: BlockStateView | None = None,
         layer_wait_poll: Callable[[], None] | None = None,
@@ -1583,9 +1647,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         if force_action is None:
             configured = extra.get("force_action")
             force_action = (
-                int(configured)
-                if configured is not None
-                else FORCE_ACTION_UNSPECIFIED
+                int(configured) if configured is not None else FORCE_ACTION_UNSPECIFIED
             )
         self._force_action = int(force_action)
         # 配置 decision_addr 时建决策客户端；未配置保持直查存储节点的既有行为。
@@ -1677,9 +1739,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 预留覆盖放行到完成、失败或撤读的整个生命周期，其他请求的准入核算
         # 按它扣减能力占用；传输登记只刷新块数与期限，不释放。块期限用于把
         # 预留块折算成速率份额（P15）。
-        self._admission_reserved: OrderedDict[str, tuple[int, int, int]] = (
-            OrderedDict()
-        )
+        self._admission_reserved: OrderedDict[str, tuple[int, int, int]] = OrderedDict()
         # worker 侧状态：装配结果与上报集合。
         self._reported: set[str] = set()
         self._finished_recving: set[str] = set()
@@ -1754,7 +1814,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         return len(groups)
 
     @staticmethod
-    def _resolve_num_layers(extra: dict[str, Any], layout_layers: int | None) -> int | None:
+    def _resolve_num_layers(
+        extra: dict[str, Any], layout_layers: int | None
+    ) -> int | None:
         """层数本地推导（D148）：显式配置键优先，缓存布局推导兜底。
 
         kv_spec_num_layers 显式声明直接采用；未声明时用布局推导值。推导不出
@@ -1866,7 +1928,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return _MissLookup()
         timeout_ms = int(extra.get("lookup_timeout_ms", 500))
-        return GrpcLookupClient(grpc.insecure_channel(str(address)), timeout_ms=timeout_ms)
+        return GrpcLookupClient(
+            grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
+        )
 
     @staticmethod
     def _build_decision(extra: dict[str, Any]) -> DecisionClient | None:
@@ -1959,8 +2023,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             return load_static_baseline()
         except RuntimeError:
             logger.warning(
-                "kvferry stats hub baseline root_unconfigured "
-                "result=self_estimate_only"
+                "kvferry stats hub baseline root_unconfigured result=self_estimate_only"
             )
             return None
 
@@ -2067,6 +2130,15 @@ class KVFerryConnector(KVConnectorBase_V1):
         try:
             cfg = _build_transfer_config(extra, self._kv_cache_config)
             block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
+            # 直连读通道装配（D245、D247、D251）：任一步失败返回 None 落
+            # pinned，不牵连运输引擎装配。
+            direct_channel = _assemble_direct_channel(
+                extra,
+                cfg,
+                str(storage_addr),
+                block_bytes,
+                int(getattr(self._kv_cache_config, "num_blocks", 0) or 0),
+            )
             engine_cls: Any = TransferEngine
             if cfg.transfer_path == "rdma":
                 # RDMA 路径装配独立引擎（D185）：数据面换成 RDMA READ，调度
@@ -2088,6 +2160,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                     self._note_fetch_start if self._overlap is not None else None
                 ),
                 tick_interval_s=0.005,
+                direct=direct_channel,
             )
         except (RdmaUnavailable, RdmaError):
             # rdma 装配失败上抛退出：verbs 不可用与注册失败同一待遇，不回退
@@ -2808,7 +2881,12 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
         else:
             plan = self._lookup_plan(
-                request, request_id, hashes, start_block, block_size, num_computed_tokens
+                request,
+                request_id,
+                hashes,
+                start_block,
+                block_size,
+                num_computed_tokens,
             )
         if plan is None:
             if self._decision is not None:
@@ -3118,7 +3196,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         if not callable(reader):
             # 单进程引擎里 worker 接线把接收视图换成共享区视图（_ensure_shared_view），
             # 该视图没有槽偏移出口；传输引擎仍在同进程，调度侧偏移从引擎读。
-            reader = getattr(getattr(self, "_transfer_engine", None), "received_offset", None)
+            reader = getattr(
+                getattr(self, "_transfer_engine", None), "received_offset", None
+            )
         if not callable(reader):
             return ()
         offsets: list[int] = []
@@ -3322,9 +3402,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         零值（prefill 未推进，D110）同样回流。
         """
         if self.role is KVConnectorRole.WORKER:
-            receipts = (
-                self._shared_view.take_receipts() if self._shared_view else ()
-            )
+            receipts = self._shared_view.take_receipts() if self._shared_view else ()
             return KVFerryConnectorStats(
                 layer_no=self._hooks.last_layer_no(),
                 assembly_receipts=receipts,
@@ -3387,7 +3465,9 @@ class KVFerryConnector(KVConnectorBase_V1):
                     continue
                 if binding.phase is BindingPhase.TRANSFERRING:
                     binding.phase = (
-                        BindingPhase.FAILED if request_id in failed else BindingPhase.DONE
+                        BindingPhase.FAILED
+                        if request_id in failed
+                        else BindingPhase.DONE
                     )
                     settled_failed = request_id in failed
                     if settled_failed:
@@ -3506,7 +3586,6 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         return SaveUploader(_put, concurrency=cfg.concurrency)
 
-
     # ------------------------------------------------------------- worker 侧
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
@@ -3525,14 +3604,10 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
         n_streams = _worker_copy_streams(extra)
         if n_streams == 0:
-            logger.info(
-                "kvferry upstream worker copy_streams=0 result=sync_assembly"
-            )
+            logger.info("kvferry upstream worker copy_streams=0 result=sync_assembly")
         elif _cuda_streams_available():
             self._hub.set_copy_executor(
-                _make_stream_executor(
-                    lambda: list(self._hub._regions), n_streams
-                )
+                _make_stream_executor(lambda: list(self._hub._regions), n_streams)
             )
             logger.info(
                 "kvferry upstream worker copy_streams=%d result=executor_ready",
@@ -3708,9 +3783,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         """
         if fetch is None or not plan.block_offsets:
             return False
-        return (
-            getattr(fetch, "note_assembled", None) is not None
-            and any(offset >= 0 for offset in plan.block_offsets)
+        return getattr(fetch, "note_assembled", None) is not None and any(
+            offset >= 0 for offset in plan.block_offsets
         )
 
     @staticmethod
@@ -3738,9 +3812,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         if record is None:
             record = _AsyncLoad(plan=plan)
             self._async[request_id] = record
-        record.index.update(
-            zip(plan.block_hashes, plan.vllm_block_ids, strict=False)
-        )
+        record.index.update(zip(plan.block_hashes, plan.vllm_block_ids, strict=False))
         for block_hash, vllm_block_id in zip(
             plan.block_hashes, plan.vllm_block_ids, strict=False
         ):
@@ -3774,9 +3846,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         record.waiting = False
         self._maybe_finalize_async(request_id)
 
-    def _make_copy_callback(
-        self, request_id: str
-    ) -> Callable[[int, bool], None]:
+    def _make_copy_callback(self, request_id: str) -> Callable[[int, bool], None]:
         def _done(vllm_block_id: int, ok: bool) -> None:
             record = self._async.get(request_id)
             if record is None:
@@ -3803,9 +3873,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         if record is None or record.waiting or record.remaining > 0:
             return
         self._async.pop(request_id, None)
-        self._finalize(
-            record.plan, tuple(record.failed), index=record.index
-        )
+        self._finalize(record.plan, tuple(record.failed), index=record.index)
 
     def note_retract_failed_blocks(self, request_id: str, block_ids: set[int]) -> None:
         """D61 撤读失败块直收（撤读时序闭合）：同进程 scheduler 实例在
@@ -4092,9 +4160,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 # 每层一遍（28 倍拷贝，层等待逐层超期后整批重算）。整块写
                 # 一次并登记全部层段，后续层等待按防双写键直接放行。
                 whole = fetch.data(block_hash)
-                if whole is None or not self._hub.write_block(
-                    vllm_block_id, whole
-                ):
+                if whole is None or not self._hub.write_block(vllm_block_id, whole):
                     return False
                 for layer_no in range(plan.num_layers):
                     written.add((request_id, block_hash, layer_no))
@@ -4310,9 +4376,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 d.layer,
             )
 
-    def get_finished(
-        self, finished_req_ids: set[str]
-    ) -> tuple[set[str], set[str]]:
+    def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """返回 (finished_sending, finished_recving)。
 
         D61 请求级事件或接收侧快照终态一到就把请求放进 finished_recving，
@@ -4372,11 +4436,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._failed_blocks.clear()
         if errors:
             logger.warning(
-                "kvferry upstream block errors blocks=%d result=load_error "
-                "wall=%s",
+                "kvferry upstream block errors blocks=%d result=load_error wall=%s",
                 len(errors),
-                time.strftime("%H:%M:%S")
-                + f".{int(time.time() * 1000) % 1000:03d}",
+                time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}",
             )
         return errors
 

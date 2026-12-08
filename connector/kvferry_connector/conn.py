@@ -96,6 +96,7 @@ def recv_frame(sock: socket.socket, max_block_bytes: int) -> Frame:
     body = _recv_exact(sock, length) if frame_type == FRAME_DATA and length else b""
     return decode_frame(head + body, max_block_bytes)
 
+
 class StepStatsHub:
     """get_kv_connector_stats 的 connector 侧聚合点（10.1 引擎内接线项）。
 

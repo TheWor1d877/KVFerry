@@ -151,8 +151,8 @@ PREFIX_TAGS = ("p0", "p50", "p80")
 PREFIX_RATIO_BY_TAG = {"p0": 0.0, "p50": 0.5, "p80": 0.8}
 LOAD_TIERS = ("low", "high")
 
-SESSION_MULTI_TURN_SHARE = 0.7   # D25、R14
-SESSION_ROUNDS_RANGE = (2, 4)    # D25：多轮会话轮数采样范围（含端点）
+SESSION_MULTI_TURN_SHARE = 0.7  # D25、R14
+SESSION_ROUNDS_RANGE = (2, 4)  # D25：多轮会话轮数采样范围（含端点）
 SESSION_ROUND_GROWTH = (256, 1024)  # D25：轮间增量 token 数范围
 
 # 命中率恢复窗口四参数（D192）：滚动升级演练的命中率恢复判定，随
@@ -176,7 +176,7 @@ LOW_LOAD_MAX_BUSY_RATIO = 0.20
 LOADGEN_CPU_SAT_PCT = 90.0
 LOADGEN_CONNECTION_SAT = 1024
 
-KV_BYTES_PER_GIB = 1024 ** 3
+KV_BYTES_PER_GIB = 1024**3
 DEFAULT_PORT = 8000
 DEFAULT_HEALTH_TIMEOUT_S = 180.0
 DEFAULT_REQUEST_TIMEOUT_S = 3600.0
@@ -424,7 +424,6 @@ SUMMARY_COLUMNS = (
     "overlap_ratio_pageable",
     "ttft_p50_pinned_ms",
     "ttft_p50_pageable_ms",
-
 )
 
 
@@ -621,9 +620,7 @@ def runs_root(tier: str, stage: str | None = None) -> Path:
     return stage_root(stage) / "runs" / tier
 
 
-def cell_dir(
-    tier: str, group: str, cell_id: str, stage: str | None = None
-) -> Path:
+def cell_dir(tier: str, group: str, cell_id: str, stage: str | None = None) -> Path:
     return runs_root(tier, stage) / group / cell_id
 
 
@@ -879,7 +876,6 @@ def hit_recovery_params() -> dict[str, Any]:
     }
 
 
-
 def group_force_action(group: str) -> int | None:
     """强制对照组的决策旁路动作（D125）：fetch-all 强制取回、recompute-all
     强制重算，经引擎装配的 kv_connector_extra_config 注入 connector 构造，随
@@ -993,6 +989,7 @@ def machine_info() -> dict[str, str]:
     except (OSError, subprocess.SubprocessError):
         pass
     return info
+
 
 def _mem_total_gib() -> float:
     """物理内存总量（GiB）：取 sysconf 的页大小乘页数，失败退回 /proc/meminfo

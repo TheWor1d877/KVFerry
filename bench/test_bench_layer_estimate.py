@@ -30,7 +30,14 @@ def _load_bench_module(name: str, filename: str):
 def bench():
     saved = {
         name: sys.modules.get(name)
-        for name in ("config", "record", "overlap_groups", "recheck", "layer_metrics", "loadgen")
+        for name in (
+            "config",
+            "record",
+            "overlap_groups",
+            "recheck",
+            "layer_metrics",
+            "loadgen",
+        )
     }
     bench_config = _load_bench_module("bench_le_config", "config.py")
     sys.modules["config"] = bench_config
@@ -60,7 +67,6 @@ def bench():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
-
 
 
 _ACCOUNT_INPUT = dict(
@@ -146,9 +152,8 @@ def test_estimate_table_values_loaded(bench, tmp_path):
     values = bench.estimate.load_table_values(table_dir)
     assert values["t1"]["bandwidth_gib_s_median"] == 10
     # 3327 token 取 4096 档（最近邻）。
-    assert (
-        bench.estimate._median_per_token(values["t2_tiers"], 3327)
-        == pytest.approx(3e-06)
+    assert bench.estimate._median_per_token(values["t2_tiers"], 3327) == pytest.approx(
+        3e-06
     )
 
 
@@ -192,7 +197,5 @@ def test_report_carries_estimate_section(bench, tmp_path, monkeypatch):
         estimate_section=estimate,
     )
     assert summary["estimate"] == estimate
-    report = json.loads(
-        (Path(summary["report_dir"]) / "report.json").read_text()
-    )
+    report = json.loads((Path(summary["report_dir"]) / "report.json").read_text())
     assert report["estimate"] == estimate

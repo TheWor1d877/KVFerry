@@ -20,7 +20,14 @@ from types import SimpleNamespace
 import pytest
 
 _BENCH_DIR = Path(__file__).resolve().parent
-_ORIGINAL_NAMES = ("config", "record", "overlap_groups", "recheck", "layer_metrics", "loadgen")
+_ORIGINAL_NAMES = (
+    "config",
+    "record",
+    "overlap_groups",
+    "recheck",
+    "layer_metrics",
+    "loadgen",
+)
 
 
 def _load_bench_module(name: str, filename: str):
@@ -134,9 +141,7 @@ def test_connector_transfer_injects_both_states(bench, monkeypatch):
     assert "layered_prefill_enabled" not in extra["kvferry"]
 
 
-def test_group_transfer_config_assembles_connector_for_both_groups(
-    bench, monkeypatch
-):
+def test_group_transfer_config_assembles_connector_for_both_groups(bench, monkeypatch):
     # 分组装配路径（KVFERRY_CONNECTOR_GROUPS）：两组必须命中 KVFerryConnector
     # 装配——漏分组会让引擎裸跑（无 connector、无决策查询），对照静默失效。
     monkeypatch.setenv("KVFERRY_DECISION_ENDPOINT", "127.0.0.1:9200")
@@ -244,10 +249,30 @@ def test_classify_front_concentrated(bench):
     # 步慢（控制通道或首块延迟大）。
     buckets = bench.layer_metrics.bucket_layer_waits(
         [
-            {"request_id": "r1", "layer_no": 0, "wait_ms": 200, "exit_type": "assembled"},
-            {"request_id": "r1", "layer_no": 1, "wait_ms": 40, "exit_type": "assembled"},
-            {"request_id": "r2", "layer_no": 2, "wait_ms": 30, "exit_type": "assembled"},
-            {"request_id": "r3", "layer_no": 3, "wait_ms": 30, "exit_type": "assembled"},
+            {
+                "request_id": "r1",
+                "layer_no": 0,
+                "wait_ms": 200,
+                "exit_type": "assembled",
+            },
+            {
+                "request_id": "r1",
+                "layer_no": 1,
+                "wait_ms": 40,
+                "exit_type": "assembled",
+            },
+            {
+                "request_id": "r2",
+                "layer_no": 2,
+                "wait_ms": 30,
+                "exit_type": "assembled",
+            },
+            {
+                "request_id": "r3",
+                "layer_no": 3,
+                "wait_ms": 30,
+                "exit_type": "assembled",
+            },
         ]
     )
     assert bench.layer_metrics.classify_layer_distribution(buckets) == (
@@ -260,10 +285,30 @@ def test_classify_uniform(bench):
     # 节数除以单层计算时间超过可用带宽）。
     buckets = bench.layer_metrics.bucket_layer_waits(
         [
-            {"request_id": "r1", "layer_no": 0, "wait_ms": 70, "exit_type": "assembled"},
-            {"request_id": "r2", "layer_no": 1, "wait_ms": 70, "exit_type": "assembled"},
-            {"request_id": "r3", "layer_no": 2, "wait_ms": 80, "exit_type": "assembled"},
-            {"request_id": "r4", "layer_no": 3, "wait_ms": 80, "exit_type": "assembled"},
+            {
+                "request_id": "r1",
+                "layer_no": 0,
+                "wait_ms": 70,
+                "exit_type": "assembled",
+            },
+            {
+                "request_id": "r2",
+                "layer_no": 1,
+                "wait_ms": 70,
+                "exit_type": "assembled",
+            },
+            {
+                "request_id": "r3",
+                "layer_no": 2,
+                "wait_ms": 80,
+                "exit_type": "assembled",
+            },
+            {
+                "request_id": "r4",
+                "layer_no": 3,
+                "wait_ms": 80,
+                "exit_type": "assembled",
+            },
         ]
     )
     assert bench.layer_metrics.classify_layer_distribution(buckets) == "uniform"
@@ -355,9 +400,13 @@ def _fake_runner(bench, tmp_path, n_completed):
         _write_round_artifacts(
             bench, tmp_path, group, cell.cell_id, n_completed=n_completed, rep=rep
         )
-        return {"valid": True, "reasons": [], "run_dir": str(
-            bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
-        )}
+        return {
+            "valid": True,
+            "reasons": [],
+            "run_dir": str(
+                bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
+            ),
+        }
 
     runner.calls = calls
     return runner
@@ -367,8 +416,14 @@ def test_run_layered_check_report(bench, tmp_path, monkeypatch):
     # 成功路径：两档 × 两态组 × 1 轮，报告两档分节、主干列同表、层等待从
     # 引擎日志按轮时间窗解析后进每层分布与读法分类。
     monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path / "data"))
-    _write_engine_log(bench, tmp_path, [(0, 0, 200), (1, 1, 40), (2, 2, 30), (3, 3, 30)])
-    plan = _plan(bench, tmp_path, (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")))
+    _write_engine_log(
+        bench, tmp_path, [(0, 0, 200), (1, 1, 40), (2, 2, 30), (3, 3, 30)]
+    )
+    plan = _plan(
+        bench,
+        tmp_path,
+        (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")),
+    )
     calls: list[tuple[str, int]] = []
 
     def hook(cell, group, rep):
@@ -434,7 +489,11 @@ def test_run_layered_check_single_group_single_cell(bench, tmp_path, monkeypatch
 def test_run_layered_check_terminates_on_count_mismatch(bench, tmp_path, monkeypatch):
     # 组间完成数不一致即终止：对照不成立，不产出报告。
     monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path / "data"))
-    plan = _plan(bench, tmp_path, (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")))
+    plan = _plan(
+        bench,
+        tmp_path,
+        (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")),
+    )
     state = {"n": 3}
 
     def runner(cell, group, rep):
@@ -442,9 +501,13 @@ def test_run_layered_check_terminates_on_count_mismatch(bench, tmp_path, monkeyp
         _write_round_artifacts(
             bench, tmp_path, group, cell.cell_id, n_completed=state["n"], rep=rep
         )
-        return {"valid": True, "reasons": [], "run_dir": str(
-            bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
-        )}
+        return {
+            "valid": True,
+            "reasons": [],
+            "run_dir": str(
+                bench.config.round_dir("S", group, cell.cell_id, "warm", rep)
+            ),
+        }
 
     with pytest.raises(bench.layered.LayeredCheckError, match="完成数不一致"):
         bench.layered.run_layered_check(
@@ -459,7 +522,11 @@ def test_run_layered_check_keeps_quarantine_rounds(bench, tmp_path, monkeypatch)
     # 轮判定沿用 recheck 口径：判定无效（落 quarantine）的轮照样进对照——
     # 低压档压力判定在 S 档为常态不过，组间完成数一致与轨迹指纹兜底。
     monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path / "data"))
-    plan = _plan(bench, tmp_path, (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")))
+    plan = _plan(
+        bench,
+        tmp_path,
+        (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")),
+    )
 
     def runner(cell, group, rep):
         _write_round_artifacts(
@@ -488,7 +555,11 @@ def test_run_layered_check_keeps_quarantine_rounds(bench, tmp_path, monkeypatch)
 def test_report_dir_rejects_existing(bench, tmp_path):
     existing = tmp_path / "existing"
     existing.mkdir()
-    plan = _plan(bench, tmp_path, (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")))
+    plan = _plan(
+        bench,
+        tmp_path,
+        (_cell(bench, "p50-lenmid-low"), _cell(bench, "p50-lenmid-high")),
+    )
     with pytest.raises(RuntimeError, match="拒绝覆盖"):
         bench.layered.report_dir(tmp_path / "root", plan, explicit=existing)
 
@@ -545,8 +616,9 @@ def test_make_round_runner_share_warmup_skips_second_group_warmup(
     monkeypatch.setattr(
         bench.loadgen,
         "run_round",
-        lambda spec: run_groups.append(spec.group)
-        or {"run_dir": str(tmp_path / "run")},
+        lambda spec: (
+            run_groups.append(spec.group) or {"run_dir": str(tmp_path / "run")}
+        ),
     )
     sleeps: list[float] = []
     monkeypatch.setattr(bench.layered, "time", SimpleNamespace(sleep=sleeps.append))
@@ -561,6 +633,7 @@ def test_make_round_runner_share_warmup_skips_second_group_warmup(
 
 
 # ---- connector 账本汇总（M1） ----
+
 
 def _write_ledger(path, events):
     with open(path, "w", encoding="utf-8") as handle:

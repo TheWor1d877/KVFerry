@@ -29,7 +29,7 @@ const ReasonSinkDiscard = "sink_fallback_failed"
 // 真实跨机传输未定，测试注入 bufconn 连接，装配方注入 gRPC 连接。
 type Dialer func(addr string) (api.BlockStoreClient, func() error, error)
 
-// LocalPut 把块字节写回本机段层（D51）：远端写失败回退落本机由装配方接段层写入，
+// LocalPut 把块字节写回同主机段层（D51）：远端写失败回退落同主机由装配方接段层写入，
 // 本包不触碰段层。
 type LocalPut func(blockHash string, data []byte) error
 
@@ -39,9 +39,9 @@ type Outcome int
 const (
 	// SinkRemote 表示块已推到环上节点，同键幂等覆盖，全集群只留一份（D50、R26）。
 	SinkRemote Outcome = iota + 1
-	// KeepLocal 表示远端写失败回退落本机，块留本机（D51）。
+	// KeepLocal 表示远端写失败回退落同主机，块留同主机（D51）。
 	KeepLocal
-	// Discard 表示远端与本机都写不进，块丢弃并记事件（D51）。
+	// Discard 表示远端与同主机都写不进，块丢弃并记事件（D51）。
 	Discard
 )
 
@@ -57,7 +57,7 @@ type Options struct {
 	Dial Dialer
 	// Emit 是事件发射回调，demote 与丢弃事件经它发布（D47）。
 	Emit segment.EmitFunc
-	// LocalPut 为回退落本机入口（D51）；nil 时远端写失败按丢弃处理。
+	// LocalPut 为回退落同主机入口（D51）；nil 时远端写失败按丢弃处理。
 	LocalPut LocalPut
 	// Log 为结构化日志器，nil 时用默认 stdout 日志器。
 	Log *telemetry.Logger
@@ -134,9 +134,9 @@ func (c *Client) peer(target string) (*peerConn, error) {
 }
 
 // Sink 把块字节连同块哈希发到环上节点（D50）：对端按同键幂等覆盖，全集群只留一份（R26）。
-// 远端写失败回退落本机，块留本机；本机也写不进则丢弃并记事件（D51）。
+// 远端写失败回退落同主机，块留同主机；同主机也写不进则丢弃并记事件（D51）。
 // 下沉由保留决策触发，决策侧触发器未实现，本方法即 Sink 调用入口，注入哈希与字节即可下沉。
-// 下沉成功后发 demote 事件（D47），本机段按普通驱逐流程回收由装配方编排，本包不触碰段层。
+// 下沉成功后发 demote 事件（D47），同主机段按普通驱逐流程回收由装配方编排，本包不触碰段层。
 func (c *Client) Sink(ctx context.Context, blockHash string, data []byte) (Outcome, error) {
 	target := c.ring.Pick(blockHash)
 	if target == "" {
@@ -238,7 +238,7 @@ func (c *Client) emitDemote(blockHash string) {
 	})
 }
 
-// emitDiscard 发布丢弃事件（D51）：远端与本机都写不进时块从集群消失，按 evict 记驱逐
+// emitDiscard 发布丢弃事件（D51）：远端与同主机都写不进时块从集群消失，按 evict 记驱逐
 // 让索引删除登记（D47）。
 func (c *Client) emitDiscard(blockHash string) {
 	if c.emit == nil {

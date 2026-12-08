@@ -103,7 +103,10 @@ def test_stage_functions_follow_explicit_stage(bench, tmp_path):
     assert config.summary_path(TIER, "smoke") == (
         tmp_path / "smoke" / "summary" / TIER / "summary.csv"
     )
-    assert config.procs_path(TIER, "smoke") == tmp_path / "smoke" / "procs" / f"{TIER}.json"
+    assert (
+        config.procs_path(TIER, "smoke")
+        == tmp_path / "smoke" / "procs" / f"{TIER}.json"
+    )
     assert config.logs_dir(TIER, "smoke") == tmp_path / "smoke" / "logs" / TIER
 
 
@@ -174,8 +177,13 @@ def test_move_to_quarantine_per_stage(bench, monkeypatch):
     moved_prod = record.move_to_quarantine(prod_dir, TIER, GROUP, CELL)
     monkeypatch.setenv("KVFERRY_BENCH_RECHECK_STAGE", "smoke")
     moved_smoke = record.move_to_quarantine(smoke_dir, TIER, GROUP, CELL)
-    assert moved_prod == config.quarantine_dir(TIER, GROUP, CELL, "prod") / prod_dir.name
-    assert moved_smoke == config.quarantine_dir(TIER, GROUP, CELL, "smoke") / smoke_dir.name
+    assert (
+        moved_prod == config.quarantine_dir(TIER, GROUP, CELL, "prod") / prod_dir.name
+    )
+    assert (
+        moved_smoke
+        == config.quarantine_dir(TIER, GROUP, CELL, "smoke") / smoke_dir.name
+    )
     assert moved_prod != moved_smoke
 
 

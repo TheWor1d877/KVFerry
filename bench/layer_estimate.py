@@ -111,9 +111,7 @@ def estimate_account(
         "gain_ms": round(gain_s * 1000, 2),
         "gain_pct": round(gain_s / backbone_s * 100, 1) if backbone_s > 0 else 0.0,
         "layer_amplified_fixed_ms": round(amplified_fixed_s * 1000, 3),
-        "fixed_share_pct": round(
-            fixed_cost_s / (layer_xfer_s + fixed_cost_s) * 100, 2
-        ),
+        "fixed_share_pct": round(fixed_cost_s / (layer_xfer_s + fixed_cost_s) * 100, 2),
     }
 
 
@@ -122,7 +120,9 @@ def median_prefix_tokens(requests: list[dict[str, Any]]) -> int:
     return int(statistics.median(int(r["n_input"]) for r in requests))
 
 
-def build_estimate_section(requests_by_cell: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+def build_estimate_section(
+    requests_by_cell: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
     """对照报告的 estimate 节：按档算推算账。
 
     层数未注入（kv_spec_num_layers 为 None）时整节记 skipped 不算；表或轨

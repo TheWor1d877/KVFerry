@@ -103,10 +103,14 @@ delete_pods_on_node() { # delete_pods_on_node <节点名> <app 标签值>
   echo "drill_run: 已删除节点 $node 上的 $app Pod: $pods"
 }
 
-# replica_app_label 副本组件 app 标签按部署形态取（D222）：集群内存在真副本
-# StatefulSet kvferry-replica 即 real 形态，否则 mock 副本 kvferry-replica-mock。
+# replica_app_label 副本组件 app 标签按部署形态取（D222）：真副本 StatefulSet
+# kvferry-replica 存在且 spec.replicas 大于 0 即 real 形态；sts 存在但副本数为 0
+#（腾卡缩容）时真副本无 Pod，按 mock 副本 kvferry-replica-mock 解析。
 replica_app_label() {
-  if kubectl get sts -n "$NAMESPACE" kvferry-replica >/dev/null 2>&1; then
+  local replicas
+  replicas="$(kubectl get sts -n "$NAMESPACE" kvferry-replica \
+    -o jsonpath='{.spec.replicas}' 2>/dev/null)"
+  if [ -n "$replicas" ] && [ "$replicas" -gt 0 ]; then
     echo "kvferry-replica"
   else
     echo "kvferry-replica-mock"

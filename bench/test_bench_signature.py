@@ -42,7 +42,9 @@ def _load_bench_module(name: str, filename: str):
 
 @pytest.fixture(scope="module")
 def bench():
-    saved = {name: sys.modules.get(name) for name in ("config", "record", "overlap_groups")}
+    saved = {
+        name: sys.modules.get(name) for name in ("config", "record", "overlap_groups")
+    }
     bench_config = _load_bench_module("bench_sig_config", "config.py")
     sys.modules["config"] = bench_config
     try:
@@ -306,4 +308,6 @@ def test_run_round_signature_mismatch_quarantines_round(bench, tmp_path, monkeyp
     assert isinstance(signature["mismatch_at"], str) and signature["mismatch_at"]
     assert meta["validity"]["signature"]["ok"] is False
     assert meta["validity"]["valid"] is False
-    assert not bench.config.round_dir("S", "native", "p0-lenshort-low", "hot", 2).exists()
+    assert not bench.config.round_dir(
+        "S", "native", "p0-lenshort-low", "hot", 2
+    ).exists()

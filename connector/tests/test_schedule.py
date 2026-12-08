@@ -191,9 +191,7 @@ def test_quota_limited_by_free_slots():
 
 def test_config_cap_overrides_injected_cap():
     cfg = TransferConfig(inflight_blocks_cap=1)
-    sched, table, buffer, sent, aborts, dones, clock = _make(
-        cap=5, slots=8, cfg=cfg
-    )
+    sched, table, buffer, sent, aborts, dones, clock = _make(cap=5, slots=8, cfg=cfg)
     sched.enqueue("r", [("b0", 0, 10000), ("b1", 1, 10000)], "nodeA")
     sched.tick()
     assert [b.block_id for b in sent] == ["b0"]
@@ -210,8 +208,8 @@ def test_abort_snapshot_records_completed_failed_and_prefix():
     assert event.failed_block_ids == frozenset({"b1", "b2"})
     assert event.prefix_depth == 1
     assert event.transferred_bytes == 64
-    assert table.get("r","b1").state is BlockState.FAILED
-    assert table.get("r","b2").state is BlockState.FAILED
+    assert table.get("r", "b1").state is BlockState.FAILED
+    assert table.get("r", "b2").state is BlockState.FAILED
 
     # D59 字段完整，不多不少；failed_block_ids 与 D61 同口径，供撤读槽释放
     # 与失败块同步上报驱动（transfer._handle_abort 按该集合释放槽）。
@@ -231,13 +229,13 @@ def test_abort_snapshot_records_completed_failed_and_prefix():
 def test_late_completion_after_abort_is_dropped():
     sched, table, buffer, sent, aborts, dones, clock = _abort_scenario()
     before_dones = len(dones)
-    assert table.get("r","b1").state is BlockState.FAILED
-    assert table.get("r","b1").transferred_bytes == 0
+    assert table.get("r", "b1").state is BlockState.FAILED
+    assert table.get("r", "b1").transferred_bytes == 0
 
     # 撤读后在飞块的完成事件迟到：不改状态、不计完成集合、不重复产事件。
     sched.on_block_done("b1", 64)
-    assert table.get("r","b1").state is BlockState.FAILED
-    assert table.get("r","b1").transferred_bytes == 0
+    assert table.get("r", "b1").state is BlockState.FAILED
+    assert table.get("r", "b1").transferred_bytes == 0
     assert len(dones) == before_dones
     assert dones[0].completed_block_ids == frozenset({"b0"})
     # 迟到事件不占资源，三个槽都空闲。
@@ -331,7 +329,7 @@ def test_send_wait_past_deadline_aborts_block():
     sched.enqueue("r", [("b0", 0, 500)], "nodeA")
     sched.tick()
 
-    assert table.get("r","b0").state is BlockState.FAILED
+    assert table.get("r", "b0").state is BlockState.FAILED
     assert len(aborts) == 1
     assert aborts[0].completed_block_ids == frozenset()
     assert aborts[0].prefix_depth == 0
@@ -342,17 +340,15 @@ def test_send_wait_past_deadline_aborts_block():
 
 def test_inflight_deadline_expiry_aborts_even_with_empty_pending_queue():
     clock = FakeClock()
-    sched, table, buffer, sent, aborts, dones, _ = _make(
-        cap=1, slots=1, clock=clock
-    )
+    sched, table, buffer, sent, aborts, dones, _ = _make(cap=1, slots=1, clock=clock)
     sched.enqueue("r", [("b0", 0, 500)], "nodeA")
     sched.tick()
-    assert table.get("r","b0").state is BlockState.INFLIGHT
+    assert table.get("r", "b0").state is BlockState.INFLIGHT
 
     # 队列已空，但到期判定仍需盯住已在飞的块。
     clock.advance(500)
     sched.tick()
-    assert table.get("r","b0").state is BlockState.FAILED
+    assert table.get("r", "b0").state is BlockState.FAILED
     assert len(aborts) == 1
 
 
@@ -367,8 +363,13 @@ def test_received_unassembled_blocks_leave_on_deadline_without_receipt():
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=8, slots=8)
     sched.enqueue(
         "r",
-        [("b0", 0, 1000), ("b1", 1, 1000), ("b2", 2, 1000),
-         ("b3", 3, 1000), ("b4", 4, 1000)],
+        [
+            ("b0", 0, 1000),
+            ("b1", 1, 1000),
+            ("b2", 2, 1000),
+            ("b3", 3, 1000),
+            ("b4", 4, 1000),
+        ],
         "nodeA",
     )
     sched.tick()

@@ -64,6 +64,8 @@ type Fields struct {
 	// StagingBytes 与 StagingPct 记 RDMA 暂存水位（D182）。
 	StagingBytes int64
 	StagingPct   int
+	// Config 记装配键生效值的紧凑描述（D252、D253、D254），装配打点输出。
+	Config string
 	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
 	Version string
 }

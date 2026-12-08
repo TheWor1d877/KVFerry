@@ -79,27 +79,37 @@ func hysteresisEmpty(t *testing.T, a *Arbiter) {
 	}
 }
 
-// TestPathOfLayerSelectsRowsByTransferPath 覆盖装配期路径行映射（D183）：跨机
-// 登记按 transfer_path 选行——rdma 按装配期拓扑取 rdma-hbm 或 rdma-pinned（拓扑
-// 缺省落主机中转），tcp 取 tcp-remote；本机登记固定 tcp-loopback，与路径无关。
-func TestPathOfLayerSelectsRowsByTransferPath(t *testing.T) {
+// TestPathOfLayerSelectsRowsByTransferPathAndDirectMode 覆盖装配期路径行映射
+// （D183、D249）：同主机登记块按直连定档映射——gds 与 compat 取 nvme-direct，
+// disabled 与未声明零值取 tcp-loopback；跨机登记按 transfer_path 选行——rdma
+// 按装配期拓扑取 rdma-hbm 或 rdma-pinned（拓扑缺省落主机中转），tcp 取
+// tcp-remote，映射不随直连定档改变（D249）。
+func TestPathOfLayerSelectsRowsByTransferPathAndDirectMode(t *testing.T) {
 	cases := []struct {
 		remote bool
 		tp     TransferPath
 		topo   Topology
+		direct DirectMode
 		want   Path
 	}{
-		{remote: true, tp: TransferTCP, topo: TopologyHBM, want: PathTCPRemote},
-		{remote: true, tp: TransferTCP, topo: TopologyPinned, want: PathTCPRemote},
-		{remote: true, tp: TransferRDMA, topo: TopologyHBM, want: PathRDMAHBM},
-		{remote: true, tp: TransferRDMA, topo: TopologyPinned, want: PathRDMAPinned},
-		{remote: true, tp: TransferRDMA, topo: "", want: PathRDMAPinned},
-		{remote: false, tp: TransferTCP, topo: "", want: PathTCPLoopback},
-		{remote: false, tp: TransferRDMA, topo: TopologyHBM, want: PathTCPLoopback},
+		{remote: false, direct: DirectGDS, want: PathNVMeDirect},
+		{remote: false, direct: DirectCompat, want: PathNVMeDirect},
+		{remote: false, direct: DirectDisabled, want: PathTCPLoopback},
+		{remote: false, direct: "", want: PathTCPLoopback},
+		{remote: false, tp: TransferTCP, topo: TopologyHBM, direct: DirectDisabled, want: PathTCPLoopback},
+		{remote: false, tp: TransferRDMA, topo: TopologyHBM, direct: DirectDisabled, want: PathTCPLoopback},
+		{remote: true, tp: TransferTCP, topo: TopologyHBM, direct: DirectDisabled, want: PathTCPRemote},
+		{remote: true, tp: TransferTCP, topo: TopologyPinned, direct: DirectDisabled, want: PathTCPRemote},
+		{remote: true, tp: TransferRDMA, topo: TopologyHBM, direct: DirectDisabled, want: PathRDMAHBM},
+		{remote: true, tp: TransferRDMA, topo: TopologyPinned, direct: DirectDisabled, want: PathRDMAPinned},
+		{remote: true, tp: TransferRDMA, topo: "", direct: DirectDisabled, want: PathRDMAPinned},
+		// 跨机映射不随直连定档改变（D249）。
+		{remote: true, tp: TransferRDMA, topo: TopologyHBM, direct: DirectGDS, want: PathRDMAHBM},
+		{remote: true, tp: TransferTCP, topo: TopologyPinned, direct: DirectCompat, want: PathTCPRemote},
 	}
 	for _, c := range cases {
-		if got := PathOfLayer(c.remote, c.tp, c.topo); got != c.want {
-			t.Errorf("PathOfLayer(remote=%v, %q, %q) = %q, want %q", c.remote, c.tp, c.topo, got, c.want)
+		if got := PathOfLayer(c.remote, c.tp, c.topo, c.direct); got != c.want {
+			t.Errorf("PathOfLayer(remote=%v, %q, %q, %q) = %q, want %q", c.remote, c.tp, c.topo, c.direct, got, c.want)
 		}
 	}
 }

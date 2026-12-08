@@ -226,6 +226,7 @@ def test_degenerate_scheduler_output():
     assert batch.decode_batch == 0
     assert batch.prefill_tokens == 0
 
+
 # --------------------------------------------------------------- 聚合器（D88）
 
 
@@ -246,7 +247,11 @@ def test_aggregator_sliding_window():
     assert agg.avg_step_ms() == 50
     assert (agg.decode_batch(), agg.prefill_tokens()) == (8, 1024)
     # chunk 上报的批组成同样进聚合器（D88）。
-    agg.feed(HookReport(kind=HOOK_KIND_CHUNK, monotonic_ms=0, decode_batch=2, prefill_tokens=4096))
+    agg.feed(
+        HookReport(
+            kind=HOOK_KIND_CHUNK, monotonic_ms=0, decode_batch=2, prefill_tokens=4096
+        )
+    )
     assert (agg.decode_batch(), agg.prefill_tokens()) == (2, 4096)
     # 非正步时间样本不进窗口（D88）。
     agg.feed(HookReport(kind=HOOK_KIND_STEP, monotonic_ms=0, step_ms=0))

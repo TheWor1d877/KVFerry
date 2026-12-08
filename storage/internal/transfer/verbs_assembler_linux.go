@@ -483,7 +483,7 @@ func newVerbsReaderWithAPI(api verbsAPI, cfg VerbsConfig, probe func() bool, log
 }
 
 // Exchange 执行发起方地址交换（D184、D185）：逐帧发己方参数（rkey 与 addr 置零
-// 占位）、收对端参数迁 RTR，再迁 RTS（本机重传参数）；任一步迁移失败整组装配
+// 占位）、收对端参数迁 RTR，再迁 RTS（本地重传参数）；任一步迁移失败整组装配
 // 失败（D185）。
 func (r *VerbsReader) Exchange(conn net.Conn) error {
 	for i, qp := range r.res.qps {

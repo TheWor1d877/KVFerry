@@ -149,7 +149,9 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
     for group in response.layer_blocks:
         layer = _LAYERS.get(group.layer, "unspecified")
         for entry in group.blocks:
-            blocks.append(DecisionBlock(entry.block_hash, int(entry.deadline_ms), entry.node_id))
+            blocks.append(
+                DecisionBlock(entry.block_hash, int(entry.deadline_ms), entry.node_id)
+            )
             layers.append((entry.block_hash, layer))
     if action == ACTION_RETRIEVE and not blocks:
         return DecisionOutcome(ACTION_RECOMPUTE, reason="empty_block_list")
@@ -157,7 +159,9 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
         DecisionWarmup(i.source_node, tuple(i.block_hashes), int(i.rate_limit_mbps))
         for i in response.warmup
     )
-    return DecisionOutcome(action, tuple(blocks), response.reason, tuple(layers), warmup)
+    return DecisionOutcome(
+        action, tuple(blocks), response.reason, tuple(layers), warmup
+    )
 
 
 class DecisionClient:
@@ -251,7 +255,9 @@ class DecisionClient:
         except grpc.RpcError as exc:
             code = exc.code() if hasattr(exc, "code") else None
             if code is grpc.StatusCode.DEADLINE_EXCEEDED:
-                return self._degrade(trace_id, request_id, started, "timeout", "timeout")
+                return self._degrade(
+                    trace_id, request_id, started, "timeout", "timeout"
+                )
             if code is grpc.StatusCode.UNAVAILABLE:
                 return self._degrade(
                     trace_id, request_id, started, "unavailable", "failed"

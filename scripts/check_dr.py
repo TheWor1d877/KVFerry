@@ -12,9 +12,14 @@ VER_TITLE = re.compile(r"^## \[(v\d+\.\d+\.\d+)\] - (\d{4}-\d{2}-\d{2})\s*$")
 UNRELEASED = "## 未发布"
 IMAGE = re.compile(r"ghcr\.io/thewor1d877/kvferry/(kvferry-[a-z-]+):(\S+)$")
 KUSTOM_ENTRY = re.compile(
-    r"-\s+name:\s*(ghcr\.io/thewor1d877/kvferry/kvferry-[a-z-]+)\s*\n\s*newTag:\s*(\S+)")
-COMPONENTS = ("kvferry-storage", "kvferry-decision", "kvferry-gateway",
-              "kvferry-replica-mock")
+    r"-\s+name:\s*(ghcr\.io/thewor1d877/kvferry/kvferry-[a-z-]+)\s*\n\s*newTag:\s*(\S+)"
+)
+COMPONENTS = (
+    "kvferry-storage",
+    "kvferry-decision",
+    "kvferry-gateway",
+    "kvferry-replica-mock",
+)
 
 
 def check_doc_numbers(errors):
@@ -28,8 +33,7 @@ def check_doc_numbers(errors):
             seen.setdefault(key, []).append(f.name)
     for key, names in sorted(seen.items()):
         if len(names) > 1:
-            errors.append(
-                f"文档编号重号 {key[0]}.{key[1]}: {', '.join(names)}")
+            errors.append(f"文档编号重号 {key[0]}.{key[1]}: {', '.join(names)}")
 
 
 def check_changelog(errors):
@@ -45,18 +49,20 @@ def check_changelog(errors):
         m = VER_TITLE.match(line)
         if not m:
             errors.append(
-                f"CHANGELOG.md 第 {i} 行二级标题不符合版本标题格式: {line.strip()}")
+                f"CHANGELOG.md 第 {i} 行二级标题不符合版本标题格式: {line.strip()}"
+            )
             continue
         v = m.group(1)
         if v in ver_lines:
-            errors.append(
-                f"CHANGELOG.md 版本重号 {v}: 第 {ver_lines[v]} 行与第 {i} 行")
+            errors.append(f"CHANGELOG.md 版本重号 {v}: 第 {ver_lines[v]} 行与第 {i} 行")
         ver_lines[v] = i
         nums = tuple(int(x) for x in v[1:].split("."))
         versions.append((nums, i))
     if len(unreleased) > 1:
         lines = ", ".join(str(i) for i in unreleased)
-        errors.append(f"CHANGELOG.md `## 未发布` 出现 {len(unreleased)} 次: 第 {lines} 行")
+        errors.append(
+            f"CHANGELOG.md `## 未发布` 出现 {len(unreleased)} 次: 第 {lines} 行"
+        )
     if versions:
         nums = [t[0] for t in versions]
         if nums != sorted(nums, reverse=True):
@@ -67,12 +73,15 @@ def check_changelog(errors):
 
 def check_image_tags(errors):
     kustom_path = DEPLOY / "kustomization.yaml"
-    kustom = {name.rsplit("/", 1)[-1]: tag
-              for name, tag in KUSTOM_ENTRY.findall(kustom_path.read_text())}
+    kustom = {
+        name.rsplit("/", 1)[-1]: tag
+        for name, tag in KUSTOM_ENTRY.findall(kustom_path.read_text())
+    }
     missing = [c for c in COMPONENTS if c not in kustom]
     if missing:
         errors.append(
-            f"kustomization.yaml images 缺少组件 newTag: {', '.join(missing)}")
+            f"kustomization.yaml images 缺少组件 newTag: {', '.join(missing)}"
+        )
     tags = {kustom[c] for c in COMPONENTS if c in kustom}
     if len(tags) > 1:
         detail = ", ".join(f"{c}={kustom[c]}" for c in COMPONENTS if c in kustom)
@@ -80,7 +89,9 @@ def check_image_tags(errors):
     for f in sorted(DEPLOY.glob("*.yaml")):
         text = f.read_text()
         if "@sha256:" in text:
-            errors.append(f"{f.relative_to(ROOT)} 出现 digest 引用，仓库内清单统一写版本标签")
+            errors.append(
+                f"{f.relative_to(ROOT)} 出现 digest 引用，仓库内清单统一写版本标签"
+            )
         if f == kustom_path:
             continue
         for line in text.splitlines():
@@ -89,10 +100,13 @@ def check_image_tags(errors):
                 continue
             name, tag = m.groups()
             if name not in kustom:
-                errors.append(f"{f.relative_to(ROOT)} 镜像 {name} 不在 kustomization images 中")
+                errors.append(
+                    f"{f.relative_to(ROOT)} 镜像 {name} 不在 kustomization images 中"
+                )
             elif tag != kustom[name]:
                 errors.append(
-                    f"{f.relative_to(ROOT)} 镜像 {name} tag {tag} 与 kustomization newTag {kustom[name]} 不一致")
+                    f"{f.relative_to(ROOT)} 镜像 {name} tag {tag} 与 kustomization newTag {kustom[name]} 不一致"
+                )
 
 
 def main():

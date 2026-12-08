@@ -162,9 +162,7 @@ class BlockTable:
         未装配、在飞与未发起）停止，中间失败会截断前缀。不同请求各自成表，
         前缀深度不跨请求混算。
         """
-        records = [
-            r for r in self._records.values() if r.request_id == request_id
-        ]
+        records = [r for r in self._records.values() if r.request_id == request_id]
         completed = frozenset(r.block_id for r in records if r.state in _DONE)
         failed = frozenset(r.block_id for r in records if r.state is BlockState.FAILED)
         by_seq = {r.block_seq: r for r in records}

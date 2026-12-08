@@ -152,7 +152,9 @@ def test_grpc_report_error_is_silent(monkeypatch):
     def invoke(request, timeout=None):
         raise _Unavailable()
 
-    channel.unary_unary = lambda method, request_serializer=None, response_deserializer=None: invoke
+    channel.unary_unary = (
+        lambda method, request_serializer=None, response_deserializer=None: invoke
+    )
     client = GrpcReportClient(channel)
 
     client.report("r1", 1234, 0, False)

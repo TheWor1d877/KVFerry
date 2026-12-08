@@ -293,9 +293,7 @@ class GearReporter:
             return
         with self._state_lock:
             last_change = self._last_change_ms
-        since_change = (
-            0 if last_change is None else max(0, message.ts_ms - last_change)
-        )
+        since_change = 0 if last_change is None else max(0, message.ts_ms - last_change)
         logger.debug(
             "kvferry gear report changed=%s gear_blocks=%d full_blocks=%d "
             "since_change_ms=%d",

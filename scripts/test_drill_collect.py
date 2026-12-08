@@ -38,11 +38,21 @@ GATEWAY_EVENTS = [
     {"ts_ms": 500, "node": "10.0.0.1:8080", "action": "recover"},
 ]
 DECISION_EVENTS = [
-    {"name": "fallback-events.jsonl", "line": 1,
-     "payload": {"timestamp_ms": 200, "kind": "enter", "reason": "probe_drift"}},
-    {"name": "promise-events.jsonl", "line": 7,
-     "payload": {"timestamp_ms": 400, "kind": "promise_missed",
-                 "promise": "must_fetch", "reason": "storage_unreachable"}},
+    {
+        "name": "fallback-events.jsonl",
+        "line": 1,
+        "payload": {"timestamp_ms": 200, "kind": "enter", "reason": "probe_drift"},
+    },
+    {
+        "name": "promise-events.jsonl",
+        "line": 7,
+        "payload": {
+            "timestamp_ms": 400,
+            "kind": "promise_missed",
+            "promise": "must_fetch",
+            "reason": "storage_unreachable",
+        },
+    },
 ]
 HITS_BALANCED = [
     {"ok": True, "cached_tokens": 8},
@@ -72,8 +82,13 @@ def test_transcribe_orders_by_ts_and_emits_both_refs():
 
 def test_transcribe_same_ts_keeps_gateway_first():
     gateway = [{"ts_ms": 100, "node": "n", "action": "remove"}]
-    decision = [{"name": "fallback-events.jsonl", "line": 1,
-                 "payload": {"timestamp_ms": 100, "kind": "enter"}}]
+    decision = [
+        {
+            "name": "fallback-events.jsonl",
+            "line": 1,
+            "payload": {"timestamp_ms": 100, "kind": "enter"},
+        }
+    ]
     rows = collect.transcribe(gateway, decision)
     assert rows[0]["events"][0]["source"] == "gateway"
     assert rows[1]["events"][0]["source"] == "fallback-events.jsonl"
@@ -115,7 +130,11 @@ def test_reconcile_roundtrip_passes(tmp_path):
     assert report["decision_recorded"] == 2
     assert report["diffs"] == []
     # 数据源只读：对账不改变两路事件内容（R124）。
-    assert GATEWAY_EVENTS[0] == {"ts_ms": 100, "node": "10.0.0.1:8080", "action": "remove"}
+    assert GATEWAY_EVENTS[0] == {
+        "ts_ms": 100,
+        "node": "10.0.0.1:8080",
+        "action": "remove",
+    }
     assert DECISION_EVENTS[0]["payload"]["timestamp_ms"] == 200
 
 
@@ -136,9 +155,20 @@ def test_reconcile_reports_reading_equation_break(tmp_path):
 def test_reconcile_reports_gateway_diff_without_source(tmp_path):
     record_path = tmp_path / "drill_record.jsonl"
     record_path.write_text(
-        json.dumps({"ts_ms": 100, "node": "n", "method": "remove", "events": [
-            {"source": "gateway", "event": {"ts_ms": 1, "node": "n", "action": "remove"}},
-        ]}) + "\n",
+        json.dumps(
+            {
+                "ts_ms": 100,
+                "node": "n",
+                "method": "remove",
+                "events": [
+                    {
+                        "source": "gateway",
+                        "event": {"ts_ms": 1, "node": "n", "action": "remove"},
+                    },
+                ],
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     # 记录引用无源：源事件 ts_ms=100 超出记录已覆盖的时刻（1），截断后源
@@ -158,7 +188,9 @@ def test_reconcile_reports_decision_diff_without_source(tmp_path):
     collect.append_rows(str(record_path), rows)
     # 记录引用无源：源事件表为空（跨轮共享文件回卷），记录引用 1 条，决策
     # 差额 -1 判不过。
-    report = collect.verify_with_sources(str(record_path), [], [], hits=HITS_BALANCED[:2])
+    report = collect.verify_with_sources(
+        str(record_path), [], [], hits=HITS_BALANCED[:2]
+    )
     assert report["ok"] is False
     assert report["decision_events"] == 0
     assert report["decision_recorded"] == 1
@@ -177,8 +209,8 @@ def test_reconcile_missing_hits_fails(tmp_path):
 def test_reconcile_skips_action_lines(tmp_path):
     record_path = tmp_path / "drill_record.jsonl"
     record_path.write_text(
-        json.dumps({"ts_ms": 1, "node": "node", "method": "kill-replica",
-                    "events": []}) + "\n",
+        json.dumps({"ts_ms": 1, "node": "node", "method": "kill-replica", "events": []})
+        + "\n",
         encoding="utf-8",
     )
     report = collect.verify_with_sources(
@@ -200,8 +232,11 @@ def test_reconcile_truncates_to_recorded_lines(tmp_path):
         {"ts_ms": 900, "node": "10.0.0.1:8080", "action": "reroute"}
     ]
     later_decision = DECISION_EVENTS + [
-        {"name": "fallback-events.jsonl", "line": 9,
-         "payload": {"timestamp_ms": 800, "kind": "recover"}}
+        {
+            "name": "fallback-events.jsonl",
+            "line": 9,
+            "payload": {"timestamp_ms": 800, "kind": "recover"},
+        }
     ]
     report = collect.verify_with_sources(
         str(record_path), later_gateway, later_decision, hits=HITS_BALANCED
@@ -217,9 +252,20 @@ def test_reconcile_truncates_to_recorded_lines(tmp_path):
 def test_reconcile_tolerance_absorbs_small_diff(tmp_path):
     record_path = tmp_path / "drill_record.jsonl"
     record_path.write_text(
-        json.dumps({"ts_ms": 100, "node": "n", "method": "remove", "events": [
-            {"source": "gateway", "event": {"ts_ms": 1, "node": "n", "action": "remove"}},
-        ]}) + "\n",
+        json.dumps(
+            {
+                "ts_ms": 100,
+                "node": "n",
+                "method": "remove",
+                "events": [
+                    {
+                        "source": "gateway",
+                        "event": {"ts_ms": 1, "node": "n", "action": "remove"},
+                    },
+                ],
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     # 差额 -1（源 0 条、记录引用 1 条）：容忍阈值 1 判过，缺省 0 判不过。
@@ -242,7 +288,9 @@ def test_missing_record_path_exits_2(tmp_path):
 
     result = subprocess.run(
         [sys.executable, str(_SCRIPTS / "drill_collect.py")],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
         env={"PATH": "/usr/bin:/bin"},
     )
     assert result.returncode == 2
@@ -263,7 +311,9 @@ def test_collect_appends_transcribed_rows(tmp_path, monkeypatch):
     record_path = tmp_path / "drill_record.jsonl"
     monkeypatch.setenv("KVFERRY_DRILL_RECORD_PATH", str(record_path))
     monkeypatch.setenv("KVFERRY_GATEWAY_ADDR", "http://127.0.0.1:1")
-    monkeypatch.setenv("KVFERRY_DRILL_DECISION_EVENT_FILES", str(tmp_path / "none.jsonl"))
+    monkeypatch.setenv(
+        "KVFERRY_DRILL_DECISION_EVENT_FILES", str(tmp_path / "none.jsonl")
+    )
     monkeypatch.setattr(
         collect, "fetch_gateway_events", lambda addr: list(GATEWAY_EVENTS)
     )
@@ -289,7 +339,9 @@ def test_main_verify_cross_check_exit_codes(tmp_path, monkeypatch):
     record_path = tmp_path / "drill_record.jsonl"
     monkeypatch.setenv("KVFERRY_DRILL_RECORD_PATH", str(record_path))
     monkeypatch.setenv("KVFERRY_GATEWAY_ADDR", "http://127.0.0.1:1")
-    monkeypatch.setenv("KVFERRY_DRILL_DECISION_EVENT_FILES", str(tmp_path / "none.jsonl"))
+    monkeypatch.setenv(
+        "KVFERRY_DRILL_DECISION_EVENT_FILES", str(tmp_path / "none.jsonl")
+    )
     monkeypatch.setattr(
         collect, "fetch_gateway_events", lambda addr: list(GATEWAY_EVENTS)
     )
@@ -306,10 +358,20 @@ def test_main_verify_cross_check_exit_codes(tmp_path, monkeypatch):
     # 人为使事件数与读数不等：塞一条记录里没有源的网关引用行，网关差额非零
     # 非零退出并列三量。
     with open(record_path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(
-            {"ts_ms": 99, "node": "n", "method": "remove", "events": [
-                {"source": "gateway",
-                 "event": {"ts_ms": 99, "node": "n", "action": "remove"}},
-            ]}) + "\n"
+        handle.write(
+            json.dumps(
+                {
+                    "ts_ms": 99,
+                    "node": "n",
+                    "method": "remove",
+                    "events": [
+                        {
+                            "source": "gateway",
+                            "event": {"ts_ms": 99, "node": "n", "action": "remove"},
+                        },
+                    ],
+                }
+            )
+            + "\n"
         )
     assert collect.main(["--verify"]) == 1

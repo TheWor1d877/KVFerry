@@ -154,7 +154,10 @@ def test_layer_waits_accumulate_across_layers_and_drain_clears():
     connector._layer_wait_poll = poll_for(1)
     connector.wait_for_layer_load("layer1")
     records = connector.drain_layer_waits()
-    assert [(record.layer_no, record.wait_ms) for record in records] == [(0, 10), (1, 10)]
+    assert [(record.layer_no, record.wait_ms) for record in records] == [
+        (0, 10),
+        (1, 10),
+    ]
     assert all(record.exit_type == "assembled" for record in records)
     assert connector.drain_layer_waits() == []
 
@@ -225,9 +228,7 @@ def test_layer_waits_are_not_recorded_when_layered_disabled():
     _register_layers(connector)
     # D113 开关关闭回主干：等待回调直接返回，无任何层等待记录（D114 读数
     # 只在层间流水形态产生）。
-    connector.bind_connector_metadata(
-        KVFerryConnectorMetadata(loads=[_plan("r1")])
-    )
+    connector.bind_connector_metadata(KVFerryConnectorMetadata(loads=[_plan("r1")]))
     connector.wait_for_layer_load("layer0")
     assert connector.drain_layer_waits() == []
 

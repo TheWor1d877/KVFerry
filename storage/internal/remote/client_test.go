@@ -98,8 +98,8 @@ func TestSinkPushesToPeerAndEmitsDemote(t *testing.T) {
 	}
 }
 
-// TestSinkFallsBackToLocalOnRemoteWriteFailure 覆盖远端写失败回退落本机（D51）：
-// 块留本机，不发 demote 也不发丢弃事件，写失败 warn 打点一条。
+// TestSinkFallsBackToLocalOnRemoteWriteFailure 覆盖远端写失败回退落同主机（D51）：
+// 块留同主机，不发 demote 也不发丢弃事件，写失败 warn 打点一条。
 func TestSinkFallsBackToLocalOnRemoteWriteFailure(t *testing.T) {
 	events := &eventSpy{}
 	logs := &logSpy{}
@@ -139,7 +139,7 @@ func TestSinkFallsBackToLocalOnRemoteWriteFailure(t *testing.T) {
 }
 
 // TestSinkDiscardsWhenBothWritesFail 覆盖两侧写失败丢弃并事件计数加一（D51）：
-// 远端与本机都写不进时按 evict 记丢弃事件一条。
+// 远端与同主机都写不进时按 evict 记丢弃事件一条。
 func TestSinkDiscardsWhenBothWritesFail(t *testing.T) {
 	events := &eventSpy{}
 	peer := &failingPeer{}
@@ -344,7 +344,7 @@ func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
 	if !bytes.Equal(resp.BlockData, data) {
 		t.Error("peer stored bytes differ from written")
 	}
-	// 本机段保留：回收按普通驱逐流程由装配方编排，本机读回仍成功（D50、D51）。
+	// 同主机段保留：回收按普通驱逐流程由装配方编排，同主机读回仍成功（D50、D51）。
 	if _, _, err := nodeA.Store.Get("hash-cross"); err != nil {
 		t.Errorf("local segment after sink = %v, want retained", err)
 	}

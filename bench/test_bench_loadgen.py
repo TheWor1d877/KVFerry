@@ -41,7 +41,9 @@ def _load_bench_module(name: str, filename: str):
 
 @pytest.fixture(scope="module")
 def loadgen():
-    saved = {name: sys.modules.get(name) for name in ("config", "record", "overlap_groups")}
+    saved = {
+        name: sys.modules.get(name) for name in ("config", "record", "overlap_groups")
+    }
     bench_config = _load_bench_module("bench_loadgen_config", "config.py")
     sys.modules["config"] = bench_config
     try:
@@ -225,10 +227,7 @@ def test_round_ledger_path_prefers_round_dir_then_env(loadgen, tmp_path, monkeyp
     assert loadgen._round_ledger_path(round_dir) == env_ledger
 
     (round_dir / "connector_ledger.jsonl").write_text("", encoding="utf-8")
-    assert (
-        loadgen._round_ledger_path(round_dir)
-        == round_dir / "connector_ledger.jsonl"
-    )
+    assert loadgen._round_ledger_path(round_dir) == round_dir / "connector_ledger.jsonl"
 
 
 def test_summarize_fetch_bytes_aggregates_successful_done(loadgen, tmp_path):
@@ -417,9 +416,7 @@ def test_summarize_non_storage_group_keeps_no_fetch_note(loadgen, tmp_path):
 
 class _BoomClient:
     def stream(self, *args, **kwargs):
-        raise RuntimeError(
-            'HTTP 503: b\'{"error":{"message":"no healthy upstream"}}\''
-        )
+        raise RuntimeError('HTTP 503: b\'{"error":{"message":"no healthy upstream"}}\'')
 
 
 def test_send_one_logs_failure_reason(loadgen, tmp_path):
@@ -440,12 +437,15 @@ def test_send_one_logs_failure_reason(loadgen, tmp_path):
     assert result["completed"] is False
     assert "no healthy upstream" in result["error"]
     assert result["ttft_ms"] is None
-    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    events = [
+        json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()
+    ]
     assert len(events) == 1
     assert events[0]["event"] == "request_done"
     assert events[0]["request_id"] == "hot1-000000"
     assert events[0]["completed"] is False
     assert "no healthy upstream" in events[0]["error"]
+
 
 # ---- 写块通路七键装配（D143）：extra 携带保存键集，口径四项经 env 注入 ----
 
@@ -519,7 +519,9 @@ def test_force_group_transfer_extra_also_carries_save_keys(loadgen, monkeypatch)
     assert extra["kv_spec_block_bytes"] == 2359296
     assert extra["put_kv_concurrency"] == 2
 
+
 # ---- 压力判定：queue_len 采样缺失不再作废整轮（P12） ----
+
 
 def test_judge_pressure_all_queue_len_missing_is_process_check(loadgen):
     samples = [
@@ -579,6 +581,7 @@ def test_engine_env_injects_request_ledger(loadgen, monkeypatch):
     assert env["KVFERRY_REQUEST_LEDGER"] == "/tmp/ledger.jsonl"
     quiet = loadgen._engine_env("S", "kvferry")
     assert "KVFERRY_REQUEST_LEDGER" not in quiet
+
 
 # ---- 组态名与基组名解析（D232）：查表口径统一按基组名 ----
 
@@ -714,9 +717,7 @@ def test_send_one_group_header_carries_config_name(loadgen, tmp_path):
     )
     request = {"session": 1, "n_input": 3, "text": "hello"}
     log_path = tmp_path / loadgen.ROUND_LOG_NAME
-    logger = loadgen.RoundLogger(
-        log_path, {"round": "cold-1", "group": "kvferry-cold"}
-    )
+    logger = loadgen.RoundLogger(log_path, {"round": "cold-1", "group": "kvferry-cold"})
     client = _HeaderCaptureClient()
     result = asyncio.run(
         loadgen._send_one(client, spec, request, "cold1-000000", logger, None)

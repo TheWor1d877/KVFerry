@@ -25,6 +25,7 @@ from kvferry_connector.state import BlockState, BlockTable
 from kvferry_connector.upstream import (
     KVFerryConnector,
     KVFerryConnectorMetadata,
+    KVFerryConnectorStats,
     LoadPlan,
 )
 
@@ -475,6 +476,7 @@ def test_wait_views_are_referenced_from_connector(layer_no):
     _register_layers(connector)
     assert connector._layer_no_of(f"layer{layer_no}") == layer_no
 
+
 # ------------------------------------------------------- 分段捕获（R74）
 
 
@@ -615,9 +617,7 @@ def test_wait_assembles_blocks_before_assembled_exit(hub):
     # 块槽位内容与接收缓冲逐字节一致：等待出口返回时数据 resident。区域
     # 张量是 int8 视图（装配解析按字节寻址），读回先转 uint8。
     assert hub._regions, "HBM 区域未绑定"
-    assert (
-        bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
-    )
+    assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
 
 
 def test_wait_exits_failed_when_write_block_fails(hub):
@@ -646,6 +646,7 @@ def test_wait_exits_failed_when_write_block_fails(hub):
     assert len(records) == 1
     assert records[0].exit_type == "failed"
     assert records[0].wait_ms == 20
+
 
 # --------------------------------------------- 段粒度提前写（D149/R49）
 
@@ -842,3 +843,67 @@ def test_single_layer_plan_keeps_whole_block_path(hub):
     assert connector.drain_layer_waits() == []
     assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
     assert connector._segment_written_blocks == set()
+
+
+class LedgerFetch(FakeFetch):
+    """带回执出口的接收侧视图：写块回执照记去重，供回执与写块对账断言。"""
+
+    def __init__(self, payload: bytes) -> None:
+        super().__init__(payload)
+        self._seen: set[tuple[str, str]] = set()
+        self._receipts: list[tuple[str, str]] = []
+
+    def note_assembled(self, request_id: str, block_hash: str) -> None:
+        key = (request_id, block_hash)
+        if key not in self._seen:
+            self._seen.add(key)
+            self._receipts.append(key)
+
+    def take_receipts(self) -> tuple[tuple[str, str], ...]:
+        receipts = tuple(self._receipts)
+        self._receipts.clear()
+        return receipts
+
+
+def test_receipts_reconcile_with_hbm_writes(hub):
+    # 逐块装配回执与 HBM 写入逐条对账（D64）：请求级完成路径逐块把接收缓冲
+    # 写进 HBM，每块写块成功恰好记一条装配回执，条目与写块一一对应；同块
+    # 重复回执照记被去重；回执装进 KVFerryConnectorStats 随 worker stats 通道
+    # 回流，调度侧 connector 逐条调接收端回执入口，转发条目与写块集合一致。
+    aggregator = LayerAggregator()
+    clock = FakeClock()
+    connector = _worker_connector(aggregator, HookAggregator(), clock=clock)
+    payload = bytes((index * 11 + 13) % 251 for index in range(BLOCK_SPAN))
+    fetch = LedgerFetch(payload)
+    _register_layers(connector)
+    _bind_hub(hub, fetch)
+    # 同步装配形态（worker_copy_streams=0 的生产分支）：写块与回执照记在同一
+    # 装配路径逐块发生，回执出口挂在接收侧视图。
+    connector._hub.set_copy_executor(None)
+    _arm_meta(connector, _plan())
+    fetch.blocks["h0"] = "done"
+    fetch.blocks["h1"] = "done"
+
+    connector.start_load_kv(None)
+
+    # 两块写进 HBM（槽位内容与载荷逐字节一致），回执照记与写块集合逐条对账。
+    assert bytes(hub._regions[0].tensor[7].view(torch.uint8).tolist()) == payload
+    assert bytes(hub._regions[0].tensor[8].view(torch.uint8).tolist()) == payload
+    receipts = fetch.take_receipts()
+    assert receipts == (("r1", "h0"), ("r1", "h1"))
+    # 同块重复回执照记被去重，不产生第二条。
+    fetch.note_assembled("r1", "h0")
+    assert fetch.take_receipts() == ()
+
+    # 回执装进 stats 回流（D135），调度侧逐条调接收端回执入口（D64）。
+    stats = KVFerryConnectorStats(assembly_receipts=receipts)
+    forwarded: list[tuple[str, str]] = []
+    fake_self = SimpleNamespace(
+        _hub=SimpleNamespace(
+            fetch=SimpleNamespace(
+                complete_assembly_receipt=lambda rid, bid: forwarded.append((rid, bid))
+            )
+        )
+    )
+    upstream.KVFerryConnector._consume_assembly_receipts(fake_self, stats)
+    assert forwarded == [("r1", "h0"), ("r1", "h1")]

@@ -139,6 +139,44 @@ class TransferConfig:
     rdma_cq_poll_batch: int = 32
     rdma_hbm_pool_mib: int | None = None
     rdma_ack_timeout_ms: int | None = None
+    # GDS 直连两键（D244、D245）：开关缺省 true，关闭时直连读通道不装配、
+    # 取回落既有 pinned 通路；池容量缺省 None 走 KV 池容量推导，显式配置
+    # 必须为正整数。
+    direct_read_enabled: bool = True
+    direct_hbm_pool_mib: int | None = None
+
+
+# GDS 直连两键的 kv_connector_extra_config 解析表（D244、D245）：键名与
+# TransferConfig 字段一一对应，非法值装配期抛 ConfigError，与回路口径七键
+# 同一早失败口径。
+DIRECT_CFG_KEYS: dict[str, type] = {
+    "direct_read_enabled": bool,
+    "direct_hbm_pool_mib": int,
+}
+
+
+def direct_config_from_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
+    """从 kv_connector_extra_config 解析 GDS 直连两键（D244、D245）。
+
+    只返回已设置的键；direct_read_enabled 非布尔、direct_hbm_pool_mib 非整数
+    在解析期抛 ConfigError，取值域校验（正整数或未设置）由 validate_config
+    在装配期统一执行。
+    """
+    values: dict[str, Any] = {}
+    for key, convert in DIRECT_CFG_KEYS.items():
+        if key not in extra:
+            continue
+        raw = extra[key]
+        if convert is bool:
+            if not isinstance(raw, bool):
+                raise ConfigError(f"{key} must be a bool, got {raw!r}")
+            values[key] = raw
+        else:
+            try:
+                values[key] = int(raw)
+            except (TypeError, ValueError):
+                raise ConfigError(f"{key} must be an integer, got {raw!r}") from None
+    return values
 
 
 def validate_config(cfg: TransferConfig) -> None:
@@ -160,7 +198,9 @@ def validate_config(cfg: TransferConfig) -> None:
             f"lookup_timeout_ms must be positive, got {cfg.lookup_timeout_ms}"
         )
     if cfg.recv_buffer_mib <= 0:
-        raise ConfigError(f"recv_buffer_mib must be positive, got {cfg.recv_buffer_mib}")
+        raise ConfigError(
+            f"recv_buffer_mib must be positive, got {cfg.recv_buffer_mib}"
+        )
     if not isinstance(cfg.pinned_fallback, bool):
         raise ConfigError(
             f"pinned_fallback must be a bool, got {cfg.pinned_fallback!r}"
@@ -169,7 +209,7 @@ def validate_config(cfg: TransferConfig) -> None:
         raise ConfigError(
             f"layered_prefill_enabled must be a bool, "
             f"got {cfg.layered_prefill_enabled!r}"
-        )    # 七键校验（D97）：阈值与窗口数为正，步进与最低档比例落在 (0, 1] 且
+        )  # 七键校验（D97）：阈值与窗口数为正，步进与最低档比例落在 (0, 1] 且
     # 最低档不超过步进，否则降到最低档的单步调整会超步进。
     if cfg.decode_gate_pct <= 0:
         raise ConfigError(
@@ -224,4 +264,14 @@ def validate_config(cfg: TransferConfig) -> None:
     if cfg.rdma_ack_timeout_ms is not None and cfg.rdma_ack_timeout_ms <= 0:
         raise ConfigError(
             f"rdma_ack_timeout_ms must be positive or None, got {cfg.rdma_ack_timeout_ms}"
+        )
+    # GDS 直连两键校验（D244、D245）：开关非布尔拒绝，池容量取零或负拒绝、
+    # 未设置走 KV 池容量推导。
+    if not isinstance(cfg.direct_read_enabled, bool):
+        raise ConfigError(
+            f"direct_read_enabled must be a bool, got {cfg.direct_read_enabled!r}"
+        )
+    if cfg.direct_hbm_pool_mib is not None and cfg.direct_hbm_pool_mib <= 0:
+        raise ConfigError(
+            f"direct_hbm_pool_mib must be positive or None, got {cfg.direct_hbm_pool_mib}"
         )

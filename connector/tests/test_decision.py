@@ -146,9 +146,7 @@ def _real_request(request_id: str, hashes: list[bytes]) -> Request:
 
 
 def _real_blocks(block_ids: list[int]) -> KVCacheBlocks:
-    return KVCacheBlocks(
-        ([KVCacheBlock(block_id=block_id) for block_id in block_ids],)
-    )
+    return KVCacheBlocks(([KVCacheBlock(block_id=block_id) for block_id in block_ids],))
 
 
 class _DummyFetch:
@@ -268,7 +266,11 @@ def test_request_carries_hook_aggregates():
     assert request.last_prefill_tokens == 1024
     client.query(prefix_hashes=["h2"], queue_length=1)
     request = call.requests[1]
-    assert (request.last_avg_step_ms, request.last_decode_batch, request.last_prefill_tokens) == (0, 0, 0)
+    assert (
+        request.last_avg_step_ms,
+        request.last_decode_batch,
+        request.last_prefill_tokens,
+    ) == (0, 0, 0)
 
 
 def test_request_carries_step_p50_ms():
@@ -520,7 +522,9 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
     call = FakeDecisionCall(
         _response(
             decision_pb2.DECISION_ACTION_RETRIEVE,
-            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000), (keys[1], 5100))),),
+            groups=(
+                (storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000), (keys[1], 5100))),
+            ),
         )
     )
     connector = _make_connector(
@@ -564,7 +568,9 @@ def test_upstream_decision_deadlines_reattach_to_alloc_clock(hub):
     call = FakeDecisionCall(
         _response(
             decision_pb2.DECISION_ACTION_RETRIEVE,
-            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000), (keys[1], 5100))),),
+            groups=(
+                (storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000), (keys[1], 5100))),
+            ),
         )
     )
     connector = _make_connector(
@@ -594,7 +600,9 @@ def test_upstream_decision_excludes_hbm_hit_prefix(hub):
     call = FakeDecisionCall(
         _response(
             decision_pb2.DECISION_ACTION_RETRIEVE,
-            groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[1], 5000), (keys[2], 5000))),),
+            groups=(
+                (storage_pb2.BLOCK_LAYER_LOCAL, ((keys[1], 5000), (keys[2], 5000))),
+            ),
         )
     )
     connector = _make_connector(
@@ -675,16 +683,16 @@ def test_upstream_decision_blocks_truncated_to_remaining_tokens(hub):
     call = FakeDecisionCall(
         _response(
             decision_pb2.DECISION_ACTION_RETRIEVE,
-            groups=(
-                (storage_pb2.BLOCK_LAYER_LOCAL, tuple((k, 5000) for k in keys)),
-            ),
+            groups=((storage_pb2.BLOCK_LAYER_LOCAL, tuple((k, 5000) for k in keys)),),
         )
     )
     connector = _make_connector(
         decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
     )
     request = SimpleNamespace(
-        request_id="r1", block_hashes=hashes, num_tokens=10  # 10 token 只够 2 块
+        request_id="r1",
+        block_hashes=hashes,
+        num_tokens=10,  # 10 token 只够 2 块
     )
 
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
@@ -738,7 +746,10 @@ def test_upstream_decision_carries_must_fetch_policy(hub):
     request = _real_request("r1", hashes)
     request.kv_transfer_params = {"n": "must_fetch"}
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        4,
+        False,
+    )  # D112 层间流水同步放行口径
 
     assert call.requests[0].must_fetch is True
 
@@ -762,7 +773,10 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
         request = _real_request(f"r-{index}", hashes)
         if policy is not None:
             request.kv_transfer_params = {"n": policy}
-        assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
+        assert connector.get_num_new_matched_tokens(request, 0) == (
+            4,
+            False,
+        )  # D112 层间流水同步放行口径
 
     assert [req.must_fetch for req in call.requests] == [False, False, False]
 
@@ -789,7 +803,10 @@ def test_upstream_decision_carries_force_action_from_extra_config(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        4,
+        False,
+    )  # D112 层间流水同步放行口径
 
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RETRIEVE
 
@@ -812,7 +829,10 @@ def test_upstream_decision_carries_force_action_recompute_param(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        4,
+        False,
+    )  # D112 层间流水同步放行口径
 
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RECOMPUTE
 
@@ -833,12 +853,17 @@ def test_upstream_decision_force_action_defaults_unspecified(hub):
     )
     request = _real_request("r1", hashes)
 
-    assert connector.get_num_new_matched_tokens(request, 0) == (4, False)  # D112 层间流水同步放行口径
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        4,
+        False,
+    )  # D112 层间流水同步放行口径
 
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_UNSPECIFIED
 
 
-def test_upstream_decision_assembly_carries_replica_id_from_extra_config(hub, monkeypatch):
+def test_upstream_decision_assembly_carries_replica_id_from_extra_config(
+    hub, monkeypatch
+):
     """kv_connector_extra_config 的 replica_id 随装配后的决策查询携带（D67、D117）。
 
     装配处与 gear_reporter 的 replica_id 同源取键（D99），档位读数按副本标识
@@ -1111,6 +1136,7 @@ def test_scheduler_registrar_blocks_match_scheduled_block_shape():
     assert [s.block_seq for s in specs] == [1, 2]
     assert [s.deadline_ms for s in specs] == [5000, 5100]
 
+
 # ------------------------------------------------------- 升温指令解析（D103、9.3 缺口）
 
 
@@ -1132,9 +1158,12 @@ def test_warmup_instruction_parsed():
 
 def test_warmup_absent_parses_empty():
     """响应不携带升温指令时解析为空序列（D68：有则携带，无则空）。"""
-    outcome = _parse(_response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="deadline_short"))
+    outcome = _parse(
+        _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="deadline_short")
+    )
 
     assert outcome.warmup == ()
+
 
 def test_warmup_entries_parse_in_order_per_source_node():
     """升温指令按来源节点拆条多条携带时逐条保序解析（D103、D56、D65）。"""
@@ -1216,6 +1245,7 @@ def test_warmup_dropped_on_empty_block_list_early_return():
 
     assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "empty_block_list"
     assert outcome.warmup == ()
+
 
 # ------------------------------------------------------- 副本标识组装（D67、D117）
 
@@ -1332,6 +1362,7 @@ def test_grpc_decision_client_carries_replica_id():
     request, _ = channel.calls[0]
     assert request.replica_id == "replica-1"
 
+
 # --------------------------------------------------------------- 保留查询（D129、D76）
 
 
@@ -1397,7 +1428,9 @@ def test_retention_query_timeout_sinks_all_blocks():
     outcome = client.query_retention(session="s1", block_hashes=["h1", "h2"])
 
     assert [d.action for d in outcome.directives] == ["sink_remote", "sink_remote"]
-    assert all(d.confidence == "low" and d.layer == "remote" for d in outcome.directives)
+    assert all(
+        d.confidence == "low" and d.layer == "remote" for d in outcome.directives
+    )
 
 
 def test_retention_query_unavailable_sinks_all_blocks():
@@ -1414,7 +1447,14 @@ def test_retention_query_unknown_action_sinks_block():
     """未知动作值按保守口径落沉远层（D79），不让异常响应阻塞驱逐路径。"""
     call = FakeDecisionCall(
         _retention_response(
-            [("h1", 99, decision_pb2.RETENTION_CONFIDENCE_MID, storage_pb2.BLOCK_LAYER_REMOTE)]
+            [
+                (
+                    "h1",
+                    99,
+                    decision_pb2.RETENTION_CONFIDENCE_MID,
+                    storage_pb2.BLOCK_LAYER_REMOTE,
+                )
+            ]
         )
     )
     client = DecisionClient(call, retention_call=call)
@@ -1507,6 +1547,7 @@ def test_upstream_on_blocks_evicted_empty_hashes_skips_query():
     connector.on_blocks_evicted("s1", [])
 
     assert call.requests == []
+
 
 def test_upstream_on_blocks_evicted_no_sink_dispatch_on_connector():
     """connector 侧职责按 R86 止于查询发送与逐块指令解析，sink_remote 的真实

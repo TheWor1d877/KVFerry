@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 import math
-import mmap
 import os
 import socket
 import struct
@@ -15,6 +14,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import config
 import tables
@@ -89,6 +89,30 @@ def set_rdma_caliber(caliber: str | None) -> None:
     _RDMA_CALIBER = caliber
 
 
+# D242/D250：定档三值与 nvme-direct 行测量经注入装配，cuFile 真实现在
+# measure_cufile_direct，标定命令的装配接线见 run.py
+_GDS_MODE: str | None = None
+_DIRECT_MEASURE: Callable[[Path, int, int], list[float]] | None = None
+
+
+def set_direct_measure(measure: Callable[[Path, int, int], list[float]] | None) -> None:
+    """注入 nvme-direct 行测量函数（D250）：生产在定档 gds 或 compat 时注入
+    cuFile 真实现，单测注入假测量；定档退 pinned 时不注入、该行跳过。"""
+    global _DIRECT_MEASURE
+    _DIRECT_MEASURE = measure
+
+
+def set_gds_mode(mode: str | None) -> None:
+    """注入定档三值 gds、compat、unavailable（D242），随 T1 表文件顶层落盘。"""
+    global _GDS_MODE
+    _GDS_MODE = mode
+
+
+def gds_mode() -> str:
+    """当前定档三值（D242）：装配期未注入按定档退 pinned 的 unavailable 记。"""
+    return _GDS_MODE if _GDS_MODE is not None else "unavailable"
+
+
 def set_remote_sink(addr: str | None) -> None:
     """配置 tcp-remote 路径的远端 sink 地址（HOST:PORT），None 清除配置（D91）。"""
     global _REMOTE_SINK
@@ -111,7 +135,7 @@ def set_remote_sink(addr: str | None) -> None:
 def serve_remote_sink(port: int) -> None:
     """tcp-remote 远端 sink：监听 TCP，收满一块回一次确认，常驻服务多块连接（D91）。
 
-    双机标定时在远端机器运行本入口：发送端经 --remote-sink 指向本机端口，
+    双机标定时在远端机器运行本入口：发送端经 --remote-sink 指向运行本入口的机器的端口，
     协议为先 8 字节块长度（网络字节序）再块体，收满回 1 字节确认。
     """
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -160,7 +184,7 @@ def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockS
     if path == "dram":
         times = _measure_dram(block_bytes, reps)
     elif path == "nvme-direct":
-        times = _measure_nvme_direct(_block_file(block_mib), block_bytes, reps)
+        times = _measure_direct_row(_block_file(block_mib), block_bytes, reps)
     elif path == "nvme-staged":
         times = _measure_nvme_staged(_block_file(block_mib), block_bytes, reps)
     elif path in RDMA_PATHS:
@@ -179,6 +203,16 @@ def _measure_rdma(path: str, block_mib: int, reps: int) -> list[float]:
             f"RDMA 探针未装配，路径 {path} 无法直测；标定须先装配 verbs 探针（D180、D237）"
         )
     return list(_RDMA_MEASURE(path, block_mib, reps))
+
+
+def _measure_direct_row(segment_file: Path, block_bytes: int, reps: int) -> list[float]:
+    if _DIRECT_MEASURE is None:
+        # D250：定档退 pinned 时测量未注入，直调报错提醒；build_t1 已跳过该行
+        raise RuntimeError(
+            "nvme-direct 行测量未注入（定档退 pinned），"
+            "标定须在定档 gds 或 compat 下装配 cuFile 真实现（D250）"
+        )
+    return list(_DIRECT_MEASURE(segment_file, block_bytes, reps))
 
 
 def _measure_mr_registration(
@@ -277,6 +311,16 @@ def build_t1_with_mr(
     result: dict[str, tables.PathFit] = {}
     mr_registration: tables.MrRegistration | None = None
     for path, ladder in PATH_BLOCK_LADDERS.items():
+        if path == "nvme-direct" and _DIRECT_MEASURE is None:
+            # D242/D250：定档退 pinned 时测量未注入，行跳过不产出，gds_mode
+            # 记 unavailable；跳行模式与 tcp-remote、RDMA 两行既有跳过同构
+            # （D91、D180 同一形态）
+            print(
+                "跳过 nvme-direct：cuFile 测量未注入（定档退 pinned），"
+                "行不产出（D250）",
+                file=sys.stderr,
+            )
+            continue
         if path == "tcp-remote" and _REMOTE_SINK is None:
             # D91：单机装置跳过跨机行不产出表行，标定命令正常完成其余路径
             print(
@@ -569,20 +613,62 @@ def _measure_dram(block_bytes: int, reps: int) -> list[float]:
         cuda.free_pinned(src)
 
 
-def _measure_nvme_direct(block_file: Path, block_bytes: int, reps: int) -> list[float]:
-    buf = mmap.mmap(-1, block_bytes)
+def measure_cufile_direct(
+    segment_file: Path, block_bytes: int, reps: int
+) -> list[float]:
+    """nvme-direct 行 cuFile 端到端真实现（D241、D250）：段文件经
+    cuFileHandleRegister 打开，显存缓冲经 cuFileBufRegister 注册后
+    cuFileRead 直落显存，返回预热后逐轮耗时秒序列；收尾按反序注销。
+
+    生产装配在定档 gds 或 compat 时经 set_direct_measure 注入本函数
+    （D250），单测注入假测量。
+    """
+    cufile = _import_cufile()
+    lib = _cufile_lib(cufile)
+    cuda = _cuda()
+    dev_ptr = cuda.alloc_device(block_bytes)
+    fd = os.open(segment_file, os.O_RDONLY)
     try:
-        fd = os.open(block_file, os.O_RDONLY | os.O_DIRECT)
+        handle = lib.handle_register(fd)
         try:
-            return _timed_direct_reads(fd, memoryview(buf), block_bytes, reps)
+            lib.buf_register(dev_ptr, block_bytes)
+            try:
+                return _timed_cufile_reads(lib, handle, dev_ptr, block_bytes, reps)
+            finally:
+                lib.buf_deregister(dev_ptr)
         finally:
-            os.close(fd)
+            lib.handle_deregister(handle)
     finally:
-        buf.close()
+        os.close(fd)
+        cuda.free_device(dev_ptr)
 
 
-def _timed_direct_reads(
-    fd: int, view: memoryview, block_bytes: int, reps: int
+def _import_cufile() -> Any:
+    """动态引入 connector 包的 cufile 共享模块（D250）：注入 connector 目录
+    后导入，同 interbench 引 storage_pb2 既有做法。"""
+    connector_dir = Path(__file__).resolve().parents[1] / "connector"
+    if str(connector_dir) not in sys.path:
+        sys.path.insert(0, str(connector_dir))
+    from kvferry_connector import cufile
+
+    return cufile
+
+
+_CUFILE_LIB: Any | None = None
+
+
+def _cufile_lib(cufile: Any) -> Any:
+    """cuFile 库模块级缓存：首次装配重开驱动引用（D243 探测收尾关闭引用
+    后标定侧按需重开），进程退出随驱动释放。"""
+    global _CUFILE_LIB
+    if _CUFILE_LIB is None:
+        _CUFILE_LIB = cufile.CuFileLib()
+        _CUFILE_LIB.driver_open()
+    return _CUFILE_LIB
+
+
+def _timed_cufile_reads(
+    lib: Any, handle: Any, dev_ptr: int, block_bytes: int, reps: int
 ) -> list[float]:
     times: list[float] = []
     for attempt in range(reps + 1):
@@ -590,9 +676,9 @@ def _timed_direct_reads(
         offset = 0
         while offset < block_bytes:
             chunk = min(_IO_CHUNK_BYTES, block_bytes - offset)
-            read = os.preadv(fd, [view[offset : offset + chunk]], offset)
+            read = lib.read(handle, dev_ptr, chunk, offset, offset)
             if read <= 0:
-                raise RuntimeError(f"块文件读断流，offset {offset}")
+                raise RuntimeError(f"cuFileRead 断流，offset {offset}")
             offset += read
         elapsed = time.perf_counter() - start
         if attempt:

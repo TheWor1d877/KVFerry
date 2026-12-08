@@ -129,7 +129,7 @@ func (c VerbsConfig) withDefaults() VerbsConfig {
 // wcSuccess 是成功完成事件的状态值，与 IBV_WC_SUCCESS 一致。
 const wcSuccess = uint32(0)
 
-// qpInitParams 是 QP INIT 迁移参数（D185：本机参数）。访问标志由实现统一置
+// qpInitParams 是 QP INIT 迁移参数（D185：本地参数）。访问标志由实现统一置
 // LOCAL_WRITE 与 REMOTE_READ，两端一致，READ 目标端依赖 REMOTE_READ（D239）。
 type qpInitParams struct {
 	PortNum uint8
@@ -147,7 +147,7 @@ type qpRTRParams struct {
 	MinRNRTimer     uint32
 }
 
-// qpRTSParams 是 QP RTS 迁移参数（D185：本机重传参数）。数值项取 IB 规范编码。
+// qpRTSParams 是 QP RTS 迁移参数（D185：本地重传参数）。数值项取 IB 规范编码。
 type qpRTSParams struct {
 	SQPSN       uint32
 	Timeout     uint32

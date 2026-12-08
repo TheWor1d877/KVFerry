@@ -61,7 +61,6 @@ def test_failure_from_not_sent_and_inflight():
 @pytest.mark.parametrize(
     ("from_state", "to_state"),
     [
-
         (BlockState.COMPLETED, BlockState.INFLIGHT),
         (BlockState.FAILED, BlockState.COMPLETED),
         (BlockState.INFLIGHT, BlockState.NOT_SENT),

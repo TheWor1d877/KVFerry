@@ -127,9 +127,13 @@ class Scheduler:
         if cap <= 0:
             raise ValueError(f"cap must be positive, got {cap}")
         # 配置未标定时才用注入值，避免构造参数悄悄覆盖已标定的上限。
-        self._cap = cfg.inflight_blocks_cap if cfg.inflight_blocks_cap is not None else cap
+        self._cap = (
+            cfg.inflight_blocks_cap if cfg.inflight_blocks_cap is not None else cap
+        )
         if self._cap <= 0:
-            raise ValueError(f"effective inflight cap must be positive, got {self._cap}")
+            raise ValueError(
+                f"effective inflight cap must be positive, got {self._cap}"
+            )
         self._cfg = cfg
         # 满额与档位（D96）：满额取构造期生效上限，档位比例满额起步；运行期
         # 经 set_gear_frac 调整，_cap 与 _gear_frac 只在本类互斥锁内读写。
@@ -166,7 +170,9 @@ class Scheduler:
         # 层块数：登记按请求总块数增量对齐（跨节点拆条分批 enqueue 只补差额，
         # 不重复累加放大层账本阈值）。
         self._num_layers = max(int(num_layers), 1)
-        self._layers = layer_aggregator if layer_aggregator is not None else LayerAggregator()
+        self._layers = (
+            layer_aggregator if layer_aggregator is not None else LayerAggregator()
+        )
         self._layer_registered: dict[str, int] = {}
         # 调度步末发送钩子（M3/R130）：发送回调只登记待发批次，tick 的所有
         # 出口在 finally 里调用一次，把同一 tick 内多请求的批次按层交错发出。
@@ -283,7 +289,9 @@ class Scheduler:
                     f"not {source_node!r}"
                 )
             if item.block_seq < 0:
-                raise ValueError(f"block_seq must be non-negative, got {item.block_seq}")
+                raise ValueError(
+                    f"block_seq must be non-negative, got {item.block_seq}"
+                )
             return item
         if isinstance(item, (tuple, list)):
             if len(item) == 2:
@@ -297,11 +305,17 @@ class Scheduler:
                     "(block_id, block_seq, deadline_ms)"
                 )
             if not isinstance(block_id, str) or not block_id:
-                raise ValueError(f"block id must be a non-empty string, got {block_id!r}")
+                raise ValueError(
+                    f"block id must be a non-empty string, got {block_id!r}"
+                )
             if not isinstance(block_seq, int) or block_seq < 0:
-                raise ValueError(f"block_seq must be non-negative int, got {block_seq!r}")
+                raise ValueError(
+                    f"block_seq must be non-negative int, got {block_seq!r}"
+                )
             if deadline_ms is not None and not isinstance(deadline_ms, int):
-                raise ValueError(f"deadline_ms must be int or None, got {deadline_ms!r}")
+                raise ValueError(
+                    f"deadline_ms must be int or None, got {deadline_ms!r}"
+                )
             return ScheduledBlock(
                 block_id=block_id,
                 request_id=request_id,
@@ -445,7 +459,6 @@ class Scheduler:
             block_seq=record.block_seq,
             source_node=record.source_node,
             deadline_ms=record.deadline_ms,
-
             state=BlockState.INFLIGHT,
         )
         logger.debug(
@@ -487,7 +500,9 @@ class Scheduler:
 
     # -------------------------------------------------------------- 完成与失败
 
-    def on_block_done(self, block_id: str, nbytes: int, *, assembled: bool = True) -> None:
+    def on_block_done(
+        self, block_id: str, nbytes: int, *, assembled: bool = True
+    ) -> None:
         """数据面完成回调：置已收并累计已传字节；同步模式下一并置已装配。
 
         跨进程异步装配时传 assembled=False：只置已收，槽与额度保留，等装配

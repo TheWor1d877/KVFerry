@@ -134,9 +134,9 @@ def parse_metrics(text: str) -> list[Metric]:
             name = line[:brace].strip()
             labels = {
                 match.group(1): match.group(2)
-                for match in _LABEL_RE.finditer(line[brace + 1:close])
+                for match in _LABEL_RE.finditer(line[brace + 1 : close])
             }
-            rest = line[close + 1:].strip()
+            rest = line[close + 1 :].strip()
         else:
             parts = line.split(None, 1)
             if len(parts) < 2:
@@ -185,7 +185,6 @@ def waiting_total(metrics: list[Metric]) -> float | None:
     if not metric_present(metrics, WAITING_METRIC):
         return None
     return sum_metric(metrics, WAITING_METRIC)
-
 
 
 # ---- 文件增量与行解析 ----
@@ -245,30 +244,42 @@ def product_files(run_dir: Path) -> list[Path]:
     return sorted(files, key=str)
 
 
-def find_product_hits(source: Path, rows: list[dict[str, Any]]) -> list[tuple[str, str]]:
+def find_product_hits(
+    source: Path, rows: list[dict[str, Any]]
+) -> list[tuple[str, str]]:
     """产物行判据：result=failed 与 HTTP 500。"""
     hits: list[tuple[str, str]] = []
     for row in rows:
         request_id = str(row.get("request_id") or "")
         if str(row.get("result") or "") == "failed":
-            hits.append((
-                CONDITION_RESULT_FAILED,
-                f"{source.name} request_id={request_id} result=failed",
-            ))
+            hits.append(
+                (
+                    CONDITION_RESULT_FAILED,
+                    f"{source.name} request_id={request_id} result=failed",
+                )
+            )
         error = row.get("error")
         if not isinstance(error, str):
             error = str(error or "")
         event = str(row.get("event") or "")
-        if event == "request_done" and row.get("completed") is False and _HTTP_500_RE.search(error):
-            hits.append((
-                CONDITION_HTTP_500,
-                f"{source.name} request_id={request_id} 请求失败 error={error[:200]}",
-            ))
+        if (
+            event == "request_done"
+            and row.get("completed") is False
+            and _HTTP_500_RE.search(error)
+        ):
+            hits.append(
+                (
+                    CONDITION_HTTP_500,
+                    f"{source.name} request_id={request_id} 请求失败 error={error[:200]}",
+                )
+            )
         elif event != "request_done" and _HTTP_500_RE.search(error):
-            hits.append((
-                CONDITION_HTTP_500,
-                f"{source.name} request_id={request_id} error={error[:200]}",
-            ))
+            hits.append(
+                (
+                    CONDITION_HTTP_500,
+                    f"{source.name} request_id={request_id} error={error[:200]}",
+                )
+            )
     return hits
 
 
@@ -286,7 +297,7 @@ def find_engine_fatal(text: str) -> str | None:
     for index, line in enumerate(lines):
         if TRACEBACK_MARK not in line:
             continue
-        block = "\n".join(lines[index: index + STACK_WINDOW_LINES])
+        block = "\n".join(lines[index : index + STACK_WINDOW_LINES])
         if "EngineCore" not in block:
             continue
         if any(marker in block for marker in SHUTDOWN_NOISE):
@@ -321,10 +332,16 @@ def parse_nvidia_smi(text: str) -> dict[str, Any] | None:
     }
 
 
-def read_nvidia_memory(command: str = "nvidia-smi", timeout: float = 5.0) -> dict[str, Any] | None:
+def read_nvidia_memory(
+    command: str = "nvidia-smi", timeout: float = 5.0
+) -> dict[str, Any] | None:
     try:
         result = subprocess.run(
-            [command, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            [
+                command,
+                "--query-gpu=memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -401,7 +418,9 @@ def state_to_dict(state: SentinelState) -> dict[str, Any]:
 
 def state_from_dict(payload: dict[str, Any]) -> SentinelState:
     state = SentinelState()
-    state.offsets = {str(key): int(value) for key, value in (payload.get("offsets") or {}).items()}
+    state.offsets = {
+        str(key): int(value) for key, value in (payload.get("offsets") or {}).items()
+    }
     state.completions = int(payload.get("completions") or 0)
     tokens = payload.get("tokens")
     state.tokens = float(tokens) if tokens is not None else None
@@ -421,7 +440,9 @@ def init_state(config: SentinelConfig, now: float) -> SentinelState:
     state: SentinelState | None = None
     if config.state_path is not None and config.state_path.exists():
         try:
-            state = state_from_dict(json.loads(config.state_path.read_text(encoding="utf-8")))
+            state = state_from_dict(
+                json.loads(config.state_path.read_text(encoding="utf-8"))
+            )
         except (OSError, ValueError):
             state = None
     if state is None:
@@ -453,7 +474,9 @@ def save_state(config: SentinelConfig, state: SentinelState) -> None:
 def append_sentinel_log(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        handle.write(
+            json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        )
         handle.flush()
         os.fsync(handle.fileno())
 
@@ -521,12 +544,16 @@ def run_cycle(
         new_product_rows += len(rows)
         hits.extend(find_product_hits(path, rows))
         completions = sum(
-            1 for row in rows if row.get("event") == "request_done" and row.get("completed")
+            1
+            for row in rows
+            if row.get("event") == "request_done" and row.get("completed")
         )
         if completions:
             state.completions += completions
             completion_grew = True
-        progress_events += sum(1 for row in rows if str(row.get("event") or "") not in PERIODIC_EVENTS)
+        progress_events += sum(
+            1 for row in rows if str(row.get("event") or "") not in PERIODIC_EVENTS
+        )
 
     if config.bench_console is not None:
         key = str(config.bench_console)
@@ -536,7 +563,12 @@ def run_cycle(
             state.console_tail = (state.console_tail + text)[-CONSOLE_TAIL_LIMIT:]
             console_progress = bool(text.strip())
             if text_has_http_500(text):
-                hits.append((CONDITION_HTTP_500, f"bench console 出现 HTTP 500: {text.strip()[:200]}"))
+                hits.append(
+                    (
+                        CONDITION_HTTP_500,
+                        f"bench console 出现 HTTP 500: {text.strip()[:200]}",
+                    )
+                )
         if has_traceback(state.console_tail):
             hits.append((CONDITION_BENCH_TRACEBACK, "bench console 出现 Traceback"))
 
@@ -559,10 +591,12 @@ def run_cycle(
         gpu = read_nvidia_memory(config.nvidia_smi)
     gpu_ratio = gpu.get("ratio") if gpu else None
     if gpu_ratio is not None and gpu_ratio >= config.vram_ratio:
-        hits.append((
-            CONDITION_VRAM,
-            f"显存占用比例 {gpu_ratio:.3f} 达到阈值 {config.vram_ratio:.3f}",
-        ))
+        hits.append(
+            (
+                CONDITION_VRAM,
+                f"显存占用比例 {gpu_ratio:.3f} 达到阈值 {config.vram_ratio:.3f}",
+            )
+        )
 
     for path in config.engine_logs:
         key = str(path)
@@ -585,19 +619,23 @@ def run_cycle(
         if state.deferred_since is None:
             state.deferred_since = now
         elif now - state.deferred_since >= config.deferred_s:
-            hits.append((
-                CONDITION_DEFERRED_STALL,
-                f"deferred 等待数 {deferred:g} 持续 {now - state.deferred_since:.0f} 秒",
-            ))
+            hits.append(
+                (
+                    CONDITION_DEFERRED_STALL,
+                    f"deferred 等待数 {deferred:g} 持续 {now - state.deferred_since:.0f} 秒",
+                )
+            )
     else:
         state.deferred_since = None
 
     past_grace = now - state.started_ts >= config.startup_grace_s
     if alive and past_grace and now - state.last_progress_ts >= config.stall_s:
-        hits.append((
-            CONDITION_STALL,
-            f"完成数与 token 计数 {now - state.last_progress_ts:.0f} 秒无推进",
-        ))
+        hits.append(
+            (
+                CONDITION_STALL,
+                f"完成数与 token 计数 {now - state.last_progress_ts:.0f} 秒无推进",
+            )
+        )
 
     state.polls += 1
     if not hits:
@@ -615,7 +653,9 @@ def run_cycle(
         "gpu_total_mib": (gpu or {}).get("total_mib"),
         "seconds_since_progress": round(now - state.last_progress_ts, 3),
         "deferred_seconds": (
-            round(now - state.deferred_since, 3) if state.deferred_since is not None else None
+            round(now - state.deferred_since, 3)
+            if state.deferred_since is not None
+            else None
         ),
         "new_product_rows": new_product_rows,
         "progress_events": progress_events,
@@ -672,46 +712,109 @@ def parse_baseline_offsets(items: list[str]) -> dict[str, int]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sentinel.py", description="演练作废哨兵")
-    parser.add_argument("--run-dir", default=os.environ.get("KVFERRY_SENTINEL_RUN_DIR", ""),
-                        help="轮目录（KVFERRY_SENTINEL_RUN_DIR）")
-    parser.add_argument("--run-pid", type=int, default=_env_int("KVFERRY_SENTINEL_RUN_PID", None),
-                        help="run 进程 pid（KVFERRY_SENTINEL_RUN_PID）")
-    parser.add_argument("--bench-console", default=os.environ.get("KVFERRY_SENTINEL_BENCH_CONSOLE", ""),
-                        help="bench console 日志路径（KVFERRY_SENTINEL_BENCH_CONSOLE）")
-    parser.add_argument("--engine-log", action="append", default=_env_list("KVFERRY_SENTINEL_ENGINE_LOGS"),
-                        metavar="PATH", help="引擎日志，可重复；逗号分隔 env（KVFERRY_SENTINEL_ENGINE_LOGS）")
-    parser.add_argument("--metrics-url", default=os.environ.get("KVFERRY_SENTINEL_METRICS_URL",
-                                                               "http://127.0.0.1:8000/metrics"),
-                        help="vLLM /metrics 地址（KVFERRY_SENTINEL_METRICS_URL）")
-    parser.add_argument("--sentinel-log", default=os.environ.get("KVFERRY_SENTINEL_LOG", ""),
-                        help="哨兵日志，缺省 run_dir/sentinel.log（KVFERRY_SENTINEL_LOG）")
-    parser.add_argument("--state-file", default=os.environ.get("KVFERRY_SENTINEL_STATE", ""),
-                        help="状态文件，缺省 run_dir/sentinel_state.json（KVFERRY_SENTINEL_STATE）")
-    parser.add_argument("--interval-s", type=float, default=_env_float("KVFERRY_SENTINEL_INTERVAL_S", 60.0))
-    parser.add_argument("--stall-s", type=float, default=_env_float("KVFERRY_SENTINEL_STALL_S", 600.0))
-    parser.add_argument("--deferred-s", type=float,
-                        default=_env_float("KVFERRY_SENTINEL_DEFERRED_S", 600.0))
-    parser.add_argument("--startup-grace-s", type=float,
-                        default=_env_float("KVFERRY_SENTINEL_STARTUP_GRACE_S", 300.0))
-    parser.add_argument("--vram-ratio", type=float, default=_env_float("KVFERRY_SENTINEL_VRAM_RATIO", 0.95))
-    parser.add_argument("--grace-s", type=float, default=_env_float("KVFERRY_SENTINEL_GRACE_S", 30.0))
-    parser.add_argument("--nvidia-smi", default=os.environ.get("KVFERRY_SENTINEL_NVIDIA_SMI", "nvidia-smi"))
-    parser.add_argument("--baseline-offset", action="append", default=[], metavar="PATH=BYTES",
-                        help="显式指定某文件的起始字节基线，可重复")
+    parser.add_argument(
+        "--run-dir",
+        default=os.environ.get("KVFERRY_SENTINEL_RUN_DIR", ""),
+        help="轮目录（KVFERRY_SENTINEL_RUN_DIR）",
+    )
+    parser.add_argument(
+        "--run-pid",
+        type=int,
+        default=_env_int("KVFERRY_SENTINEL_RUN_PID", None),
+        help="run 进程 pid（KVFERRY_SENTINEL_RUN_PID）",
+    )
+    parser.add_argument(
+        "--bench-console",
+        default=os.environ.get("KVFERRY_SENTINEL_BENCH_CONSOLE", ""),
+        help="bench console 日志路径（KVFERRY_SENTINEL_BENCH_CONSOLE）",
+    )
+    parser.add_argument(
+        "--engine-log",
+        action="append",
+        default=_env_list("KVFERRY_SENTINEL_ENGINE_LOGS"),
+        metavar="PATH",
+        help="引擎日志，可重复；逗号分隔 env（KVFERRY_SENTINEL_ENGINE_LOGS）",
+    )
+    parser.add_argument(
+        "--metrics-url",
+        default=os.environ.get(
+            "KVFERRY_SENTINEL_METRICS_URL", "http://127.0.0.1:8000/metrics"
+        ),
+        help="vLLM /metrics 地址（KVFERRY_SENTINEL_METRICS_URL）",
+    )
+    parser.add_argument(
+        "--sentinel-log",
+        default=os.environ.get("KVFERRY_SENTINEL_LOG", ""),
+        help="哨兵日志，缺省 run_dir/sentinel.log（KVFERRY_SENTINEL_LOG）",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=os.environ.get("KVFERRY_SENTINEL_STATE", ""),
+        help="状态文件，缺省 run_dir/sentinel_state.json（KVFERRY_SENTINEL_STATE）",
+    )
+    parser.add_argument(
+        "--interval-s",
+        type=float,
+        default=_env_float("KVFERRY_SENTINEL_INTERVAL_S", 60.0),
+    )
+    parser.add_argument(
+        "--stall-s", type=float, default=_env_float("KVFERRY_SENTINEL_STALL_S", 600.0)
+    )
+    parser.add_argument(
+        "--deferred-s",
+        type=float,
+        default=_env_float("KVFERRY_SENTINEL_DEFERRED_S", 600.0),
+    )
+    parser.add_argument(
+        "--startup-grace-s",
+        type=float,
+        default=_env_float("KVFERRY_SENTINEL_STARTUP_GRACE_S", 300.0),
+    )
+    parser.add_argument(
+        "--vram-ratio",
+        type=float,
+        default=_env_float("KVFERRY_SENTINEL_VRAM_RATIO", 0.95),
+    )
+    parser.add_argument(
+        "--grace-s", type=float, default=_env_float("KVFERRY_SENTINEL_GRACE_S", 30.0)
+    )
+    parser.add_argument(
+        "--nvidia-smi",
+        default=os.environ.get("KVFERRY_SENTINEL_NVIDIA_SMI", "nvidia-smi"),
+    )
+    parser.add_argument(
+        "--baseline-offset",
+        action="append",
+        default=[],
+        metavar="PATH=BYTES",
+        help="显式指定某文件的起始字节基线，可重复",
+    )
     parser.add_argument("--no-kill", action="store_true", help="只观测不终止 run 进程")
     parser.add_argument("--disable-vram", action="store_true", help="关闭显存判据")
-    parser.add_argument("--once", action="store_true", help="只轮询一次，便于接入与调试")
+    parser.add_argument(
+        "--once", action="store_true", help="只轮询一次，便于接入与调试"
+    )
     return parser
 
 
 def config_from_args(args: argparse.Namespace) -> SentinelConfig:
     run_dir = Path(args.run_dir).expanduser() if args.run_dir else Path("")
-    sentinel_log = Path(args.sentinel_log).expanduser() if args.sentinel_log else run_dir / "sentinel.log"
-    state_path = Path(args.state_file).expanduser() if args.state_file else run_dir / "sentinel_state.json"
+    sentinel_log = (
+        Path(args.sentinel_log).expanduser()
+        if args.sentinel_log
+        else run_dir / "sentinel.log"
+    )
+    state_path = (
+        Path(args.state_file).expanduser()
+        if args.state_file
+        else run_dir / "sentinel_state.json"
+    )
     return SentinelConfig(
         run_dir=run_dir,
         run_pid=args.run_pid,
-        bench_console=Path(args.bench_console).expanduser() if args.bench_console else None,
+        bench_console=Path(args.bench_console).expanduser()
+        if args.bench_console
+        else None,
         engine_logs=[Path(item).expanduser() for item in args.engine_log],
         metrics_url=args.metrics_url or "",
         sentinel_log=sentinel_log,
@@ -743,23 +846,26 @@ def main(argv: list[str] | None = None) -> int:
 
     now = time.time()
     state = init_state(config, now)
-    append_sentinel_log(config.sentinel_log, {
-        "ts": iso_utc(now),
-        "event": "start",
-        "run_dir": str(config.run_dir),
-        "run_pid": config.run_pid,
-        "baseline_ts": iso_utc(now),
-        "offsets": dict(state.offsets),
-        "config": {
-            "interval_s": config.interval_s,
-            "stall_s": config.stall_s,
-            "deferred_s": config.deferred_s,
-            "startup_grace_s": config.startup_grace_s,
-            "vram_ratio": config.vram_ratio,
-            "grace_s": config.grace_s,
-            "kill": config.kill,
+    append_sentinel_log(
+        config.sentinel_log,
+        {
+            "ts": iso_utc(now),
+            "event": "start",
+            "run_dir": str(config.run_dir),
+            "run_pid": config.run_pid,
+            "baseline_ts": iso_utc(now),
+            "offsets": dict(state.offsets),
+            "config": {
+                "interval_s": config.interval_s,
+                "stall_s": config.stall_s,
+                "deferred_s": config.deferred_s,
+                "startup_grace_s": config.startup_grace_s,
+                "vram_ratio": config.vram_ratio,
+                "grace_s": config.grace_s,
+                "kill": config.kill,
+            },
         },
-    })
+    )
 
     while True:
         now = time.time()
@@ -767,27 +873,33 @@ def main(argv: list[str] | None = None) -> int:
         save_state(config, state)
         if hit is not None:
             action = terminate_pid(config.run_pid, config.grace_s, enabled=config.kill)
-            append_sentinel_log(config.sentinel_log, {
-                "ts": iso_utc(now),
-                "event": "invalidated",
-                "conditions": hit.conditions,
-                "details": hit.details,
-                "counts": hit.counts,
-                "run_pid": config.run_pid,
-                "action": action,
-            })
+            append_sentinel_log(
+                config.sentinel_log,
+                {
+                    "ts": iso_utc(now),
+                    "event": "invalidated",
+                    "conditions": hit.conditions,
+                    "details": hit.details,
+                    "counts": hit.counts,
+                    "run_pid": config.run_pid,
+                    "action": action,
+                },
+            )
             save_state(config, state)
             return 2
         if config.run_pid is not None and not pid_alive(config.run_pid):
-            append_sentinel_log(config.sentinel_log, {
-                "ts": iso_utc(now),
-                "event": "run_exited",
-                "run_pid": config.run_pid,
-                "counts": {
-                    "completions": state.completions,
-                    "tokens_total": state.tokens,
+            append_sentinel_log(
+                config.sentinel_log,
+                {
+                    "ts": iso_utc(now),
+                    "event": "run_exited",
+                    "run_pid": config.run_pid,
+                    "counts": {
+                        "completions": state.completions,
+                        "tokens_total": state.tokens,
+                    },
                 },
-            })
+            )
             return 0
         if args.once:
             return 0

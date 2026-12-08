@@ -122,7 +122,7 @@ func WithLog(l *telemetry.Logger) Option {
 	return func(m *Machine) { m.log = l }
 }
 
-// WithNowMs 注入单调毫秒读数（R54），测试注入固定值，缺省读本机单调时钟。
+// WithNowMs 注入单调毫秒读数（R54），测试注入固定值，缺省读进程内单调时钟。
 func WithNowMs(f func() int64) Option {
 	return func(m *Machine) { m.nowMs = f }
 }
@@ -424,7 +424,7 @@ func (m *Machine) Override(resp *api.DecisionQueryResponse) *api.DecisionQueryRe
 	}
 }
 
-// monotonicMs 返回本机单调时钟毫秒（R54）：基准为 CLOCK_MONOTONIC，与块期限
+// monotonicMs 返回进程内单调时钟毫秒（R54）：基准为 CLOCK_MONOTONIC，与块期限
 // 读数同源（D56），避免墙钟跳变；读失败时按墙钟毫秒兜底，正常路径不发生。
 func monotonicMs() int64 {
 	var ts unix.Timespec

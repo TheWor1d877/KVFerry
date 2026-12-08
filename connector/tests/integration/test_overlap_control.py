@@ -328,9 +328,7 @@ def test_overlap_metrics_and_gear_report_in_full_loop():
     assert overlap == 380
     ratio = request_overlap_ratio(row, spans)
     assert ratio == pytest.approx(380 / 480)
-    assert round_aggregate([(overlap, row["window_ms"])]) == pytest.approx(
-        380 / 480
-    )
+    assert round_aggregate([(overlap, row["window_ms"])]) == pytest.approx(380 / 480)
 
     # 无调档（连击不足）无心跳（周期未到且从未上报）：上报静默（D99）。
     assert h.sink.count == 0

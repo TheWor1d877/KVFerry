@@ -64,9 +64,7 @@ def test_engine_loads_connector_and_miss_does_not_block(monkeypatch):
     reset_assembly_hub()
     # 接齐装配守卫的最小装置：命中查询会真实发生，但块状态恒在途，
     # 查询返回全 miss，请求走本地计算。
-    _ASSEMBLY_HUB.bind_transfer(
-        registrar=lambda binding: None, fetch=_MinimalFetch()
-    )
+    _ASSEMBLY_HUB.bind_transfer(registrar=lambda binding: None, fetch=_MinimalFetch())
     llm = LLM(
         model=str(MODEL),
         enforce_eager=True,

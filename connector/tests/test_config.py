@@ -2,7 +2,12 @@
 
 import pytest
 
-from kvferry_connector.config import ConfigError, TransferConfig, validate_config
+from kvferry_connector.config import (
+    ConfigError,
+    TransferConfig,
+    direct_config_from_extra,
+    validate_config,
+)
 
 
 def test_defaults_match_d60():
@@ -30,6 +35,7 @@ def test_numeric_validation():
         validate_config(TransferConfig(lookup_timeout_ms=0))
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(recv_buffer_mib=0))
+
 
 def test_pinned_fallback_default_true():
     assert TransferConfig().pinned_fallback is True
@@ -64,6 +70,7 @@ def test_layered_prefill_must_be_bool():
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(layered_prefill_enabled="on"))  # type: ignore[arg-type]
 
+
 def test_rdma_keys_defaults():
     """RDMA 五键缺省（D60）：未标定键 None，阈值与轮询批量取缺省值。"""
     cfg = TransferConfig()
@@ -96,3 +103,38 @@ def test_rdma_keys_validation():
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(rdma_ack_timeout_ms=0))
 
+
+def test_direct_keys_defaults():
+    """GDS 直连两键缺省（D244、D245）：开关缺省 true，池容量缺省走推导。"""
+    cfg = TransferConfig()
+    assert cfg.direct_read_enabled is True
+    assert cfg.direct_hbm_pool_mib is None
+    validate_config(cfg)
+
+
+def test_direct_read_enabled_must_be_bool():
+    """direct_read_enabled 非布尔拒绝（D244）。"""
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(direct_read_enabled="yes"))  # type: ignore[arg-type]
+
+
+def test_direct_hbm_pool_mib_validation():
+    """direct_hbm_pool_mib 取零或负拒绝，正整数与未设置合法（D245）。"""
+    validate_config(TransferConfig(direct_hbm_pool_mib=256))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(direct_hbm_pool_mib=0))
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(direct_hbm_pool_mib=-1))
+
+
+def test_direct_config_from_extra():
+    """两键经 kv_connector_extra_config 注入（D244、D245）：只收已设置键，
+    非法值解析期抛 ConfigError。"""
+    assert direct_config_from_extra({}) == {}
+    assert direct_config_from_extra(
+        {"direct_read_enabled": False, "direct_hbm_pool_mib": 128}
+    ) == {"direct_read_enabled": False, "direct_hbm_pool_mib": 128}
+    with pytest.raises(ConfigError):
+        direct_config_from_extra({"direct_read_enabled": "true"})
+    with pytest.raises(ConfigError):
+        direct_config_from_extra({"direct_hbm_pool_mib": "abc"})
