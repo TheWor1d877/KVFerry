@@ -132,6 +132,12 @@ func run(args []string) int {
 		return 1
 	}
 
+	// 段 pin 超期清扫（D254）：固定周期执行 pin 表 Sweep，超期未释放的段 pin（含
+	// 到期的保留 pin）解除并落盘，块回普通驱逐候选；间隔取 pin.SweepInterval 常量。
+	sweepCtx, cancelSweep := context.WithCancel(context.Background())
+	defer cancelSweep()
+	go runPinSweeper(sweepCtx, cfg.NodeID, pins, log)
+
 	// 决策连接懒建立，决策不可达不阻塞启动口径编排与节点服务（D51）。
 	// 重连退避显式压小：决策服务按轮重启（D93 装置接线），gRPC 默认退避会
 	// 累积到数十秒，重建窗口（D49）随节点接入关闭，接入迟会拖长每轮就绪等待，
@@ -387,6 +393,35 @@ func run(args []string) int {
 		})
 	}
 
+	// save 写入限速装配（D253）：写速率上限 = T1 产物写方向 p25 带宽 × save_rate_ratio；
+	// save_rate_ratio 未配置（关闭）或 t1_table_path 未配置时构造跳过，写入按盘能力
+	// 执行；T1 路径配置了但装载失败时报错退出，不静默退化无限速。
+	var saveLimiter *transfer.Limiter
+	var writeP25 float64
+	limiterOff := ""
+	if cfg.SaveRateRatio > 0 && cfg.T1TablePath != "" {
+		p25, err := config.LoadT1WriteBandwidth(cfg.T1TablePath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("load t1 write bandwidth: %w", err))
+			return 1
+		}
+		writeP25 = p25
+		saveLimiter = transfer.NewLimiter(config.SaveRateMbps(p25, cfg.SaveRateRatio), 0)
+	} else if cfg.SaveRateRatio <= 0 {
+		limiterOff = "save_rate_ratio closed"
+	} else {
+		limiterOff = "t1_table_path missing"
+	}
+	// 装配配置打点（D252、D253、D254）：逐键记生效值与限速装载结果，装载失败已
+	// 报错退出，不进服务状态。
+	log.Info("storage config loaded", telemetry.Fields{
+		NodeID: cfg.NodeID,
+		Config: fmt.Sprintf("direct_read_enabled=%t save_rate_ratio=%g pin_grace_period=%s t1_table_path=%q write_p25_gib_s=%g",
+			cfg.DirectRead, cfg.SaveRateRatio, cfg.PinGracePeriod, cfg.T1TablePath, writeP25),
+		Result: "loaded",
+		Reason: limiterOff,
+	})
+
 	var ready atomic.Bool
 	ready.Store(true)
 
@@ -414,6 +449,9 @@ func run(args []string) int {
 		Pins:            pins,
 		Remote:          remoteClient,
 		Sink:            sink.Sink,
+		SaveLimiter:     saveLimiter,
+		Direct:          cfg.DirectRead,
+		PinGrace:        cfg.PinGracePeriod,
 		Staging:         path == transfer.PathRDMA,
 		Metrics:         metrics,
 		Log:             log,
@@ -524,6 +562,30 @@ func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) serve
 			})
 		}
 	})
+}
+
+// runPinSweeper 周期执行 pin 表超期清扫（D254）：超期未释放的段 pin 在清扫时解除
+// 并落盘，块回普通驱逐候选；无释放不打点，有释放按段 pin 释放打点输出。
+func runPinSweeper(ctx context.Context, nodeID string, pins *pin.Table, log *telemetry.Logger) {
+	ticker := time.NewTicker(pin.SweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			released := pins.Sweep()
+			if len(released) == 0 {
+				continue
+			}
+			log.Info("segment pin released", telemetry.Fields{
+				NodeID: nodeID,
+				Blocks: int64(len(released)),
+				Reason: "pin_expired",
+				Result: "segment_pin_released",
+			})
+		}
+	}
 }
 
 // runStagingSweeper 周期释放 rkey 到期的 RDMA 暂存（D184）：无回执且无撤读时

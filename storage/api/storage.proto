@@ -64,6 +64,7 @@ message LookupBlocksRequest {
 // D57：未命中项 found 为 false，segment_offset 与 block_bytes 置零。
 // D184：RDMA 路径命中项另携注册内存地址与 rkey；数据搬运不用偏移与长度。
 // D200：source_crc 是暂存完成时算出的整块 CRC32C，随地址交换捎带（R118）。
+// D246：直读定档下命中项另携 segment_path（R147），存储节点对命中段加读 pin。
 message LookupEntry {
   string block_hash = 1;
   bool found = 2;
@@ -72,6 +73,7 @@ message LookupEntry {
   uint64 mem_addr = 5;
   uint32 rkey = 6;
   uint32 source_crc = 7;
+  string segment_path = 8;
 }
 
 // D57：批量查询响应。

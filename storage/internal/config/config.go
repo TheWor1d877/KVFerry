@@ -1,9 +1,12 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -27,6 +30,9 @@ const (
 // DefaultProbeMode 是盘探测方式的缺省取值（D190）：read 在可达性检查之上加
 // 探测文件写读回读，覆盖面最全。
 const DefaultProbeMode = "read"
+
+// DefaultPinGracePeriod 是段 pin 超期宽限的缺省值（D254）。
+const DefaultPinGracePeriod = 30 * time.Second
 
 // 盘探测周期与两个阈值的缺省值（D190）：当前为部署演练回填前的临时保守值，
 // 演练实测后回填正式缺省值。
@@ -93,6 +99,15 @@ type Config struct {
 	ProbeFailThreshold int
 	// ProbeSuccessThreshold 是连续成功恢复 SERVING 的次数（D190）。
 	ProbeSuccessThreshold int
+	// DirectRead 是直读定档开关（D252），键 direct_read_enabled 缺省 false；开启时
+	// 直读命中项携段路径与现算 CRC 并对段加读 pin。
+	DirectRead bool
+	// PinGracePeriod 是段 pin 超期宽限（D254），缺省 DefaultPinGracePeriod，取零或
+	// 负装配报错；直读命中的段 pin 以该宽限为 TTL。
+	PinGracePeriod time.Duration
+	// T1TablePath 是 T1 产物表文件路径（D253），键 t1_table_path；空表示未配置，
+	// 写入限速关闭。
+	T1TablePath string
 }
 
 type fileConfig struct {
@@ -140,16 +155,25 @@ type fileConfig struct {
 	ProbeFailThreshold *int `yaml:"probe_fail_threshold"`
 	// 空值表示未配置，缺省值由 defaults 补 3；连续成功恢复次数（D190）。
 	ProbeSuccessThreshold *int `yaml:"probe_success_threshold"`
+	// 未配置取 false；直读定档开关（D252），部署按同主机探测定档结果配置。
+	DirectRead *bool `yaml:"direct_read_enabled"`
+	// 空串表示未配置，缺省值由 defaults 补 30s；段 pin 超期宽限，时长形如 30s、1m（D254）。
+	PinGracePeriod string `yaml:"pin_grace_period"`
+	// 空串表示未配置，限速关闭；T1 产物表文件路径（D253）。
+	T1TablePath string `yaml:"t1_table_path"`
 }
 
 func defaults() Config {
 	return Config{
-		Listen:              ":9100",
-		ReadCacheBytes:      64 << 30,
-		NVMEWatermarkPct:    90,
-		HeartbeatIntervalS:  30,
-		DownAfterS:          30,
-		SaveRateRatio:       0.5,
+		Listen:             ":9100",
+		ReadCacheBytes:     64 << 30,
+		NVMEWatermarkPct:   90,
+		HeartbeatIntervalS: 30,
+		DownAfterS:         30,
+		// save_rate_ratio 未配置时限速关闭（D253），取 0 表示关闭；ratio 配置正值
+		// 且 t1_table_path 未配置时限速关闭继续启动（装配打点 reason 记
+		// t1_table_path missing），写速率上限按 T1 产物写方向 p25 带宽乘比例折算。
+		SaveRateRatio:       0,
 		PinQuotaBytes:       0,
 		PinTTLS:             86400,
 		ManifestShardBlocks: 4096,
@@ -159,7 +183,9 @@ func defaults() Config {
 		AuditSamplePct:      1,
 		AuditMaxMbps:        128,
 		EventBufferCapacity: DefaultEventBufferCapacity,
-		TransferPath:        "tcp",
+		// 段 pin 超期宽限缺省 30s（D254），零与负值在校验处拒绝。
+		PinGracePeriod: DefaultPinGracePeriod,
+		TransferPath:   "tcp",
 		// 数据通道缺省监听与 gRPC 的 :9100 相邻，双实例各自改端口不冲突。
 		TransferListen: ":9101",
 		RateLimitMbps:  0,
@@ -291,6 +317,19 @@ func Load(path string) (Config, error) {
 	if fc.ProbeSuccessThreshold != nil {
 		cfg.ProbeSuccessThreshold = *fc.ProbeSuccessThreshold
 	}
+	if fc.DirectRead != nil {
+		cfg.DirectRead = *fc.DirectRead
+	}
+	if fc.PinGracePeriod != "" {
+		d, err := time.ParseDuration(fc.PinGracePeriod)
+		if err != nil {
+			return Config{}, fmt.Errorf("pin_grace_period invalid duration %q: %w", fc.PinGracePeriod, err)
+		}
+		cfg.PinGracePeriod = d
+	}
+	if fc.T1TablePath != "" {
+		cfg.T1TablePath = fc.T1TablePath
+	}
 
 	var missing []string
 	if cfg.NodeID == "" {
@@ -314,6 +353,12 @@ func Load(path string) (Config, error) {
 
 	if cfg.SaveRateRatio < 0 || cfg.SaveRateRatio > 1 {
 		return Config{}, fmt.Errorf("save_rate_ratio must be in [0, 1], got %v", cfg.SaveRateRatio)
+	}
+
+	// 段 pin 超期宽限必须为正时长（D254）：零与负值无意义，显式配置非法值拒绝，
+	// 不静默兜底。
+	if cfg.PinGracePeriod <= 0 {
+		return Config{}, fmt.Errorf("pin_grace_period must be positive, got %s", cfg.PinGracePeriod)
 	}
 
 	// 取值只允许 tcp 或 rdma，不做大小写归一，避免配置里的笔误被悄悄接受（D60）。
@@ -373,4 +418,34 @@ func Load(path string) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// LoadT1WriteBandwidth 读 T1 产物表文件取写方向 p25 带宽（D253、D39）：t1_write
+// 列组 nvme-write 行的 bandwidth_gib_s_p25，单位 GiB/s。表文件缺失、t1_write 缺失
+// 或 nvme-write 行缺失按错误返回，调用方（装配）装载失败报错退出（D253）。
+func LoadT1WriteBandwidth(path string) (float64, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read t1 table: %w", err)
+	}
+	var head struct {
+		T1Write map[string]struct {
+			BandwidthGiBSP25 float64 `json:"bandwidth_gib_s_p25"`
+		} `json:"t1_write"`
+	}
+	if err := json.Unmarshal(raw, &head); err != nil {
+		return 0, fmt.Errorf("parse t1 table: %w", err)
+	}
+	fit, ok := head.T1Write["nvme-write"]
+	if !ok {
+		return 0, fmt.Errorf("t1 table has no t1_write nvme-write row: %s", path)
+	}
+	return fit.BandwidthGiBSP25, nil
+}
+
+// SaveRateMbps 把写方向 p25 带宽与 save_rate_ratio 折算限速器速率（D253）：
+// GiB/s 按二进制换算 Mbps（1 GiB/s = 1024^3 B/s ≈ 8589.93 Mbps）后乘比例，
+// 四舍五入取整；乘积不足 0.5 Mbps 时折算为 0，限速按关闭生效。
+func SaveRateMbps(writeP25GibS, ratio float64) int {
+	return int(math.Round(writeP25GibS * ratio * 8 * 1024 * 1024 * 1024 / 1e6))
 }

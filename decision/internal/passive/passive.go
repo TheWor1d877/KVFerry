@@ -74,12 +74,12 @@ type WindowConfig struct {
 // 时整池丢弃重开新窗（样本不滚入、不产出读数）；T2 漂移判定与重标定链路归装
 // 置侧聚合器（装置侧待接），本实现只承担样本登记与窗口纪律。
 type WindowAggregator struct {
-	cfg  WindowConfig
-	log  *telemetry.Logger
-	now  func() time.Time
-	mu   sync.Mutex
+	cfg         WindowConfig
+	log         *telemetry.Logger
+	now         func() time.Time
+	mu          sync.Mutex
 	windowStart time.Time
-	samples []Sample
+	samples     []Sample
 }
 
 // NewWindowAggregator 建立内置窗口聚合器（D167）：cfg 参数取 D32 六键中的窗

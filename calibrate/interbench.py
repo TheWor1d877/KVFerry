@@ -17,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 
+import fetchbench
 import recompbench
 import tables
 
@@ -28,6 +29,7 @@ GATE_PCT = 5.0
 HYSTERESIS_LADDER = (0.6, 0.7, 0.8, 0.9, 1.0)
 
 _MEASURE_REPS = 5  # 两个测量函数每格测 5 次取中位数
+_REVERSE_READ_REPS = 1  # cuFile 对测预热 1 轮后计 1 轮单次耗时
 _FORWARD_BLOCK_MIB = 64  # 正向空载与负载对测的块大小
 _INFIGHT_BLOCK_MIB = 64  # 反向在飞块的块大小，与正向对测块一致
 _SATURATION_BANDWIDTH_RATIO = 0.9  # 并发上限的正向带宽保底：不低于空载 90%
@@ -51,6 +53,11 @@ _CONTRACT_INFIGHT_BLOCKS = (0, 1, 2, 4, 8, 16)  # 反向行阶梯含 0 基线行
 
 _engine: recompbench.EngineClient | None = None
 _BLOCK_FILES: dict[int, Path] = {}
+# R146：对测的传输负载与 T1 nvme-direct 行同口径——直接复用 T1 行 cuFile
+# 端到端测量函数（D241：段文件 cuFileHandleRegister、显存缓冲 BufRegister、
+# cuFileRead 直落显存；D250 签名），无复制实现；cuFile 装载失败或读断流
+# 时抛错，经既有对测失败路径传播，不静默降级
+_cufile_measure = fetchbench.measure_cufile_direct
 
 
 def set_engine(engine: recompbench.EngineClient) -> None:
@@ -392,18 +399,12 @@ def _dram_copy_s(block: int) -> float:
 
 
 def _nvme_direct_read_s(block: int) -> float:
-    source = _block_source_file(block)
-    buf = mmap.mmap(-1, block)
-    try:
-        with _open_direct(source) as handle:
-            start = time.perf_counter()
-            got = handle.readinto(memoryview(buf))
-            elapsed = time.perf_counter() - start
-        if got != block:
-            raise RuntimeError(f"块文件读短: {source}")
-        return elapsed
-    finally:
-        buf.close()
+    # R146：nvme-direct 分支经 T1 行同一测量函数产生传输负载（D241、D250
+    # 同签名），预热一轮后取单轮耗时
+    times = _cufile_measure(_block_source_file(block), block, _REVERSE_READ_REPS)
+    if not times:
+        raise RuntimeError("cuFile 对测负载无计时轮")
+    return times[0]
 
 
 def _nvme_staged_s(block: int) -> float:

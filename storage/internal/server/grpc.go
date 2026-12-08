@@ -17,6 +17,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
+	"github.com/TheWor1d877/KVFerry/storage/internal/transfer"
 )
 
 // Deps 聚合 BlockStore 服务依赖，main 装配注入（D40）。
@@ -39,6 +40,16 @@ type Deps struct {
 	// Sink 是下沉触发编排入口（D76）：保留决策指定的块哈希到达时同步执行节点侧
 	// 下沉流程（D50）；取 nil 时端点按受理完成返回，不触发下沉（D42）。
 	Sink func(blockHash string)
+	// SaveLimiter 是 save 写入限速器（R33）：save 写速率按静态能力表写方向
+	// p25 带宽乘 save_rate_ratio 的比例口径受限，速率由装配按该口径折算注入；
+	// 取 nil 或限速关闭时写入按盘能力执行。
+	SaveLimiter *transfer.Limiter
+	// Direct 是直读定档开关（D252）：true 时 LookupBlocks 直读命中项携 segment_path
+	// 与现算 source_crc 并对段加读 pin；false 时命中项不携两字段不 pin 段。
+	Direct bool
+	// PinGrace 是段 pin 超期宽限（D254）：直读命中的段 pin 以该宽限为 TTL，
+	// 超期由 pin 清扫释放。
+	PinGrace time.Duration
 	// Staging 为 true 时 LookupBlocks 命中块先暂存进读缓存并 pin，暂存完成才回注册
 	// 地址与 rkey（D182、D184）；false 时按 TCP 口径只回偏移与长度。
 	Staging bool
@@ -130,6 +141,12 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), err.Error(), traceID))
 		s.deps.Metrics.IncPut("rejected")
 		return nil, status.Error(block.MapError(err), err.Error())
+	}
+
+	// 写入限速（R33）：save 写速率按比例口径受限，取令牌在校验之后落盘之前，
+	// 校验失败的块不占限速配额；限速器未注入或关闭时写入按盘能力执行。
+	if s.deps.SaveLimiter != nil {
+		s.deps.SaveLimiter.Take(len(data))
 	}
 
 	seq, isNew, err := s.deps.Store.Put(hash, data)

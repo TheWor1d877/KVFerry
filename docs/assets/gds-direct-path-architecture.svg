@@ -58,14 +58,14 @@
     <text x="74" y="190" class="card-body">/dev/nvidia-fsN 设备节点枚举，N 为序号</text>
     <text x="74" y="214" class="card-body">libcufile 可加载</text>
     <text x="74" y="238" class="card-body">cuFileDriverOpen 成功</text>
-    <text x="74" y="262" class="card-body">cuFileGetDriverProperties 读 nvfs 段</text>
-    <text x="74" y="286" class="card-body">is_gds_enabled 判真 DMA</text>
+    <text x="74" y="262" class="card-body">cuFileDriverGetProperties 读 nvfs 段</text>
+    <text x="74" y="286" class="card-body">dstatusflags NVMe 位判真 DMA</text>
     <text x="74" y="316" class="card-body">每级失败记原因，停级即定档</text>
 
     <rect x="56" y="396" width="360" height="108" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
     <text x="74" y="424" class="card-title">模式定档（装配期定死）</text>
-    <text x="74" y="448" class="card-body">真 GDS：五级全过且 is_gds_enabled 为真</text>
-    <text x="74" y="470" class="card-body">compat：五级全过且 is_gds_enabled 为假</text>
+    <text x="74" y="448" class="card-body">真 GDS：五级全过且 NVMe 支持位非零</text>
+    <text x="74" y="470" class="card-body">compat：支持位为零且 ALLOW_COMPAT_MODE 置位</text>
     <text x="74" y="492" class="card-body">退 pinned：级失败或属性读不出</text>
 
     <rect x="56" y="528" width="360" height="92" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>

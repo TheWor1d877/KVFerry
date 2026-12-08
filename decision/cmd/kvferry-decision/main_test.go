@@ -128,6 +128,35 @@ func TestLoadTransferPathDefaultsAndValues(t *testing.T) {
 	}
 }
 
+// TestLoadDirectModeDefaultsAndValues 覆盖装配期直连定档键的取值口径（D248）：
+// 定档取 gds、compat 或 disabled，未设置缺省 disabled；非法取值报错且错误消息
+// 带键名 KVFERRY_DECISION_DIRECT_MODE。
+func TestLoadDirectModeDefaultsAndValues(t *testing.T) {
+	dm, err := loadDirectMode(func(string) string { return "" })
+	if err != nil || dm != arbitrate.DirectDisabled {
+		t.Fatalf("default = (%q, %v), want disabled nil err", dm, err)
+	}
+	env := map[string]string{envDecisionDirectMode: "gds"}
+	dm, err = loadDirectMode(func(k string) string { return env[k] })
+	if err != nil || dm != arbitrate.DirectGDS {
+		t.Fatalf("gds = (%q, %v), want gds nil err", dm, err)
+	}
+	env[envDecisionDirectMode] = "compat"
+	dm, err = loadDirectMode(func(k string) string { return env[k] })
+	if err != nil || dm != arbitrate.DirectCompat {
+		t.Fatalf("compat = (%q, %v), want compat nil err", dm, err)
+	}
+	env[envDecisionDirectMode] = "disabled"
+	dm, err = loadDirectMode(func(k string) string { return env[k] })
+	if err != nil || dm != arbitrate.DirectDisabled {
+		t.Fatalf("disabled = (%q, %v), want disabled nil err", dm, err)
+	}
+	env[envDecisionDirectMode] = "turbo"
+	if _, err = loadDirectMode(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), envDecisionDirectMode) {
+		t.Fatalf("err = %v, want invalid direct mode rejected with key", err)
+	}
+}
+
 // TestRunExitsWhenCostTableMissing 覆盖代价表装配必填（D123）：表库根缺失时
 // run 返回非零退出码。
 func TestRunExitsWhenCostTableMissing(t *testing.T) {

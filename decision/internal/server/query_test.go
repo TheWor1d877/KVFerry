@@ -1774,6 +1774,7 @@ func TestQueryDecisionRecordHitsAndCosts(t *testing.T) {
 		t.Errorf("record recompute = %v, want %v", got.RecomputeSec, wantRecompute)
 	}
 }
+
 // rdmaRowTables 是 RDMA 装配用的表值注入桩：本机 tcp-loopback 与跨机 rdma-pinned
 // 两路径行给固定表值（D183），rdma-pinned 行带 soft-roce 口径由表文件承载，
 // 仲裁对口径取值不做行为区分（D236）。

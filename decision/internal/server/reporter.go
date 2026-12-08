@@ -15,16 +15,11 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/api"
 )
 
-// PinSource 提供待下发的 pin 变更（D41、R25）：pin 清单由后续实施接线，先接空实现。
+// PinSource 提供随心跳下发的 pin 变更清单（D41、R25）：pin 清单经 PinSource 注入，
+// 每次心跳响应带回当前清单；实现见 PinLedger。
 type PinSource interface {
 	Pending() []*api.PinChange
 }
-
-// NoPins 是空 pin 源（R25）：不下发 pin 变更。
-type NoPins struct{}
-
-// Pending 返回空变更列表。
-func (NoPins) Pending() []*api.PinChange { return nil }
 
 // Option 注入 Reporter 依赖。
 type Option func(*Reporter)

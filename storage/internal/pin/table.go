@@ -40,6 +40,10 @@ const (
 	manifestVersion  uint8  = 1
 )
 
+// SweepInterval 是 pin 表超期清扫的固定周期（D254）：超期未释放的段 pin 在清扫时
+// 解除并记日志。
+const SweepInterval = 10 * time.Second
+
 // Options 是 pin 表构造选项（D42、R34）。
 type Options struct {
 	// DataDir 是数据目录，pin 清单单独落此目录，与段数据分文件（R34）。

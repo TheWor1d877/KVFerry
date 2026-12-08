@@ -4,6 +4,10 @@
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 CHANGLOG不要长篇大论，每个version字数控制在500字之内
 
+## 未发布
+
+- GDS 直连路径模块与行映射变更（D241-D256、R143-R148）：模块文档 13.0~13.3 与架构图入库，同主机登记块按装配期定档映射 nvme-direct 或 tcp-loopback 行（D91、R63、D183、D236 随改），cuFile 探测定档、connector 直连读通道、标定两口径、存储段 pin、决策快照与账本生命周期一并实现
+
 ## [v0.3.1] - 2026-12-07
 
 - connector 决策响应生成代码与 proto 同步（D84）：decision_pb2.py 按现行 decision.proto 重新生成，补齐 hit_depth、retrieve_sec、recompute_sec 三字段，旧生成代码解析新响应会丢这三个字段

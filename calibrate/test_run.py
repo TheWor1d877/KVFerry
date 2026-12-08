@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from pathlib import Path
 
 import config
 import fetchbench
@@ -103,6 +105,16 @@ def _patch_chain(monkeypatch, fail: str | None = None) -> config.Provenance:
         lambda tables_, endpoint: {"lookup_s": 1e-6, "rpc_s": 2e-4},
     )
     return provenance
+
+
+def _connector_cufile():
+    # kvferry_connector 在仓库 connector/ 下，注入目录后导入共享探测模块
+    connector_dir = Path(__file__).resolve().parents[1] / "connector"
+    if str(connector_dir) not in sys.path:
+        sys.path.insert(0, str(connector_dir))
+    from kvferry_connector import cufile
+
+    return cufile
 
 
 def _write_trace(path) -> None:
@@ -283,3 +295,70 @@ def test_rpc_probe_d38_spec_shape():
     # KV 字节，精度透传，对齐补齐标定侧无参数取 0
     args = argparse.Namespace(block_tokens=16, kv_precision="fp16")
     assert run._rpc_probe_spec(131072.0, args) == (2097152, "fp16", 131072, 0)
+
+
+def _read_t1_head(root) -> dict:
+    version_dir = next(p for p in root.iterdir() if p.is_dir())
+    return json.loads((version_dir / tables.T1_FILE).read_text(encoding="utf-8"))
+
+
+def test_run_detect_gds_wires_direct_measure(tmp_path, monkeypatch, capsys):
+    # D250：装配期探测定档 gds 注入 cuFile 真实现并打定档打点；定档三值
+    # 随 t1 表文件顶层落盘，manifest 与补写后的 sha256 一致（D242、D29、D30）
+    _patch_chain(monkeypatch)
+    cufile = _connector_cufile()
+    monkeypatch.setattr(cufile, "detect_mode", lambda env=None: "gds")
+    monkeypatch.setattr(cufile, "probe_reasons", lambda: [])
+    root = tmp_path / "tables"
+    trace = tmp_path / "trace.jsonl"
+    _write_trace(trace)
+    assert run.main(_make_args(root, trace)) == 0
+    assert fetchbench._DIRECT_MEASURE is fetchbench.measure_cufile_direct
+    assert fetchbench.gds_mode() == "gds"
+    err = capsys.readouterr().err
+    assert "probe_level=5" in err
+    assert "mode=gds" in err
+    head = _read_t1_head(root)
+    assert head["gds_mode"] == "gds"
+    version_dir = next(p for p in root.iterdir() if p.is_dir())
+    tables.verify_dir(version_dir, version_dir.name)
+
+
+def test_run_unavailable_skips_direct_row_exit_0(tmp_path, monkeypatch, capsys):
+    # D250：定档退 pinned 不注入、nvme-direct 行跳过，标定流程正常完成
+    # 退出码 0；gds_mode 记 unavailable 落盘（D242）
+    real_build_t1_with_mr = fetchbench.build_t1_with_mr
+    _patch_chain(monkeypatch)
+    # 恢复真 build_t1_with_mr：跳行分支与跳行后正常完成在真实现上验证
+    monkeypatch.setattr(fetchbench, "build_t1_with_mr", real_build_t1_with_mr)
+    cufile = _connector_cufile()
+    monkeypatch.setattr(cufile, "detect_mode", lambda env=None: "unavailable")
+    monkeypatch.setattr(
+        cufile,
+        "probe_reasons",
+        lambda: ["probe_level=2 reason=/dev 目录无 nvidia-fsN 设备节点"],
+    )
+
+    def fake_measure(path, block_mib, reps=fetchbench.MEASURE_REPS):
+        center = block_mib / 1024 + 0.01
+        return fetchbench.BlockSample(
+            path=path, block_mib=block_mib, elapsed_s=(center,) * reps
+        )
+
+    monkeypatch.setattr(fetchbench, "measure_block", fake_measure)
+    root = tmp_path / "tables"
+    trace = tmp_path / "trace.jsonl"
+    _write_trace(trace)
+    assert run.main(_make_args(root, trace)) == 0
+    assert fetchbench._DIRECT_MEASURE is None
+    assert fetchbench.gds_mode() == "unavailable"
+    err = capsys.readouterr().err
+    assert "probe_level=2" in err
+    assert "mode=unavailable" in err
+    assert "跳过 nvme-direct" in err
+    head = _read_t1_head(root)
+    assert head["gds_mode"] == "unavailable"
+    assert "nvme-direct" not in head["t1"]
+    assert "nvme-staged" in head["t1"]
+    version_dir = next(p for p in root.iterdir() if p.is_dir())
+    tables.verify_dir(version_dir, version_dir.name)

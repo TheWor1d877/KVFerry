@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"hash/crc32"
+	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
+	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
@@ -365,5 +368,220 @@ func TestAbortReadUnpinsStaging(t *testing.T) {
 	}
 	if rc := lru.RefCount("hash-a"); rc != 0 {
 		t.Fatalf("refcount after abort = %d, want 0", rc)
+	}
+}
+
+// fakeLookupClock 是 pin TTL 判定的假时钟（R34），用例手动推进验证超期清扫（D254）。
+type fakeLookupClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeLookupClock() *fakeLookupClock {
+	return &fakeLookupClock{now: time.Unix(0, 0)}
+}
+
+func (c *fakeLookupClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeLookupClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// newDirectLookupServer 装配直读定档的服务端（D252）：Direct 按参数注入，pin 表带
+// 假时钟、配额与宽限，供直读命中与三源释放用例使用。
+func newDirectLookupServer(t *testing.T, direct bool, quotaBytes int64, clock pin.Clock) (*Server, *segment.Store, *pin.Table, *logCapture) {
+	t.Helper()
+	nodeSpec := baseSpec()
+	store, err := segment.Open(t.TempDir(), "node-1", nodeSpec, 256*4, segment.Options{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	pins := pin.New(pin.Options{
+		DataDir:    t.TempDir(),
+		BlockBytes: nodeSpec.BlockBytes,
+		QuotaBytes: quotaBytes,
+		Clock:      clock,
+	})
+	logs := &logCapture{}
+	srv := New(Deps{
+		NodeID:   "node-1",
+		Store:    store,
+		NodeSpec: nodeSpec,
+		Pins:     pins,
+		Direct:   direct,
+		PinGrace: 2 * time.Second,
+		Ready:    func() bool { return true },
+		Log:      telemetry.NewWithHook(logs.record),
+	})
+	return srv, store, pins, logs
+}
+
+// TestLookupBlocksDirectCarriesSegmentPathAndCRC 覆盖直读命中字段（D246）：命中项
+// segment_path 取段容器文件路径、source_crc 与整块现算 CRC32C 一致，命中段被 pin 住。
+func TestLookupBlocksDirectCarriesSegmentPathAndCRC(t *testing.T) {
+	srv, store, pins, logs := newDirectLookupServer(t, true, 0, newFakeLookupClock())
+	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
+	if _, _, err := store.Put("hash-direct", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if len(resp.Entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(resp.Entries))
+	}
+	e := resp.Entries[0]
+	if !e.Found || e.SegmentOffset == 0 || e.BlockBytes != baseSpec().BlockBytes {
+		t.Fatalf("entry = %+v, want found with non-zero offset and %d bytes", e, baseSpec().BlockBytes)
+	}
+	if e.SegmentPath != store.File().Name() {
+		t.Errorf("segment_path = %q, want %q", e.SegmentPath, store.File().Name())
+	}
+	want := crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
+	if e.SourceCrc != want {
+		t.Errorf("source_crc = %d, want %d", e.SourceCrc, want)
+	}
+	if !pins.Pinned("hash-direct") {
+		t.Error("direct hit segment must be pinned")
+	}
+	got := logs.byMsg("direct lookup pinned")
+	if len(got) != 1 || got[0].f.Result != "direct_pinned" || got[0].f.Blocks != 1 {
+		t.Errorf("direct pinned logs = %+v, want one with result=direct_pinned blocks=1", got)
+	}
+}
+
+// TestLookupBlocksDirectCompleteReadReleasesPin 覆盖读后校验回执释放段 pin（D246）：
+// 回执到达后 pin 解除，打点 result 固定 segment_pin_released、reason 记 read_complete。
+func TestLookupBlocksDirectCompleteReadReleasesPin(t *testing.T) {
+	srv, store, pins, logs := newDirectLookupServer(t, true, 0, newFakeLookupClock())
+	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
+	if _, _, err := store.Put("hash-direct", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}}); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if !pins.Pinned("hash-direct") {
+		t.Fatal("segment must be pinned before receipt")
+	}
+	if _, err := srv.CompleteRead(context.Background(), &api.CompleteReadRequest{
+		RequestId: "r1", BlockIds: []string{"hash-direct"}, Status: "ok",
+	}); err != nil {
+		t.Fatalf("complete read: %v", err)
+	}
+	if pins.Pinned("hash-direct") {
+		t.Error("pin must be released after read complete receipt")
+	}
+	got := logs.byMsg("segment pin released")
+	if len(got) != 1 || got[0].f.Result != "segment_pin_released" || got[0].f.Reason != "read_complete" {
+		t.Errorf("segment pin logs = %+v, want one with reason=read_complete", got)
+	}
+}
+
+// TestLookupBlocksDirectAbortReadReleasesPin 覆盖撤读释放段 pin（D246），重复撤读幂等。
+func TestLookupBlocksDirectAbortReadReleasesPin(t *testing.T) {
+	srv, store, pins, logs := newDirectLookupServer(t, true, 0, newFakeLookupClock())
+	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
+	if _, _, err := store.Put("hash-direct", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}}); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := srv.AbortRead(context.Background(), &api.AbortReadRequest{
+			RequestId: "r1", BlockIds: []string{"hash-direct"},
+		}); err != nil {
+			t.Fatalf("abort %d: %v", i, err)
+		}
+	}
+	if pins.Pinned("hash-direct") {
+		t.Error("pin must be released after abort")
+	}
+	// 每次撤读通知各打一条释放打点，重复撤读按幂等空操作照常打（与暂存释放打点
+	// 同一口径），blocks 记本次通知携带的块数。
+	got := logs.byMsg("segment pin released")
+	if len(got) != 2 {
+		t.Fatalf("segment pin logs = %+v, want 2 (one per abort notice)", got)
+	}
+	if got[0].f.Result != "segment_pin_released" || got[0].f.Reason != "read_abort" {
+		t.Errorf("segment pin log = %+v, want result=segment_pin_released reason=read_abort", got[0])
+	}
+}
+
+// TestLookupBlocksDirectExpiredPinSwept 覆盖超期清扫释放（D254）：宽限到期后 Sweep
+// 解除段 pin 并返回释放哈希，块回普通驱逐候选。
+func TestLookupBlocksDirectExpiredPinSwept(t *testing.T) {
+	clk := newFakeLookupClock()
+	srv, store, pins, _ := newDirectLookupServer(t, true, 0, clk)
+	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
+	if _, _, err := store.Put("hash-direct", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}}); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	clk.Advance(3 * time.Second)
+	if pins.Pinned("hash-direct") {
+		t.Error("expired pin must report unpinned before sweep")
+	}
+	if released := pins.Sweep(); len(released) != 1 || released[0] != "hash-direct" {
+		t.Errorf("sweep released = %v, want [hash-direct]", released)
+	}
+}
+
+// TestLookupBlocksDirectDisabledOmitsFields 覆盖直读关闭（D252）：命中项不携两字段
+// 不 pin 段，无直读命中打点。
+func TestLookupBlocksDirectDisabledOmitsFields(t *testing.T) {
+	srv, store, pins, logs := newDirectLookupServer(t, false, 0, newFakeLookupClock())
+	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
+	if _, _, err := store.Put("hash-direct", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	e := resp.Entries[0]
+	if !e.Found || e.SegmentPath != "" || e.SourceCrc != 0 {
+		t.Errorf("entry = %+v, want found without segment_path and source_crc", e)
+	}
+	if pins.Pinned("hash-direct") {
+		t.Error("segment must not be pinned with direct disabled")
+	}
+	if got := logs.byMsg("direct lookup pinned"); len(got) != 0 {
+		t.Errorf("direct pinned logs = %+v, want none", got)
+	}
+}
+
+// TestLookupBlocksDirectPinQuotaFallsBackToMiss 覆盖 pin 失败退化（D246）：单块字节
+// 超过 pin 配额时段 pin 不了，直读命中项按未命中返回，决策走重算。
+func TestLookupBlocksDirectPinQuotaFallsBackToMiss(t *testing.T) {
+	srv, store, pins, _ := newDirectLookupServer(t, true, baseSpec().BlockBytes-1, newFakeLookupClock())
+	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
+	if _, _, err := store.Put("hash-direct", data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	e := resp.Entries[0]
+	if e.Found || e.SegmentPath != "" || e.SourceCrc != 0 {
+		t.Errorf("entry = %+v, want not found without direct fields", e)
+	}
+	if pins.Pinned("hash-direct") {
+		t.Error("segment must not be pinned when quota exceeded")
 	}
 }

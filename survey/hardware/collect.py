@@ -2,10 +2,12 @@
 """采集本机硬件参数，输出 JSON 与 Markdown。"""
 import argparse
 import json
+import os
 import platform
 import re
 import socket
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -112,17 +114,122 @@ def nvme_info():
     return []
 
 
+_GDS_NODE_PATTERN = re.compile(r"nvidia-fs(\d+)")
+
+
+def _gds_module_loaded():
+    """D243 第一级口径：nvidia_fs 模块经 sysfs 或 lsmod 查证。"""
+    if Path("/sys/module/nvidia_fs").exists():
+        return True
+    count = sh("lsmod | grep -c nvidia_fs")
+    return bool(count and count != "0")
+
+
+def _gds_nodes():
+    """D243 第二级口径：/dev 目录按 nvidia-fs 前缀枚举带序号设备节点。"""
+    nodes = []
+    try:
+        with os.scandir("/dev") as entries:
+            for entry in entries:
+                matched = _GDS_NODE_PATTERN.fullmatch(entry.name)
+                if matched:
+                    nodes.append(int(matched.group(1)))
+    except OSError:
+        return []
+    return sorted(nodes)
+
+
+def _gds_shared_probe():
+    """动态引入 connector 共享探测模块执行五级探测定档（D243）。
+
+    返回 (定档, 状态, 探测实现, 依据)；依据为 None 表示定档 gds 或 compat，
+    依据由补充探针生成。引入失败或执行异常返回 None，采集降级为独立最小
+    探测，不因共享模块缺失而中断。
+    """
+    connector_dir = ROOT / "connector"
+    if not connector_dir.is_dir():
+        return None
+    if str(connector_dir) not in sys.path:
+        sys.path.insert(0, str(connector_dir))
+    try:
+        import kvferry_connector.cufile as cufile
+    except Exception:
+        return None
+    try:
+        mode = cufile.detect_mode()
+        reasons = list(cufile.probe_reasons())
+    except Exception:
+        return None
+    if mode in (cufile.MODE_GDS, cufile.MODE_COMPAT):
+        status = "可用" if mode == cufile.MODE_GDS else "compat 档"
+        return mode, status, "connector 共享模块", None
+    # 停级原因按 probe_level 判状态：级 1-3 为模块、节点、库确认缺失，
+    # 级 4-5 为驱动打开或属性读取失败，能力未知记未测。
+    level = None
+    for item in reasons:
+        matched = re.match(r"probe_level=(\d+)", item)
+        if matched:
+            level = int(matched.group(1))
+            break
+    status = "缺失" if level in (1, 2, 3) else "未测"
+    return mode, status, "connector 共享模块", reasons
+
+
+def _gds_probe_facts(module_info, nodes, lib_rows):
+    """定档 gds 或 compat 时的依据事实：模块、节点、库三项补充探针结果。"""
+    facts = []
+    if module_info["已加载"]:
+        version = f"，版本 {module_info['版本']}" if module_info["版本"] else ""
+        facts.append(f"nvidia_fs 内核模块已加载{version}")
+    if nodes:
+        facts.append(f"/dev/nvidia-fsN 设备节点 {len(nodes)} 个，序号 {nodes[0]}-{nodes[-1]}")
+    if lib_rows:
+        facts.append("libcufile 在 ldconfig 链接缓存")
+    return facts
+
+
 def gds_info():
-    loaded = sh("lsmod | grep -c nvidia_fs")
-    probes = {
-        "/dev/nvidia-fs 存在": Path("/dev/nvidia-fs").exists(),
-        "nvidia_fs 模块已加载": bool(loaded and loaded != "0"),
-        "sysfs 有 nvidia_fs": Path("/sys/module/nvidia_fs").exists(),
-        "nvidia-smi 报告 GDS": bool(sh("nvidia-smi -q | grep -i 'GDS'")),
+    """GDS 定档与逐级原因采集（D243）：共享探测优先，引入失败降级独立最小探测。"""
+    module_info = {
+        "已加载": _gds_module_loaded(),
+        "版本": sh("modinfo -F version nvidia_fs"),
+        "文件": sh("modinfo -F filename nvidia_fs"),
     }
-    if any(probes.values()):
-        return {"状态": "可用", "依据": [k for k, v in probes.items() if v]}
-    return {"状态": "未测", "依据": "未发现 nvidia-fs 设备或模块"}
+    nodes = _gds_nodes()
+    lib_text = sh("ldconfig -p | grep -i libcufile")
+    lib_rows = [line.strip() for line in lib_text.splitlines()] if lib_text else []
+
+    shared = _gds_shared_probe()
+    if shared is not None:
+        mode, status, impl, reasons = shared
+        if reasons is None:
+            reasons = _gds_probe_facts(module_info, nodes, lib_rows)
+            enabled = "真" if mode == "gds" else "假"
+            reasons.append(f"is_gds_enabled={enabled}，定档 {mode}")
+    else:
+        impl = "独立最小探测"
+        if not module_info["已加载"]:
+            mode, status = "unavailable", "缺失"
+            reasons = ["nvidia_fs 内核模块未加载"]
+        elif not nodes:
+            mode, status = "unavailable", "缺失"
+            reasons = ["/dev 目录无 nvidia-fsN 设备节点"]
+        elif not lib_rows:
+            mode, status = "unavailable", "缺失"
+            reasons = ["ldconfig 链接缓存无 libcufile 条目"]
+        else:
+            mode, status = None, "未测"
+            reasons = ["共享探测模块不可用，驱动级探测未执行"]
+
+    return {
+        "状态": status,
+        "定档": mode,
+        "探测实现": impl,
+        "依据": reasons,
+        "模块": module_info,
+        "库": lib_rows,
+        "节点": nodes,
+    }
 
 
 def nic_info():
@@ -200,7 +307,20 @@ def to_markdown(data):
     lines += ["", "## GPU 拓扑", "", "```", data["GPU 拓扑"], "```", ""]
     lines += ["## PCIe 设备", ""] + [f"- {d}" for d in data["PCIe 设备"]] + [""]
     lines += ["## NVMe", ""] + [f"- {d}" for d in data["NVMe"]] + [""]
-    lines += ["## GDS", "", f"- 状态：{data['GDS']['状态']}", f"- 依据：{data['GDS']['依据']}", ""]
+    gds = data["GDS"]
+    lines += ["## GDS", "", f"- 状态：{gds['状态']}", f"- 定档：{gds['定档'] or '未定'}",
+              f"- 探测实现：{gds['探测实现']}"]
+    lines += [f"- 依据：{item}" for item in gds["依据"]]
+    module = gds["模块"]
+    loaded = "已加载" if module["已加载"] else "未加载"
+    module_version = module["版本"] or "未测"
+    module_path = module["文件"] or "未测"
+    lines.append(f"- 模块：{loaded}，版本 {module_version}，文件 {module_path}")
+    lines.append(f"- 库：{'；'.join(gds['库']) if gds['库'] else '未测'}")
+    node_rows = gds["节点"]
+    nodes_text = f"{len(node_rows)} 个，序号 {node_rows[0]}-{node_rows[-1]}" if node_rows else "无"
+    lines.append(f"- 节点：{nodes_text}")
+    lines.append("")
     lines += ["## 网卡", ""]
     for n in data["网卡"]:
         lines.append(f"- {n['名称']}：{n['速率']}" + (f"，RoCE {n['RoCE']}" if "RoCE" in n else ""))

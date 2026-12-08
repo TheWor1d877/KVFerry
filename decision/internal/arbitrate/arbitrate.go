@@ -44,12 +44,30 @@ const (
 	TopologyPinned Topology = "pinned"
 )
 
-// PathOfLayer 把登记层位映射成表行路径（D183）：本机登记固定取 tcp-loopback，
-// 与装配期路径无关；跨机登记按装配期 transfer_path 选行——rdma 按装配期拓扑取
+// DirectMode 是装配期直连定档的决策声明值（D248）：gds 与 compat 表示直连可用，
+// disabled 表示定档退 pinned；声明值经环境变量 KVFERRY_DECISION_DIRECT_MODE 注入，
+// 与 connector 装配档由部署清单同源下发，决策侧不做运行期校验，账目以声明值为准
+// （D248、R144）。
+type DirectMode string
+
+// 直连定档三值（D248）。
+const (
+	DirectGDS      DirectMode = "gds"
+	DirectCompat   DirectMode = "compat"
+	DirectDisabled DirectMode = "disabled"
+)
+
+// PathOfLayer 把登记层位映射成表行路径（D183、D249）：同主机登记块按装配期直连
+// 定档映射——direct 取 gds 或 compat 时取 nvme-direct 行，disabled（含未声明零值）
+// 取 tcp-loopback 行；跨机登记按装配期 transfer_path 选行——rdma 按装配期拓扑取
 // rdma-hbm（直落显存）或 rdma-pinned（主机中转，拓扑缺省与未识别取值落主机中
-// 转），tcp 取 tcp-remote。选出的行缺表值时按缺行截断口径退回重算（D92）。
-func PathOfLayer(remote bool, tp TransferPath, topo Topology) Path {
+// 转），tcp 取 tcp-remote，映射不随直连定档改变（D249）。映射随装配期确定，决策
+// 查询期间不重读（D249）。选出的行缺表值时按缺行截断口径退回重算（D92）。
+func PathOfLayer(remote bool, tp TransferPath, topo Topology, direct DirectMode) Path {
 	if !remote {
+		if direct == DirectGDS || direct == DirectCompat {
+			return PathNVMeDirect
+		}
 		return PathTCPLoopback
 	}
 	if tp == TransferRDMA {

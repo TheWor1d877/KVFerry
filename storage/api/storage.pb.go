@@ -509,6 +509,7 @@ func (x *LookupBlocksRequest) GetBlockHashes() []string {
 // D57：未命中项 found 为 false，segment_offset 与 block_bytes 置零。
 // D184：RDMA 路径命中项另携注册内存地址与 rkey；数据搬运不用偏移与长度。
 // D200：source_crc 是暂存完成时算出的整块 CRC32C，随地址交换捎带（R118）。
+// D246：直读定档下命中项另携 segment_path（R147），存储节点对命中段加读 pin。
 type LookupEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
@@ -518,6 +519,7 @@ type LookupEntry struct {
 	MemAddr       uint64                 `protobuf:"varint,5,opt,name=mem_addr,json=memAddr,proto3" json:"mem_addr,omitempty"`
 	Rkey          uint32                 `protobuf:"varint,6,opt,name=rkey,proto3" json:"rkey,omitempty"`
 	SourceCrc     uint32                 `protobuf:"varint,7,opt,name=source_crc,json=sourceCrc,proto3" json:"source_crc,omitempty"`
+	SegmentPath   string                 `protobuf:"bytes,8,opt,name=segment_path,json=segmentPath,proto3" json:"segment_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -599,6 +601,13 @@ func (x *LookupEntry) GetSourceCrc() uint32 {
 		return x.SourceCrc
 	}
 	return 0
+}
+
+func (x *LookupEntry) GetSegmentPath() string {
+	if x != nil {
+		return x.SegmentPath
+	}
+	return ""
 }
 
 // D57：批量查询响应。
@@ -966,7 +975,7 @@ const file_storage_proto_rawDesc = "" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
 	"blockBytes\"8\n" +
 	"\x13LookupBlocksRequest\x12!\n" +
-	"\fblock_hashes\x18\x01 \x03(\tR\vblockHashes\"\xd8\x01\n" +
+	"\fblock_hashes\x18\x01 \x03(\tR\vblockHashes\"\xfb\x01\n" +
 	"\vLookupEntry\x12\x1d\n" +
 	"\n" +
 	"block_hash\x18\x01 \x01(\tR\tblockHash\x12\x14\n" +
@@ -977,7 +986,8 @@ const file_storage_proto_rawDesc = "" +
 	"\bmem_addr\x18\x05 \x01(\x04R\amemAddr\x12\x12\n" +
 	"\x04rkey\x18\x06 \x01(\rR\x04rkey\x12\x1d\n" +
 	"\n" +
-	"source_crc\x18\a \x01(\rR\tsourceCrc\"Q\n" +
+	"source_crc\x18\a \x01(\rR\tsourceCrc\x12!\n" +
+	"\fsegment_path\x18\b \x01(\tR\vsegmentPath\"Q\n" +
 	"\x14LookupBlocksResponse\x129\n" +
 	"\aentries\x18\x01 \x03(\v2\x1f.kvferry.storage.v1.LookupEntryR\aentries\"i\n" +
 	"\x13CompleteReadRequest\x12\x1d\n" +

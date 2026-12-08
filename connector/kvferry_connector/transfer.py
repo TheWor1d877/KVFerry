@@ -18,18 +18,34 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from .assembly import Assembly
 from .buffer import PinnedPool, SharedPinnedAllocator
 from .config import TransferConfig
 from .conn import DEFAULT_TIMEOUT_S, connect, send_frame
+from .cufile import CuFileError
+from .direct import DirectError
 from .frame import FRAME_REQUEST, Frame
 from .ledger import get_ledger
 from .scheduler import AbortEvent, RequestDoneEvent, Scheduler
 from .state import BlockState, BlockTable
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _DirectAccount:
+    """直连命中块记账（D247）：段路径、现算整块 CRC 与段内偏移。
+
+    直连模式下替代段偏移账本不发请求帧；段内偏移供层段寻址（段内偏移加
+    层序乘层段字节，D146 既有本地推导口径）。"""
+
+    segment_path: str
+    source_crc: int
+    segment_offset: int
+
 
 # 取回分段计时开关（KVFERRY_TRANSFER_TIMING=1）：每块收齐层段后记一条
 # INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
@@ -63,6 +79,7 @@ class TransferEngine:
         on_request_done: Callable[[RequestDoneEvent], None] | None = None,
         on_fetch_start: Callable[[str], None] | None = None,
         tick_interval_s: float | None = None,
+        direct: Any | None = None,
     ) -> None:
         self._storage_addr = storage_addr
         self._transfer_addr = transfer_addr
@@ -113,6 +130,15 @@ class TransferEngine:
         self._seg_first_ns: dict[str, int] = {}
         self._seg_last_ns: dict[str, int] = {}
         self._seg_counts: dict[str, int] = {}
+        # 直连读通道（D247）：None 表示未装配，取回落既有 pinned 通路；
+        # 装配产物由 assemble_direct_reader 组装后注入。
+        self._direct = direct
+        # 直连记账（D247）：块哈希到段路径与块长度（含现算 CRC 与段内偏移），
+        # 直连模式下替代段偏移账本；请求到直连块列表与块到池槽账本供撤读
+        # 逐槽回池与段 pin 释放。
+        self._direct_segments: dict[str, _DirectAccount] = {}
+        self._direct_request_blocks: dict[str, list[str]] = {}
+        self._direct_slots: dict[str, Any] = {}
 
         self._table = BlockTable()
         self._buffer: PinnedPool | None = None
@@ -217,6 +243,13 @@ class TransferEngine:
             self._tick_stop.set()
             self._tick_thread.join(timeout=1.0)
             self._tick_thread = None
+        direct = self._direct
+        self._direct = None
+        self._direct_slots.clear()
+        self._direct_segments.clear()
+        self._direct_request_blocks.clear()
+        if direct is not None and hasattr(direct, "close"):
+            direct.close()
         sock = self._sock
         self._sock = None
         if sock is not None:
@@ -237,7 +270,10 @@ class TransferEngine:
     # ------------------------------------------------------------- 登记
 
     def register(self, binding: Any) -> None:
-        """命中登记：先查段偏移，再交给 SchedulerRegistrar 入队。"""
+        """命中登记：先查段偏移，再交给 SchedulerRegistrar 入队。
+
+        直连装配且命中项携段路径与现算 CRC 的块按段路径记账（D247），不发
+        请求帧；其余块走既有段偏移账本。"""
         if not self._ensure_ready() or self._registrar is None:
             raise RuntimeError("transfer engine is not initialized")
         start = binding.start_block
@@ -249,6 +285,7 @@ class TransferEngine:
                 f"lookup returned {len(results)} entries for {len(hashes)} blocks"
             )
         offsets: list[int] = []
+        direct_accounts: dict[str, _DirectAccount] = {}
         for index, result in enumerate(results):
             if not result.found:
                 raise RuntimeError(
@@ -260,10 +297,31 @@ class TransferEngine:
                     f"block {hashes[index]!r} size {size} != engine block "
                     f"bytes {self._block_bytes}"
                 )
+            seg_path = str(getattr(result, "segment_path", "") or "")
+            source_crc = getattr(result, "source_crc", None)
+            if self._direct is not None and seg_path and source_crc:
+                # 直连命中块按段路径与块长度记账（D247）：跨面按块各自选面，
+                # 缺段路径或缺现算 CRC 的块保守走既有帧面。
+                direct_accounts[hashes[index]] = _DirectAccount(
+                    segment_path=seg_path,
+                    source_crc=int(source_crc),
+                    segment_offset=int(result.segment_offset),
+                )
+                continue
             offsets.append(int(result.segment_offset))
         with self._lock:
-            for block_hash, offset in zip(hashes, offsets, strict=True):
+            offset_hashes = [
+                block_hash for block_hash in hashes if block_hash not in direct_accounts
+            ]
+            for block_hash, offset in zip(offset_hashes, offsets, strict=True):
                 self._offsets[block_hash] = offset
+            for block_hash, account in direct_accounts.items():
+                self._direct_segments[block_hash] = account
+            if direct_accounts:
+                self._direct_request_blocks.setdefault(binding.request_id, []).extend(
+                    direct_accounts
+                )
+            for block_hash in hashes:
                 self._block_requests[block_hash] = binding.request_id
             self._starts[binding.request_id] = time.monotonic_ns()
 
@@ -468,6 +526,9 @@ class TransferEngine:
     def _handle_abort(self, event: AbortEvent) -> None:
         # 撤读先清待发批次（M3）：已撤读请求的剩余层段不再发送。
         self._drop_pending(event.request_id, event.failed_block_ids)
+        # 直连撤读（D246）：未完成直连块逐槽回池，撤读事件同步发给存储节点
+        # 释放段 pin。
+        self._release_direct_blocks(event.request_id, event.failed_block_ids)
         self._first_frame_seen.discard(event.request_id)
         start_ns = self._starts.get(event.request_id)
         duration_ms = 0
@@ -488,6 +549,17 @@ class TransferEngine:
 
     def _handle_request_done(self, event: RequestDoneEvent) -> None:
         self._drop_pending(event.request_id, event.failed_block_ids)
+        # 请求终态（D246）：剩余直连块槽回池；失败直连块的段 pin 经 failed
+        # 回执释放，成功块已逐块回执，不重复通知。
+        blocks = self._direct_request_blocks.pop(event.request_id, None)
+        if blocks is not None:
+            for block_id in blocks:
+                self._drop_direct_slot(block_id)
+            failed_blocks = [
+                block_id for block_id in blocks if block_id in event.failed_block_ids
+            ]
+            if failed_blocks:
+                self._notify_pin_receipt(event.request_id, failed_blocks, "failed")
         self._first_frame_seen.discard(event.request_id)
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
         self._log_request_done(event)
@@ -507,6 +579,9 @@ class TransferEngine:
         # 失败后装配回执不会到来，槽在此释放；不在映射里的块无槽占用。
         for block_id in failed_block_ids or ():
             self._received.pop(block_id, None)
+            # 直连槽兜底回池（D247）：pop 幂等，失败块槽已在直连分支释放时
+            # 无槽可取。
+            self._drop_direct_slot(block_id)
             if self._timing:
                 self._send_ns.pop(block_id, None)
                 self._seg_first_ns.pop(block_id, None)
@@ -602,10 +677,7 @@ class TransferEngine:
                 ]
                 if remaining:
                     live.append((request_id, remaining))
-            cursors = {
-                request_id: self._layer_cursor.get(request_id, 0)
-                for request_id, _ in live
-            }
+
         if not live:
             with self._pending_lock:
                 for request_id, _ in pending:
@@ -613,8 +685,247 @@ class TransferEngine:
                 for block_id in snapshot_ids:
                     self._cancelled_blocks.discard(block_id)
             return
+        # 按块分面（D247）：直连记账里的块不发请求帧，批次交 DirectReader
+        # 直落池槽位；其余块走既有帧面，混合来源按块各自选面。
+        direct = self._direct
+        direct_live: list[tuple[str, list[Any]]] = []
+        frame_live: list[tuple[str, list[Any]]] = []
+        for request_id, blocks in live:
+            direct_blocks = [
+                block for block in blocks if block.block_id in self._direct_segments
+            ]
+            frame_blocks = [
+                block for block in blocks if block.block_id not in self._direct_segments
+            ]
+            if direct_blocks:
+                direct_live.append((request_id, direct_blocks))
+            if frame_blocks:
+                frame_live.append((request_id, frame_blocks))
+        if direct is not None and direct_live:
+            self._flush_direct(direct, direct_live)
+        cursors = {
+            request_id: self._layer_cursor.get(request_id, 0)
+            for request_id, _ in frame_live
+        }
+        if not frame_live:
+            with self._pending_lock:
+                for request_id, _ in direct_live:
+                    self._layer_cursor.pop(request_id, None)
+                for block_id in snapshot_ids:
+                    self._cancelled_blocks.discard(block_id)
+            return
         with self._send_lock:
-            self._flush_live(live, cursors, snapshot_ids)
+            self._flush_live(frame_live, cursors, snapshot_ids)
+
+    def _flush_direct(
+        self,
+        direct: Any,
+        pending: list[tuple[str, list[Any]]],
+    ) -> None:
+        """直连分支（D247）：同主机块不发请求帧，批次交 DirectReader 按层段
+        偏移调 read_into 直落池槽位。
+
+        cuFileRead 短读或非零按该块失败，槽回池、原因记 short_read（D247）；
+        读满后设备内算 CRC32C 与 source_crc 比对（D247、R145），不符槽回池按
+        块失败；通过后经读后校验回执通知存储节点释放段 pin（D246），传输
+        stream 设备内拷进 KV 块，完成事件按既有口径产生。池满不发起直读，
+        批次放回待发队列，背压与既有接收暂停一致（D247）。"""
+        pool = direct.pool
+        for request_id, blocks in pending:
+            back: list[Any] = []
+            for block in blocks:
+                with self._pending_lock:
+                    if block.block_id in self._cancelled_blocks:
+                        continue
+                slot = pool.acquire()
+                if slot is None:
+                    back.append(block)
+                    continue
+                account = self._direct_segments.get(block.block_id)
+                if account is None:
+                    pool.release(slot)
+                    scheduler = self._scheduler
+                    if scheduler is not None:
+                        scheduler.on_block_failed(
+                            block.block_id, "segment_unregistered"
+                        )
+                    continue
+                self._direct_slots[block.block_id] = slot
+                self._read_direct_block(direct, request_id, block, account, slot)
+            if back:
+                with self._pending_lock:
+                    self._pending_sends.setdefault(request_id, []).extend(back)
+
+    def _read_direct_block(
+        self,
+        direct: Any,
+        request_id: str,
+        block: Any,
+        account: _DirectAccount,
+        slot: Any,
+    ) -> None:
+        """一块的直连读执行：逐层段 read_into、设备内校验、完成与回执。"""
+        scheduler = self._scheduler
+        start_ns = time.monotonic_ns()
+        crc_result = "ok"
+        try:
+            handle = direct.reader.open_segment(account.segment_path)
+        except OSError:
+            self._drop_direct_slot(block.block_id)
+            self._direct_fail(request_id, block.block_id, "open_failed")
+            self._log_direct_read(
+                direct, block.block_id, request_id, account, "open_failed", start_ns
+            )
+            return
+        failed_reason: str | None = None
+        for layer_no in range(self._num_layers):
+            file_offset = account.segment_offset + layer_no * self._layer_bytes
+            dev_ptr = slot.dev_ptr + layer_no * self._layer_bytes
+            try:
+                got = direct.reader.read_into(
+                    handle, dev_ptr, self._layer_bytes, file_offset
+                )
+            except (CuFileError, OSError):
+                failed_reason = "short_read"
+                break
+            if got != self._layer_bytes:
+                failed_reason = "short_read"
+                break
+        try:
+            direct.reader.close_handle(handle)
+        except (CuFileError, OSError):
+            pass
+        # 读后校验（D247、R145）：设备内算 CRC32C 与 source_crc 比对，不符
+        # 槽回池、块并入失败集合；设备内校验入口运行期失败同按块失败收口
+        # （crc_error），不沿 flush_sends 向调度驱动传播。
+        if failed_reason is None:
+            try:
+                got_crc = direct.pool.crc(slot, self._block_bytes)
+            except DirectError:
+                failed_reason = "crc_error"
+            else:
+                if got_crc != account.source_crc:
+                    failed_reason = "crc_mismatch"
+        if failed_reason is not None:
+            crc_result = failed_reason
+            self._drop_direct_slot(block.block_id)
+            self._direct_fail(request_id, block.block_id, failed_reason)
+        else:
+            pool = direct.pool
+            pool.mark_ready(slot)
+            if direct.device_copy is not None:
+                try:
+                    direct.device_copy(slot, block.block_id)
+                except Exception:
+                    # 设备内拷贝失败按该块失败处理：槽回池、块并入失败集合。
+                    self._drop_direct_slot(block.block_id)
+                    self._direct_fail(request_id, block.block_id, "copy_failed")
+                    self._log_direct_read(
+                        direct,
+                        block.block_id,
+                        request_id,
+                        account,
+                        "copy_failed",
+                        start_ns,
+                    )
+                    return
+            pool.mark_copied(slot)
+            self._direct_slots.pop(block.block_id, None)
+            if scheduler is not None:
+                for layer_no in range(self._num_layers):
+                    scheduler.on_segment_assembled(request_id, block.block_id, layer_no)
+                scheduler.on_block_done(
+                    block.block_id, self._block_bytes, assembled=True
+                )
+            self._notify_pin_receipt(request_id, [block.block_id], "ok")
+        self._log_direct_read(
+            direct, block.block_id, request_id, account, crc_result, start_ns
+        )
+
+    def _log_direct_read(
+        self,
+        direct: Any,
+        block_id: str,
+        request_id: str,
+        account: _DirectAccount,
+        crc_result: str,
+        start_ns: int,
+    ) -> None:
+        """直连读打点（logging.md 传输引擎节）：segment 记段文件名，路径不落
+        日志（D246 既有规定），打点不改变业务行为。"""
+        duration_ms = (time.monotonic_ns() - start_ns) // 1_000_000
+        logger.info(
+            "kvferry transfer direct read block_id=%s request_id=%s mode=%s "
+            "segment=%s crc_result=%s duration_ms=%d",
+            block_id,
+            request_id,
+            direct.mode,
+            os.path.basename(account.segment_path),
+            crc_result,
+            duration_ms,
+        )
+
+    def _direct_fail(self, request_id: str, block_id: str, reason: str) -> None:
+        scheduler = self._scheduler
+        if scheduler is not None:
+            scheduler.on_block_failed(block_id, reason)
+
+    def _drop_direct_slot(self, block_id: str) -> None:
+        """直连槽回池（pop 幂等）：失败、撤读与终态三条路径共用。"""
+        slot = self._direct_slots.pop(block_id, None)
+        if slot is None or self._direct is None:
+            return
+        try:
+            self._direct.pool.release(slot)
+        except ValueError:
+            pass
+
+    def _release_direct_blocks(self, request_id: str, failed_block_ids: Any) -> None:
+        """撤读收尾（D246）：未完成直连块逐槽回池，撤读事件同步发给存储
+        节点释放段 pin。"""
+        blocks = self._direct_request_blocks.get(request_id)
+        if blocks is None:
+            return
+        for block_id in blocks:
+            self._drop_direct_slot(block_id)
+        self._direct_request_blocks.pop(request_id, None)
+        self._notify_pin_abort(request_id, list(blocks))
+
+    def _notify_pin_receipt(
+        self, request_id: str, block_ids: list[str], status: str
+    ) -> None:
+        """读后校验回执发送（D246）：失败打点不重试，段 pin 由存储节点按
+        超期兜底释放（D254），打点形态对齐 RDMA 回执失败口径。"""
+        receipt = self._direct.receipt if self._direct is not None else None
+        if receipt is None:
+            return
+        try:
+            receipt.complete_read(request_id, block_ids, status)
+        except Exception as exc:
+            logger.warning(
+                "kvferry transfer direct receipt failed request_id=%s blocks=%d "
+                "reason=%s result=fallback_pin_overdue",
+                request_id,
+                len(block_ids),
+                type(exc).__name__,
+            )
+
+    def _notify_pin_abort(self, request_id: str, block_ids: list[str]) -> None:
+        """撤读通知发送（D246）：失败打点不重试，段 pin 由存储节点按超期
+        兜底释放（D254）。"""
+        receipt = self._direct.receipt if self._direct is not None else None
+        if receipt is None:
+            return
+        try:
+            receipt.abort_read(request_id, block_ids)
+        except Exception as exc:
+            logger.warning(
+                "kvferry transfer direct receipt failed request_id=%s blocks=%d "
+                "reason=%s result=fallback_pin_overdue",
+                request_id,
+                len(block_ids),
+                type(exc).__name__,
+            )
 
     def _flush_live(
         self,
@@ -689,9 +1000,7 @@ class TransferEngine:
                 for block_id in snapshot_ids:
                     self._cancelled_blocks.discard(block_id)
 
-    def _fail_pending(
-        self, pending: list[tuple[str, list[Any]]], reason: str
-    ) -> None:
+    def _fail_pending(self, pending: list[tuple[str, list[Any]]], reason: str) -> None:
         """按既有块失败语义上报一批待发块（连接或发送失败）。"""
         scheduler = self._scheduler
         if scheduler is None:
@@ -715,9 +1024,7 @@ class TransferEngine:
         with self._pending_lock:
             self._cancelled_blocks.add(block_id)
             for request_id, blocks in list(self._pending_sends.items()):
-                remaining = [
-                    block for block in blocks if block.block_id != block_id
-                ]
+                remaining = [block for block in blocks if block.block_id != block_id]
                 if remaining:
                     self._pending_sends[request_id] = remaining
                 else:
