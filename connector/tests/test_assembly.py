@@ -235,6 +235,7 @@ def test_crc_failure_keeps_stream_sync():
         a.close()
         b.close()
 
+
 def test_defer_slot_release_two_stage_completion():
     pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
     copies: list[tuple[bytes, str, int]] = []
@@ -274,6 +275,7 @@ def test_defer_slot_release_two_stage_completion():
     finally:
         a.close()
         b.close()
+
 
 def test_receive_data_reuses_provided_slot_without_pool_acquire():
     """接收侧复用调度预占槽（D63/D64 槽账本单一来源）：slot_provider 注入时
@@ -327,6 +329,7 @@ def test_receive_data_without_reserved_slot_acks_failed_no_acquire():
     finally:
         a.close()
         b.close()
+
 
 # ------------------------------------------------------- 段账本只读口（D149）
 

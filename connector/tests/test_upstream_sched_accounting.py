@@ -39,9 +39,7 @@ class FakeLookup:
         self.found = found
 
     def lookup(self, block_hashes):
-        return [
-            LookupResult(block_hash=h, found=h in self.found) for h in block_hashes
-        ]
+        return [LookupResult(block_hash=h, found=h in self.found) for h in block_hashes]
 
 
 class _DummyFetch:
@@ -115,7 +113,9 @@ def _make_connector(found: set[str], *, layered: bool) -> KVFerryConnector:
     )
 
 
-def _schedule_accounting(local_tokens: int, external_tokens: int, num_tokens: int) -> None:
+def _schedule_accounting(
+    local_tokens: int, external_tokens: int, num_tokens: int
+) -> None:
     """复刻 vLLM scheduler.py:1259 的记账断言（引擎调度层交互口径）。"""
     num_computed_tokens = local_tokens + external_tokens
     assert num_computed_tokens <= num_tokens, (

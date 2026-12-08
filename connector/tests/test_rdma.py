@@ -30,7 +30,9 @@ def _h(index: int) -> str:
     return f"{index:064x}"
 
 
-def _remote_for(hashes: list[str]) -> tuple[dict[int, bytes], dict[str, int], dict[str, int]]:
+def _remote_for(
+    hashes: list[str],
+) -> tuple[dict[int, bytes], dict[str, int], dict[str, int]]:
     """远端注册内存模拟：块哈希到地址与源端 CRC 的映射（D184、R118）。"""
     remote: dict[int, bytes] = {}
     addrs: dict[str, int] = {}
@@ -76,7 +78,9 @@ class _Recorder:
         self.failed: list[tuple[str, str, str]] = []
         self.event = threading.Event()
 
-    def on_complete(self, block_id: str, request_id: str, slot: Slot, nbytes: int) -> None:
+    def on_complete(
+        self, block_id: str, request_id: str, slot: Slot, nbytes: int
+    ) -> None:
         self.completed.append((block_id, request_id, nbytes, bytes(slot.view[:nbytes])))
         self.event.set()
 
@@ -213,15 +217,9 @@ def _make_engine(
         device=device,
         topology=probe,
         receipt=receipt,
-        hbm_device_copy=(
-            lambda view, block_id: copies.append((block_id, bytes(view)))
-        ),
-        on_abort=(
-            abort_events.append if abort_events is not None else None
-        ),
-        on_request_done=(
-            done_events.append if done_events is not None else None
-        ),
+        hbm_device_copy=(lambda view, block_id: copies.append((block_id, bytes(view)))),
+        on_abort=(abort_events.append if abort_events is not None else None),
+        on_request_done=(done_events.append if done_events is not None else None),
     )
     return engine, device, receipt, remote
 
@@ -344,7 +342,12 @@ def test_read_block_single_segment():
     channel.start()
     try:
         channel.read_block(
-            request_id="r", block_id="a", source_node="sn-0", remote_addr=addrs["a"], rkey=RKEY, crc=None
+            request_id="r",
+            block_id="a",
+            source_node="sn-0",
+            remote_addr=addrs["a"],
+            rkey=RKEY,
+            crc=None,
         )
         assert recorder.event.wait(5)
         assert recorder.failed == []
@@ -367,7 +370,12 @@ def test_read_block_stripe_aggregates_segments():
     channel.start()
     try:
         channel.read_block(
-            request_id="r", block_id="a", source_node="sn-0", remote_addr=addrs["a"], rkey=RKEY, crc=None
+            request_id="r",
+            block_id="a",
+            source_node="sn-0",
+            remote_addr=addrs["a"],
+            rkey=RKEY,
+            crc=None,
         )
         assert recorder.event.wait(5)
         assert recorder.failed == []
@@ -402,7 +410,12 @@ def test_segment_failure_fails_whole_block():
     channel.start()
     try:
         channel.read_block(
-            request_id="r", block_id="a", source_node="sn-0", remote_addr=addrs["a"], rkey=RKEY, crc=None
+            request_id="r",
+            block_id="a",
+            source_node="sn-0",
+            remote_addr=addrs["a"],
+            rkey=RKEY,
+            crc=None,
         )
         assert recorder.event.wait(5)
         assert recorder.failed == [("a", "r", "read_error")]
@@ -473,7 +486,12 @@ def test_abort_request_withdraws_pending_completions():
     try:
         # 不起轮询线程：完成事件滞留队列，等价未完成段（D184）。
         channel.read_block(
-            request_id="r", block_id="a", source_node="sn-0", remote_addr=addrs["a"], rkey=RKEY, crc=None
+            request_id="r",
+            block_id="a",
+            source_node="sn-0",
+            remote_addr=addrs["a"],
+            rkey=RKEY,
+            crc=None,
         )
         withdrawn = channel.abort_request("r", "sn-0")
         assert withdrawn == {"a"}
@@ -511,7 +529,6 @@ def test_landing_selects_host_when_acs_intercepts():
     assert select_landing(_AcsInterceptProbe(), pool) == LANDING_HOST
 
 
-
 # ------------------------------------------------------------- 引擎集成
 
 
@@ -519,9 +536,7 @@ def test_engine_completes_blocks_and_sends_receipt():
     """取回两块完成并发读完成回执（D185、D184、R118）。"""
     hashes = [_h(0), _h(1)]
     done_events: list = []
-    engine, _device, receipt, remote = _make_engine(
-        hashes, done_events=done_events
-    )
+    engine, _device, receipt, remote = _make_engine(hashes, done_events=done_events)
     try:
         engine.register(_binding("req-1", hashes))
         engine.tick()
@@ -662,8 +677,7 @@ def test_register_rejects_blocks_without_address():
     )
     lookup = SimpleNamespace(
         lookup=lambda hs: [
-            LookupResult(block_hash=h, found=True, block_bytes=BLOCK_BYTES)
-            for h in hs
+            LookupResult(block_hash=h, found=True, block_bytes=BLOCK_BYTES) for h in hs
         ]
     )
     engine = RdmaTransferEngine(
@@ -727,9 +741,7 @@ def test_engine_copies_visible_in_copies_list():
         device=device,
         topology=_AllowDirectProbe(),
         receipt=_FakeReceipt(),
-        hbm_device_copy=lambda view, block_id: copies.append(
-            (block_id, bytes(view))
-        ),
+        hbm_device_copy=lambda view, block_id: copies.append((block_id, bytes(view))),
         on_request_done=done_events.append,
     )
     try:

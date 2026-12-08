@@ -47,9 +47,7 @@ class FakeLookup:
         self.found = found
 
     def lookup(self, block_hashes):
-        return [
-            LookupResult(block_hash=h, found=h in self.found) for h in block_hashes
-        ]
+        return [LookupResult(block_hash=h, found=h in self.found) for h in block_hashes]
 
 
 def _hashes(count: int) -> list[bytes]:
@@ -67,9 +65,7 @@ def _real_request(request_id: str, hashes: list[bytes]) -> Request:
 
 
 def _real_blocks(block_ids: list[int]) -> KVCacheBlocks:
-    return KVCacheBlocks(
-        ([KVCacheBlock(block_id=block_id) for block_id in block_ids],)
-    )
+    return KVCacheBlocks(([KVCacheBlock(block_id=block_id) for block_id in block_ids],))
 
 
 class _DummyFetch:
@@ -200,8 +196,7 @@ class Harness:
 
     def vllm_ids(self, hashes) -> set[int]:
         index = {
-            key: block_id
-            for key, block_id in zip(self.keys, [10, 11], strict=False)
+            key: block_id for key, block_id in zip(self.keys, [10, 11], strict=False)
         }
         return {index[h] for h in hashes}
 

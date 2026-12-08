@@ -56,14 +56,16 @@ def _deferred_metrics(count: float) -> str:
 
 
 def test_parse_metrics_labels_and_token_total():
-    text = "\n".join([
-        "# HELP vllm:prompt_tokens_total 累计 prompt token",
-        'vllm:prompt_tokens_total{model="m"} 30',
-        'vllm:prompt_tokens_total{model="n"} 12',
-        'vllm:generation_tokens_total{model="m"} 7',
-        "vllm:num_requests_waiting 3",
-        "坏行",
-    ])
+    text = "\n".join(
+        [
+            "# HELP vllm:prompt_tokens_total 累计 prompt token",
+            'vllm:prompt_tokens_total{model="m"} 30',
+            'vllm:prompt_tokens_total{model="n"} 12',
+            'vllm:generation_tokens_total{model="m"} 7',
+            "vllm:num_requests_waiting 3",
+            "坏行",
+        ]
+    )
     metrics = sentinel.parse_metrics(text)
     assert sentinel.sum_metric(metrics, "vllm:prompt_tokens_total") == 42
     assert sentinel.token_total(metrics) == 49
@@ -83,10 +85,12 @@ def test_deferred_waiting_reads_reason_label():
     )
     metrics = sentinel.parse_metrics(text)
     assert sentinel.deferred_waiting(metrics) == 2
-    assert sentinel.deferred_waiting(sentinel.parse_metrics("vllm:num_requests_waiting 2\n")) is None
-
-
-
+    assert (
+        sentinel.deferred_waiting(
+            sentinel.parse_metrics("vllm:num_requests_waiting 2\n")
+        )
+        is None
+    )
 
 
 # ---- 文件增量 ----
@@ -121,17 +125,22 @@ def test_find_product_hits_result_failed():
     rows = [{"event": "done", "request_id": "r1", "result": "failed"}]
     hits = sentinel.find_product_hits(Path("connector_ledger.jsonl"), rows)
     assert hits == [
-        (sentinel.CONDITION_RESULT_FAILED, "connector_ledger.jsonl request_id=r1 result=failed")
+        (
+            sentinel.CONDITION_RESULT_FAILED,
+            "connector_ledger.jsonl request_id=r1 result=failed",
+        )
     ]
 
 
 def test_find_product_hits_http_500_only_on_failure_rows():
-    failed = [{
-        "event": "request_done",
-        "request_id": "r2",
-        "completed": False,
-        "error": "HTTP 500: b'boom'",
-    }]
+    failed = [
+        {
+            "event": "request_done",
+            "request_id": "r2",
+            "completed": False,
+            "error": "HTTP 500: b'boom'",
+        }
+    ]
     hits = sentinel.find_product_hits(Path("loadgen.log"), failed)
     assert [condition for condition, _ in hits] == [sentinel.CONDITION_HTTP_500]
     ok = [{"event": "request_done", "request_id": "r3", "completed": True, "error": ""}]
@@ -148,24 +157,31 @@ def test_text_has_http_500_requires_http_context():
 
 
 def test_engine_fatal_requires_enginecore():
-    fatal = "\n".join([
-        "Traceback (most recent call last):",
-        '  File "engine.py", line 12, in run',
-        "EngineCore pid=42 调度断言失败",
-        "AssertionError: bad state",
-    ])
+    fatal = "\n".join(
+        [
+            "Traceback (most recent call last):",
+            '  File "engine.py", line 12, in run',
+            "EngineCore pid=42 调度断言失败",
+            "AssertionError: bad state",
+        ]
+    )
     assert sentinel.find_engine_fatal(fatal) is not None
-    assert sentinel.find_engine_fatal("Traceback (most recent call last):\n  File x\nboom") is None
+    assert (
+        sentinel.find_engine_fatal("Traceback (most recent call last):\n  File x\nboom")
+        is None
+    )
 
 
 def test_engine_fatal_excludes_shutdown_noise():
-    noise = "\n".join([
-        "Traceback (most recent call last):",
-        '  File "vllm/v1/engine/async_llm.py", line 9, in output_handler',
-        "EngineCore pid=42 正在收尾",
-        "EngineDeadError: engine process died",
-        "[shutdown] 停机",
-    ])
+    noise = "\n".join(
+        [
+            "Traceback (most recent call last):",
+            '  File "vllm/v1/engine/async_llm.py", line 9, in output_handler',
+            "EngineCore pid=42 正在收尾",
+            "EngineDeadError: engine process died",
+            "[shutdown] 停机",
+        ]
+    )
     assert sentinel.find_engine_fatal(noise) is None
 
 
@@ -187,8 +203,12 @@ def test_vram_threshold_hits(tmp_path):
     config = _config(tmp_path, stall_s=10**9, startup_grace_s=10**9)
     state = sentinel.init_state(config, 0.0)
     hit = sentinel.run_cycle(
-        config, state, 1.0, metrics_text="",
-        gpu={"ratio": 0.96, "used_mib": 100, "total_mib": 104}, run_alive=True,
+        config,
+        state,
+        1.0,
+        metrics_text="",
+        gpu={"ratio": 0.96, "used_mib": 100, "total_mib": 104},
+        run_alive=True,
     )
     assert hit is not None
     assert hit.conditions == [sentinel.CONDITION_VRAM]
@@ -199,8 +219,12 @@ def test_vram_below_threshold_no_hit(tmp_path):
     config = _config(tmp_path, stall_s=10**9, startup_grace_s=10**9)
     state = sentinel.init_state(config, 0.0)
     hit = sentinel.run_cycle(
-        config, state, 1.0, metrics_text="",
-        gpu={"ratio": 0.5, "used_mib": 50, "total_mib": 100}, run_alive=True,
+        config,
+        state,
+        1.0,
+        metrics_text="",
+        gpu={"ratio": 0.5, "used_mib": 50, "total_mib": 100},
+        run_alive=True,
     )
     assert hit is None
 
@@ -212,12 +236,19 @@ def test_baseline_ignores_history_then_detects_new_failure(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     log_path = run_dir / "loadgen.log"
-    log_path.write_text(json.dumps({"event": "done", "result": "failed"}) + "\n", encoding="utf-8")
+    log_path.write_text(
+        json.dumps({"event": "done", "result": "failed"}) + "\n", encoding="utf-8"
+    )
     config = _config(tmp_path, run_dir=run_dir, stall_s=10**9)
     state = sentinel.init_state(config, 100.0)
-    assert sentinel.run_cycle(config, state, 1060.0, metrics_text="", run_alive=True) is None
+    assert (
+        sentinel.run_cycle(config, state, 1060.0, metrics_text="", run_alive=True)
+        is None
+    )
     with open(log_path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"event": "done", "request_id": "r9", "result": "failed"}) + "\n")
+        handle.write(
+            json.dumps({"event": "done", "request_id": "r9", "result": "failed"}) + "\n"
+        )
     hit = sentinel.run_cycle(config, state, 1120.0, metrics_text="", run_alive=True)
     assert hit is not None
     assert hit.conditions == [sentinel.CONDITION_RESULT_FAILED]
@@ -227,7 +258,10 @@ def test_baseline_ignores_history_then_detects_new_failure(tmp_path):
 def test_stall_respects_startup_grace(tmp_path):
     config = _config(tmp_path, stall_s=60.0, startup_grace_s=120.0)
     state = sentinel.init_state(config, 0.0)
-    assert sentinel.run_cycle(config, state, 100.0, metrics_text="", run_alive=True) is None
+    assert (
+        sentinel.run_cycle(config, state, 100.0, metrics_text="", run_alive=True)
+        is None
+    )
     hit = sentinel.run_cycle(config, state, 181.0, metrics_text="", run_alive=True)
     assert hit is not None
     assert hit.conditions == [sentinel.CONDITION_STALL]
@@ -236,16 +270,39 @@ def test_stall_respects_startup_grace(tmp_path):
 def test_token_growth_resets_stall(tmp_path):
     config = _config(tmp_path, stall_s=60.0)
     state = sentinel.init_state(config, 0.0)
-    sentinel.run_cycle(config, state, 10.0,
-                       metrics_text="vllm:prompt_tokens_total 100\n", run_alive=True)
-    assert sentinel.run_cycle(
-        config, state, 50.0, metrics_text="vllm:prompt_tokens_total 200\n", run_alive=True
-    ) is None
-    assert sentinel.run_cycle(
-        config, state, 109.0, metrics_text="vllm:prompt_tokens_total 200\n", run_alive=True
-    ) is None
+    sentinel.run_cycle(
+        config,
+        state,
+        10.0,
+        metrics_text="vllm:prompt_tokens_total 100\n",
+        run_alive=True,
+    )
+    assert (
+        sentinel.run_cycle(
+            config,
+            state,
+            50.0,
+            metrics_text="vllm:prompt_tokens_total 200\n",
+            run_alive=True,
+        )
+        is None
+    )
+    assert (
+        sentinel.run_cycle(
+            config,
+            state,
+            109.0,
+            metrics_text="vllm:prompt_tokens_total 200\n",
+            run_alive=True,
+        )
+        is None
+    )
     hit = sentinel.run_cycle(
-        config, state, 111.0, metrics_text="vllm:prompt_tokens_total 200\n", run_alive=True
+        config,
+        state,
+        111.0,
+        metrics_text="vllm:prompt_tokens_total 200\n",
+        run_alive=True,
     )
     assert hit is not None
     assert hit.conditions == [sentinel.CONDITION_STALL]
@@ -261,7 +318,9 @@ def test_product_completion_resets_stall(tmp_path):
     with open(log_path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({"event": "request_done", "completed": True}) + "\n")
     sentinel.run_cycle(config, state, 10.0, metrics_text="", run_alive=True)
-    assert sentinel.run_cycle(config, state, 69.0, metrics_text="", run_alive=True) is None
+    assert (
+        sentinel.run_cycle(config, state, 69.0, metrics_text="", run_alive=True) is None
+    )
     hit = sentinel.run_cycle(config, state, 71.0, metrics_text="", run_alive=True)
     assert hit is not None
     assert hit.conditions == [sentinel.CONDITION_STALL]
@@ -275,7 +334,9 @@ def test_periodic_sample_rows_do_not_count_progress(tmp_path):
     log_path = run_dir / "loadgen.log"
     with open(log_path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({"event": "sample", "queue_len": 3}) + "\n")
-    assert sentinel.run_cycle(config, state, 31.0, metrics_text="", run_alive=True) is None
+    assert (
+        sentinel.run_cycle(config, state, 31.0, metrics_text="", run_alive=True) is None
+    )
     with open(log_path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({"event": "sample", "queue_len": 4}) + "\n")
     hit = sentinel.run_cycle(config, state, 61.0, metrics_text="", run_alive=True)
@@ -290,7 +351,9 @@ def test_engine_log_growth_does_not_count_progress(tmp_path):
     state = sentinel.init_state(config, 0.0)
     with open(engine_log, "a", encoding="utf-8") as handle:
         handle.write("INFO EngineCore gear threshold 每秒刷屏\n")
-    assert sentinel.run_cycle(config, state, 31.0, metrics_text="", run_alive=True) is None
+    assert (
+        sentinel.run_cycle(config, state, 31.0, metrics_text="", run_alive=True) is None
+    )
     with open(engine_log, "a", encoding="utf-8") as handle:
         handle.write("INFO EngineCore gear threshold 每秒刷屏\n")
     hit = sentinel.run_cycle(config, state, 61.0, metrics_text="", run_alive=True)
@@ -304,7 +367,9 @@ def test_console_growth_counts_progress_and_traceback(tmp_path):
     state = sentinel.init_state(config, 0.0)
     console.write_text("开始回放\n", encoding="utf-8")
     sentinel.run_cycle(config, state, 10.0, metrics_text="", run_alive=True)
-    assert sentinel.run_cycle(config, state, 69.0, metrics_text="", run_alive=True) is None
+    assert (
+        sentinel.run_cycle(config, state, 69.0, metrics_text="", run_alive=True) is None
+    )
     with open(console, "a", encoding="utf-8") as handle:
         handle.write("Traceback (most recent call last):\n  boom\n")
     hit = sentinel.run_cycle(config, state, 71.0, metrics_text="", run_alive=True)
@@ -318,10 +383,15 @@ def test_console_growth_counts_progress_and_traceback(tmp_path):
 def test_deferred_stall_duration(tmp_path):
     config = _config(tmp_path, stall_s=10**9, deferred_s=60.0)
     state = sentinel.init_state(config, 0.0)
-    sentinel.run_cycle(config, state, 0.0, metrics_text=_deferred_metrics(2), run_alive=True)
-    assert sentinel.run_cycle(
-        config, state, 59.0, metrics_text=_deferred_metrics(2), run_alive=True
-    ) is None
+    sentinel.run_cycle(
+        config, state, 0.0, metrics_text=_deferred_metrics(2), run_alive=True
+    )
+    assert (
+        sentinel.run_cycle(
+            config, state, 59.0, metrics_text=_deferred_metrics(2), run_alive=True
+        )
+        is None
+    )
     hit = sentinel.run_cycle(
         config, state, 60.0, metrics_text=_deferred_metrics(2), run_alive=True
     )
@@ -333,12 +403,21 @@ def test_deferred_stall_duration(tmp_path):
 def test_deferred_timer_resets_when_count_drops(tmp_path):
     config = _config(tmp_path, stall_s=10**9, deferred_s=60.0)
     state = sentinel.init_state(config, 0.0)
-    sentinel.run_cycle(config, state, 0.0, metrics_text=_deferred_metrics(2), run_alive=True)
-    sentinel.run_cycle(config, state, 30.0, metrics_text=_deferred_metrics(0), run_alive=True)
-    sentinel.run_cycle(config, state, 40.0, metrics_text=_deferred_metrics(1), run_alive=True)
-    assert sentinel.run_cycle(
-        config, state, 99.0, metrics_text=_deferred_metrics(1), run_alive=True
-    ) is None
+    sentinel.run_cycle(
+        config, state, 0.0, metrics_text=_deferred_metrics(2), run_alive=True
+    )
+    sentinel.run_cycle(
+        config, state, 30.0, metrics_text=_deferred_metrics(0), run_alive=True
+    )
+    sentinel.run_cycle(
+        config, state, 40.0, metrics_text=_deferred_metrics(1), run_alive=True
+    )
+    assert (
+        sentinel.run_cycle(
+            config, state, 99.0, metrics_text=_deferred_metrics(1), run_alive=True
+        )
+        is None
+    )
     hit = sentinel.run_cycle(
         config, state, 100.0, metrics_text=_deferred_metrics(1), run_alive=True
     )
@@ -368,8 +447,12 @@ def _fake_process(escalate: bool):
 def test_terminate_pid_graceful():
     proc, kill, sleep = _fake_process(escalate=False)
     action = sentinel.terminate_pid(
-        42, 30.0, kill_fn=kill, alive_fn=lambda pid: proc["alive"],
-        sleep_fn=sleep, clock_fn=lambda: proc["now"],
+        42,
+        30.0,
+        kill_fn=kill,
+        alive_fn=lambda pid: proc["alive"],
+        sleep_fn=sleep,
+        clock_fn=lambda: proc["now"],
     )
     assert action["action"] == "terminated"
     assert proc["signals"] == [signal.SIGTERM]
@@ -378,8 +461,12 @@ def test_terminate_pid_graceful():
 def test_terminate_pid_escalates_to_sigkill():
     proc, kill, sleep = _fake_process(escalate=True)
     action = sentinel.terminate_pid(
-        42, 2.0, kill_fn=kill, alive_fn=lambda pid: proc["alive"],
-        sleep_fn=sleep, clock_fn=lambda: proc["now"],
+        42,
+        2.0,
+        kill_fn=kill,
+        alive_fn=lambda pid: proc["alive"],
+        sleep_fn=sleep,
+        clock_fn=lambda: proc["now"],
     )
     assert proc["signals"] == [signal.SIGTERM, signal.SIGKILL]
     assert action["signals"] == ["SIGTERM", "SIGKILL"]
@@ -398,10 +485,17 @@ def test_terminate_pid_observed_and_already_exited():
 
 def test_state_roundtrip_keeps_offsets_and_tokens():
     state = sentinel.SentinelState(
-        offsets={"a": 3}, completions=2, tokens=None, last_progress_ts=5.0,
-        started_ts=1.0, deferred_since=None, polls=4,
+        offsets={"a": 3},
+        completions=2,
+        tokens=None,
+        last_progress_ts=5.0,
+        started_ts=1.0,
+        deferred_since=None,
+        polls=4,
     )
-    restored = sentinel.state_from_dict(json.loads(json.dumps(sentinel.state_to_dict(state))))
+    restored = sentinel.state_from_dict(
+        json.loads(json.dumps(sentinel.state_to_dict(state)))
+    )
     assert restored.offsets == {"a": 3}
     assert restored.completions == 2
     assert restored.tokens is None
@@ -421,12 +515,15 @@ def test_init_state_applies_baseline_override(tmp_path):
 
 def test_append_sentinel_log_fields(tmp_path):
     log_path = tmp_path / "sentinel.log"
-    sentinel.append_sentinel_log(log_path, {
-        "ts": "2026-12-05T00:00:00Z",
-        "event": "invalidated",
-        "conditions": ["stall"],
-        "counts": {"completions": 3},
-    })
+    sentinel.append_sentinel_log(
+        log_path,
+        {
+            "ts": "2026-12-05T00:00:00Z",
+            "event": "invalidated",
+            "conditions": ["stall"],
+            "counts": {"completions": 3},
+        },
+    )
     row = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
     assert row["event"] == "invalidated"
     assert row["conditions"] == ["stall"]
@@ -464,11 +561,22 @@ def test_main_once_writes_invalidation_after_new_failure(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     log_path = run_dir / "loadgen.log"
-    log_path.write_text(json.dumps({"event": "done", "result": "failed"}) + "\n", encoding="utf-8")
-    common = ["--run-dir", str(run_dir), "--metrics-url", "", "--disable-vram", "--once"]
+    log_path.write_text(
+        json.dumps({"event": "done", "result": "failed"}) + "\n", encoding="utf-8"
+    )
+    common = [
+        "--run-dir",
+        str(run_dir),
+        "--metrics-url",
+        "",
+        "--disable-vram",
+        "--once",
+    ]
     assert sentinel.main(common) == 0
     with open(log_path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"event": "done", "request_id": "r7", "result": "failed"}) + "\n")
+        handle.write(
+            json.dumps({"event": "done", "request_id": "r7", "result": "failed"}) + "\n"
+        )
     assert sentinel.main(common) == 2
     rows = [
         json.loads(line)

@@ -80,9 +80,7 @@ def compute_spec(
 ) -> dict[str, object]:
     """按算式推算单模型 KV 口径，返回携带结构参数与四个口径数字的字典。"""
     if dtype not in DTYPE_BYTES:
-        raise ValueError(
-            f"未知精度 {dtype!r}（取值 {'/'.join(DTYPE_BYTES)}）"
-        )
+        raise ValueError(f"未知精度 {dtype!r}（取值 {'/'.join(DTYPE_BYTES)}）")
     for name, value in (
         ("层数 layers", layers),
         ("KV 头数 kv_heads", kv_heads),
@@ -120,7 +118,15 @@ def _config_candidates(model: str) -> list[Path]:
         MODEL_ROOT / slug / "config.json",
     ]
     patterns = [
-        (MODELSCOPE_ROOT, ("*/config.json", "*/*/config.json", "models/*/*/config.json", "models/*/*/*/config.json")),
+        (
+            MODELSCOPE_ROOT,
+            (
+                "*/config.json",
+                "*/*/config.json",
+                "models/*/*/config.json",
+                "models/*/*/*/config.json",
+            ),
+        ),
         (HUGGINGFACE_ROOT, ("models--*/snapshots/*/config.json",)),
     ]
     for root, globs in patterns:
@@ -145,9 +151,7 @@ def load_model_config(model: str) -> tuple[dict, Path]:
         candidates = _config_candidates(model)
         path = candidates[0] if candidates else path
     if not path.exists():
-        raise FileNotFoundError(
-            f"找不到模型 config：{model}；{USAGE_MODEL_HINT}"
-        )
+        raise FileNotFoundError(f"找不到模型 config：{model}；{USAGE_MODEL_HINT}")
     with open(path, encoding="utf-8") as handle:
         config = json.load(handle)
     return config, path
@@ -201,7 +205,6 @@ def spec_file_json(spec: dict[str, object]) -> str:
             "alignment_pad": spec["alignment_pad"],
         },
         ensure_ascii=False,
-
     )
 
 
@@ -429,8 +432,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="模型名或 config.json、模型目录路径（与手工参数二选一）",
     )
-    parser.add_argument("--layers", type=int, default=None, help="层数 num_hidden_layers")
-    parser.add_argument("--kv-heads", type=int, default=None, help="KV 头数 num_key_value_heads")
+    parser.add_argument(
+        "--layers", type=int, default=None, help="层数 num_hidden_layers"
+    )
+    parser.add_argument(
+        "--kv-heads", type=int, default=None, help="KV 头数 num_key_value_heads"
+    )
     parser.add_argument("--head-dim", type=int, default=None, help="头维度 head_dim")
     parser.add_argument(
         "--dtype",
@@ -505,8 +512,12 @@ def main(argv: list[str] | None = None) -> int:
             print("手工参数与模型输入互斥，二者只取其一", file=sys.stderr)
             return 2
         spec = compute_spec(
-            args.layers, args.kv_heads, args.head_dim,
-            args.dtype, args.block_tokens, args.alignment_pad,
+            args.layers,
+            args.kv_heads,
+            args.head_dim,
+            args.dtype,
+            args.block_tokens,
+            args.alignment_pad,
         )
         source = "手工参数"
     else:

@@ -60,9 +60,7 @@ BASE_META = {
         "upgrade_index": 2,
         "baseline_hit_rate": 1.0,
         "required_hit_rate": 0.95,
-        "windows": [
-            {"window": 0, "start_index": 2, "end_index": 4, "hit_rate": 1.0}
-        ],
+        "windows": [{"window": 0, "start_index": 2, "end_index": 4, "hit_rate": 1.0}],
     },
     "metrics": {
         "hit_recovery": {
@@ -130,8 +128,10 @@ def test_accept_run_counts_reroute_bypass_rows(tmp_path):
     ]
     meta = dict(BASE_META)
     meta["hit_recovery"] = dict(BASE_META["hit_recovery"], recovered_at_index=2)
-    meta["metrics"] = dict(BASE_META["metrics"], hit_recovery=dict(
-        BASE_META["metrics"]["hit_recovery"], recovered_at_index=2))
+    meta["metrics"] = dict(
+        BASE_META["metrics"],
+        hit_recovery=dict(BASE_META["metrics"]["hit_recovery"], recovered_at_index=2),
+    )
     run_dir = _write_round(tmp_path, meta, hits)
     result = accept.accept_run(run_dir)
     assert result["ok"] is True
@@ -151,9 +151,7 @@ def test_accept_run_rejects_missing_hits(tmp_path):
 
 def test_accept_run_rejects_out_of_range_values(tmp_path):
     meta = dict(BASE_META)
-    meta["hit_recovery_params"] = dict(
-        BASE_META["hit_recovery_params"], threshold=0
-    )
+    meta["hit_recovery_params"] = dict(BASE_META["hit_recovery_params"], threshold=0)
     meta["hit_recovery"] = dict(
         BASE_META["hit_recovery"], baseline_hit_rate=1.5, recovery_requests=-1
     )
@@ -162,10 +160,7 @@ def test_accept_run_rejects_out_of_range_values(tmp_path):
     result = accept.accept_run(run_dir)
     assert "hit_recovery_params.threshold 不在 (0,1] 区间" in result["problems"]
     assert "hit_recovery.baseline_hit_rate 不在 [0,1] 区间" in result["problems"]
-    assert (
-        "hit_recovery.recovery_requests 为负数或超出总请求数 4"
-        in result["problems"]
-    )
+    assert "hit_recovery.recovery_requests 为负数或超出总请求数 4" in result["problems"]
     assert "finished_at 早于 started_at" in result["problems"]
 
 

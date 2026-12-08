@@ -97,7 +97,9 @@ def iter_round_metas(
         if group is not None and group_dir.name != group:
             continue
         for cell_dir in sorted(path for path in group_dir.iterdir() if path.is_dir()):
-            for round_dir in sorted(path for path in cell_dir.iterdir() if path.is_dir()):
+            for round_dir in sorted(
+                path for path in cell_dir.iterdir() if path.is_dir()
+            ):
                 if round_dir.name == "quarantine":
                     continue
                 meta_path = round_dir / "run_meta.json"
@@ -122,7 +124,7 @@ def find_previous_round(
         prefix = f"{mode}-"
         if not path.name.startswith(prefix):
             continue
-        suffix = path.name[len(prefix):]
+        suffix = path.name[len(prefix) :]
         if not suffix.isdigit():
             continue
         number = int(suffix)
@@ -142,9 +144,7 @@ def find_previous_round(
     return None
 
 
-def move_to_quarantine(
-    run_dir: Path, tier: str, group: str, cell_id: str
-) -> Path:
+def move_to_quarantine(run_dir: Path, tier: str, group: str, cell_id: str) -> Path:
     target_root = config.quarantine_dir(tier, group, cell_id)
     target_root.mkdir(parents=True, exist_ok=True)
     target = target_root / run_dir.name

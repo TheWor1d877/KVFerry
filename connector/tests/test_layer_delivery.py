@@ -121,9 +121,7 @@ def _real_request(request_id: str, hashes: list[bytes]) -> Request:
 
 
 def _real_blocks(block_ids: list[int]) -> KVCacheBlocks:
-    return KVCacheBlocks(
-        ([KVCacheBlock(block_id=block_id) for block_id in block_ids],)
-    )
+    return KVCacheBlocks(([KVCacheBlock(block_id=block_id) for block_id in block_ids],))
 
 
 class FakeLookup:
@@ -133,9 +131,7 @@ class FakeLookup:
         self.found = found
 
     def lookup(self, block_hashes):
-        return [
-            LookupResult(block_hash=h, found=h in self.found) for h in block_hashes
-        ]
+        return [LookupResult(block_hash=h, found=h in self.found) for h in block_hashes]
 
 
 class _DummyFetch:
@@ -579,13 +575,12 @@ def test_connector_rejects_non_bool_switch(hub):
             {h.hex() for h in hashes}, extra={"layered_prefill_enabled": "off"}
         )
 
+
 def test_layer_ledger_aligned_by_request_total_across_split_enqueue():
     # D109/D149 层块数按请求总块数增量对齐：跨节点拆条分批 enqueue（D56）
     # 只补新增块差额，层账本阈值不随批次累加放大；否则层 l 事件永远等不满。
     sched, _, _, _, _, _, _ = _make(num_layers=2)
-    sched.enqueue(
-        "r", [("b0", 0, 5000), ("b1", 1, 5000)], "nodeA"
-    )
+    sched.enqueue("r", [("b0", 0, 5000), ("b1", 1, 5000)], "nodeA")
     # 拆条第二批：同请求经另一来源节点再入队一块。
     sched.enqueue("r", [("b2", 2, 5000)], "nodeB")
 

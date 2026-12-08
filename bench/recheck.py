@@ -212,7 +212,9 @@ def assert_bypass_coverage(
 def assert_completed_counts_equal(counts: dict[str, int], *, rep: int) -> None:
     """硬断言 1：三遍组同 rep 的请求完成数一致。"""
     if len(set(counts.values())) > 1:
-        detail = "、".join(f"{group}={count}" for group, count in sorted(counts.items()))
+        detail = "、".join(
+            f"{group}={count}" for group, count in sorted(counts.items())
+        )
         raise HardAssertionError(
             ASSERT_COMPLETED_COUNTS_EQUAL,
             f"三遍组 rep {rep} 请求完成数不一致: {detail}",
@@ -237,7 +239,9 @@ def assert_ttft_sane(values: list[float], *, label: str) -> None:
 
 
 def assert_alignment_complete(
-    missing: dict[str, list[str]], decision_missing: dict[str, list[str]], base_size: int
+    missing: dict[str, list[str]],
+    decision_missing: dict[str, list[str]],
+    base_size: int,
 ) -> None:
     """硬断言 2：逐请求对齐后无缺行，缺失请求按组单独列出。"""
     if missing:
@@ -315,7 +319,9 @@ def align_requests(
     exempt_final = set.intersection(*exempt_by_rep.values()) if exempt_by_rep else set()
     for rep in range(1, reps + 1):
         absent = sorted(
-            base_ids - set(artifacts[(NORMAL_GROUP, rep)].decisions) - exempt_by_rep[rep]
+            base_ids
+            - set(artifacts[(NORMAL_GROUP, rep)].decisions)
+            - exempt_by_rep[rep]
         )
         if absent:
             decision_missing[f"{NORMAL_GROUP}-{rep}"] = absent
@@ -341,7 +347,11 @@ def align_requests(
             best_edge, best_median = "tie", None
         decision_action = _majority_action(
             [
-                str(artifacts[(NORMAL_GROUP, rep)].decisions[request_id].get("action", ""))
+                str(
+                    artifacts[(NORMAL_GROUP, rep)]
+                    .decisions[request_id]
+                    .get("action", "")
+                )
                 for rep in range(1, reps + 1)
                 if request_id in artifacts[(NORMAL_GROUP, rep)].decisions
             ]
@@ -498,9 +508,7 @@ def run_recheck(
             {group: art.n_completed for group, art in rep_arts.items()}, rep=rep
         )
         for group, art in rep_arts.items():
-            assert_ttft_sane(
-                list(art.ttft_ms.values()), label=f"组 {group} rep {rep}"
-            )
+            assert_ttft_sane(list(art.ttft_ms.values()), label=f"组 {group} rep {rep}")
     local_hits = local_hit_request_ids(
         plan.tier,
         [int(p) for p in plan.engine_ports],
@@ -693,7 +701,9 @@ def make_round_runner(plan: RecheckPlan) -> RoundRunner:
             request_timeout_s=plan.request_timeout_s,
         )
         result = loadgen.run_round(spec)
-        return collect_rep_artifacts(Path(result["run_dir"]), group, rep, mode=plan.mode)
+        return collect_rep_artifacts(
+            Path(result["run_dir"]), group, rep, mode=plan.mode
+        )
 
     return runner
 

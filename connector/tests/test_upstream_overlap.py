@@ -187,7 +187,9 @@ def test_three_timestamps_via_upstream_takepoints(hub):
     hashes = _hashes(2)
     keys = {h.hex() for h in hashes}
     clock = FakeClock(1000)
-    connector = _make_connector(keys, clock=clock, extra={"overlap_metrics_enabled": True})
+    connector = _make_connector(
+        keys, clock=clock, extra={"overlap_metrics_enabled": True}
+    )
     request = _real_request("r1", hashes)
 
     connector.get_num_new_matched_tokens(request, 0)
@@ -222,7 +224,9 @@ def test_fetch_start_only_first_dispatched_block(hub):
     # （D101 取回发起取首批块出队时刻）。
     _arm_hub(hub)
     clock = FakeClock(500)
-    connector = _make_connector(set(), clock=clock, extra={"overlap_metrics_enabled": True})
+    connector = _make_connector(
+        set(), clock=clock, extra={"overlap_metrics_enabled": True}
+    )
 
     connector._note_fetch_start("r1")
     clock.advance(30)
@@ -241,7 +245,9 @@ def test_release_staging_pinned_with_shared_region(hub):
     hashes = _hashes(1)
     keys = {h.hex() for h in hashes}
     clock = FakeClock(100)
-    connector = _make_connector(keys, clock=clock, extra={"overlap_metrics_enabled": True})
+    connector = _make_connector(
+        keys, clock=clock, extra={"overlap_metrics_enabled": True}
+    )
     connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
     connector._note_fetch_start("r1")
     hub.note_shared_region("kvferry-shared-1")
@@ -264,7 +270,9 @@ def test_repeat_query_does_not_overwrite_arrival(hub):
     hashes = _hashes(1)
     keys = {h.hex() for h in hashes}
     clock = FakeClock(900)
-    connector = _make_connector(keys, clock=clock, extra={"overlap_metrics_enabled": True})
+    connector = _make_connector(
+        keys, clock=clock, extra={"overlap_metrics_enabled": True}
+    )
     request = _real_request("r1", hashes)
 
     connector.get_num_new_matched_tokens(request, 0)

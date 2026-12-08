@@ -215,6 +215,7 @@ def test_struct_layout_matches_installed_headers():
     handle.descr = descr
     assert handle.descr.fd == 7
 
+
 def test_so1_missing_falls_back_to_so0(monkeypatch):
     """libcufile.so.1 缺失时回退 libcufile.so.0 生效（D243 三级候选回退）。"""
     loaded: list[str] = []
@@ -264,6 +265,7 @@ def test_all_candidates_fail_stops_level3_with_candidates(monkeypatch):
     for candidate in cufile._LIBCUFILE_CANDIDATES:
         assert candidate in reasons[0]
 
+
 def test_props_symbol_falls_back_to_driver_get_properties(monkeypatch):
     """属性读取符号 cuFileGetDriverProperties 缺失时解析 cuFileDriverGetProperties（D243 五级）。"""
 
@@ -296,6 +298,7 @@ def test_candidate_without_props_symbol_falls_back_to_next(monkeypatch):
     lib = cufile.CuFileLib()
     assert lib.soname == "libcufile.so"
     assert loaded == ["libcufile.so.1", "libcufile.so.0", "libcufile.so"]
+
 
 def test_zero_flags_props_raises():
     """两标志位均零时 _probe_properties 抛位判据不成立（D243 失败语义）。"""

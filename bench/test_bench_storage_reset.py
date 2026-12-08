@@ -147,7 +147,9 @@ def test_clear_storage_resets_via_admin_endpoint(bench, monkeypatch):
 
 
 def _patch_engine_io(bench, monkeypatch, events):
-    monkeypatch.setattr(bench.loadgen, "check_gateway", lambda endpoint: endpoint or "gw")
+    monkeypatch.setattr(
+        bench.loadgen, "check_gateway", lambda endpoint: endpoint or "gw"
+    )
     monkeypatch.setattr(bench.loadgen, "load_registry", lambda tier: None)
     monkeypatch.setattr(
         bench.loadgen,
@@ -163,7 +165,9 @@ def _patch_engine_io(bench, monkeypatch, events):
 
     monkeypatch.setattr(bench.loadgen, "_wait_health", fake_wait_health)
     monkeypatch.setattr(
-        bench.loadgen, "save_registry", lambda tier, registry: Path("/tmp/fake-registry")
+        bench.loadgen,
+        "save_registry",
+        lambda tier, registry: Path("/tmp/fake-registry"),
     )
 
 
@@ -241,8 +245,15 @@ def test_reset_engine_rebuilds_command_for_current_group(bench, monkeypatch):
                 {
                     "port": 8001,
                     "pid": 4242,
-                    "command": ["vllm", "serve", "m", "--port", "8001", "--kv-transfer-config",
-                                '{"kv_connector":"KVFerryConnector","force_action":1}'],
+                    "command": [
+                        "vllm",
+                        "serve",
+                        "m",
+                        "--port",
+                        "8001",
+                        "--kv-transfer-config",
+                        '{"kv_connector":"KVFerryConnector","force_action":1}',
+                    ],
                 }
             ],
         },
@@ -251,7 +262,9 @@ def test_reset_engine_rebuilds_command_for_current_group(bench, monkeypatch):
     monkeypatch.setattr(
         bench.loadgen,
         "save_registry",
-        lambda tier, registry: saved.update(registry=registry) or Path("/tmp/fake-registry"),
+        lambda tier, registry: (
+            saved.update(registry=registry) or Path("/tmp/fake-registry")
+        ),
     )
     monkeypatch.setattr(bench.loadgen, "reset_storage", lambda endpoint: None)
     monkeypatch.setenv(bench.loadgen.config.ENV_STORAGE_ADMIN_ENDPOINT, ADMIN_ENDPOINT)

@@ -69,7 +69,9 @@ def select_path(
     # 复用 config 模块的唯一校验入口，避免两处对合法取值各写一份判据（D60）。
     validate_config(cfg)
     if cfg.transfer_path == "rdma":
-        probe = verbs_available if verbs_available is not None else _system_verbs_available
+        probe = (
+            verbs_available if verbs_available is not None else _system_verbs_available
+        )
         if not probe():
             logger.warning(
                 "transfer path unavailable: path=rdma result=rdma_unavailable"

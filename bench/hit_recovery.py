@@ -14,9 +14,7 @@ from typing import Any
 import config
 
 
-def _window_rate(
-    hits: list[dict[str, Any]], start: int, end: int
-) -> float | None:
+def _window_rate(hits: list[dict[str, Any]], start: int, end: int) -> float | None:
     """窗口命中率：命中 token 数合计除以输入 token 数合计。窗口内任一请求
     缺 n_input 或 cached_tokens 读数记 None（未采集），不做部分均值。"""
     input_total = 0

@@ -350,7 +350,6 @@ def batch_composition(scheduler_output: Any) -> BatchComposition:
     return BatchComposition(decode_batch, prefill_tokens)
 
 
-
 def report_enabled(extra: dict[str, Any] | None) -> bool:
     """从 connector extra_config 解析开关键（D88）：缺省 true（D88）。"""
     if not extra:

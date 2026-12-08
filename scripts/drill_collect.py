@@ -59,7 +59,9 @@ def load_env() -> dict[str, str | int]:
         "record_path": record_path,
         "gateway_addr": os.environ.get("KVFERRY_GATEWAY_ADDR", GATEWAY_ADDR_DEFAULT),
         "namespace": os.environ.get("KVFERRY_NAMESPACE", NAMESPACE_DEFAULT),
-        "decision_files": os.environ.get(DRILL_DECISION_PATH_ENV, DECISION_FILES_DEFAULT),
+        "decision_files": os.environ.get(
+            DRILL_DECISION_PATH_ENV, DECISION_FILES_DEFAULT
+        ),
         "reconcile_tolerance": tolerance,
     }
 
@@ -94,15 +96,28 @@ def read_decision_events(namespace: str, files: str) -> list[dict]:
     for path in [p for p in files.split(",") if p]:
         name = os.path.basename(path)
         result = subprocess.run(
-            ["kubectl", "exec", "-n", namespace, "deploy/kvferry-decision", "--",
-             "cat", path],
-            capture_output=True, text=True, timeout=30, check=False,
+            [
+                "kubectl",
+                "exec",
+                "-n",
+                namespace,
+                "deploy/kvferry-decision",
+                "--",
+                "cat",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
         if result.returncode != 0:
             combined = (result.stderr or "") + (result.stdout or "")
             if "No such file" in combined or "does not exist" in combined:
                 continue
-            print(f"drill_collect: 读取 {name} 失败: {combined.strip()}", file=sys.stderr)
+            print(
+                f"drill_collect: 读取 {name} 失败: {combined.strip()}", file=sys.stderr
+            )
             raise SystemExit(1)
         for line_no, line in enumerate(result.stdout.splitlines(), start=1):
             line = line.strip()
@@ -111,7 +126,10 @@ def read_decision_events(namespace: str, files: str) -> list[dict]:
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError as exc:
-                print(f"drill_collect: {name} 第 {line_no} 行非法 JSON: {exc}", file=sys.stderr)
+                print(
+                    f"drill_collect: {name} 第 {line_no} 行非法 JSON: {exc}",
+                    file=sys.stderr,
+                )
                 raise SystemExit(1) from exc
             out.append({"name": name, "line": line_no, "payload": payload})
     return out
@@ -168,12 +186,14 @@ def transcribe(gateway_events: list[dict], decision_events: list[dict]) -> list[
             ref = {"source": "gateway", "event": event}
         else:
             ref = {"source": event["name"], "line": event["line"]}
-        rows.append({
-            "ts_ms": ts_ms,
-            "node": event_node(event),
-            "method": event_method(event),
-            "events": [ref],
-        })
+        rows.append(
+            {
+                "ts_ms": ts_ms,
+                "node": event_node(event),
+                "method": event_method(event),
+                "events": [ref],
+            }
+        )
     return rows
 
 
@@ -183,9 +203,10 @@ def append_rows(record_path: str, rows: list[dict]) -> int:
         return 0
     with open(record_path, "a", encoding="utf-8", newline="\n") as handle:
         for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+            handle.write(
+                json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+            )
     return len(rows)
-
 
 
 def read_hits(hits_path: str | Path) -> list[dict]:
@@ -210,12 +231,14 @@ def count_hit_fail(hits: list[dict]) -> dict[str, int]:
     命中数 + 失败数 + 旁路数 = 总请求数。"""
     return {
         "hit": sum(
-            1 for row in hits
+            1
+            for row in hits
             if row.get("ok") and int(row.get("cached_tokens") or 0) > 0
         ),
         "fail": sum(1 for row in hits if not row.get("ok")),
         "bypassed": sum(
-            1 for row in hits
+            1
+            for row in hits
             if row.get("ok") and int(row.get("cached_tokens") or 0) == 0
         ),
     }
@@ -247,21 +270,27 @@ def verify_with_sources(
                 line_no = int(ref.get("line") or 0)
                 source = str(ref.get("source") or "")
                 max_line[source] = max(max_line.get(source, 0), line_no)
-    gateway_source = [
-        event for event in gateway_events
-        if event_ts_ms(event) <= max_gateway_ts
-    ] if max_gateway_ts else []
+    gateway_source = (
+        [event for event in gateway_events if event_ts_ms(event) <= max_gateway_ts]
+        if max_gateway_ts
+        else []
+    )
     decision_source = [
-        event for event in decision_events
+        event
+        for event in decision_events
         if event.get("line") is not None
         and int(event["line"]) <= max_line.get(str(event.get("name")), 0)
     ]
     gateway_recorded = sum(
-        1 for row in recorded for ref in row.get("events", [])
+        1
+        for row in recorded
+        for ref in row.get("events", [])
         if ref.get("source") == "gateway"
     )
     decision_recorded = sum(
-        1 for row in recorded for ref in row.get("events", [])
+        1
+        for row in recorded
+        for ref in row.get("events", [])
         if ref.get("source") != "gateway"
     )
     total = len(hits or [])
@@ -289,7 +318,9 @@ def verify_with_sources(
         )
     return {
         "readings": {
-            "total": total, "hit": readings["hit"], "fail": readings["fail"],
+            "total": total,
+            "hit": readings["hit"],
+            "fail": readings["fail"],
         },
         "gateway_events": len(gateway_source),
         "decision_events": len(decision_source),
@@ -315,8 +346,12 @@ def format_reconciliation(report: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="drill_collect.py", description="演练记录采集与对账")
-    parser.add_argument("--verify", action="store_true", help="对账模式：重采数据源与记录文件逐条比对")
+    parser = argparse.ArgumentParser(
+        prog="drill_collect.py", description="演练记录采集与对账"
+    )
+    parser.add_argument(
+        "--verify", action="store_true", help="对账模式：重采数据源与记录文件逐条比对"
+    )
     args = parser.parse_args(argv)
 
     env = load_env()
@@ -325,8 +360,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify:
         hits = read_hits(Path(env["record_path"]).parent / "hits.jsonl")
         report = verify_with_sources(
-            env["record_path"], gateway_events, decision_events,
-            hits=hits, tolerance=int(env["reconcile_tolerance"]),
+            env["record_path"],
+            gateway_events,
+            decision_events,
+            hits=hits,
+            tolerance=int(env["reconcile_tolerance"]),
         )
         print(f"对账: {format_reconciliation(report)}")
         for diff in report["diffs"]:

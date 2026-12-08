@@ -18,7 +18,9 @@ _BENCH_DIR = Path(__file__).resolve().parent
 
 
 def _load_bench_config():
-    spec = importlib.util.spec_from_file_location("bench_config", _BENCH_DIR / "config.py")
+    spec = importlib.util.spec_from_file_location(
+        "bench_config", _BENCH_DIR / "config.py"
+    )
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("bench_config", module)
     spec.loader.exec_module(module)
@@ -166,6 +168,7 @@ def test_cost_table_version_unreadable_root_unknown(tmp_path, monkeypatch):
     monkeypatch.setenv(config.ENV_COST_TABLE_ROOT, str(tmp_path / "nope"))
     assert config.cost_table_version() == "unknown"
 
+
 # ---- KV 口径档位表（KV_SPEC_BY_TIER）：S 档定案数字与算式自洽 ----
 
 
@@ -296,6 +299,7 @@ def test_put_kv_extra_config_precision_blank_falls_back_to_table(monkeypatch):
     monkeypatch.setenv(config.ENV_KV_SPEC_PRECISION, "bf16")
     assert config.put_kv_extra_config("S")["kv_spec_precision"] == "bf16"
 
+
 # ---- 跑前资源快照 baseline_snapshot：字段齐全、无空值、采集失败降级 ----
 
 
@@ -346,6 +350,7 @@ def test_baseline_snapshot_degrades_without_hardware(monkeypatch):
     for value in snapshot.values():
         assert value is not None
 
+
 # ---- 演练产物分根：drill_root ----
 
 
@@ -373,6 +378,8 @@ def test_drill_root_rejects_unknown_stage(tmp_path, monkeypatch):
     monkeypatch.setenv(config.ENV_DATA_ROOT, str(tmp_path))
     with pytest.raises(ValueError):
         config.drill_root("dev")
+
+
 # ---- 族定义（D231）：FAMILIES 组态集与格集 ----
 
 

@@ -128,7 +128,9 @@ class Assembly:
         self._on_segment_assembled = on_segment_assembled
         self._segments: dict[str, _SegmentLedger] = {}
 
-    def set_slot_provider(self, provider: Callable[[str], object | None] | None) -> None:
+    def set_slot_provider(
+        self, provider: Callable[[str], object | None] | None
+    ) -> None:
         """装配中心与调度器装配顺序解耦时后置注入槽来源（D63/D64）。"""
         self._slot_provider = provider
         self._owns_slot = provider is None
@@ -243,7 +245,11 @@ class Assembly:
     ) -> bool:
         """层段接收（D149）：段按块内相对偏移写进同块槽位，段收齐才算块完成。"""
         # 段寻址本地推导（D146/D148）：帧偏移换算块内相对偏移再推段号。
-        rel = offset - self._block_offset_of(block_id) if self._block_offset_of else offset
+        rel = (
+            offset - self._block_offset_of(block_id)
+            if self._block_offset_of
+            else offset
+        )
         if (
             length == 0
             or length > self._layer_bytes
@@ -254,7 +260,9 @@ class Assembly:
             if length:
                 _recv_exact(sock, length)
             self._send_ack(sock, block_id, RESULT_FAILED)
-            self._log(request_id, block_id, source_node, length, "failed", "bad_segment")
+            self._log(
+                request_id, block_id, source_node, length, "failed", "bad_segment"
+            )
             self._segment_failed(request_id, block_id, rel, "bad_segment")
             return False
 
@@ -338,7 +346,14 @@ class Assembly:
                         nbytes=self._pool.block_bytes,
                     )
                 )
-            self._log(request_id, block_id, source_node, self._pool.block_bytes, "completed", "ok")
+            self._log(
+                request_id,
+                block_id,
+                source_node,
+                self._pool.block_bytes,
+                "completed",
+                "ok",
+            )
             return True
 
         self._copy_to_hbm(slot.view[: self._pool.block_bytes], block_id, 0)
@@ -350,7 +365,9 @@ class Assembly:
             completed_at_ms=time.monotonic_ns() // 1_000_000,
         )
         self._on_complete(event)
-        self._log(request_id, block_id, source_node, self._pool.block_bytes, "completed", "ok")
+        self._log(
+            request_id, block_id, source_node, self._pool.block_bytes, "completed", "ok"
+        )
         return True
 
     def _segment_failed(

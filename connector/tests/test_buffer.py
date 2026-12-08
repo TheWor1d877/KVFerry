@@ -140,6 +140,7 @@ def test_mark_copied_from_wrong_state_raises():
     with pytest.raises(ValueError):
         pool.mark_copied(slot)
 
+
 def test_shared_allocator_slices_by_offset():
     alloc = SharedPinnedAllocator(128, pinned_fallback=True)
     first = second = None
@@ -184,9 +185,7 @@ def test_shared_allocator_drives_pool():
 def test_worker_attach_maps_same_region():
     alloc = SharedPinnedAllocator(64, pinned_fallback=True)
     try:
-        attached = SharedPinnedAllocator.worker_attach(
-            alloc.name, pinned_fallback=True
-        )
+        attached = SharedPinnedAllocator.worker_attach(alloc.name, pinned_fallback=True)
         try:
             assert attached.view.nbytes == 64
             assert attached.view.readonly

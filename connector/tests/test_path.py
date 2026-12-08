@@ -80,9 +80,7 @@ def test_engine_assembly_raises_on_mr_register_failure():
         storage_addr="127.0.0.1:9100",
         transfer_addr="127.0.0.1:9101",
         lookup=lookup,
-        cfg=TransferConfig(
-            transfer_path="rdma", recv_buffer_mib=1, rdma_qp_count=1
-        ),
+        cfg=TransferConfig(transfer_path="rdma", recv_buffer_mib=1, rdma_qp_count=1),
         block_bytes=64 * 1024,
         device=device,
     )

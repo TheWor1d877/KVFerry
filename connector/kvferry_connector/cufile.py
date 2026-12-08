@@ -230,7 +230,9 @@ class CuFileLib:
         )
 
     def buf_deregister(self, ptr: int) -> None:
-        self._check(self._lib.cuFileBufDeregister(ctypes.c_void_p(ptr)), "cuFileBufDeregister")
+        self._check(
+            self._lib.cuFileBufDeregister(ctypes.c_void_p(ptr)), "cuFileBufDeregister"
+        )
 
     def read(
         self,

@@ -58,7 +58,9 @@ def test_ledger_write_failure_degrades_once(tmp_path, monkeypatch, caplog):
         ledger.record("admission", request_id="r1")
         ledger.record("done", request_id="r1")
     warnings = [
-        record for record in caplog.records if "request ledger disabled" in record.getMessage()
+        record
+        for record in caplog.records
+        if "request ledger disabled" in record.getMessage()
     ]
     assert len(warnings) == 1
     assert ledger._failed is True

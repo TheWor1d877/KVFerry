@@ -273,7 +273,10 @@ class LoopbackVerbs(VerbsDevice):
             kept: deque[RdmaCompletion] = deque()
             withdrawn: list[RdmaCompletion] = []
             for completion in self._completions:
-                if completion.qp_index == qp_index and completion.request_id == request_id:
+                if (
+                    completion.qp_index == qp_index
+                    and completion.request_id == request_id
+                ):
                     withdrawn.append(completion)
                 else:
                     kept.append(completion)
@@ -417,7 +420,9 @@ class RdmaChannel:
         """
         group = self._groups.get(source_node)
         if group is None:
-            group = RdmaQpGroup(source_node, self._device, self._qp_count, self._slot_views)
+            group = RdmaQpGroup(
+                source_node, self._device, self._qp_count, self._slot_views
+            )
             self._groups[source_node] = group
         return group
 
@@ -611,7 +616,11 @@ def select_landing(
     否则主机中转，复用共享 pinned 中转区。
     """
     probe = topology if topology is not None else TopologyProbe()
-    if hbm_pool is not None and probe.direct_hbm_allowed() and not probe.acs_intercepts():
+    if (
+        hbm_pool is not None
+        and probe.direct_hbm_allowed()
+        and not probe.acs_intercepts()
+    ):
         return LANDING_HBM
     return LANDING_HOST
 
@@ -677,7 +686,9 @@ class StagingReceiptClient:
 
     def abort_read(self, request_id: str, block_ids: list[str]) -> bool:
         """发撤读通知：与回执、rkey 超期并列的暂存释放来源（D184）。"""
-        request = storage_pb2.AbortReadRequest(request_id=request_id, block_ids=block_ids)
+        request = storage_pb2.AbortReadRequest(
+            request_id=request_id, block_ids=block_ids
+        )
         try:
             self._abort_call(request, timeout=self._timeout)
         except (grpc.RpcError, TimeoutError) as exc:
@@ -779,9 +790,7 @@ class RdmaTransferEngine(TransferEngine):
         pool_mib = self._cfg.rdma_hbm_pool_mib
         hbm_pool: HbmStagingPool | None = None
         if pool_mib is not None and int(pool_mib) > 0:
-            hbm_pool = HbmStagingPool(
-                int(pool_mib) * 1024 * 1024, self._block_bytes
-            )
+            hbm_pool = HbmStagingPool(int(pool_mib) * 1024 * 1024, self._block_bytes)
         if select_landing(self._topology, hbm_pool) == LANDING_HBM:
             self._landing_mode = LANDING_HBM
             self._hbm_pool = hbm_pool
@@ -907,12 +916,8 @@ class RdmaTransferEngine(TransferEngine):
             self._rdma_addrs.update(addrs)
             self._rdma_rkeys.update(rkeys)
             self._rdma_crcs.update(crcs)
-            self._rdma_request_blocks.setdefault(
-                binding.request_id, []
-            ).extend(hashes)
-            self._rdma_request_nodes.setdefault(
-                binding.request_id, binding.source_node
-            )
+            self._rdma_request_blocks.setdefault(binding.request_id, []).extend(hashes)
+            self._rdma_request_nodes.setdefault(binding.request_id, binding.source_node)
         # 装配衔接期按来源节点建 QP 组并复用，传输路径不重建（D185）。
         if self._channel is not None:
             self._channel.ensure_group(binding.source_node)

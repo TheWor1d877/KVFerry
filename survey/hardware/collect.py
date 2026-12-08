@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """采集本机硬件参数，输出 JSON 与 Markdown。"""
+
 import argparse
 import json
 import os
@@ -16,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def sh(cmd, timeout=15):
     try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=timeout
+        )
         out = (p.stdout or "").strip()
         return out if p.returncode == 0 and out else None
     except Exception:
@@ -60,12 +63,16 @@ def memory_gib():
 
 
 def gpu_info():
-    q = sh("nvidia-smi --query-gpu=index,name,memory.total,driver_version "
-           "--format=csv,noheader,nounits")
+    q = sh(
+        "nvidia-smi --query-gpu=index,name,memory.total,driver_version "
+        "--format=csv,noheader,nounits"
+    )
     if not q:
         return []
-    link = sh("nvidia-smi --query-gpu=index,pcie.link.gen.current,pcie.link.width.current "
-              "--format=csv,noheader,nounits")
+    link = sh(
+        "nvidia-smi --query-gpu=index,pcie.link.gen.current,pcie.link.width.current "
+        "--format=csv,noheader,nounits"
+    )
     links = {}
     if link:
         for line in link.splitlines():
@@ -83,14 +90,16 @@ def gpu_info():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) >= 4:
             idx = parts[0]
-            gpus.append({
-                "序号": idx,
-                "型号": parts[1],
-                "显存_MiB": parts[2],
-                "驱动": parts[3],
-                "CUDA": cuda,
-                "PCIe": links.get(idx, "未测"),
-            })
+            gpus.append(
+                {
+                    "序号": idx,
+                    "型号": parts[1],
+                    "显存_MiB": parts[2],
+                    "驱动": parts[3],
+                    "CUDA": cuda,
+                    "PCIe": links.get(idx, "未测"),
+                }
+            )
     return gpus
 
 
@@ -182,7 +191,9 @@ def _gds_probe_facts(module_info, nodes, lib_rows):
         version = f"，版本 {module_info['版本']}" if module_info["版本"] else ""
         facts.append(f"nvidia_fs 内核模块已加载{version}")
     if nodes:
-        facts.append(f"/dev/nvidia-fsN 设备节点 {len(nodes)} 个，序号 {nodes[0]}-{nodes[-1]}")
+        facts.append(
+            f"/dev/nvidia-fsN 设备节点 {len(nodes)} 个，序号 {nodes[0]}-{nodes[-1]}"
+        )
     if lib_rows:
         facts.append("libcufile 在 ldconfig 链接缓存")
     return facts
@@ -288,8 +299,13 @@ def collect():
 def to_markdown(data):
     lines = ["# 硬件参数", ""]
     host = data["主机"]
-    lines += [f"- 主机名：{host['主机名']}", f"- 系统：{host['系统']}",
-              f"- 内核：{host['内核']}", f"- 采集时间：{host['采集时间']}", ""]
+    lines += [
+        f"- 主机名：{host['主机名']}",
+        f"- 系统：{host['系统']}",
+        f"- 内核：{host['内核']}",
+        f"- 采集时间：{host['采集时间']}",
+        "",
+    ]
     cpu = data["CPU"]
     if isinstance(cpu, dict):
         lines += ["## CPU", ""] + [f"- {k}：{v}" for k, v in cpu.items()] + [""]
@@ -297,19 +313,27 @@ def to_markdown(data):
     lines += ["## GPU", ""]
     if data["GPU"]:
         for g in data["GPU"]:
-            lines.append(f"- 卡 {g['序号']}：{g['型号']}，显存 {g['显存_MiB']} MiB，"
-                         f"驱动 {g['驱动']}，CUDA {g['CUDA']}，PCIe Gen{g['PCIe'].get('代数', '?')} "
-                         f"x{g['PCIe'].get('宽度', '?')}" if isinstance(g["PCIe"], dict) else
-                         f"- 卡 {g['序号']}：{g['型号']}，显存 {g['显存_MiB']} MiB，"
-                         f"驱动 {g['驱动']}，CUDA {g['CUDA']}，PCIe 未测")
+            lines.append(
+                f"- 卡 {g['序号']}：{g['型号']}，显存 {g['显存_MiB']} MiB，"
+                f"驱动 {g['驱动']}，CUDA {g['CUDA']}，PCIe Gen{g['PCIe'].get('代数', '?')} "
+                f"x{g['PCIe'].get('宽度', '?')}"
+                if isinstance(g["PCIe"], dict)
+                else f"- 卡 {g['序号']}：{g['型号']}，显存 {g['显存_MiB']} MiB，"
+                f"驱动 {g['驱动']}，CUDA {g['CUDA']}，PCIe 未测"
+            )
     else:
         lines.append("- 未检测到 NVIDIA GPU")
     lines += ["", "## GPU 拓扑", "", "```", data["GPU 拓扑"], "```", ""]
     lines += ["## PCIe 设备", ""] + [f"- {d}" for d in data["PCIe 设备"]] + [""]
     lines += ["## NVMe", ""] + [f"- {d}" for d in data["NVMe"]] + [""]
     gds = data["GDS"]
-    lines += ["## GDS", "", f"- 状态：{gds['状态']}", f"- 定档：{gds['定档'] or '未定'}",
-              f"- 探测实现：{gds['探测实现']}"]
+    lines += [
+        "## GDS",
+        "",
+        f"- 状态：{gds['状态']}",
+        f"- 定档：{gds['定档'] or '未定'}",
+        f"- 探测实现：{gds['探测实现']}",
+    ]
     lines += [f"- 依据：{item}" for item in gds["依据"]]
     module = gds["模块"]
     loaded = "已加载" if module["已加载"] else "未加载"
@@ -318,22 +342,35 @@ def to_markdown(data):
     lines.append(f"- 模块：{loaded}，版本 {module_version}，文件 {module_path}")
     lines.append(f"- 库：{'；'.join(gds['库']) if gds['库'] else '未测'}")
     node_rows = gds["节点"]
-    nodes_text = f"{len(node_rows)} 个，序号 {node_rows[0]}-{node_rows[-1]}" if node_rows else "无"
+    nodes_text = (
+        f"{len(node_rows)} 个，序号 {node_rows[0]}-{node_rows[-1]}"
+        if node_rows
+        else "无"
+    )
     lines.append(f"- 节点：{nodes_text}")
     lines.append("")
     lines += ["## 网卡", ""]
     for n in data["网卡"]:
-        lines.append(f"- {n['名称']}：{n['速率']}" + (f"，RoCE {n['RoCE']}" if "RoCE" in n else ""))
+        lines.append(
+            f"- {n['名称']}：{n['速率']}"
+            + (f"，RoCE {n['RoCE']}" if "RoCE" in n else "")
+        )
     return "\n".join(lines) + "\n"
 
 
 def main():
     ap = argparse.ArgumentParser(description="采集本机硬件参数")
-    ap.add_argument("--out", help="输出根目录，默认 survey/results/<主机名>/<时间戳>/hardware")
+    ap.add_argument(
+        "--out", help="输出根目录，默认 survey/results/<主机名>/<时间戳>/hardware"
+    )
     args = ap.parse_args()
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = Path(args.out) if args.out else ROOT / "survey/results" / socket.gethostname() / stamp / "hardware"
+    out = (
+        Path(args.out)
+        if args.out
+        else ROOT / "survey/results" / socket.gethostname() / stamp / "hardware"
+    )
     out.mkdir(parents=True, exist_ok=True)
 
     data = collect()

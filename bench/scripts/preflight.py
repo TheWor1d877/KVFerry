@@ -72,7 +72,7 @@ def _free_gib(path: Path) -> float | None:
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
     try:
-        return shutil.disk_usage(probe).free / (1024 ** 3)
+        return shutil.disk_usage(probe).free / (1024**3)
     except OSError:
         return None
 
