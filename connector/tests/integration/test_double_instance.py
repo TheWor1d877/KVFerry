@@ -96,7 +96,9 @@ def _record(section: str, payload: dict) -> None:
         except json.JSONDecodeError:
             data = {}
     data[section] = payload
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
 
 def _unary(channel, method: str, req_type, resp_type):
@@ -108,7 +110,9 @@ def _unary(channel, method: str, req_type, resp_type):
 
 
 def _put_block(channel, spec, block_hash: str, data: bytes, node_id: str) -> None:
-    stub = _unary(channel, "PutBlock", storage_pb2.PutBlockRequest, storage_pb2.PutBlockResponse)
+    stub = _unary(
+        channel, "PutBlock", storage_pb2.PutBlockRequest, storage_pb2.PutBlockResponse
+    )
     stub(
         storage_pb2.PutBlockRequest(
             node_id=node_id, block_hash=block_hash, spec=spec, block_data=data
@@ -118,9 +122,18 @@ def _put_block(channel, spec, block_hash: str, data: bytes, node_id: str) -> Non
 
 
 def _lookup_blocks(channel, hashes: list[str]):
-    stub = _unary(channel, "LookupBlocks", storage_pb2.LookupBlocksRequest, storage_pb2.LookupBlocksResponse)
-    resp = stub(storage_pb2.LookupBlocksRequest(block_hashes=hashes), timeout=GRPC_TIMEOUT_S)
-    return [(e.block_hash, e.found, e.segment_offset, e.block_bytes) for e in resp.entries]
+    stub = _unary(
+        channel,
+        "LookupBlocks",
+        storage_pb2.LookupBlocksRequest,
+        storage_pb2.LookupBlocksResponse,
+    )
+    resp = stub(
+        storage_pb2.LookupBlocksRequest(block_hashes=hashes), timeout=GRPC_TIMEOUT_S
+    )
+    return [
+        (e.block_hash, e.found, e.segment_offset, e.block_bytes) for e in resp.entries
+    ]
 
 
 class FakeClock:
@@ -168,7 +181,13 @@ def _seed_blocks(handle: StorageHandle, channel, count: int) -> list[str]:
     hashes: list[str] = []
     for i in range(count):
         block_hash = hashlib.sha256(f"kvferry-demo-{nonce}-{i}".encode()).hexdigest()
-        _put_block(channel, spec, block_hash, _block_payload(handle.block_bytes, i), handle.node_id)
+        _put_block(
+            channel,
+            spec,
+            block_hash,
+            _block_payload(handle.block_bytes, i),
+            handle.node_id,
+        )
         hashes.append(block_hash)
     return hashes
 
@@ -254,7 +273,9 @@ class Pipeline:
         self.sched.on_block_done(event.block_id, self.bb)
 
     def receive_one(self) -> bool:
-        return self.assembly.receive_data(self.sock, self.request_id, self.handle.node_id)
+        return self.assembly.receive_data(
+            self.sock, self.request_id, self.handle.node_id
+        )
 
     def close(self) -> None:
         try:
@@ -331,7 +352,13 @@ def _spawn_storage(
     log_path = workdir / f"storage-{node_id}.log"
     with log_path.open("wb") as logf:
         proc = subprocess.Popen(
-            [str(bin_path), "--config", str(config_path), "--spec-file", str(spec_path)],
+            [
+                str(bin_path),
+                "--config",
+                str(config_path),
+                "--spec-file",
+                str(spec_path),
+            ],
             stdout=logf,
             stderr=subprocess.STDOUT,
         )
@@ -407,10 +434,14 @@ def test_loopback_fetch_success(cluster):
     handle, channel = cluster.b, cluster.b_channel
     hashes = _seed_blocks(handle, channel, 3)
     deadline = _now_ms() + 600_000
-    pipe = Pipeline(handle, channel, "req-loop", hashes, deadline, _now_ms, cap=2, slots=3)
+    pipe = Pipeline(
+        handle, channel, "req-loop", hashes, deadline, _now_ms, cap=2, slots=3
+    )
     try:
         pipe.sched.enqueue(
-            "req-loop", [(h, seq, deadline) for seq, h in enumerate(hashes)], handle.node_id
+            "req-loop",
+            [(h, seq, deadline) for seq, h in enumerate(hashes)],
+            handle.node_id,
         )
         pipe.sched.tick()
         assert pipe.receive_one() and pipe.receive_one()
@@ -448,10 +479,14 @@ def test_deadline_pressure_abort(cluster):
     hashes = _seed_blocks(handle, channel, 3)
     clock = FakeClock(1000)
     deadline = 1100
-    pipe = Pipeline(handle, channel, "req-dead", hashes, deadline, clock, cap=2, slots=3)
+    pipe = Pipeline(
+        handle, channel, "req-dead", hashes, deadline, clock, cap=2, slots=3
+    )
     try:
         pipe.sched.enqueue(
-            "req-dead", [(h, seq, deadline) for seq, h in enumerate(hashes)], handle.node_id
+            "req-dead",
+            [(h, seq, deadline) for seq, h in enumerate(hashes)],
+            handle.node_id,
         )
         pipe.sched.tick()
         assert pipe.receive_one() and pipe.receive_one()
@@ -513,10 +548,14 @@ def test_late_completion_dropped(cluster):
     hashes = _seed_blocks(handle, channel, 3)
     clock = FakeClock(1000)
     deadline = 60000
-    pipe = Pipeline(handle, channel, "req-late", hashes, deadline, clock, cap=2, slots=3)
+    pipe = Pipeline(
+        handle, channel, "req-late", hashes, deadline, clock, cap=2, slots=3
+    )
     try:
         pipe.sched.enqueue(
-            "req-late", [(h, seq, deadline) for seq, h in enumerate(hashes)], handle.node_id
+            "req-late",
+            [(h, seq, deadline) for seq, h in enumerate(hashes)],
+            handle.node_id,
         )
         pipe.sched.tick()
         assert pipe.receive_one() and pipe.receive_one()
@@ -560,11 +599,20 @@ def test_rate_limit_bandwidth(cluster):
     # 槽数取 cap+1：调度按 cap 占槽，装配接收轮用剩下的一个槽。调度槽直接交给
     # 接收的装配接线属 TODO 未完成项，两侧现阶段各从同一个池取槽。
     pipe = Pipeline(
-        handle, channel, "req-rate", hashes, deadline, _now_ms, cap=count, slots=count + 1
+        handle,
+        channel,
+        "req-rate",
+        hashes,
+        deadline,
+        _now_ms,
+        cap=count,
+        slots=count + 1,
     )
     try:
         pipe.sched.enqueue(
-            "req-rate", [(h, seq, deadline) for seq, h in enumerate(hashes)], handle.node_id
+            "req-rate",
+            [(h, seq, deadline) for seq, h in enumerate(hashes)],
+            handle.node_id,
         )
         started = time.monotonic()
         pipe.sched.tick()
@@ -574,7 +622,9 @@ def test_rate_limit_bandwidth(cluster):
 
         total_bytes = count * pipe.bb
         measured_mbps = total_bytes * 8 / elapsed / 1e6
-        deviation_pct = round((measured_mbps - RATE_LIMIT_MBPS) / RATE_LIMIT_MBPS * 100, 2)
+        deviation_pct = round(
+            (measured_mbps - RATE_LIMIT_MBPS) / RATE_LIMIT_MBPS * 100, 2
+        )
 
         assert len(pipe.dones) == 1
         assert len(pipe.dones[0].completed_block_ids) == count
@@ -601,8 +651,11 @@ def test_rate_limit_bandwidth(cluster):
     finally:
         pipe.close()
 
+
 def _get_block(channel, spec, block_hash: str) -> bytes:
-    stub = _unary(channel, "GetBlock", storage_pb2.GetBlockRequest, storage_pb2.GetBlockResponse)
+    stub = _unary(
+        channel, "GetBlock", storage_pb2.GetBlockRequest, storage_pb2.GetBlockResponse
+    )
     resp = stub(
         storage_pb2.GetBlockRequest(block_hash=block_hash, spec=spec),
         timeout=GRPC_TIMEOUT_S,
@@ -722,7 +775,9 @@ def _run_rdma_round(handle, channel, request_id: str, count: int) -> dict:
         staged_before = 0
         wait_deadline = time.monotonic() + 10
         while released is None and time.monotonic() < wait_deadline:
-            released, staged_before = _staging_release_probe(handle.log_path, request_id)
+            released, staged_before = _staging_release_probe(
+                handle.log_path, request_id
+            )
             if released is None:
                 time.sleep(0.05)
         assert released is not None, (
@@ -755,7 +810,9 @@ def test_path_switch_parity(cluster):
     # tcp 轮：同一装置按既有帧形态取回，指令条数经请求帧计数。
     hashes = _seed_blocks(handle, channel, count)
     deadline = _now_ms() + 600_000
-    pipe = Pipeline(handle, channel, "req-parity-tcp", hashes, deadline, _now_ms, cap=2, slots=3)
+    pipe = Pipeline(
+        handle, channel, "req-parity-tcp", hashes, deadline, _now_ms, cap=2, slots=3
+    )
     try:
         pipe.sched.enqueue(
             "req-parity-tcp",

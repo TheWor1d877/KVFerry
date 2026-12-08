@@ -147,9 +147,7 @@ def _run_args(**overrides):
 
 def _register_engine(bench_run, monkeypatch, tmp_path, group="native"):
     monkeypatch.setenv(bench_run.config.ENV_DATA_ROOT, str(tmp_path / "data"))
-    monkeypatch.setenv(
-        bench_run.config.ENV_GATEWAY_ENDPOINT, "http://127.0.0.1:9000"
-    )
+    monkeypatch.setenv(bench_run.config.ENV_GATEWAY_ENDPOINT, "http://127.0.0.1:9000")
     fake = sys.modules["loadgen"]
     fake.registries["S"] = {
         "tier": "S",
@@ -166,17 +164,14 @@ def _register_engine(bench_run, monkeypatch, tmp_path, group="native"):
 def _stub_dependencies(bench_run, monkeypatch):
     # 依赖校验是 config 的占位口径：非空依赖组一律按未就绪报错。编排单测
     # 用桩放行，聚焦 run.py 的轮次组织与冷热规程。
-    monkeypatch.setattr(
-        bench_run.config, "group_dependency_error", lambda group: None
-    )
+    monkeypatch.setattr(bench_run.config, "group_dependency_error", lambda group: None)
 
 
 def _write_smoke_summary(bench_run, tier, group, cell, mode, valid_reps):
     path = bench_run.config.summary_path(tier, bench_run.config.RECHECK_STAGE_SMOKE)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        "group,cell,mode,valid_reps\n"
-        f"{group},{cell},{mode},{valid_reps}\n",
+        f"group,cell,mode,valid_reps\n{group},{cell},{mode},{valid_reps}\n",
         encoding="utf-8",
     )
     return path
@@ -229,9 +224,7 @@ def _sample_rounds(bench_run):
             "valid": False,
             "reasons": ["对账不通过"],
             "run_dir": "b",
-            "attribution": bench_run.classify_round_attribution(
-                False, ["对账不通过"]
-            ),
+            "attribution": bench_run.classify_round_attribution(False, ["对账不通过"]),
         },
         {
             "mode": "warm",
@@ -262,8 +255,7 @@ def test_build_cell_acceptance_counts_and_filter(bench_run):
         "mixed": 0,
     }
     assert [
-        item["run_dir"]
-        for item in bench_run.filter_invalid_rounds(rounds, "harness")
+        item["run_dir"] for item in bench_run.filter_invalid_rounds(rounds, "harness")
     ] == ["b"]
     assert [
         item["run_dir"] for item in bench_run.filter_invalid_rounds(rounds, "sut")
@@ -301,9 +293,7 @@ def test_run_parser_accepts_family_and_config_group(bench_run):
 
 def test_run_parser_rejects_unknown_family(bench_run):
     with pytest.raises(SystemExit):
-        bench_run.build_parser().parse_args(
-            ["run", "--tier", "S", "--family", "bogus"]
-        )
+        bench_run.build_parser().parse_args(["run", "--tier", "S", "--family", "bogus"])
 
 
 def test_run_parser_has_no_mode(bench_run):
@@ -347,9 +337,7 @@ def test_cmd_run_cell_all_requires_family(bench_run):
 
 def test_cmd_run_family_rejects_explicit_group(bench_run):
     with pytest.raises(ValueError, match="--family 与 --group"):
-        bench_run.cmd_run(
-            _run_args(family="baseline", group="native-cold", cell="all")
-        )
+        bench_run.cmd_run(_run_args(family="baseline", group="native-cold", cell="all"))
 
 
 # ---- 族跑法编排（D231/D235）：组态集 × 格集 × reps 串行 ----
@@ -375,9 +363,9 @@ def test_cmd_run_family_baseline_runs_configs_and_cells(
         ("p50-lenlong-high", "native-cold", "cold", 1),
         ("p50-lenlong-high", "native-warm", "warm", 1),
     ]
-    assert [
-        item[1:] for item in fake.calls if item[0] == "reset"
-    ] == [("S", "native")] * 4
+    assert [item[1:] for item in fake.calls if item[0] == "reset"] == [
+        ("S", "native")
+    ] * 4
     assert len([item for item in fake.calls if item[0] == "warmup"]) == 4
     for config_name in ("native-cold", "native-warm"):
         accept = (
@@ -440,9 +428,7 @@ def test_cmd_run_family_single_cell_keeps_family_configs(
     args = _run_args(family="overlap", cell="p50-lenlong-low", stage="smoke")
     assert bench_run.cmd_run(args) == 0
     run_calls = [item[1] for item in fake.calls if item[0] == "run"]
-    sequence = [
-        (spec.cell.cell_id, spec.group, spec.mode) for spec in run_calls
-    ]
+    sequence = [(spec.cell.cell_id, spec.group, spec.mode) for spec in run_calls]
     assert sequence == [
         ("p50-lenlong-low", "overlap-cold", "cold"),
         ("p50-lenlong-low", "overlap-warm", "warm"),
@@ -504,7 +490,9 @@ def test_cmd_run_single_cell_warm_triggers_warmup(bench_run, monkeypatch, tmp_pa
     assert spec.mode == "warm"
 
 
-def test_cmd_run_warm_assembly_mismatch_blocks(bench_run, monkeypatch, tmp_path, capsys):
+def test_cmd_run_warm_assembly_mismatch_blocks(
+    bench_run, monkeypatch, tmp_path, capsys
+):
     _register_engine(bench_run, monkeypatch, tmp_path, group="native")
     _stub_dependencies(bench_run, monkeypatch)
     args = _run_args(cell="p0-lenshort-low", group="kvferry-warm", stage="smoke")

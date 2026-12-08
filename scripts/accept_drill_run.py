@@ -102,9 +102,7 @@ def accept_run(run_dir: Path) -> dict:
         if (
             not isinstance(counts, dict)
             or _empty(counts)
-            or any(
-                not _is_number(value) or value < 0 for value in counts.values()
-            )
+            or any(not _is_number(value) or value < 0 for value in counts.values())
         ):
             problems.append(
                 "heartbeat 变体必填键 decision_log_counts 缺失、为空或计数值为负"
@@ -178,9 +176,7 @@ def accept_run(run_dir: Path) -> dict:
         )
     for key in ("recovery_requests", "recovered_at_index", "upgrade_index"):
         value = verdict.get(key)
-        if value is not None and (
-            not _is_number(value) or value < 0 or value > total
-        ):
+        if value is not None and (not _is_number(value) or value < 0 or value > total):
             problems.append(f"hit_recovery.{key} 为负数或超出总请求数 {total}")
     return {
         "ok": not problems,

@@ -107,8 +107,17 @@ def test_done_log_result_partial_and_failed(caplog):
 
     msgs = [r.getMessage() for r in _done_lines(caplog)]
     assert len(msgs) == 2
-    assert any("request_id=req-partial" in m and "blocks=2" in m and "result=partial" in m for m in msgs)
-    assert any("request_id=req-failed" in m and "blocks=1" in m and "bytes=0" in m and "result=failed" in m for m in msgs)
+    assert any(
+        "request_id=req-partial" in m and "blocks=2" in m and "result=partial" in m
+        for m in msgs
+    )
+    assert any(
+        "request_id=req-failed" in m
+        and "blocks=1" in m
+        and "bytes=0" in m
+        and "result=failed" in m
+        for m in msgs
+    )
 
 
 def test_done_log_without_registered_start_keeps_zero_duration(caplog):

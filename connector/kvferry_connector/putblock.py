@@ -98,7 +98,9 @@ class SaveUploader:
     不滞留（D142、R103）。
     """
 
-    def __init__(self, put: Callable[[str, str, bytes], bool], concurrency: int = 2) -> None:
+    def __init__(
+        self, put: Callable[[str, str, bytes], bool], concurrency: int = 2
+    ) -> None:
         """put(request_id, block_hash, data) -> bool 由 connector 提供，内含
         node_id、口径与单块打点。"""
         self._put = put

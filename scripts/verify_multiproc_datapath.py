@@ -229,7 +229,9 @@ def main() -> int:
         f"result=multiproc_datapath_ok data_frames={fake.data_frames} "
         f"blocks={len(fake.requests)} block_bytes={args.block_bytes}"
     )
-    print("check engine logs for: shared region name, slot release, request done result=ok")
+    print(
+        "check engine logs for: shared region name, slot release, request done result=ok"
+    )
     manager.shutdown()
     fake.close()
     return 0

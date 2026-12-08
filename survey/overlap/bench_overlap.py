@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """测 pinned 与 pageable 拷贝带宽，以及串行和双 stream 重叠的耗时差。"""
+
 import argparse
 import json
 import socket
@@ -21,6 +22,7 @@ def gpu_available():
 
 def timed_callable(fn, iters, warmup=3):
     import torch
+
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
@@ -69,10 +71,14 @@ def main():
         return nbytes * iters / sec / 1024**3
 
     bw = {
-        "pinned": {"h2d_gib_s": bandwidth(h2d(pinned), args.iters),
-                   "d2h_gib_s": bandwidth(d2h(pinned), args.iters)},
-        "pageable": {"h2d_gib_s": bandwidth(h2d(pageable), args.iters),
-                     "d2h_gib_s": bandwidth(d2h(pageable), args.iters)},
+        "pinned": {
+            "h2d_gib_s": bandwidth(h2d(pinned), args.iters),
+            "d2h_gib_s": bandwidth(d2h(pinned), args.iters),
+        },
+        "pageable": {
+            "h2d_gib_s": bandwidth(h2d(pageable), args.iters),
+            "d2h_gib_s": bandwidth(d2h(pageable), args.iters),
+        },
     }
 
     side = args.matmul
@@ -112,22 +118,31 @@ def main():
         "设备": torch.cuda.get_device_name(args.device),
         "参数": {"size_mib": args.size_mib, "iters": args.iters, "matmul": side},
         "bandwidth": bw,
-        "pinned_vs_pageable": round(bw["pinned"]["h2d_gib_s"] / bw["pageable"]["h2d_gib_s"], 2)
-        if bw["pageable"]["h2d_gib_s"] else None,
+        "pinned_vs_pageable": round(
+            bw["pinned"]["h2d_gib_s"] / bw["pageable"]["h2d_gib_s"], 2
+        )
+        if bw["pageable"]["h2d_gib_s"]
+        else None,
         "serial_s": round(serial_s, 4),
         "overlap_s": round(overlap_s, 4),
         "speedup": round(serial_s / overlap_s, 3) if overlap_s else None,
     }
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = Path(args.out) if args.out else ROOT / "survey/results" / socket.gethostname() / stamp / "overlap"
+    out = (
+        Path(args.out)
+        if args.out
+        else ROOT / "survey/results" / socket.gethostname() / stamp / "overlap"
+    )
     out.mkdir(parents=True, exist_ok=True)
     (out / "overlap.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
     print(f"设备 {data['设备']}")
-    print(f"pinned H2D {bw['pinned']['h2d_gib_s']:.2f} GiB/s，"
-          f"pageable {bw['pageable']['h2d_gib_s']:.2f} GiB/s，"
-          f"倍数 {data['pinned_vs_pageable']}")
+    print(
+        f"pinned H2D {bw['pinned']['h2d_gib_s']:.2f} GiB/s，"
+        f"pageable {bw['pageable']['h2d_gib_s']:.2f} GiB/s，"
+        f"倍数 {data['pinned_vs_pageable']}"
+    )
     print(f"串行 {serial_s:.3f} s，重叠 {overlap_s:.3f} s，收益 {data['speedup']}x")
     print(f"已写入 {out}")
 

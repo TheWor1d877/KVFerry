@@ -9,8 +9,8 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
 
-// PinConsumer 消费心跳响应里的 pin 变更（D41、R25）：pin 清单由后续实施接线，
-// 装配方注入实现，本服务不做 pin 存储。
+// PinConsumer 消费心跳响应里的 pin 变更（D41、R25）：pin 清单经 HeartbeatDeps.Pins
+// 注入消费，本服务不做 pin 存储。
 type PinConsumer interface {
 	ApplyPin(change *api.PinChange)
 }

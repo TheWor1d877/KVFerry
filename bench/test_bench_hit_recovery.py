@@ -44,7 +44,14 @@ def bench():
         bench_hit = _load_bench_module("bench_recovery_hit", "hit_recovery.py")
         bench_run = _load_bench_module("bench_recovery_run", "run.py")
         yield type(
-            "Bench", (), {"config": bench_config, "record": bench_record, "hit": bench_hit, "run": bench_run}
+            "Bench",
+            (),
+            {
+                "config": bench_config,
+                "record": bench_record,
+                "hit": bench_hit,
+                "run": bench_run,
+            },
         )
     finally:
         for name in _BENCH_ALIASES:

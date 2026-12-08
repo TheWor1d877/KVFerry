@@ -31,7 +31,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/transfer"
 )
 
-// reasonSinkDemoted 是下沉成功后本机段回收的原因取值（D50）。
+// reasonSinkDemoted 是下沉成功后同主机段回收的原因取值（D50）。
 const reasonSinkDemoted = "sink_demoted"
 
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
@@ -131,6 +131,12 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+
+	// 段 pin 超期清扫（D254）：固定周期执行 pin 表 Sweep，超期未释放的段 pin（含
+	// 到期的保留 pin）解除并落盘，块回普通驱逐候选；间隔取 pin.SweepInterval 常量。
+	sweepCtx, cancelSweep := context.WithCancel(context.Background())
+	defer cancelSweep()
+	go runPinSweeper(sweepCtx, cfg.NodeID, pins, log)
 
 	// 决策连接懒建立，决策不可达不阻塞启动口径编排与节点服务（D51）。
 	// 重连退避显式压小：决策服务按轮重启（D93 装置接线），gRPC 默认退避会
@@ -242,8 +248,8 @@ func run(args []string) int {
 	}
 
 	// 下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。决策侧保留决策输出
-	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读本机块字节按环推远端，
-	// 下沉成功后本机段按普通驱逐流程回收（D50）。pin 变更仅走 pin 语义（R25），
+	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读同主机块字节按环推远端，
+	// 下沉成功后同主机段按普通驱逐流程回收（D50）。pin 变更仅走 pin 语义（R25），
 	// 不触发下沉。
 	sink := &sinkRunner{
 		getBlock: func(blockHash string) ([]byte, bool) {
@@ -387,6 +393,35 @@ func run(args []string) int {
 		})
 	}
 
+	// save 写入限速装配（D253）：写速率上限 = T1 产物写方向 p25 带宽 × save_rate_ratio；
+	// save_rate_ratio 未配置（关闭）或 t1_table_path 未配置时构造跳过，写入按盘能力
+	// 执行；T1 路径配置了但装载失败时报错退出，不静默退化无限速。
+	var saveLimiter *transfer.Limiter
+	var writeP25 float64
+	limiterOff := ""
+	if cfg.SaveRateRatio > 0 && cfg.T1TablePath != "" {
+		p25, err := config.LoadT1WriteBandwidth(cfg.T1TablePath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("load t1 write bandwidth: %w", err))
+			return 1
+		}
+		writeP25 = p25
+		saveLimiter = transfer.NewLimiter(config.SaveRateMbps(p25, cfg.SaveRateRatio), 0)
+	} else if cfg.SaveRateRatio <= 0 {
+		limiterOff = "save_rate_ratio closed"
+	} else {
+		limiterOff = "t1_table_path missing"
+	}
+	// 装配配置打点（D252、D253、D254）：逐键记生效值与限速装载结果，装载失败已
+	// 报错退出，不进服务状态。
+	log.Info("storage config loaded", telemetry.Fields{
+		NodeID: cfg.NodeID,
+		Config: fmt.Sprintf("direct_read_enabled=%t save_rate_ratio=%g pin_grace_period=%s t1_table_path=%q write_p25_gib_s=%g",
+			cfg.DirectRead, cfg.SaveRateRatio, cfg.PinGracePeriod, cfg.T1TablePath, writeP25),
+		Result: "loaded",
+		Reason: limiterOff,
+	})
+
 	var ready atomic.Bool
 	ready.Store(true)
 
@@ -414,6 +449,9 @@ func run(args []string) int {
 		Pins:            pins,
 		Remote:          remoteClient,
 		Sink:            sink.Sink,
+		SaveLimiter:     saveLimiter,
+		Direct:          cfg.DirectRead,
+		PinGrace:        cfg.PinGracePeriod,
 		Staging:         path == transfer.PathRDMA,
 		Metrics:         metrics,
 		Log:             log,
@@ -469,9 +507,9 @@ func adminResetHandler(store *segment.Store, nodeID string, log *telemetry.Logge
 	})
 }
 
-// sinkRunner 是下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。读本机块
-// 字节按环推远端，下沉成功后本机段按普通驱逐流程回收（D50）；远端写失败回退落本机
-// 由远端客户端处理（D51），该结果不回收本机段。pin 变更仅走 pin 语义（R25），
+// sinkRunner 是下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。读同主机块
+// 字节按环推远端，下沉成功后同主机段按普通驱逐流程回收（D50）；远端写失败回退落同主机
+// 由远端客户端处理（D51），该结果不回收同主机段。pin 变更仅走 pin 语义（R25），
 // 不进本编排。
 type sinkRunner struct {
 	getBlock func(blockHash string) ([]byte, bool)
@@ -479,7 +517,7 @@ type sinkRunner struct {
 	drop     func(blockHash string)
 }
 
-// Sink 处理一次保留决策指定的下沉（D76）：sink 未接线（未启用远端块服务）或本机
+// Sink 处理一次保留决策指定的下沉（D76）：sink 未接线（未启用远端块服务）或本地
 // 无该块时直接返回。
 func (r *sinkRunner) Sink(blockHash string) {
 	if r.sink == nil {
@@ -524,6 +562,30 @@ func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) serve
 			})
 		}
 	})
+}
+
+// runPinSweeper 周期执行 pin 表超期清扫（D254）：超期未释放的段 pin 在清扫时解除
+// 并落盘，块回普通驱逐候选；无释放不打点，有释放按段 pin 释放打点输出。
+func runPinSweeper(ctx context.Context, nodeID string, pins *pin.Table, log *telemetry.Logger) {
+	ticker := time.NewTicker(pin.SweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			released := pins.Sweep()
+			if len(released) == 0 {
+				continue
+			}
+			log.Info("segment pin released", telemetry.Fields{
+				NodeID: nodeID,
+				Blocks: int64(len(released)),
+				Reason: "pin_expired",
+				Result: "segment_pin_released",
+			})
+		}
+	}
 }
 
 // runStagingSweeper 周期释放 rkey 到期的 RDMA 暂存（D184）：无回执且无撤读时

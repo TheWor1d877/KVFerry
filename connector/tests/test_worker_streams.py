@@ -165,7 +165,6 @@ def test_executor_completion_waited_by_poll():
     assert events[0].recorded is streams[0]
 
 
-
 def test_executor_poll_query_error_reports_failure():
     hub = _hub_with_regions()
     executor, _, _ = _executor(hub, 1, done=[])
@@ -291,9 +290,7 @@ class RecordingExecutor:
 def test_register_injects_executor_with_configured_streams(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    hub, made, _ = _registered_connector(
-        monkeypatch, {WORKER_COPY_STREAMS_KEY: 2}
-    )
+    hub, made, _ = _registered_connector(monkeypatch, {WORKER_COPY_STREAMS_KEY: 2})
     assert len(made) == 1
     assert made[0][1] == 2
     assert hub.copy_executor is made[0][0]
@@ -306,9 +303,7 @@ def test_register_defaults_to_single_stream(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_register_zero_keeps_sync_assembly(monkeypatch: pytest.MonkeyPatch):
-    hub, made, _ = _registered_connector(
-        monkeypatch, {WORKER_COPY_STREAMS_KEY: 0}
-    )
+    hub, made, _ = _registered_connector(monkeypatch, {WORKER_COPY_STREAMS_KEY: 0})
     assert made == []
     assert hub.copy_executor is None
 
@@ -352,9 +347,7 @@ def test_register_without_cuda_keeps_sync_assembly(
 
 
 def test_unregister_clears_executor(monkeypatch: pytest.MonkeyPatch):
-    hub, _, connector = _registered_connector(
-        monkeypatch, {WORKER_COPY_STREAMS_KEY: 1}
-    )
+    hub, _, connector = _registered_connector(monkeypatch, {WORKER_COPY_STREAMS_KEY: 1})
     assert hub.copy_executor is not None
     # unregister_kv_caches 在解绑 HBM 区域的同时清执行器，回到同步拷贝。
     connector.unregister_kv_caches()

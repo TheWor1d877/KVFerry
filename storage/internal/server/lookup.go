@@ -18,6 +18,8 @@ import (
 // RDMA 路径命中块先暂存进读缓存并 pin，暂存完成才回注册地址、rkey 与源端 CRC
 // （D182、D184、D200）；暂存未完成（到比例上限、注册失败、缓存关闭）的块按
 // 未命中返回，不回地址。
+// 直读定档下非暂存命中块走直读命中处理（D246）：现算整块 CRC32C 填 source_crc，
+// 命中项携 segment_path，段加读 pin 防驱逐复用；现算或 pin 失败按未命中返回。
 // 未就绪按 Unavailable 拒绝，与 GetBlock 一致（D46）。
 func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest) (*api.LookupBlocksResponse, error) {
 	start := time.Now()
@@ -39,9 +41,16 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 		return nil, status.Error(codes.Unavailable, block.ErrNotReady.Error())
 	}
 
+	// 直读定档下命中项的段容器路径（D246）：段层是单一数据大文件，容器路径对
+	// 全部命中项同值，循环外取一次。
+	segPath := ""
+	if s.deps.Direct {
+		segPath = s.deps.Store.File().Name()
+	}
 	entries := make([]*api.LookupEntry, 0, len(hashes))
 	var hit, miss int64
 	var stagingDeferred int64
+	var directPinned int64
 	for _, h := range hashes {
 		_, off, n, ok := s.deps.Store.Lookup(h)
 		if !ok {
@@ -74,6 +83,34 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 			hit++
 			continue
 		}
+		// 直读定档命中处理（D246）：现算整块 CRC32C 填 source_crc，段加读 pin 防驱逐
+		// 复用；现算失败或 pin 失败按未命中返回，决策走重算。
+		if s.deps.Direct {
+			data, _, err := s.deps.Store.Get(h)
+			if err != nil {
+				entries = append(entries, &api.LookupEntry{BlockHash: h})
+				miss++
+				continue
+			}
+			if s.deps.Pins != nil {
+				if err := s.deps.Pins.Add(h, s.deps.PinGrace); err != nil {
+					entries = append(entries, &api.LookupEntry{BlockHash: h})
+					miss++
+					continue
+				}
+			}
+			entries = append(entries, &api.LookupEntry{
+				BlockHash:     h,
+				Found:         true,
+				SegmentOffset: off,
+				BlockBytes:    n,
+				SegmentPath:   segPath,
+				SourceCrc:     block.CRC32C(data),
+			})
+			hit++
+			directPinned++
+			continue
+		}
 		entries = append(entries, &api.LookupEntry{
 			BlockHash:     h,
 			Found:         true,
@@ -101,6 +138,17 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 	}
 	// 一次查询只打一条：只记命中、未命中与暂存水位，块哈希列表与块内容不进日志（D57）。
 	s.log.Info("lookupblocks returned", fields)
+
+	// 直读命中打点（D246）：本次查询存在加 pin 的直读命中段才打，blocks 记本次
+	// 加 pin 的命中段数。
+	if directPinned > 0 {
+		s.log.Info("direct lookup pinned", telemetry.Fields{
+			TraceID: traceID,
+			NodeID:  s.deps.NodeID,
+			Blocks:  directPinned,
+			Result:  "direct_pinned",
+		})
+	}
 
 	return &api.LookupBlocksResponse{Entries: entries}, nil
 }

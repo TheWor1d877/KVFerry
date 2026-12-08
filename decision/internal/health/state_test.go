@@ -153,17 +153,19 @@ func TestHysteresisDisconnectBackToSuspect(t *testing.T) {
 	}
 }
 
-// TestFourTransitionLogs 覆盖连接建立、断线、判死、复活四处日志钩子（D51）：
-// 每处各捕获一条，字段含 node_id、状态前后值与持续时长。
+// TestFourTransitionLogs 覆盖连接建立、断线、判死、复活四处迁移日志钩子（D51、D257）：
+// 连接建立日志随疑似与判死迁滞回打，每处迁移各计一条，字段含 node_id、状态前后值
+// 与持续时长。
 func TestFourTransitionLogs(t *testing.T) {
 	clock, tracker, logs := newTracker(5*time.Second, 5*time.Second)
-	tracker.Reconnected("node-1") // 连接建立
-	tracker.Disconnected("node-1")
+	tracker.Disconnected("node-1") // 断线进疑似
+	tracker.Reconnected("node-1")  // 连接建立：疑似迁滞回
 	clock.Advance(5 * time.Second)
-	tracker.State("node-1") // 判死
-	tracker.Reconnected("node-1")
+	tracker.State("node-1")        // 复活：滞回迁正常
+	tracker.Disconnected("node-1") // 断线再进疑似
 	clock.Advance(5 * time.Second)
-	tracker.State("node-1") // 复活
+	tracker.State("node-1")       // 判死
+	tracker.Reconnected("node-1") // 连接建立：判死迁滞回
 
 	want := map[string]bool{"node connected": false, "node disconnected": false, "node dead": false, "node recovered": false}
 	counts := map[string]int{}
@@ -192,8 +194,65 @@ func TestFourTransitionLogs(t *testing.T) {
 	if counts["node recovered"] != 1 {
 		t.Errorf("recovered logs = %d, want 1", counts["node recovered"])
 	}
-	if counts["node disconnected"] != 1 {
-		t.Errorf("disconnected logs = %d, want 1", counts["node disconnected"])
+	if counts["node disconnected"] != 2 {
+		t.Errorf("disconnected logs = %d, want 2", counts["node disconnected"])
+	}
+	if counts["node connected"] != 2 {
+		t.Errorf("connected logs = %d, want 2", counts["node connected"])
+	}
+}
+
+// TestReconnectedLogsOnlyOnTransition 覆盖 Reconnected 仅状态迁移打 info（D257）：
+// 新节点连接保持正常、滞回期内重复心跳与滞回期满后的重复心跳均静默，心跳按周期
+// 调用不周期性刷日志。
+func TestReconnectedLogsOnlyOnTransition(t *testing.T) {
+	clock, tracker, logs := newTracker(30*time.Second, 30*time.Second)
+	countConnected := func() int {
+		n := 0
+		for _, l := range *logs {
+			if l.msg == "node connected" {
+				n++
+			}
+		}
+		return n
+	}
+	// 新节点首次连接：保持正常，静默。
+	tracker.Reconnected("node-1")
+	if got := tracker.State("node-1"); got != StateNormal {
+		t.Fatalf("state after first reconnect = %s, want normal", got)
+	}
+	if countConnected() != 0 {
+		t.Fatal("reconnect on normal must not log")
+	}
+	// 断开进疑似后心跳重连：迁滞回，打一条。
+	tracker.Disconnected("node-1")
+	tracker.Reconnected("node-1")
+	if got := tracker.State("node-1"); got != StateHysteresis {
+		t.Fatalf("state after reconnect = %s, want hysteresis", got)
+	}
+	if countConnected() != 1 {
+		t.Fatalf("connected logs = %d, want 1", countConnected())
+	}
+	// 滞回期内重复心跳：滞回保持，静默。
+	tracker.Reconnected("node-1")
+	tracker.Reconnected("node-1")
+	if got := tracker.State("node-1"); got != StateHysteresis {
+		t.Fatalf("state after repeated reconnect = %s, want hysteresis", got)
+	}
+	if countConnected() != 1 {
+		t.Fatal("repeated reconnects during hysteresis must not log")
+	}
+	// 滞回期满回正常后重复心跳：正常保持，静默。
+	clock.Advance(30 * time.Second)
+	if got := tracker.State("node-1"); got != StateNormal {
+		t.Fatalf("state after hysteresis = %s, want normal", got)
+	}
+	tracker.Reconnected("node-1")
+	if got := tracker.State("node-1"); got != StateNormal {
+		t.Fatalf("state after reconnect on normal = %s, want normal", got)
+	}
+	if countConnected() != 1 {
+		t.Fatal("reconnect on normal after hysteresis must not log")
 	}
 }
 

@@ -72,7 +72,9 @@ def _merged(extra: dict | None) -> dict:
 
 
 def _scheduler_connector(extra: dict | None = None) -> KVFerryConnector:
-    return KVFerryConnector(_vllm_config(_merged(extra)), KVConnectorRole.SCHEDULER, None)
+    return KVFerryConnector(
+        _vllm_config(_merged(extra)), KVConnectorRole.SCHEDULER, None
+    )
 
 
 class FakePutClient:
@@ -348,6 +350,7 @@ def test_uploader_shutdown_finalizes_pending_submits():
     assert uploader.submit("r2", (("h0", 7),), lambda slot: b"x") is False
     assert "r2" in uploader.take_finished()
 
+
 # ------------------------------------------- 端到端链路（D141、D142、D144、D145、D71、R101）
 
 
@@ -400,9 +403,10 @@ def test_save_path_end_to_end_upload_releases_delay_free(hub, no_transfer):
         )
     )
     assert "r9" not in scheduler._delay_freed
-    assert scheduler.request_finished(
-        _request(["h2"], request_id="r9"), [5]
-    ) == (True, None)
+    assert scheduler.request_finished(_request(["h2"], request_id="r9"), [5]) == (
+        True,
+        None,
+    )
 
 
 def test_save_path_end_to_end_failed_block_releases_delay_free(hub, no_transfer):

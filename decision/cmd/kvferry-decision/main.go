@@ -57,6 +57,7 @@ const (
 
 	envDecisionTransferPath = "KVFERRY_DECISION_TRANSFER_PATH" // 装配期路径（D183），tcp 或 rdma，缺省 tcp
 	envDecisionRDMATopology = "KVFERRY_DECISION_RDMA_TOPOLOGY" // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
+	envDecisionDirectMode   = "KVFERRY_DECISION_DIRECT_MODE"   // 装配期直连定档（D248），gds、compat 或 disabled，缺省 disabled
 
 	// 决策 gRPC 服务端 keepalive 缺省参数（D227）：ping 间隔与 ack 等待合计不超
 	// 过 30 秒，静默失联的连接在此窗口内被探测断开并进入失联判定（D51）。
@@ -136,13 +137,26 @@ func run(args []string) int {
 	form := index.BuildForm(formCfg)
 
 	// 装配期路径与拓扑（D183）：跨机登记块的取回表行按它选 rdma-hbm、rdma-pinned
-	// 或 tcp-remote，本机登记块固定 tcp-loopback；映射随装配期确定，决策查询期间
-	// 不重读配置（D183）。非法取值报错退出。
+	// 或 tcp-remote，同主机登记块按装配期直连定档映射（D249）；映射随装配期确定，
+	// 决策查询期间不重读配置（D183）。非法取值报错退出。
 	tp, topo, err := loadTransferPath(os.Getenv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+
+	// 装配期直连定档（D248）：gds 与 compat 时同主机登记块映射 nvme-direct 行，
+	// disabled 映射 tcp-loopback 行（D249）；非法取值报错退出。定档装配期定死，
+	// 运行期不重探不换行（R144）。
+	dm, err := loadDirectMode(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	log.Info("direct mode assembled", telemetry.Fields{
+		NodeID: "decision",
+		Result: string(dm),
+	})
 
 	// 决策记录写入器（D93）：落盘路径必填，缺失报错退出；记录与三张事件表分开
 	// 写入（D86）。
@@ -196,9 +210,10 @@ func run(args []string) int {
 	// 动作裁决装配（D70、D72）：真实仲裁按表值算两笔耗时，表值经表持有 Provider
 	// 注入（D186），换引用后下一条决策按新表算；档位读数源注入后按请求副本标识
 	// 取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位映射由
-	// ArbiterService 承载（D67、D89、D91），装配期路径与拓扑经 Option 注入（D183）。
+	// ArbiterService 承载（D67、D89、D91），装配期路径与拓扑经 Option 注入
+	// （D183），装配期直连定档经 Option 注入（D248）。
 	arb := arbitrate.New(provider, arbitrate.WithGearSource(gears))
-	arbSvc := server.NewArbiterService(querier, formCfg, arb, server.WithTransferPath(tp, topo))
+	arbSvc := server.NewArbiterService(querier, formCfg, arb, server.WithTransferPath(tp, topo), server.WithDirectMode(dm))
 
 	// 指标注册器（D160）：决策查询计数、耗时分布与在飞裁决 gauge 经服务侧
 	// WithMetrics 登记（D162、D163、D164），退回进入计数与状态 gauge 经退回
@@ -303,9 +318,13 @@ func run(args []string) int {
 		}
 	}()
 
+	// pin 变更账本装配（D255）：决策算账产出会话 pin 状态变更时经它登记，变更随
+	// 下一次心跳响应下发（R25）；同一实例注入上报服务与决策查询服务两侧。
+	pins := server.NewPinLedger()
 	rep := server.NewReporter(rb,
 		server.WithIndex(ix),
 		server.WithApplier(applier),
+		server.WithPins(pins),
 		server.WithHealth(tracker),
 		server.WithLog(log),
 	)
@@ -329,7 +348,8 @@ func run(args []string) int {
 	// （D86）。sink_remote 指令下发模块经 WithSinkDispatcher 注入（D76），未配置
 	// 下发地址时注入 nil，服务侧未注入即不下发。指标注册器经 WithMetrics 注入
 	// （D160、D162、D163、D164），被动聚合样本登记入口经 WithPassive 注入
-	// （D167），配置关闭时注入 nil，服务侧未注入即不登记样本。
+	// （D167），配置关闭时注入 nil，服务侧未注入即不登记样本。pin 变更账本经
+	// WithPinLedger 注入（D255），未注入时决策侧不登记 pin 变更。
 	svc := server.NewDecisionService(
 		server.WithTimeout(time.Duration(*queryTimeout)*time.Millisecond),
 		server.WithGearSlots(gears),
@@ -349,6 +369,7 @@ func run(args []string) int {
 		server.WithDecisionLog(log),
 		server.WithMetrics(metrics),
 		server.WithPassive(passiveAgg),
+		server.WithPinLedger(pins),
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
 
@@ -564,6 +585,23 @@ func loadTransferPath(getenv func(string) string) (arbitrate.TransferPath, arbit
 		return "", "", fmt.Errorf("%s must be hbm or pinned, got %q", envDecisionRDMATopology, v)
 	}
 	return tp, topo, nil
+}
+
+// loadDirectMode 读装配期直连定档（D248）：取 gds、compat 或 disabled，缺省
+// disabled；非法取值返回错误由启动方报错退出。声明值与 connector 装配档由部署
+// 清单同源下发，决策侧不做运行期校验，账目以声明值为准（R144）；映射随装配期
+// 确定，决策查询期间不重读配置（D249）。
+func loadDirectMode(getenv func(string) string) (arbitrate.DirectMode, error) {
+	switch v := strings.ToLower(strings.TrimSpace(getenv(envDecisionDirectMode))); v {
+	case "", "disabled":
+		return arbitrate.DirectDisabled, nil
+	case "gds":
+		return arbitrate.DirectGDS, nil
+	case "compat":
+		return arbitrate.DirectCompat, nil
+	default:
+		return "", fmt.Errorf("%s must be gds, compat or disabled, got %q", envDecisionDirectMode, v)
+	}
 }
 
 // passiveEnabled 读被动聚合样本登记开关（D167）：取 1 或 true 开启，其余取值

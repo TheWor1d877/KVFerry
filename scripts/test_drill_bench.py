@@ -99,14 +99,38 @@ class FakeSentinel:
 
 def test_counts_unreachable_events_and_dedupes_requests():
     file_lines = [
-        json.dumps({"timestamp_ms": 1, "kind": "promise_missed",
-                    "reason": "form_not_retrievable", "request_id": "r1"}),
-        json.dumps({"timestamp_ms": 2, "kind": "promise_missed",
-                    "reason": "storage_unreachable", "request_id": "r2"}),
-        json.dumps({"timestamp_ms": 3, "kind": "promise_missed",
-                    "reason": "storage_unreachable", "request_id": "r3"}),
-        json.dumps({"timestamp_ms": 4, "kind": "promise_missed",
-                    "reason": "storage_unreachable", "request_id": "r2"}),
+        json.dumps(
+            {
+                "timestamp_ms": 1,
+                "kind": "promise_missed",
+                "reason": "form_not_retrievable",
+                "request_id": "r1",
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp_ms": 2,
+                "kind": "promise_missed",
+                "reason": "storage_unreachable",
+                "request_id": "r2",
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp_ms": 3,
+                "kind": "promise_missed",
+                "reason": "storage_unreachable",
+                "request_id": "r3",
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp_ms": 4,
+                "kind": "promise_missed",
+                "reason": "storage_unreachable",
+                "request_id": "r2",
+            }
+        ),
         "不是 JSON 的行",
     ]
     assert bench._count_unreachable(file_lines, {2, 3, 4, 5}) == (3, 2)
@@ -129,9 +153,7 @@ def test_build_run_dir_lands_in_stage_roots(tmp_path, monkeypatch):
     monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path))
     monkeypatch.delenv(bench.config.ENV_RECHECK_STAGE, raising=False)
     prod_dir = bench.build_run_dir("prod", "kill-storage", "", "node-a")
-    smoke_dir = bench.build_run_dir(
-        "smoke", "cut-data-plane", "-heartbeat", "node-b"
-    )
+    smoke_dir = bench.build_run_dir("smoke", "cut-data-plane", "-heartbeat", "node-b")
     assert prod_dir.parent == tmp_path / "drills" / "prod"
     assert prod_dir.name.endswith("-kill-storage-node-a")
     assert prod_dir.is_dir()
@@ -165,7 +187,8 @@ def test_assert_hit_equation_passes_reroute_bypass_rows():
 def test_assert_hit_equation_fails_and_lists_counts(monkeypatch):
     # 防御路径：计数写点返回不自洽的三量时 DrillAbort 文案逐项列出。
     monkeypatch.setattr(
-        bench.collect, "count_hit_fail",
+        bench.collect,
+        "count_hit_fail",
         lambda hits: {"hit": 1, "fail": 1, "bypassed": 0},
     )
     hits = [{"ok": True, "cached_tokens": 8} for _ in range(3)]
@@ -250,7 +273,8 @@ def test_cut_data_plane_stops_on_baseline_miss(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "run_fetch_segment", count_fetch)
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
-        bench, "fetch_remote_hits",
+        bench,
+        "fetch_remote_hits",
         lambda node, remote: [
             {"ts_ms": i, "n_input": 8, "cached_tokens": 8, "ok": True}
             for i in range(199)
@@ -292,8 +316,7 @@ def test_cut_data_plane_stops_on_cut_not_effective(tmp_path, monkeypatch):
     # 首次回读基线段满命中达基线量；第二次回读节点内同一文件的累计行
     # （基线 + 断窗），断窗段 50 行命中率未跌破（故障未生效），方向断言即停。
     baseline_rows = [
-        {"ts_ms": i, "n_input": 8, "cached_tokens": 8, "ok": True}
-        for i in range(200)
+        {"ts_ms": i, "n_input": 8, "cached_tokens": 8, "ok": True} for i in range(200)
     ]
     cut_rows = [
         {"ts_ms": 200 + i, "n_input": 8, "cached_tokens": 8, "ok": True}
@@ -336,10 +359,19 @@ def test_cut_data_plane_stops_on_cut_not_effective(tmp_path, monkeypatch):
 def _write_heartbeat_actions(record_path: Path) -> None:
     # cut 与 resume 两动作行（D209）：演练记录文件真实落盘，供动作时刻切段。
     record_path.write_text(
-        json.dumps({"ts_ms": 1000, "node": "node-a",
-                    "method": "cut-data-plane", "events": []}) + "\n"
-        + json.dumps({"ts_ms": 3000, "node": "node-a",
-                      "method": "resume-data-plane", "events": []}) + "\n",
+        json.dumps(
+            {"ts_ms": 1000, "node": "node-a", "method": "cut-data-plane", "events": []}
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "ts_ms": 3000,
+                "node": "node-a",
+                "method": "resume-data-plane",
+                "events": [],
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -349,13 +381,11 @@ def _heartbeat_readings(all_hit: bool) -> list[dict]:
     # 50 行按 all_hit 取全命中或全失败（resume ts=3000 对齐索引 250）；恢复段
     # 150 行满命中走恢复判定门。
     baseline_rows = [
-        {"ts_ms": i, "n_input": 8, "cached_tokens": 8, "ok": True}
-        for i in range(200)
+        {"ts_ms": i, "n_input": 8, "cached_tokens": 8, "ok": True} for i in range(200)
     ]
     cut_cached = 8 if all_hit else 0
     cut_rows = [
-        {"ts_ms": 1000 + i, "n_input": 8, "cached_tokens": cut_cached,
-         "ok": all_hit}
+        {"ts_ms": 1000 + i, "n_input": 8, "cached_tokens": cut_cached, "ok": all_hit}
         for i in range(50)
     ]
     recover_rows = [
@@ -390,29 +420,32 @@ def test_cut_heartbeat_stops_on_baseline_miss(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
     monkeypatch.setattr(bench, "drill_run", count_actions)
-    monkeypatch.setattr(
-        bench.collect, "read_hits", lambda path: readings
-    )
+    monkeypatch.setattr(bench.collect, "read_hits", lambda path: readings)
     monkeypatch.setattr(bench, "judge_and_write", count_judge)
     monkeypatch.setattr(
-        bench, "decision_log_counts",
+        bench,
+        "decision_log_counts",
         lambda start_iso, window_ts_ms, end_ts_ms: {
-            "disconnected": 1, "dead": 1, "recovered": 1, "connected": 1},
+            "disconnected": 1,
+            "dead": 1,
+            "recovered": 1,
+            "connected": 1,
+        },
     )
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
     record_path = tmp_path / "record.jsonl"
     _write_heartbeat_actions(record_path)
 
     with pytest.raises(bench.DrillAbort) as excinfo:
-        bench.run_cut_heartbeat(
-            tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z"
-        )
+        bench.run_cut_heartbeat(tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z")
     assert "基线段命中不达" in str(excinfo.value)
     assert calls["judge"] == 0
     # cut 已执行、心跳规则已插入：时间线 resume 先清一次，基线断言失败再补
     # resume 兜底，清理幂等，规则必清。
     assert calls["actions"] == [
-        "cut-data-plane", "resume-data-plane", "resume-data-plane"
+        "cut-data-plane",
+        "resume-data-plane",
+        "resume-data-plane",
     ]
 
 
@@ -435,23 +468,28 @@ def test_cut_heartbeat_stops_when_rate_holds(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(bench, "judge_and_write", count_judge)
     monkeypatch.setattr(
-        bench, "decision_log_counts",
+        bench,
+        "decision_log_counts",
         lambda start_iso, window_ts_ms, end_ts_ms: {
-            "disconnected": 1, "dead": 1, "recovered": 1, "connected": 1},
+            "disconnected": 1,
+            "dead": 1,
+            "recovered": 1,
+            "connected": 1,
+        },
     )
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
     record_path = tmp_path / "record.jsonl"
     _write_heartbeat_actions(record_path)
 
     with pytest.raises(bench.DrillAbort) as excinfo:
-        bench.run_cut_heartbeat(
-            tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z"
-        )
+        bench.run_cut_heartbeat(tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z")
     assert "未跌破基线" in str(excinfo.value)
     assert calls["judge"] == 0
     # cut 与 resume 已执行，断窗生效断言失败先补 resume 恢复现场再终止。
     assert calls["actions"] == [
-        "cut-data-plane", "resume-data-plane", "resume-data-plane"
+        "cut-data-plane",
+        "resume-data-plane",
+        "resume-data-plane",
     ]
 
 
@@ -474,9 +512,14 @@ def test_cut_heartbeat_passes_when_rate_drops(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(bench, "judge_and_write", count_judge)
     monkeypatch.setattr(
-        bench, "decision_log_counts",
+        bench,
+        "decision_log_counts",
         lambda start_iso, window_ts_ms, end_ts_ms: {
-            "disconnected": 1, "dead": 1, "recovered": 1, "connected": 1},
+            "disconnected": 1,
+            "dead": 1,
+            "recovered": 1,
+            "connected": 1,
+        },
     )
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
     # decision_log_counts 收集后写回 run_meta：先落盘承载写回。
@@ -513,9 +556,14 @@ def test_cut_heartbeat_stops_on_zero_disconnected(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(bench, "judge_and_write", count_judge)
     monkeypatch.setattr(
-        bench, "decision_log_counts",
+        bench,
+        "decision_log_counts",
         lambda start_iso, window_ts_ms, end_ts_ms: {
-            "disconnected": 0, "dead": 0, "recovered": 0, "connected": 0},
+            "disconnected": 0,
+            "dead": 0,
+            "recovered": 0,
+            "connected": 0,
+        },
     )
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
     # 断窗命中率跌破照常走到日志核对：run_meta 先落盘承载 decision_log_counts。
@@ -524,9 +572,7 @@ def test_cut_heartbeat_stops_on_zero_disconnected(tmp_path, monkeypatch):
     _write_heartbeat_actions(record_path)
 
     with pytest.raises(bench.DrillAbort) as excinfo:
-        bench.run_cut_heartbeat(
-            tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z"
-        )
+        bench.run_cut_heartbeat(tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z")
     assert "决策日志无失联打点" in str(excinfo.value)
     assert calls["judge"] == 1
 
@@ -544,8 +590,11 @@ def test_kill_storage_stops_on_missing_storage_ip(tmp_path, monkeypatch):
 
     monkeypatch.setattr(bench.subprocess, "run", fake_run)
     monkeypatch.setattr(
-        bench, "start_load",
-        lambda args, out_path: calls.__setitem__("load", calls["load"] + 1) or FakeProc(),
+        bench,
+        "start_load",
+        lambda args, out_path: (
+            calls.__setitem__("load", calls["load"] + 1) or FakeProc()
+        ),
     )
     monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 0)
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
@@ -559,8 +608,12 @@ def test_kill_storage_stops_on_missing_storage_ip(tmp_path, monkeypatch):
 def test_kill_storage_stops_on_seed_failure(tmp_path, monkeypatch):
     calls = {"load": 0}
     monkeypatch.setattr(
-        bench, "drillload_env",
-        lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032", "KVFERRY_KV_SPEC_PRECISION": "fp16"},
+        bench,
+        "drillload_env",
+        lambda: {
+            "KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032",
+            "KVFERRY_KV_SPEC_PRECISION": "fp16",
+        },
     )
 
     def fake_run(cmd, *args, **kwargs):
@@ -576,8 +629,11 @@ def test_kill_storage_stops_on_seed_failure(tmp_path, monkeypatch):
     stub_bin.write_bytes(b"stub")
     monkeypatch.setattr(bench, "DRILLLOAD_BIN", stub_bin)
     monkeypatch.setattr(
-        bench, "start_load",
-        lambda args, out_path: calls.__setitem__("load", calls["load"] + 1) or FakeProc(),
+        bench,
+        "start_load",
+        lambda args, out_path: (
+            calls.__setitem__("load", calls["load"] + 1) or FakeProc()
+        ),
     )
     monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 0)
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
@@ -611,8 +667,12 @@ def test_cut_data_plane_stops_on_missing_storage_ip(tmp_path, monkeypatch):
 def test_kill_storage_stops_on_action_failure(tmp_path, monkeypatch):
     calls = {"wait": 0, "judge": 0}
     monkeypatch.setattr(
-        bench, "drillload_env",
-        lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032", "KVFERRY_KV_SPEC_PRECISION": "fp16"},
+        bench,
+        "drillload_env",
+        lambda: {
+            "KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032",
+            "KVFERRY_KV_SPEC_PRECISION": "fp16",
+        },
     )
 
     def count_wait(app, timeout_s=150):
@@ -669,15 +729,21 @@ def test_kill_replica_counts_reroute_bypassed(tmp_path, monkeypatch):
     monkeypatch.setattr(bench.subprocess, "run", fake_run)
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
     monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 0)
-    monkeypatch.setattr(bench.collect, "read_hits", lambda path: [
-        {"ok": True, "cached_tokens": 8, "n_input": 8},
-        {"ok": True, "cached_tokens": 0, "n_input": 8},
-    ])
+    monkeypatch.setattr(
+        bench.collect,
+        "read_hits",
+        lambda path: [
+            {"ok": True, "cached_tokens": 8, "n_input": 8},
+            {"ok": True, "cached_tokens": 0, "n_input": 8},
+        ],
+    )
     monkeypatch.setattr(bench, "judge_and_write", count_judge)
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
 
     # 改路置零行走旁路口径，等式自洽，重判照常执行，整轮无 blockers。
-    verdict, blockers = bench.run_kill_replica(tmp_path, "node-a", tmp_path / "record.jsonl")
+    verdict, blockers = bench.run_kill_replica(
+        tmp_path, "node-a", tmp_path / "record.jsonl"
+    )
     assert verdict == {"recovered": True, "recovery_requests": 2}
     assert blockers == []
     assert calls["judge"] == 1
@@ -699,8 +765,11 @@ def test_kill_replica_load_targets_gateway_forwarded_path(tmp_path, monkeypatch)
     monkeypatch.setattr(bench, "start_load", fake_start_load)
     monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 0)
     monkeypatch.setattr(bench.collect, "read_hits", lambda path: [])
-    monkeypatch.setattr(bench, "judge_and_write",
-                        lambda run_dir, hits, idx: {"recovered": True, "recovery_requests": 0})
+    monkeypatch.setattr(
+        bench,
+        "judge_and_write",
+        lambda run_dir, hits, idx: {"recovered": True, "recovery_requests": 0},
+    )
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
 
     bench.run_kill_replica(tmp_path, "node-a", tmp_path / "record.jsonl")
@@ -717,9 +786,7 @@ def test_main_aborts_skips_collect_and_lands_stage_root(tmp_path, monkeypatch):
     monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path))
     monkeypatch.delenv(bench.config.ENV_RECHECK_STAGE, raising=False)
     monkeypatch.setattr(bench, "ensure_drillload", lambda: None)
-    monkeypatch.setattr(
-        bench, "ensure_port_forward", lambda port, target, remote: None
-    )
+    monkeypatch.setattr(bench, "ensure_port_forward", lambda port, target, remote: None)
     monkeypatch.setattr(bench, "start_sentinel", lambda run_dir: FakeSentinel())
 
     def abort_immediately(run_dir, node, record_path):
@@ -751,6 +818,7 @@ def test_main_aborts_skips_collect_and_lands_stage_root(tmp_path, monkeypatch):
     assert stages == ["prod", "smoke"]
     assert list((tmp_path / "drills" / "smoke").iterdir()) == []
 
+
 # ---- M5：已知答案探针读回比对接入 verify 通路 ----
 
 
@@ -758,8 +826,12 @@ def test_verify_seed_blocks_invokes_verify_read_subcommand(tmp_path, monkeypatch
     bench.record.write_run_meta(tmp_path, {"node": "node-a"})
     monkeypatch.setattr(bench, "pod_ip_on_node", lambda label, node: "10.0.0.9")
     monkeypatch.setattr(
-        bench, "drillload_env",
-        lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032", "KVFERRY_KV_SPEC_PRECISION": "fp16"},
+        bench,
+        "drillload_env",
+        lambda: {
+            "KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032",
+            "KVFERRY_KV_SPEC_PRECISION": "fp16",
+        },
     )
     captured = {}
 
@@ -805,12 +877,19 @@ def _finish_round_with_hits(run_dir):
         "required_hit_rate": 0.95,
         "recovered_at_index": 2,
     }
-    bench.record.update_run_meta(run_dir, {
-        "hit_recovery": verdict,
-        "metrics": {"hit_recovery": {
-            "recovered": True, "recovered_at_index": 2, "recovery_requests": 0,
-        }},
-    })
+    bench.record.update_run_meta(
+        run_dir,
+        {
+            "hit_recovery": verdict,
+            "metrics": {
+                "hit_recovery": {
+                    "recovered": True,
+                    "recovered_at_index": 2,
+                    "recovery_requests": 0,
+                }
+            },
+        },
+    )
     return verdict
 
 
@@ -834,14 +913,16 @@ def _seed_probe_main_env(tmp_path, monkeypatch, probe_result):
     )
     monkeypatch.setattr(bench, "verify_seed_blocks", probe_result)
     monkeypatch.setattr(
-        bench, "count_transport_violations",
+        bench,
+        "count_transport_violations",
         lambda record_path: {"events": 0, "requests": 0},
     )
 
 
 def test_main_probe_mismatch_blocks_run(tmp_path, monkeypatch):
     _seed_probe_main_env(
-        tmp_path, monkeypatch,
+        tmp_path,
+        monkeypatch,
         lambda run_dir, hashes: (False, "1 块不一致"),
     )
     assert bench.main(["kill-storage", "node-a"]) == 1
@@ -853,7 +934,8 @@ def test_main_probe_mismatch_blocks_run(tmp_path, monkeypatch):
 
 def test_main_probe_pass_keeps_run_clean(tmp_path, monkeypatch):
     _seed_probe_main_env(
-        tmp_path, monkeypatch,
+        tmp_path,
+        monkeypatch,
         lambda run_dir, hashes: (True, "verify-read: 块数 3，不一致 0"),
     )
     assert bench.main(["kill-storage", "node-a"]) == 0
@@ -877,17 +959,17 @@ def test_main_without_seed_hashes_skips_probe(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "ensure_port_forward", lambda port, target, remote: None)
     monkeypatch.setattr(bench, "start_sentinel", lambda run_dir: FakeSentinel())
     monkeypatch.setattr(
-        bench, "run_kill_storage",
-        lambda run_dir, node, record_path: (
-            _finish_round_with_hits(run_dir), []
-        ),
+        bench,
+        "run_kill_storage",
+        lambda run_dir, node, record_path: (_finish_round_with_hits(run_dir), []),
     )
     monkeypatch.setattr(
         bench, "drill_collect", lambda record_path, verify: (True, "对账 ok")
     )
     monkeypatch.setattr(bench, "verify_seed_blocks", count_probe)
     monkeypatch.setattr(
-        bench, "count_transport_violations",
+        bench,
+        "count_transport_violations",
         lambda record_path: {"events": 0, "requests": 0},
     )
     assert bench.main(["kill-storage", "node-a"]) == 0
@@ -896,16 +978,20 @@ def test_main_without_seed_hashes_skips_probe(tmp_path, monkeypatch):
     assert probe_calls == []
     assert "probe_verification" not in meta
     assert meta["acceptance"]["ok"] is True
+
+
 # ---- M7：收尾自动验收接线 ----
 
 
 def test_main_acceptance_failure_blocks_run(tmp_path, monkeypatch):
     _seed_probe_main_env(
-        tmp_path, monkeypatch,
+        tmp_path,
+        monkeypatch,
         lambda run_dir, hashes: (True, "verify-read: 块数 3，不一致 0"),
     )
     monkeypatch.setattr(
-        bench.accept_drill_run, "accept_run",
+        bench.accept_drill_run,
+        "accept_run",
         lambda run_dir: {
             "ok": False,
             "problems": ["必填键 node 缺失或为空"],
@@ -948,7 +1034,9 @@ def test_cleanup_closes_load_log_handles(tmp_path):
 
 def test_start_load_registers_log_handle(tmp_path, monkeypatch):
     created = []
-    monkeypatch.setattr(bench, "drillload_env", lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032"})
+    monkeypatch.setattr(
+        bench, "drillload_env", lambda: {"KVFERRY_KV_SPEC_BLOCK_BYTES": "7340032"}
+    )
 
     def fake_popen(*_args, **_kwargs):
         created.append(True)
@@ -976,10 +1064,16 @@ def test_archive_run_dir_moves_and_registers(tmp_path, monkeypatch):
     monkeypatch.setenv(bench.config.ENV_DATA_ROOT, str(tmp_path))
     run_dir = tmp_path / "drills" / "prod" / "run-a"
     run_dir.mkdir(parents=True)
-    bench.record.write_run_meta(run_dir, {
-        "kind": "drill", "stage": "prod", "method": "kill-storage",
-        "variant": "data-plane", "node": "node-a",
-    })
+    bench.record.write_run_meta(
+        run_dir,
+        {
+            "kind": "drill",
+            "stage": "prod",
+            "method": "kill-storage",
+            "variant": "data-plane",
+            "node": "node-a",
+        },
+    )
     target = bench.archive_run_dir(run_dir, ["kill-storage", "node-a"])
     assert target == tmp_path / "archive" / "run-a"
     assert not run_dir.exists()
@@ -1007,9 +1101,12 @@ def test_archive_run_dir_avoids_same_name(tmp_path, monkeypatch):
 def test_drill_run_sh_syntax():
     result = subprocess.run(
         ["bash", "-n", str(_SCRIPTS / "drill_run.sh")],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
+
 
 # ---- M9：restart-loop 子命令（shell 层，stub kubectl/kind）----
 
@@ -1028,7 +1125,9 @@ def _run_restart_loop(tmp_path, monkeypatch, args, wait_ready_at):
     state_dir = tmp_path / "state"
     stub_dir.mkdir(exist_ok=True)
     state_dir.mkdir(exist_ok=True)
-    _write_stub(stub_dir / "kubectl", f"""#!/usr/bin/env bash
+    _write_stub(
+        stub_dir / "kubectl",
+        f"""#!/usr/bin/env bash
 cmd="$1"
 case "$cmd" in
   get)
@@ -1045,7 +1144,8 @@ case "$cmd" in
     exit 1
     ;;
 esac
-""")
+""",
+    )
     _write_stub(stub_dir / "kind", "#!/usr/bin/env bash\necho kvferry-dev-node-a\n")
     record_path = tmp_path / "drill_record.jsonl"
     record_path.write_text("", encoding="utf-8")
@@ -1056,14 +1156,19 @@ esac
     monkeypatch.setenv("KVFERRY_DRILL_RESTART_INTERVAL_S", "0")
     result = subprocess.run(
         ["bash", str(_SCRIPTS / "drill_run.sh"), "restart-loop", *args],
-        capture_output=True, text=True, check=False, timeout=60,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
     return result, state_dir, record_path
 
 
 def test_restart_loop_repeats_deletes_and_waits(tmp_path, monkeypatch):
     result, state_dir, record_path = _run_restart_loop(
-        tmp_path, monkeypatch, ["kvferry-dev-node-a", "replica", "2"],
+        tmp_path,
+        monkeypatch,
+        ["kvferry-dev-node-a", "replica", "2"],
         wait_ready_at=1,
     )
     assert result.returncode == 0, result.stderr
@@ -1071,15 +1176,21 @@ def test_restart_loop_repeats_deletes_and_waits(tmp_path, monkeypatch):
     waits = int((state_dir / "wait_count").read_text())
     assert deletes == 2
     assert waits == 2
-    rows = [json.loads(line) for line in
-            record_path.read_text(encoding="utf-8").splitlines()]
+    rows = [
+        json.loads(line)
+        for line in record_path.read_text(encoding="utf-8").splitlines()
+    ]
     assert [row["method"] for row in rows] == ["restart-loop", "restart-loop"]
-    assert all(row["node"] == "kvferry-dev-node-a" and row["events"] == [] for row in rows)
+    assert all(
+        row["node"] == "kvferry-dev-node-a" and row["events"] == [] for row in rows
+    )
 
 
 def test_restart_loop_fails_when_pod_never_ready(tmp_path, monkeypatch):
     result, state_dir, record_path = _run_restart_loop(
-        tmp_path, monkeypatch, ["kvferry-dev-node-a", "replica", "1"],
+        tmp_path,
+        monkeypatch,
+        ["kvferry-dev-node-a", "replica", "1"],
         wait_ready_at=999,
     )
     assert result.returncode == 1
@@ -1089,12 +1200,16 @@ def test_restart_loop_fails_when_pod_never_ready(tmp_path, monkeypatch):
 
 def test_restart_loop_rejects_bad_component_and_times(tmp_path, monkeypatch):
     bad_component, _, _ = _run_restart_loop(
-        tmp_path, monkeypatch, ["kvferry-dev-node-a", "gateway", "1"],
+        tmp_path,
+        monkeypatch,
+        ["kvferry-dev-node-a", "gateway", "1"],
         wait_ready_at=1,
     )
     assert bad_component.returncode == 2
     zero_times, _, _ = _run_restart_loop(
-        tmp_path, monkeypatch, ["kvferry-dev-node-a", "replica", "0"],
+        tmp_path,
+        monkeypatch,
+        ["kvferry-dev-node-a", "replica", "0"],
         wait_ready_at=1,
     )
     assert zero_times.returncode == 2
@@ -1107,26 +1222,34 @@ def test_read_gpu_memory_sums_cards_and_marks_unavailable():
     gpu = bench.read_gpu_memory(output="1024, 81920\n512, 81920\n")
     assert gpu == {"used_mib": 1536, "total_mib": 163840, "available": True}
     assert bench.read_gpu_memory(output="") == {
-        "used_mib": 0, "total_mib": 0, "available": False,
+        "used_mib": 0,
+        "total_mib": 0,
+        "available": False,
     }
     assert bench.read_gpu_memory(output="不是读数") == {
-        "used_mib": 0, "total_mib": 0, "available": False,
+        "used_mib": 0,
+        "total_mib": 0,
+        "available": False,
     }
 
 
 def test_count_processes_matches_component_patterns(monkeypatch):
     monkeypatch.setattr(bench, "_REPLICA_FORM", "mock")
-    ps_output = "\n".join([
-        "vllm serve qwen3 --served-model-name kvferry-replica-mock --port 8000",
-        "/usr/bin/python3 EngineCore_host kvferry-replica-mock",
-        "kvferry-storage --config /etc/kvferry",
-        "kvferry-decision serve",
-        "bash scripts/drill_run.sh restart-loop",
-    ])
+    ps_output = "\n".join(
+        [
+            "vllm serve qwen3 --served-model-name kvferry-replica-mock --port 8000",
+            "/usr/bin/python3 EngineCore_host kvferry-replica-mock",
+            "kvferry-storage --config /etc/kvferry",
+            "kvferry-decision serve",
+            "bash scripts/drill_run.sh restart-loop",
+        ]
+    )
     counts = bench.count_processes(ps_output=ps_output)
     assert counts == {"storage": 1, "replica": 2, "decision": 1}
     assert bench.count_processes(ps_output="") == {
-        "storage": 0, "replica": 0, "decision": 0,
+        "storage": 0,
+        "replica": 0,
+        "decision": 0,
     }
 
 
@@ -1150,15 +1273,21 @@ def test_take_resource_snapshot_fields_without_empty_values():
 
 def test_compare_resource_snapshots_within_and_beyond_tolerance():
     baseline = {
-        "gpu_used_mib": 4096, "gpu_total_mib": 8192, "gpu_available": True,
+        "gpu_used_mib": 4096,
+        "gpu_total_mib": 8192,
+        "gpu_available": True,
         "process_counts": {"storage": 1, "replica": 2, "decision": 1},
     }
     within = {
-        "gpu_used_mib": 4352, "gpu_total_mib": 8192, "gpu_available": True,
+        "gpu_used_mib": 4352,
+        "gpu_total_mib": 8192,
+        "gpu_available": True,
         "process_counts": {"storage": 1, "replica": 2, "decision": 2},
     }
     beyond = {
-        "gpu_used_mib": 6144, "gpu_total_mib": 8192, "gpu_available": True,
+        "gpu_used_mib": 6144,
+        "gpu_total_mib": 8192,
+        "gpu_available": True,
         "process_counts": {"storage": 1, "replica": 5, "decision": 1},
     }
     ok, diffs = bench.compare_resource_snapshots(baseline, within, 512, 1)
@@ -1171,11 +1300,15 @@ def test_compare_resource_snapshots_within_and_beyond_tolerance():
 
 def test_compare_resource_snapshots_gpu_availability_flip_fails():
     baseline = {
-        "gpu_used_mib": 0, "gpu_total_mib": 0, "gpu_available": False,
+        "gpu_used_mib": 0,
+        "gpu_total_mib": 0,
+        "gpu_available": False,
         "process_counts": {"storage": 1, "replica": 2, "decision": 1},
     }
     current = {
-        "gpu_used_mib": 4096, "gpu_total_mib": 8192, "gpu_available": True,
+        "gpu_used_mib": 4096,
+        "gpu_total_mib": 8192,
+        "gpu_available": True,
         "process_counts": {"storage": 1, "replica": 2, "decision": 1},
     }
     ok, diffs = bench.compare_resource_snapshots(baseline, current, 512, 1)
@@ -1188,14 +1321,16 @@ def test_compare_resource_snapshots_gpu_availability_flip_fails():
 
 def test_reconciliation_tolerances_env_override(monkeypatch):
     assert bench.reconciliation_tolerances() == (
-        bench.VRAM_TOLERANCE_MIB_DEFAULT, bench.PROC_TOLERANCE_DEFAULT,
+        bench.VRAM_TOLERANCE_MIB_DEFAULT,
+        bench.PROC_TOLERANCE_DEFAULT,
     )
     monkeypatch.setenv(bench.ENV_VRAM_TOLERANCE_MIB, "256")
     monkeypatch.setenv(bench.ENV_PROC_TOLERANCE, "2")
     assert bench.reconciliation_tolerances() == (256, 2)
     monkeypatch.setenv(bench.ENV_VRAM_TOLERANCE_MIB, "非数字")
     assert bench.reconciliation_tolerances() == (
-        bench.VRAM_TOLERANCE_MIB_DEFAULT, 2,
+        bench.VRAM_TOLERANCE_MIB_DEFAULT,
+        2,
     )
 
 
@@ -1204,22 +1339,32 @@ def test_reconciliation_tolerances_env_override(monkeypatch):
 
 def _rehearsal_baseline(counts):
     return {
-        "gpu_used_mib": 1024, "gpu_total_mib": 8192, "gpu_available": True,
-        "process_counts": dict(counts), "taken_at": "2026-01-01T00:00:00Z",
+        "gpu_used_mib": 1024,
+        "gpu_total_mib": 8192,
+        "gpu_available": True,
+        "process_counts": dict(counts),
+        "taken_at": "2026-01-01T00:00:00Z",
     }
 
 
 def test_run_lifecycle_rehearsal_writes_reconcile_and_passes(tmp_path, monkeypatch):
     bench.record.write_run_meta(
-        tmp_path, {"resource_baseline": _rehearsal_baseline(
-            {"storage": 1, "replica": 2, "decision": 1})}
+        tmp_path,
+        {
+            "resource_baseline": _rehearsal_baseline(
+                {"storage": 1, "replica": 2, "decision": 1}
+            )
+        },
     )
+    monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 0)
     monkeypatch.setattr(
-        bench, "drill_run", lambda args, record_path: 0
+        bench,
+        "take_resource_snapshot",
+        lambda: _rehearsal_baseline({"storage": 1, "replica": 3, "decision": 1}),
     )
-    monkeypatch.setattr(bench, "take_resource_snapshot", lambda: _rehearsal_baseline(
-        {"storage": 1, "replica": 3, "decision": 1}))
-    bench.run_lifecycle_rehearsal(tmp_path, "node-a", tmp_path / "r.jsonl", "replica", 3)
+    bench.run_lifecycle_rehearsal(
+        tmp_path, "node-a", tmp_path / "r.jsonl", "replica", 3
+    )
     reconcile = bench.record.read_run_meta(tmp_path)["resource_reconcile"]
     assert reconcile["within_tolerance"] is True
     assert reconcile["diffs"] == []
@@ -1229,12 +1374,19 @@ def test_run_lifecycle_rehearsal_writes_reconcile_and_passes(tmp_path, monkeypat
 
 def test_run_lifecycle_rehearsal_blocks_beyond_tolerance(tmp_path, monkeypatch):
     bench.record.write_run_meta(
-        tmp_path, {"resource_baseline": _rehearsal_baseline(
-            {"storage": 1, "replica": 2, "decision": 1})}
+        tmp_path,
+        {
+            "resource_baseline": _rehearsal_baseline(
+                {"storage": 1, "replica": 2, "decision": 1}
+            )
+        },
     )
     monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 0)
-    monkeypatch.setattr(bench, "take_resource_snapshot", lambda: _rehearsal_baseline(
-        {"storage": 1, "replica": 5, "decision": 1}))
+    monkeypatch.setattr(
+        bench,
+        "take_resource_snapshot",
+        lambda: _rehearsal_baseline({"storage": 1, "replica": 5, "decision": 1}),
+    )
     with pytest.raises(bench.DrillAbort) as excinfo:
         bench.run_lifecycle_rehearsal(
             tmp_path, "node-a", tmp_path / "r.jsonl", "replica", 3
@@ -1246,12 +1398,19 @@ def test_run_lifecycle_rehearsal_blocks_beyond_tolerance(tmp_path, monkeypatch):
 
 def test_run_lifecycle_rehearsal_stops_on_restart_loop_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "_REPLICA_FORM", "mock")
-    bench.record.write_run_meta(tmp_path, {"resource_baseline": _rehearsal_baseline(
-        {"storage": 1, "replica": 2, "decision": 1})})
+    bench.record.write_run_meta(
+        tmp_path,
+        {
+            "resource_baseline": _rehearsal_baseline(
+                {"storage": 1, "replica": 2, "decision": 1}
+            )
+        },
+    )
     wait_calls = []
     monkeypatch.setattr(bench, "drill_run", lambda args, record_path: 1)
     monkeypatch.setattr(
-        bench, "wait_pod_ready",
+        bench,
+        "wait_pod_ready",
         lambda app, timeout_s=150: wait_calls.append(app) or True,
     )
     with pytest.raises(bench.DrillAbort) as excinfo:
@@ -1279,13 +1438,16 @@ def _seed_rehearsal_env(tmp_path, monkeypatch, baseline_counts, current_counts):
         tmp_path, monkeypatch, lambda run_dir, hashes: (True, "对账 ok")
     )
     restart_calls = []
-    snapshots = iter([
-        _rehearsal_baseline(baseline_counts),
-        _rehearsal_baseline(current_counts),
-    ])
+    snapshots = iter(
+        [
+            _rehearsal_baseline(baseline_counts),
+            _rehearsal_baseline(current_counts),
+        ]
+    )
     monkeypatch.setattr(bench, "take_resource_snapshot", lambda: next(snapshots))
     monkeypatch.setattr(
-        bench, "drill_run",
+        bench,
+        "drill_run",
         lambda args, record_path: restart_calls.append(args) or 0,
     )
     return restart_calls
@@ -1294,10 +1456,20 @@ def _seed_rehearsal_env(tmp_path, monkeypatch, baseline_counts, current_counts):
 def test_main_rehearsal_passes_and_writes_both_segments(tmp_path, monkeypatch):
     counts = {"storage": 1, "replica": 2, "decision": 1}
     restart_calls = _seed_rehearsal_env(tmp_path, monkeypatch, counts, counts)
-    assert bench.main([
-        "kill-storage", "node-a", "--lifecycle-rehearsal",
-        "--rehearsal-component", "replica", "--rehearsal-times", "3",
-    ]) == 0
+    assert (
+        bench.main(
+            [
+                "kill-storage",
+                "node-a",
+                "--lifecycle-rehearsal",
+                "--rehearsal-component",
+                "replica",
+                "--rehearsal-times",
+                "3",
+            ]
+        )
+        == 0
+    )
     assert len(restart_calls) == 1
     assert restart_calls[0][:4] == ["restart-loop", "node-a", "replica", "3"]
     runs = [p for p in (tmp_path / "archive").iterdir() if p.is_dir()]
@@ -1309,7 +1481,8 @@ def test_main_rehearsal_passes_and_writes_both_segments(tmp_path, monkeypatch):
 
 def test_main_rehearsal_reconcile_fail_blocks_before_acceptance(tmp_path, monkeypatch):
     restart_calls = _seed_rehearsal_env(
-        tmp_path, monkeypatch,
+        tmp_path,
+        monkeypatch,
         {"storage": 1, "replica": 2, "decision": 1},
         {"storage": 1, "replica": 5, "decision": 1},
     )
@@ -1335,8 +1508,15 @@ def test_main_without_rehearsal_skips_resource_segments(tmp_path, monkeypatch):
 
 def test_main_rehearsal_rejects_nonpositive_times(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
-        bench.main(["kill-storage", "node-a", "--lifecycle-rehearsal",
-                    "--rehearsal-times", "0"])
+        bench.main(
+            [
+                "kill-storage",
+                "node-a",
+                "--lifecycle-rehearsal",
+                "--rehearsal-times",
+                "0",
+            ]
+        )
     assert excinfo.value.code == 2
 
 
@@ -1359,9 +1539,7 @@ def test_start_sentinel_injects_expected_argv(tmp_path, monkeypatch):
     assert argv[1] == str(bench.SENTINEL_PATH)
     assert argv[argv.index("--run-dir") + 1] == str(run_dir)
     assert argv[argv.index("--run-pid") + 1] == str(os.getpid())
-    assert argv[argv.index("--bench-console") + 1] == str(
-        run_dir / "bench_console.log"
-    )
+    assert argv[argv.index("--bench-console") + 1] == str(run_dir / "bench_console.log")
     assert argv[argv.index("--metrics-url") + 1] == ""
     assert "--no-kill" in argv
     assert argv[argv.index("--startup-grace-s") + 1] == str(

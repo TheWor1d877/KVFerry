@@ -273,6 +273,7 @@ func TestConcurrentAddAndUpdate(t *testing.T) {
 		}
 	}
 }
+
 // TestFetchStatusRoundTrip 覆盖取回结果成败字段贯通（D85）：决策时写空值，
 // 回填带成败时填值重写，回填未携带（空串）时保持空值按旧口径。
 func TestFetchStatusRoundTrip(t *testing.T) {

@@ -15,7 +15,13 @@ import config
 
 TIME_FIELDS_MS = ("t_ms", "arrival_ms", "arrival_time_ms")
 TIME_FIELDS_S = ("timestamp", "arrival_time", "time", "t")
-LENGTH_FIELDS = ("n_input", "input_length", "input_tokens", "tokens", "num_input_tokens")
+LENGTH_FIELDS = (
+    "n_input",
+    "input_length",
+    "input_tokens",
+    "tokens",
+    "num_input_tokens",
+)
 SESSION_FIELDS = ("session", "session_id", "conversation_id", "trace_id")
 PREFIX_FIELDS = ("hash_ids", "block_hashes", "prefix_hash", "prefix_hashes")
 
@@ -322,14 +328,14 @@ def generate_cell(
     if request_count <= 0:
         raise ValueError("请求数必须为正数")
     if count is not None and count > available:
-        raise ValueError(
-            f"请求数 {count} 超过清洗后底稿可用请求数 {available}"
-        )
+        raise ValueError(f"请求数 {count} 超过清洗后底稿可用请求数 {available}")
 
     rng = random.Random(config.seed_for_cell(seed, cell.cell_id))
     lengths = sample_lengths(rng, cell.length_tier, request_count, token_limit)
     arrivals = scale_arrivals(base, baseline_rate, cell.load_tier, request_count)
-    session_rng = random.Random(rng.getrandbits(64))  # D25：会话随机流从主 rng 派生，同 seed 可复现
+    session_rng = random.Random(
+        rng.getrandbits(64)
+    )  # D25：会话随机流从主 rng 派生，同 seed 可复现
     session_plan = plan_sessions(session_rng, request_count)
 
     # 会话目标链（D25）：轮 1 用档内预采样值，预算截断后的释放成员保持预采样长度退为单轮
@@ -343,7 +349,9 @@ def generate_cell(
             end += 1
         members = end - index
         if members >= 2:
-            targets = _session_targets(session_rng, cell.length_tier, members, token_limit)
+            targets = _session_targets(
+                session_rng, cell.length_tier, members, token_limit
+            )
             spans[index] = targets
             planned[index : index + len(targets)] = targets
         index = end
@@ -369,22 +377,39 @@ def generate_cell(
             prev_t = arrivals[index]
             for offset, target in enumerate(targets):
                 pos = index + offset
-                t_ms = arrivals[pos] if offset == 0 else max(arrivals[pos], prev_t + 1.0)
+                t_ms = (
+                    arrivals[pos] if offset == 0 else max(arrivals[pos], prev_t + 1.0)
+                )
                 if offset == 0:
                     ids = shared_prefix[:p_first] + _take(
                         corpus_ids, body_start, target - p_first
                     )
                     text, length = _settle_round(
-                        tokenizer, ids, target, corpus_ids, body_start,
-                        lower, upper, 0,
+                        tokenizer,
+                        ids,
+                        target,
+                        corpus_ids,
+                        body_start,
+                        lower,
+                        upper,
+                        0,
                     )
                 else:
                     growth = target - targets[offset - 1]
                     delta_ids = _take(corpus_ids, cursor, growth)
-                    ids = tokenizer.encode(prev_text, add_special_tokens=False) + delta_ids
+                    ids = (
+                        tokenizer.encode(prev_text, add_special_tokens=False)
+                        + delta_ids
+                    )
                     text, length = _settle_round(
-                        tokenizer, ids, prev_len + growth, corpus_ids, body_start,
-                        lower, upper, prev_len,
+                        tokenizer,
+                        ids,
+                        prev_len + growth,
+                        corpus_ids,
+                        body_start,
+                        lower,
+                        upper,
+                        prev_len,
                     )
                     cursor += growth
                 synthetic_tokens += min(p_first, length)
@@ -462,7 +487,9 @@ def generate_cell(
         "length_tier": cell.length_tier,
         "load_tier": cell.load_tier,
         "model_tier": tier,
-        "synthetic_ratio": round(synthetic_tokens / total_tokens, 6) if total_tokens else 0.0,
+        "synthetic_ratio": round(synthetic_tokens / total_tokens, 6)
+        if total_tokens
+        else 0.0,
         "n_requests": len(requests),
         "seed": seed,
         "session_stats": session_stats,  # D25

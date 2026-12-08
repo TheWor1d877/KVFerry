@@ -230,6 +230,7 @@ def test_async_waits_for_pending_block(hub):
     _, recving = connector.get_finished(set())
     assert recving == {"r1"}
 
+
 def test_async_path_skips_rewrite_for_segment_written_blocks(hub):
     # D149 防双写（异步提交路径）：等待侧已按段写齐的块在请求级完成路径
     # 跳过整块异步提交，未写块照常提交，回调到齐后请求正常落定，已段写

@@ -1,5 +1,5 @@
 """表结构定值与扫描的单测（D28、D31、R19）：正反子表行列与纯计算列、
-T4 两键、迟滞五档扫描选档、并发上限拐点。"""
+T4 两键、迟滞五档扫描选档、并发上限拐点、对测负载 cuFile 口径（R146）。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import config
+import fetchbench
 import interbench
 import pytest
 import recompbench
@@ -466,3 +467,75 @@ def test_reverse_amplification_requires_engine(monkeypatch):
     monkeypatch.setattr(interbench, "_engine", None)
     with pytest.raises(RuntimeError):
         interbench.measure_reverse_amplification(1, 1)
+
+
+def _stub_block_file(monkeypatch, block, tmp_path):
+    # _block_source_file 命中 _BLOCK_FILES 缓存即复用，替身测量不真读块
+    # 文件内容，注入 stub 路径避免用例写真块
+    path = tmp_path / f"block-{block}.bin"
+    path.write_bytes(b"\0")
+    monkeypatch.setitem(interbench._BLOCK_FILES, block, path)
+    return path
+
+
+def test_reverse_probe_path_unchanged():
+    # R146：REVERSE_PROBE_PATH 仍取 nvme-direct，对测负载随行口径更换不换路径
+    assert interbench.REVERSE_PROBE_PATH == "nvme-direct"
+
+
+def test_reverse_load_same_source_as_t1_row():
+    # R146：对测负载与 T1 nvme-direct 行同源——同一测量函数对象，无复制实现
+    assert interbench._cufile_measure is fetchbench.measure_cufile_direct
+
+
+def test_transfer_once_nvme_direct_uses_t1_measure(monkeypatch, tmp_path):
+    # R146：nvme-direct 分支经 T1 行测量函数产生传输负载（D250 签名），
+    # 预热一轮后计单轮耗时
+    block = 1 * 1024 * 1024
+    calls = []
+
+    def fake_measure(segment_file, block_bytes, reps):
+        calls.append((Path(segment_file), block_bytes, reps))
+        return [0.25]
+
+    _stub_block_file(monkeypatch, block, tmp_path)
+    monkeypatch.setattr(interbench, "_cufile_measure", fake_measure)
+    elapsed = interbench._transfer_once("nvme-direct", 1)
+    assert elapsed == 0.25
+    assert len(calls) == 1
+    assert calls[0][0].is_file()
+    assert calls[0][1] == block
+    assert calls[0][2] == interbench._REVERSE_READ_REPS
+
+
+def test_transfer_once_nvme_direct_failure_propagates(monkeypatch, tmp_path):
+    # R146：cuFile 装载失败或装置缺失时对测失败向上传播，不静默降级
+    def failing_measure(segment_file, block_bytes, reps):
+        raise RuntimeError("libcufile 不可加载")
+
+    _stub_block_file(monkeypatch, 1 * 1024 * 1024, tmp_path)
+    monkeypatch.setattr(interbench, "_cufile_measure", failing_measure)
+    with pytest.raises(RuntimeError, match="libcufile"):
+        interbench._transfer_once("nvme-direct", 1)
+
+
+def test_decode_step_under_transfers_uses_cufile_load(monkeypatch, tmp_path):
+    # R146：反向在飞块负载经 _transfer_once(REVERSE_PROBE_PATH, ...) 走
+    # cuFile 口径，块字节与反向对测块一致
+    calls = []
+
+    def fake_measure(segment_file, block_bytes, reps):
+        calls.append(block_bytes)
+        return [1e-3]
+
+    class FakeEngine:
+        def decode_batch(self, batch, prompt_tokens):
+            return 5e-5
+
+    _stub_block_file(monkeypatch, interbench._INFIGHT_BLOCK_MIB * 1024 * 1024, tmp_path)
+    monkeypatch.setattr(interbench, "_cufile_measure", fake_measure)
+    monkeypatch.setattr(interbench, "_engine", FakeEngine())
+    ratio = interbench.measure_reverse_amplification(1, 1)
+    assert ratio == pytest.approx(1.0)
+    assert calls
+    assert set(calls) == {interbench._INFIGHT_BLOCK_MIB * 1024 * 1024}

@@ -59,7 +59,7 @@ def external_request_id(request_id: str) -> str:
     """把引擎内部请求 id 归一化到负载台 id 空间；非 cmpl 前缀原样返回。"""
     if not request_id.startswith("cmpl-"):
         return request_id
-    return _CMPL_TAIL_RE.sub("", request_id[len("cmpl-"):]).strip()
+    return _CMPL_TAIL_RE.sub("", request_id[len("cmpl-") :]).strip()
 
 
 def strip_round_prefix(request_id: str, mode: str, rep: int) -> str:
@@ -69,7 +69,7 @@ def strip_round_prefix(request_id: str, mode: str, rep: int) -> str:
     prefix = f"{mode}{rep}-"
     if not request_id.startswith(prefix):
         return request_id
-    stripped = request_id[len(prefix):]
+    stripped = request_id[len(prefix) :]
     return stripped if stripped.isdigit() else request_id
 
 

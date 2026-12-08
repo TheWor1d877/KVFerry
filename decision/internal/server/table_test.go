@@ -85,7 +85,7 @@ func readFallbackEvents(t *testing.T, path string) []fallback.Event {
 
 // TestWarmupCostsSplitFetchAndMoveRows 覆盖升温耗时的两处取值分离接线（R117）：
 // 收益里的远层取回耗时按装配期 transfer_path 行取值（rdma+hbm 装配取 rdma-hbm
-// 行），搬运耗时按升温所走 TCP 路径的 tcp-remote 行取值，近层按本机 NVMe 直读
+// 行），搬运耗时按升温所走 TCP 路径的 tcp-remote 行取值，近层按同主机 NVMe 直读
 // 行；整批字节按线性加固定开销计秒（D81）。
 // 手算（带宽 8×2^30 字节/秒，固定 5e-4）：RemoteFetchSec(1<<30) = 5e-4 +
 // 2^30 ÷ (8×2^30) = 0.1255；MoveFetchSec = 2e-4 + 2^30 ÷ (1×2^30) = 1.0002；

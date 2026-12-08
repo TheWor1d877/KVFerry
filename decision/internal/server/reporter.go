@@ -15,16 +15,11 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/api"
 )
 
-// PinSource 提供待下发的 pin 变更（D41、R25）：pin 清单由后续实施接线，先接空实现。
+// PinSource 提供随心跳下发的 pin 变更清单（D41、R25）：pin 清单经 PinSource 注入，
+// 每次心跳响应带回当前清单；实现见 PinLedger。
 type PinSource interface {
 	Pending() []*api.PinChange
 }
-
-// NoPins 是空 pin 源（R25）：不下发 pin 变更。
-type NoPins struct{}
-
-// Pending 返回空变更列表。
-func (NoPins) Pending() []*api.PinChange { return nil }
 
 // Option 注入 Reporter 依赖。
 type Option func(*Reporter)
@@ -217,10 +212,15 @@ func (r *Reporter) StreamEvents(stream api.StorageReporter_StreamEventsServer) e
 
 // Heartbeat 接收心跳清单片（D41、D48）：补登清单有而登记无的条目，该节点全部片收齐后
 // 注销登记有而清单无的条目（D54）；响应回 pin 变更（R25）与全量重报请求（D49、D47）。
+// 心跳到达即证明节点连接存活，据此驱动失联状态机恢复（D257），恢复不依赖事件流有
+// 事件可报。
 func (r *Reporter) Heartbeat(ctx context.Context, req *api.HeartbeatRequest) (*api.HeartbeatResponse, error) {
 	node := req.GetNodeId()
 	if node == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id is required")
+	}
+	if r.health != nil {
+		r.health.Reconnected(node)
 	}
 	r.reconcile(node, req)
 	resp := &api.HeartbeatResponse{}

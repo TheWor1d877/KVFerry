@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
+	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
@@ -536,7 +538,7 @@ func startServerWithRemote(t *testing.T, nodeSpec spec.KVCacheSpec, rc *remote.C
 	}
 }
 
-// TestGetBlockRemoteHit 覆盖本机未命中按环取远端命中（D50）：远端读回字节进响应并进读缓存。
+// TestGetBlockRemoteHit 覆盖本地未命中按环取远端命中（D50）：远端读回字节进响应并进读缓存。
 func TestGetBlockRemoteHit(t *testing.T) {
 	nodeSpec := baseSpec()
 	peer := &fakePeer{data: map[string][]byte{"hash-remote": bytes.Repeat([]byte{0xCD}, 64)}}
@@ -710,7 +712,7 @@ func TestSinkBlockInvokesSinkOrchestration(t *testing.T) {
 	}
 }
 
-// TestSinkBlockAcceptsUnregisteredBlock 覆盖本机无该块的受理语义（D76、D50）：
+// TestSinkBlockAcceptsUnregisteredBlock 覆盖本地无该块的受理语义（D76、D50）：
 // 端点不校验块存在性，哈希仍转交编排，响应按受理完成返回（D47）。
 func TestSinkBlockAcceptsUnregisteredBlock(t *testing.T) {
 	nodeSpec := baseSpec()
@@ -738,5 +740,99 @@ func TestSinkBlockAcceptsWithoutOrchestration(t *testing.T) {
 	}
 	if resp == nil {
 		t.Fatal("sinkblock response = nil, want acceptance")
+	}
+}
+
+// writeStorageConfig 写最小合法配置 yaml（必填五项齐），extra 追加被测键（D252-D254）。
+func writeStorageConfig(t *testing.T, extra string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "storage.yaml")
+	base := "node_id: node-1\n" +
+		"decision_endpoint: localhost:9200\n" +
+		"data_dir: /tmp/kvferry-config-test-data\n" +
+		"engine_endpoint: localhost:8000\n" +
+		"capacity_bytes: 1073741824\n"
+	if err := os.WriteFile(path, []byte(base+extra), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+// TestConfigDirectReadDefaultClosed 覆盖直读定档开关（D252）：缺省 false 关闭，
+// 显式配置 true 生效。
+func TestConfigDirectReadDefaultClosed(t *testing.T) {
+	cfg, err := config.Load(writeStorageConfig(t, ""))
+	if err != nil {
+		t.Fatalf("load default config: %v", err)
+	}
+	if cfg.DirectRead {
+		t.Error("direct_read_enabled default = true, want false")
+	}
+	cfg, err = config.Load(writeStorageConfig(t, "direct_read_enabled: true\n"))
+	if err != nil {
+		t.Fatalf("load config with direct enabled: %v", err)
+	}
+	if !cfg.DirectRead {
+		t.Error("direct_read_enabled true not applied")
+	}
+}
+
+// TestConfigSaveRateRatioValidation 覆盖 save_rate_ratio 校验（D253）：未配置取 0
+// 限速关闭，负值与超过 1 的取值装配报错，合法正值生效。
+func TestConfigSaveRateRatioValidation(t *testing.T) {
+	cfg, err := config.Load(writeStorageConfig(t, ""))
+	if err != nil {
+		t.Fatalf("load default config: %v", err)
+	}
+	if cfg.SaveRateRatio != 0 {
+		t.Errorf("save_rate_ratio default = %v, want 0 (limiter off)", cfg.SaveRateRatio)
+	}
+	for _, bad := range []string{"save_rate_ratio: -0.1\n", "save_rate_ratio: 1.5\n"} {
+		if _, err := config.Load(writeStorageConfig(t, bad)); err == nil {
+			t.Errorf("save_rate_ratio %q accepted, want error", strings.TrimSpace(bad))
+		}
+	}
+	cfg, err = config.Load(writeStorageConfig(t, "save_rate_ratio: 0.5\n"))
+	if err != nil {
+		t.Fatalf("load config with ratio 0.5: %v", err)
+	}
+	if cfg.SaveRateRatio != 0.5 {
+		t.Errorf("save_rate_ratio = %v, want 0.5", cfg.SaveRateRatio)
+	}
+}
+
+// TestConfigSaveRateRatioZeroClosesLimiter 覆盖显式配置 0 关闭限速（D253）：显式
+// 配置 0（非未配置）与未配置同效，装配不构造限速器，写入按盘能力执行。
+func TestConfigSaveRateRatioZeroClosesLimiter(t *testing.T) {
+	cfg, err := config.Load(writeStorageConfig(t, "save_rate_ratio: 0\n"))
+	if err != nil {
+		t.Fatalf("load config with explicit zero ratio: %v", err)
+	}
+	if cfg.SaveRateRatio != 0 {
+		t.Errorf("save_rate_ratio explicit zero = %v, want 0 (limiter off)", cfg.SaveRateRatio)
+	}
+}
+
+// TestConfigPinGracePeriodValidation 覆盖段 pin 超期宽限校验（D254）：缺省 30s，
+// 零、负与非时长取值装配报错，合法时长生效。
+func TestConfigPinGracePeriodValidation(t *testing.T) {
+	cfg, err := config.Load(writeStorageConfig(t, ""))
+	if err != nil {
+		t.Fatalf("load default config: %v", err)
+	}
+	if cfg.PinGracePeriod != config.DefaultPinGracePeriod {
+		t.Errorf("pin_grace_period default = %s, want %s", cfg.PinGracePeriod, config.DefaultPinGracePeriod)
+	}
+	for _, bad := range []string{"pin_grace_period: 0s\n", "pin_grace_period: -5s\n", "pin_grace_period: not-a-duration\n"} {
+		if _, err := config.Load(writeStorageConfig(t, bad)); err == nil {
+			t.Errorf("pin_grace_period %q accepted, want error", strings.TrimSpace(bad))
+		}
+	}
+	cfg, err = config.Load(writeStorageConfig(t, "pin_grace_period: 45s\n"))
+	if err != nil {
+		t.Fatalf("load config with grace 45s: %v", err)
+	}
+	if cfg.PinGracePeriod != 45*time.Second {
+		t.Errorf("pin_grace_period = %s, want 45s", cfg.PinGracePeriod)
 	}
 }

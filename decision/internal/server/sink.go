@@ -37,7 +37,7 @@ func WithSinkLog(l *telemetry.Logger) SinkOption {
 
 // SinkDispatcher 把保留决策输出的沉远层块哈希下发到存储节点 SinkBlock 端点
 // （D76）：按节点标识持有端点客户端，块哈希逐节点发出，持有该块近层副本的
-// 节点受理即执行下沉（D50），其余节点本机无该块按受理完成返回不下沉；下发
+// 节点受理即执行下沉（D50），其余节点本地无该块按受理完成返回不下沉；下发
 // 失败记日志不重试，保留查询响应不受下发耗时与失败影响。
 type SinkDispatcher struct {
 	// nodeID 是决策服务自身节点标识，随下发请求携带供链路排查，不承担目标

@@ -116,7 +116,9 @@ def test_spec_from_model_config_derives_head_dim():
 
 def test_spec_from_model_config_reports_missing_fields():
     with pytest.raises(ValueError, match="num_hidden_layers"):
-        gen.spec_from_model_config({"num_key_value_heads": 8, "head_dim": 128}, "fp16", 64, 0)
+        gen.spec_from_model_config(
+            {"num_key_value_heads": 8, "head_dim": 128}, "fp16", 64, 0
+        )
 
 
 def test_load_model_config_accepts_directory(tmp_path):
@@ -146,7 +148,9 @@ def test_load_model_config_discovers_in_model_root(tmp_path, monkeypatch):
     model_dir = tmp_path / "qwen3-1.7b"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(
-        json.dumps({"num_hidden_layers": 28, "num_key_value_heads": 8, "head_dim": 128}),
+        json.dumps(
+            {"num_hidden_layers": 28, "num_key_value_heads": 8, "head_dim": 128}
+        ),
         encoding="utf-8",
     )
     loaded, path = gen.load_model_config("Qwen/Qwen3-1.7B")
@@ -203,7 +207,10 @@ def test_render_json_contains_three_parts(capsys):
     assert exit_code == 0
     out = capsys.readouterr().out
     assert "spec-file" in out
-    assert '{"block_bytes": 7340032, "kv_precision": "fp16", "bytes_per_token": 114688, "alignment_pad": 0}' in out
+    assert (
+        '{"block_bytes": 7340032, "kv_precision": "fp16", "bytes_per_token": 114688, "alignment_pad": 0}'
+        in out
+    )
     assert "KVFERRY_DECISION_FORM_BLOCK_BYTES=7340032" in out
     assert "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN=114688" in out
     assert "KVFERRY_KV_SPEC_BLOCK_BYTES=7340032" in out
@@ -223,20 +230,37 @@ def test_cli_manual_params_missing_arg_exits_2(capsys):
 
 
 def test_cli_model_and_manual_mutually_exclusive(capsys):
-    assert gen.main(["Qwen/Qwen3-1.7B", "--layers", "28", "--kv-heads", "8", "--head-dim", "128"]) == 2
+    assert (
+        gen.main(
+            [
+                "Qwen/Qwen3-1.7B",
+                "--layers",
+                "28",
+                "--kv-heads",
+                "8",
+                "--head-dim",
+                "128",
+            ]
+        )
+        == 2
+    )
 
 
 # ---- configmap 形态与仓库 save-env 清单的一致性校验 ----
 
 
-_REPO_CONFIGMAP = _REPO_ROOT / "deploy" / "overlays" / "real" / "save-env-configmap.yaml"
+_REPO_CONFIGMAP = (
+    _REPO_ROOT / "deploy" / "overlays" / "real" / "save-env-configmap.yaml"
+)
 
 
 def test_render_configmap_shape():
     text = gen.render_configmap(_S_SPEC, "kvferry-replica-save-env", "kvferry")
     # 注释头声明生成命令、口径四项与部署前校验命令，仓库文件整体由生成器产出。
     assert "本文件是生成物，生成命令：" in text
-    assert "python3 scripts/gen_model_spec.py --verify-deploy 校验仓库清单口径一致" in text
+    assert (
+        "python3 scripts/gen_model_spec.py --verify-deploy 校验仓库清单口径一致" in text
+    )
     assert "块字节 7340032" in text
     assert "apiVersion: v1" in text
     assert "kind: ConfigMap" in text
@@ -363,35 +387,57 @@ def test_verify_deploy_values_missing_files(tmp_path):
 
 def test_cli_verify_deploy_pass_and_fail(tmp_path, capsys):
     ok_dir = _write_deploy_tree(tmp_path / "ok", 7340032)
-    assert gen.main([
-        "--verify-deploy",
-        "--deploy-dir",
-        str(ok_dir),
-        "--layers", "28",
-        "--kv-heads", "8",
-        "--head-dim", "128",
-    ]) == 0
+    assert (
+        gen.main(
+            [
+                "--verify-deploy",
+                "--deploy-dir",
+                str(ok_dir),
+                "--layers",
+                "28",
+                "--kv-heads",
+                "8",
+                "--head-dim",
+                "128",
+            ]
+        )
+        == 0
+    )
     assert "6 处落点比对通过" in capsys.readouterr().out
     bad_dir = _write_deploy_tree(tmp_path / "bad", 1048576)
-    assert gen.main([
-        "--verify-deploy",
-        "--deploy-dir",
-        str(bad_dir),
-        "--layers", "28",
-        "--kv-heads", "8",
-        "--head-dim", "128",
-    ]) == 1
+    assert (
+        gen.main(
+            [
+                "--verify-deploy",
+                "--deploy-dir",
+                str(bad_dir),
+                "--layers",
+                "28",
+                "--kv-heads",
+                "8",
+                "--head-dim",
+                "128",
+            ]
+        )
+        == 1
+    )
     assert "不一致的清单不得 apply" in capsys.readouterr().err
 
 
 def test_cli_format_spec_file(capsys):
     # --format spec-file 输出存储节点 spec JSON 单段，供清单内嵌段直接复制。
-    exit_code = gen.main([
-        "--format", "spec-file",
-        "--layers", "28",
-        "--kv-heads", "8",
-        "--head-dim", "128",
-    ])
+    exit_code = gen.main(
+        [
+            "--format",
+            "spec-file",
+            "--layers",
+            "28",
+            "--kv-heads",
+            "8",
+            "--head-dim",
+            "128",
+        ]
+    )
     assert exit_code == 0
     assert capsys.readouterr().out.strip() == (
         '{"block_bytes": 7340032, "kv_precision": "fp16", '

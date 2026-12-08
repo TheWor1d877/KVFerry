@@ -92,8 +92,8 @@ func (a *Applier) applyLocked(ev *api.StorageEvent) bool {
 			a.ix.Insert(node, ev.GetBlockHash(), r)
 		}
 	case KindEvict:
-		// evict 只注销与事件 layer 同层的登记（D47）：本机段回收的 evict(local)
-		// 不注销已下沉的远端登记（D50）；普通本机驱逐删 local 登记行为不变。
+		// evict 只注销与事件 layer 同层的登记（D47）：同主机段回收的 evict(local)
+		// 不注销已下沉的远端登记（D50）；普通本地驱逐删 local 登记行为不变。
 		if r, ok := a.ix.Lookup(node, ev.GetBlockHash()); ok && r.Layer == ev.GetLayer() {
 			a.ix.Delete(node, ev.GetBlockHash())
 		}

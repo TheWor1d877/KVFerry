@@ -6,6 +6,7 @@ import socket
 import struct
 import threading
 import time
+from pathlib import Path
 
 import fetchbench
 import pytest
@@ -182,6 +183,8 @@ def test_build_t1_refine_rounds_exhausted(monkeypatch):
 def test_build_t1_all_paths_and_min_block_direct(monkeypatch):
     fake, calls = _make_fake()
     monkeypatch.setattr(fetchbench, "measure_block", fake)
+    # D250：nvme-direct 行产出以注入测量到位为前提，行值沿用假测量
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", _fake_direct_measure())
     t1 = fetchbench.build_t1(None)
     assert set(t1) == {"dram", "nvme-direct", "nvme-staged", "tcp-loopback"}
     fit = t1["dram"]
@@ -210,6 +213,7 @@ def test_build_t1_skips_tcp_remote_without_sink(monkeypatch, capsys):
     fake, calls = _make_fake()
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     monkeypatch.setattr(fetchbench, "_REMOTE_SINK", None)
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", _fake_direct_measure())
     t1 = fetchbench.build_t1(None)
     assert "tcp-remote" not in t1
     assert set(t1) == {"dram", "nvme-direct", "nvme-staged", "tcp-loopback"}
@@ -328,6 +332,7 @@ def test_build_t1_rdma_rows_and_mr_record(monkeypatch):
     # D181：RDMA 同一轮标定单独记一次 MR 注册耗时，两条行键照常产出拟合
     fake, calls = _make_fake()
     monkeypatch.setattr(fetchbench, "measure_block", fake)
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", _fake_direct_measure())
     monkeypatch.setattr(fetchbench, "_RDMA_SINK", "10.0.0.1:4791")
     # D180：探针装配判据要求 _RDMA_MEASURE 非空；本测试以假 measure_block
     # 覆盖全路径，注入的探针测量不被触达
@@ -417,11 +422,36 @@ def _patch_probe_measure(monkeypatch, fake, rdma_measure) -> None:
     monkeypatch.setattr(fetchbench, "_RDMA_MEASURE", rdma_measure)
 
 
+def _fake_direct_measure(calls: list[tuple[Path, int, int]] | None = None):
+    # D250 注入签名：(segment_file, block_bytes, reps) -> list[float]
+    def measure(segment_file: Path, block_bytes: int, reps: int) -> list[float]:
+        if calls is not None:
+            calls.append((segment_file, block_bytes, reps))
+        center = _linear(block_bytes // fetchbench._MIB_BYTES)
+        return [center] * reps
+
+    return measure
+
+
+def _patch_direct_row(monkeypatch, fake, direct_measure) -> None:
+    # nvme-direct 走真 measure_block 经注入测量分发，其余路径走假测量（D250）
+    real_measure = fetchbench.measure_block
+
+    def measure(path, block_mib, reps=fetchbench.MEASURE_REPS):
+        if path == "nvme-direct":
+            return real_measure(path, block_mib, reps)
+        return fake(path, block_mib, reps)
+
+    monkeypatch.setattr(fetchbench, "measure_block", measure)
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", direct_measure)
+
+
 def test_soft_roce_caliber_row_in_t1(monkeypatch):
     # D180/D236：soft-roce 口径实测照常进 T1，两行 caliber 标 soft-roce，其余行不带口径
     fake, calls = _make_fake()
     rdma_calls: list[tuple[str, int]] = []
     _patch_probe_measure(monkeypatch, fake, _fake_rdma_measure(rdma_calls))
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", _fake_direct_measure())
     monkeypatch.setattr(fetchbench, "_RDMA_SINK", "127.0.0.1:4791")
     monkeypatch.setattr(fetchbench, "_RDMA_CALIBER", "soft-roce")
     monkeypatch.setattr(fetchbench, "_MR_MEASURE", lambda _bytes: 0.004)
@@ -504,3 +534,87 @@ def test_measure_rdma_without_probe_raises(monkeypatch):
     monkeypatch.setattr(fetchbench, "_MR_MEASURE", None)
     with pytest.raises(RuntimeError, match="MR 注册探针未装配"):
         fetchbench._measure_mr_registration()
+
+
+def test_direct_measure_injected_five_ladder_fit(tmp_path, monkeypatch):
+    # D241/D250：注入假测量后 nvme-direct 行按五档走注入测量，注入签名收
+    # 段文件路径与块字节；拟合与三重检查在 _calibrate_path 内执行，违规即抛错
+    calls: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(
+        fetchbench,
+        "_block_file",
+        lambda block_mib: tmp_path / f"block-{block_mib}.bin",
+    )
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", _fake_direct_measure(calls))
+    sample = fetchbench.measure_block("nvme-direct", 8, reps=3)
+    assert sample.path == "nvme-direct"
+    assert sample.elapsed_s == (_linear(8),) * 3
+    assert calls == [(tmp_path / "block-8.bin", 8 * fetchbench._MIB_BYTES, 3)]
+    fit = fetchbench.remeasure_path("nvme-direct", None)
+    assert [c[1] // fetchbench._MIB_BYTES for c in calls[1:]] == [
+        8,
+        64,
+        256,
+        1024,
+        4096,
+    ]
+    assert fit.bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-9)
+    assert fit.fixed_cost_s_median == pytest.approx(0.01, abs=1e-9)
+
+
+def test_direct_measure_without_injection_raises(tmp_path, monkeypatch):
+    # D250：定档退 pinned 未注入时直调 nvme-direct 测量报错提醒
+    monkeypatch.setattr(fetchbench, "_block_file", lambda _mib: tmp_path / "block.bin")
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", None)
+    with pytest.raises(RuntimeError, match="nvme-direct 行测量未注入"):
+        fetchbench.measure_block("nvme-direct", 8)
+
+
+def test_build_t1_direct_and_staged_rows_same_round(tmp_path, monkeypatch):
+    # D241：nvme-direct 五档与 nvme-staged 三档在同轮 build_t1_with_mr 产出
+    direct_calls: list[tuple[Path, int, int]] = []
+    fake, calls = _make_fake()
+    monkeypatch.setattr(
+        fetchbench,
+        "_block_file",
+        lambda block_mib: tmp_path / f"block-{block_mib}.bin",
+    )
+    _patch_direct_row(monkeypatch, fake, _fake_direct_measure(direct_calls))
+    t1, mr = fetchbench.build_t1_with_mr(None)
+    assert "nvme-direct" in t1
+    assert "nvme-staged" in t1
+    assert [c[1] // fetchbench._MIB_BYTES for c in direct_calls] == [
+        8,
+        64,
+        256,
+        1024,
+        4096,
+    ]
+    assert [b for p, b in calls if p == "nvme-staged"] == [8, 64, 256]
+    assert t1["nvme-direct"].bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)
+    assert mr is None
+
+
+def test_build_t1_skips_nvme_direct_unavailable(monkeypatch, capsys):
+    # D242/D250：定档退 pinned 未注入时 nvme-direct 行跳过不产出，原因打
+    # stderr，gds_mode 记 unavailable；其余行照常产出
+    fake, calls = _make_fake()
+    monkeypatch.setattr(fetchbench, "measure_block", fake)
+    monkeypatch.setattr(fetchbench, "_DIRECT_MEASURE", None)
+    monkeypatch.setattr(fetchbench, "_GDS_MODE", "unavailable")
+    t1, mr = fetchbench.build_t1_with_mr(None)
+    assert "nvme-direct" not in t1
+    assert "nvme-staged" in t1
+    assert all(path != "nvme-direct" for path, _ in calls)
+    assert mr is None
+    assert fetchbench.gds_mode() == "unavailable"
+    err = capsys.readouterr().err
+    assert "跳过 nvme-direct" in err
+    assert "定档退 pinned" in err
+
+
+def test_gds_mode_injection_and_default(monkeypatch):
+    # D242：定档三值随装配注入读出，未注入按定档退 pinned 的 unavailable 记
+    assert fetchbench.gds_mode() == "unavailable"
+    monkeypatch.setattr(fetchbench, "_GDS_MODE", "compat")
+    assert fetchbench.gds_mode() == "compat"

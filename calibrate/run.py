@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -112,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         # D180/D237：RDMA 探针装配失败（pyverbs 不可用、设备枚举为空）按缺装置
         # 跳过 RDMA 两行，原因打 stderr，其余路径照常
         _wire_rdma_probe(args)
+        # D250：装配期五级探测定档，gds 或 compat 注入 cuFile 真实现，
+        # unavailable 不注入让 nvme-direct 行跳过；定档结果随 gds_mode 落盘
+        gds_mode = _wire_direct_measure()
         print("采口径字段", file=sys.stderr)
         provenance = config.collect_provenance(
             args.engine or "",
@@ -165,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
         # 消费方（bench 的 cost_table_version、决策服务与取回组件）经
         # KVFERRY_COST_TABLE_ROOT 按版本读取，约定见 tables.py 顶部注释。
         final_dir = tables.write_version(table_root, cost_tables)
+        # D242：定档三值随 t1 表文件顶层落盘
+        _stamp_gds_mode(final_dir, gds_mode)
         print(f"落盘版本目录: {final_dir}", file=sys.stderr)
         return 0
     except Exception as exc:
@@ -205,6 +211,74 @@ def _clear_rdma_injections() -> None:
     fetchbench.set_rdma_measure(None)
     fetchbench.set_mr_measure(None)
     fetchbench.set_rdma_caliber(None)
+
+
+def _wire_direct_measure() -> str:
+    """装配期五级探测定档并注入 nvme-direct 行测量（D250）。
+
+    gds 或 compat 注入 cuFile 真实现，unavailable 不注入、该行跳过（D242）；
+    定档结果打一条提示走 stderr（logging.md 代价表节），返回定档三值随
+    gds_mode 落盘。
+    """
+    # cufile.py 为共享模块，标定命令经 connector 包路径动态引入（D250），
+    # 同 interbench 引 storage_pb2 既有做法
+    connector_dir = Path(__file__).resolve().parents[1] / "connector"
+    if str(connector_dir) not in sys.path:
+        sys.path.insert(0, str(connector_dir))
+    from kvferry_connector import cufile
+
+    mode = cufile.detect_mode()
+    reasons = cufile.probe_reasons()
+    print(
+        f"标定装配探测定档: probe_level={_probe_level(reasons)} "
+        f"mode={mode} reason={_probe_stop_reason(reasons)}",
+        file=sys.stderr,
+    )
+    fetchbench.set_gds_mode(mode)
+    if mode in (cufile.MODE_GDS, cufile.MODE_COMPAT):
+        fetchbench.set_direct_measure(fetchbench.measure_cufile_direct)
+        print(
+            f"nvme-direct 行测量已装配：cuFile 端到端，定档 {mode}（D250）",
+            file=sys.stderr,
+        )
+    else:
+        # D250：定档退 pinned 不注入、nvme-direct 行跳过；清注入不残留
+        # 上一轮装配（同 RDMA 注入清理先例）
+        fetchbench.set_direct_measure(None)
+    return mode
+
+
+def _probe_level(reasons: list[str]) -> int:
+    """探测到达的级号（D243）：停级原因携 probe_level=N，全过取 5。"""
+    for item in reasons:
+        match = re.search(r"probe_level=(\d+)", item)
+        if match:
+            return int(match.group(1))
+    return 5
+
+
+def _probe_stop_reason(reasons: list[str]) -> str:
+    """停级原因文本（D243）：全过为空串。"""
+    for item in reasons:
+        _, _, reason = item.partition("reason=")
+        if reason:
+            return reason
+    return ""
+
+
+def _stamp_gds_mode(final_dir: Path, gds_mode: str) -> None:
+    """t1 表文件顶层落定档三值（D242）：版本目录产出即补写该字段并重算
+    manifest，版本号与 sha256 校验不受影响（D29、D30）。"""
+    path = final_dir / tables.T1_FILE
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["gds_mode"] = gds_mode
+    tmp = final_dir / f"{tables.T1_FILE}.tmp"
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, path)
+    tables.rewrite_manifest(final_dir)
 
 
 class _VllmEngineClient:

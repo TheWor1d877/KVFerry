@@ -23,6 +23,28 @@ func (s *Server) AbortRead(ctx context.Context, req *api.AbortReadRequest) (*api
 }
 
 func (s *Server) releaseStaging(blockIDs []string, requestID, reason, status string) {
+	// 段 pin 释放（D246）：回执与撤读任一到达即解除，pin 表 Remove 幂等，键不存在
+	// 为无害空操作；释放失败只记日志，不改变回执受理。
+	if s.deps.Pins != nil && len(blockIDs) > 0 {
+		for _, id := range blockIDs {
+			if err := s.deps.Pins.Remove(id); err != nil {
+				s.log.Warn("segment pin release failed", telemetry.Fields{
+					NodeID:    s.deps.NodeID,
+					BlockHash: id,
+					Reason:    err.Error(),
+					Result:    "pin_remove_failed",
+				})
+			}
+		}
+		s.log.Info("segment pin released", telemetry.Fields{
+			TraceID:   telemetry.NewTraceID("segment-pin-release", requestID, reason),
+			NodeID:    s.deps.NodeID,
+			RequestID: requestID,
+			Blocks:    int64(len(blockIDs)),
+			Reason:    reason,
+			Result:    "segment_pin_released",
+		})
+	}
 	if s.deps.Cache != nil {
 		for _, id := range blockIDs {
 			s.deps.Cache.ReleaseStaging(id)

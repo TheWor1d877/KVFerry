@@ -1,0 +1,294 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
+	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
+)
+
+// TestPinLedgerPendingReflectsLatestState 覆盖账本登记与快照（D41、R25）：Pin 与
+// Unpin 更新同块期望状态，Pending 返回按哈希排序的当前清单。
+func TestPinLedgerPendingReflectsLatestState(t *testing.T) {
+	l := NewPinLedger()
+	if got := l.Pending(); len(got) != 0 {
+		t.Fatalf("empty ledger pending = %v, want none", got)
+	}
+	l.Pin("hash-b", 30)
+	l.Pin("hash-a", 60)
+	l.Unpin("hash-b")
+	want := []*storageapi.PinChange{
+		{BlockHash: "hash-a", Pinned: true, PinTtlS: 60},
+		{BlockHash: "hash-b", Pinned: false},
+	}
+	if got := l.Pending(); !reflect.DeepEqual(got, want) {
+		t.Errorf("pending = %v, want %v", got, want)
+	}
+}
+
+// TestPinLedgerConcurrentAccess 覆盖并发登记与快照不串号（D41），go test -race 下运行。
+func TestPinLedgerConcurrentAccess(t *testing.T) {
+	l := NewPinLedger()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 100; n++ {
+				l.Pin("hash-a", int64(n))
+				l.Unpin("hash-b")
+				_ = l.Pending()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := l.Pending(); len(got) != 2 {
+		t.Fatalf("pending entries = %d, want 2", len(got))
+	}
+}
+
+// TestHeartbeatDeliversPinLedgerChanges 覆盖账本经心跳响应下发（D41、R25）：
+// PinLedger 注入 Reporter 后心跳响应携带当前清单，未注入时不携带。
+func TestHeartbeatDeliversPinLedgerChanges(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"})
+	ledger := NewPinLedger()
+	ledger.Pin("hash-p", 60)
+	ledger.Unpin("hash-q")
+	client, _ := startReporter(t, rb, WithPins(ledger))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req := &storageapi.HeartbeatRequest{NodeId: "node-1", ShardIndex: 0, ShardTotal: 1}
+	resp, err := client.Heartbeat(ctx, req)
+	if err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	want := []*storageapi.PinChange{
+		{BlockHash: "hash-p", Pinned: true, PinTtlS: 60},
+		{BlockHash: "hash-q", Pinned: false},
+	}
+	if !reflect.DeepEqual(resp.GetPinChanges(), want) {
+		t.Errorf("pin changes = %v, want %v", resp.GetPinChanges(), want)
+	}
+
+	// 未注入 pin 源：响应不带变更（R25 决策只在心跳响应里回 pin 变更，无源即空）。
+	client, _ = startReporter(t, rb)
+	resp, err = client.Heartbeat(ctx, req)
+	if err != nil {
+		t.Fatalf("heartbeat without pins: %v", err)
+	}
+	if len(resp.GetPinChanges()) != 0 {
+		t.Errorf("pin changes without source = %v, want none", resp.GetPinChanges())
+	}
+}
+
+// TestQueryRegistersSessionPinChanges 覆盖会话 pin 状态差分登记（D255）：动作
+// 取回时同主机层命中块构成会话快照并登记 pin，下一轮快照缩水差分登记 release，
+// 非取回轮不更新快照，登记异步执行不阻塞响应路径。
+func TestQueryRegistersSessionPinChanges(t *testing.T) {
+	s := NewDecisionService(WithPinLedger(NewPinLedger()))
+	local := func(hashes ...string) *decisionapi.LayerBlocks {
+		blocks := make([]*decisionapi.BlockEntry, 0, len(hashes))
+		for _, hash := range hashes {
+			blocks = append(blocks, &decisionapi.BlockEntry{BlockHash: hash, NodeId: "node-1"})
+		}
+		return &decisionapi.LayerBlocks{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Blocks: blocks}
+	}
+	resp := func(action decisionapi.DecisionAction, lbs ...*decisionapi.LayerBlocks) *decisionapi.DecisionQueryResponse {
+		return &decisionapi.DecisionQueryResponse{Action: action, LayerBlocks: lbs}
+	}
+	req := &decisionapi.DecisionQueryRequest{Session: "sess-1"}
+
+	// 首轮取回命中两块：差分登记两条 pin。
+	s.registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-a", "hash-b")))
+	want := []*storageapi.PinChange{
+		{BlockHash: "hash-a", Pinned: true},
+		{BlockHash: "hash-b", Pinned: true},
+	}
+	waitFor(t, "first round pins", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
+
+	// 次轮取回只命中一块：快照缩水差分登记 release。
+	s.registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-a")))
+	want = []*storageapi.PinChange{
+		{BlockHash: "hash-a", Pinned: true},
+		{BlockHash: "hash-b", Pinned: false},
+	}
+	waitFor(t, "shrink diff", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
+
+	// 非取回轮不更新快照：账本保持不变。
+	s.registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RECOMPUTE, local("hash-c")))
+	time.Sleep(20 * time.Millisecond)
+	if got := s.pins.Pending(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("pending after recompute round = %v, want unchanged %v", got, want)
+	}
+
+	// 未注入账本时不登记，方法直接返回。
+	NewDecisionService().registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-a")))
+}
+
+// TestPinLedgerAliveEntriesStillDelivered 覆盖账本存留条目照常下发（D256）：
+// 最后变更未超保留期的条目在 Pending 里原样返回，下发语义与无清理时一致。
+func TestPinLedgerAliveEntriesStillDelivered(t *testing.T) {
+	l := NewPinLedger()
+	base := time.Unix(0, 0)
+	cur := base
+	l.now = func() time.Time { return cur }
+	l.Pin("hash-a", 60)
+	l.Unpin("hash-b")
+	cur = base.Add(29 * time.Minute)
+	want := []*storageapi.PinChange{
+		{BlockHash: "hash-a", Pinned: true, PinTtlS: 60},
+		{BlockHash: "hash-b", Pinned: false},
+	}
+	if got := l.Pending(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("pending within retention = %v, want %v", got, want)
+	}
+}
+
+// TestPinLedgerExpiredEntriesCleared 覆盖账本条目保留期清理（D256）：最后变更
+// 超过保留期的条目不再出现在 Pending，异步清除后从账本删除。
+func TestPinLedgerExpiredEntriesCleared(t *testing.T) {
+	l := NewPinLedger()
+	base := time.Unix(0, 0)
+	cur := base
+	l.now = func() time.Time { return cur }
+	l.Pin("hash-a", 60)
+	l.Unpin("hash-b")
+	cur = base.Add(31 * time.Minute)
+	if got := l.Pending(); len(got) != 0 {
+		t.Fatalf("pending after retention = %v, want none", got)
+	}
+	waitFor(t, "expired entries cleared", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return len(l.changes) == 0
+	})
+}
+
+// TestPinLedgerRenewPreventsClear 覆盖账本清除与登记刷新的竞争（D256）：清除
+// 执行体按当前时刻复核保留期，登记已刷新的条目跳过删除；两种执行顺序下同块
+// 条目最终都在账本内可下发。
+func TestPinLedgerRenewPreventsClear(t *testing.T) {
+	l := NewPinLedger()
+	base := time.Unix(0, 0)
+	cur := base
+	l.now = func() time.Time { return cur }
+	l.Pin("hash-a", 60)
+	cur = base.Add(31 * time.Minute)
+	_ = l.Pending()
+	l.Pin("hash-a", 60)
+	waitFor(t, "renewed entry deliverable", func() bool {
+		got := l.Pending()
+		return len(got) == 1 && got[0].GetBlockHash() == "hash-a" && got[0].GetPinned()
+	})
+}
+
+// TestPinSnapshotTTLSweep 覆盖快照 TTL 清理（D256）：最后登记超过 TTL 的会话
+// 快照删除，未超期的会话快照存留。
+func TestPinSnapshotTTLSweep(t *testing.T) {
+	s := NewDecisionService()
+	base := time.Unix(0, 0)
+	cur := base
+	s.pinNow = func() time.Time { return cur }
+	s.pinSnapshots["sess-old"] = &pinSnapshotEntry{blocks: map[string]struct{}{"hash-a": {}}, seen: base}
+	s.pinSnapshots["sess-new"] = &pinSnapshotEntry{blocks: map[string]struct{}{"hash-b": {}}, seen: base.Add(9 * time.Minute)}
+	cur = base.Add(11 * time.Minute)
+	s.sweepPinSnapshots()
+	if _, ok := s.pinSnapshots["sess-old"]; ok {
+		t.Fatalf("snapshot beyond ttl still present")
+	}
+	if _, ok := s.pinSnapshots["sess-new"]; !ok {
+		t.Fatalf("snapshot within ttl removed")
+	}
+}
+
+// TestPinSnapshotCapSweepOldest 覆盖快照上限清理（D256）：会话数超上限时按最后
+// 登记时刻从最旧删到上限内。
+func TestPinSnapshotCapSweepOldest(t *testing.T) {
+	s := NewDecisionService()
+	base := time.Unix(0, 0)
+	cur := base
+	s.pinNow = func() time.Time { return cur }
+	for i := 0; i < pinSnapshotCap+5; i++ {
+		session := fmt.Sprintf("sess-%05d", i)
+		s.pinSnapshots[session] = &pinSnapshotEntry{
+			blocks: map[string]struct{}{},
+			seen:   base.Add(time.Duration(i) * time.Second),
+		}
+	}
+	s.sweepPinSnapshots()
+	if len(s.pinSnapshots) != pinSnapshotCap {
+		t.Fatalf("snapshots after cap sweep = %d, want %d", len(s.pinSnapshots), pinSnapshotCap)
+	}
+	if _, ok := s.pinSnapshots["sess-00004"]; ok {
+		t.Fatalf("oldest snapshot beyond cap still present")
+	}
+	if _, ok := s.pinSnapshots["sess-00005"]; !ok {
+		t.Fatalf("snapshot within cap removed")
+	}
+}
+
+// TestPinSnapshotSweepTriggeredByRegisterPins 覆盖登记路径异步清扫接线（D256）：
+// 会话停止更新后快照过期，后续会话登记触发的异步清扫删除过期快照，新会话快照
+// 存留，账本存留条目照常下发。
+func TestPinSnapshotSweepTriggeredByRegisterPins(t *testing.T) {
+	s := NewDecisionService(WithPinLedger(NewPinLedger()))
+	base := time.Unix(0, 0)
+	// 假时钟读写分属主测程与异步清扫执行体，访问互斥防数据竞争。
+	var clockMu sync.Mutex
+	cur := base
+	s.pinNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+	local := func(hash string) *decisionapi.LayerBlocks {
+		return &decisionapi.LayerBlocks{
+			Layer:  storageapi.BlockLayer_BLOCK_LAYER_LOCAL,
+			Blocks: []*decisionapi.BlockEntry{{BlockHash: hash, NodeId: "node-1"}},
+		}
+	}
+	retrieve := func(hash string) *decisionapi.DecisionQueryResponse {
+		return &decisionapi.DecisionQueryResponse{
+			Action:      decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE,
+			LayerBlocks: []*decisionapi.LayerBlocks{local(hash)},
+		}
+	}
+	req1 := &decisionapi.DecisionQueryRequest{Session: "sess-1"}
+	req2 := &decisionapi.DecisionQueryRequest{Session: "sess-2"}
+
+	// 首轮登记：sess-1 快照落表，账本登记 pin。
+	s.registerPins(req1, retrieve("hash-a"))
+
+	// 长跑推进：sess-1 停止更新，时钟推过快照 TTL，下一会话登记触发异步清扫。
+	advance(11 * time.Minute)
+	s.registerPins(req2, retrieve("hash-b"))
+	waitFor(t, "expired snapshot swept", func() bool {
+		s.pinMu.Lock()
+		defer s.pinMu.Unlock()
+		_, ok := s.pinSnapshots["sess-1"]
+		return !ok
+	})
+	s.pinMu.Lock()
+	_, ok := s.pinSnapshots["sess-2"]
+	s.pinMu.Unlock()
+	if !ok {
+		t.Fatalf("fresh snapshot removed")
+	}
+	want := []*storageapi.PinChange{
+		{BlockHash: "hash-a", Pinned: true},
+		{BlockHash: "hash-b", Pinned: true},
+	}
+	waitFor(t, "ledger alive entries", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
+}

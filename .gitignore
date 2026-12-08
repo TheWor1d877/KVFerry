@@ -16,3 +16,6 @@ connector/build/
 # 编译产物
 storage/kvferry-storage
 storage/kvferry-storage.exe
+
+# cuFile 运行时库诊断日志
+cufile.log

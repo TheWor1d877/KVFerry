@@ -15,8 +15,9 @@ import (
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
 
-// stubTables 是表值注入桩（D27）：本机 tcp-loopback 与跨机 tcp-remote 两路径行给
-// 固定表值，其余路径缺行；每 token 时间取大值让取回账小于重算账，仲裁输出取回。
+// stubTables 是表值注入桩（D27）：同主机 tcp-loopback、跨机 tcp-remote 与直连
+// nvme-direct 三路径行给固定表值，其余路径缺行；每 token 时间取大值让取回账小于
+// 重算账，仲裁输出取回。
 type stubTables struct{}
 
 func (stubTables) FetchPath(p arbitrate.Path) (float64, float64, bool) {
@@ -25,6 +26,8 @@ func (stubTables) FetchPath(p arbitrate.Path) (float64, float64, bool) {
 		return 5e8, 2e-4, true
 	case arbitrate.PathTCPRemote:
 		return 1e8, 1e-3, true
+	case arbitrate.PathNVMeDirect:
+		return 2e8, 4e-4, true
 	}
 	return 0, 0, false
 }
@@ -73,7 +76,7 @@ func TestArbiterServiceFormNotChunkedOutputsNotRetrievable(t *testing.T) {
 }
 
 // TestArbiterServiceLocatesBlocksOutputsRetrieve 覆盖命中块定位与来源层选路：
-// 未注入装配期路径按 tcp 缺省，本机登记选 tcp-loopback 行、远端登记选 tcp-remote
+// 未注入装配期路径按 tcp 缺省，同主机登记选 tcp-loopback 行、远端登记选 tcp-remote
 // 行（D89、D183），动作输出取回且块列表按层分组携带来源节点（D68）。
 func TestArbiterServiceLocatesBlocksOutputsRetrieve(t *testing.T) {
 	ix := index.New()
@@ -104,8 +107,9 @@ func TestArbiterServiceLocatesBlocksOutputsRetrieve(t *testing.T) {
 
 // TestArbiterServicePathRowsFollowTransferPath 覆盖装配期路径行映射接线（D183）：
 // 跨机登记块按注入的 transfer_path 与拓扑选 rdma-hbm、rdma-pinned 或 tcp-remote
-// 行，本机登记块固定 tcp-loopback；映射随装配期确定，决策查询期间不重读配置
-// （D183），未注入按 tcp 缺省口径。
+// 行；未注入直连定档按 disabled 缺省（D248），同主机登记块取 tcp-loopback 行
+// （D249 的 direct 维度断言见 TestArbiterServiceDirectModeSelectsLocalRow）；
+// 映射随装配期确定，决策查询期间不重读配置（D183），未注入按 tcp 缺省口径。
 func TestArbiterServicePathRowsFollowTransferPath(t *testing.T) {
 	cases := []struct {
 		set  bool
@@ -129,9 +133,76 @@ func TestArbiterServicePathRowsFollowTransferPath(t *testing.T) {
 		if got := s.pathOfLayer(storageapi.BlockLayer_BLOCK_LAYER_REMOTE); got != c.want {
 			t.Errorf("remote path (set=%v, tp=%q, topo=%q) = %q, want %q", c.set, c.tp, c.topo, got, c.want)
 		}
+		// 未注入直连定档按 disabled 缺省（D248）：同主机登记块取 tcp-loopback 行（D249）。
 		if got := s.pathOfLayer(storageapi.BlockLayer_BLOCK_LAYER_LOCAL); got != arbitrate.PathTCPLoopback {
-			t.Errorf("local path (set=%v, tp=%q, topo=%q) = %q, want tcp-loopback", c.set, c.tp, c.topo, got)
+			t.Errorf("local path (set=%v, tp=%q, topo=%q, direct default disabled) = %q, want tcp-loopback", c.set, c.tp, c.topo, got)
 		}
+	}
+}
+
+// TestArbiterServiceDirectModeSelectsLocalRow 覆盖装配期直连定档注入的映射口径
+// （D248、D249）：注入 gds 与 compat 时同主机登记块取 nvme-direct 行，disabled
+// 注入与未注入（缺省 disabled）取 tcp-loopback 行；跨机登记块映射不变，rdma 装
+// 配下注入 gds 仍按拓扑取 rdma-hbm 行。
+func TestArbiterServiceDirectModeSelectsLocalRow(t *testing.T) {
+	cases := []struct {
+		set       bool
+		mode      arbitrate.DirectMode
+		wantLocal arbitrate.Path
+	}{
+		{set: false, wantLocal: arbitrate.PathTCPLoopback},
+		{set: true, mode: arbitrate.DirectDisabled, wantLocal: arbitrate.PathTCPLoopback},
+		{set: true, mode: arbitrate.DirectGDS, wantLocal: arbitrate.PathNVMeDirect},
+		{set: true, mode: arbitrate.DirectCompat, wantLocal: arbitrate.PathNVMeDirect},
+	}
+	for _, c := range cases {
+		q := index.NewQuerier(index.New(), index.BuildForm(arbForm()), func() bool { return false }, nil)
+		var s *ArbiterService
+		if c.set {
+			s = NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}), WithDirectMode(c.mode))
+		} else {
+			s = NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}))
+		}
+		if got := s.pathOfLayer(storageapi.BlockLayer_BLOCK_LAYER_LOCAL); got != c.wantLocal {
+			t.Errorf("local path (set=%v, mode=%q) = %q, want %q", c.set, c.mode, got, c.wantLocal)
+		}
+	}
+	// 跨机映射不随直连定档改变（D249）：gds 定档下 rdma 装配的跨机登记块仍取
+	// rdma-hbm 行。
+	q := index.NewQuerier(index.New(), index.BuildForm(arbForm()), func() bool { return false }, nil)
+	s := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}),
+		WithTransferPath(arbitrate.TransferRDMA, arbitrate.TopologyHBM), WithDirectMode(arbitrate.DirectGDS))
+	if got := s.pathOfLayer(storageapi.BlockLayer_BLOCK_LAYER_REMOTE); got != arbitrate.PathRDMAHBM {
+		t.Errorf("remote path under gds = %q, want rdma-hbm unchanged", got)
+	}
+}
+
+// TestArbiterServiceDirectModeBillsNVMeDirectRow 覆盖 gds 定档下同主机登记块的
+// 取回账按 nvme-direct 行计（D249）。手算：stub 表 nvme-direct 行带宽 2e8、固定
+// 开销 4e-4，折扣 0.8、keep 1，有效带宽 1.6e8，取回 = 4e-4 + 64 ÷ 1.6e8 ≈ 4.004e-4
+// 小于重算账（8 token × 1e-3 × 1.5 = 0.012），输出取回；disabled 定档下同块按
+// tcp-loopback 行计（2e-4 + 64 ÷ 4e8），两档账目各行其行。
+func TestArbiterServiceDirectModeBillsNVMeDirectRow(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
+	s := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}), WithDirectMode(arbitrate.DirectGDS))
+	resp := s.Decide(context.Background(), arbReq("hash-a"))
+	want := 4e-4 + 64.0/(2e8*0.8)
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("gds action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	if math.Abs(resp.GetRetrieveSec()-want) > 1e-12 {
+		t.Errorf("gds retrieve = %v, want %v billed by nvme-direct row", resp.GetRetrieveSec(), want)
+	}
+	s2 := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}), WithDirectMode(arbitrate.DirectDisabled))
+	resp = s2.Decide(context.Background(), arbReq("hash-a"))
+	want = 2e-4 + 64.0/(5e8*0.8)
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("disabled action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	if math.Abs(resp.GetRetrieveSec()-want) > 1e-12 {
+		t.Errorf("disabled retrieve = %v, want %v billed by tcp-loopback row", resp.GetRetrieveSec(), want)
 	}
 }
 
@@ -277,7 +348,7 @@ func TestArbiterServiceEnumerateRetrieveMissedUnlisted(t *testing.T) {
 }
 
 // TestArbiterServiceInflightRateShiftsCosts 覆盖请求携带的窗口聚合速率经仲裁
-// 换算进取回账（D88 快照随查询携带、D173 keep 项）：stub 表本机行带宽 5e8 字节/秒、
+// 换算进取回账（D88 快照随查询携带、D173 keep 项）：stub 表同主机行带宽 5e8 字节/秒、
 // 折扣 0.8、固定开销 2e-4，块字节 64。零值账 = 2e-4 + 64 ÷ 4e8 = 2.0016e-4；
 // 上报 500 字节/毫秒即 5e5 字节/秒，比例 1e-3，keep = 0.999，账 =
 // 2e-4 + 64 ÷ 3.996e8 ≈ 2.0016016e-4，账变大且与手算一致；零值用例锁定现状口径。

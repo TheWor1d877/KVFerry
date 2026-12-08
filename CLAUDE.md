@@ -40,6 +40,7 @@
 #### 镜像拉取与故障处理
 加速机制：Docker 拉取加速统一通过 `/etc/docker/daemon.json` 的 `registry-mirrors` 配置。公共代理不在禁止范围内。
 k8s/containerd 环境注意：k8s/containerd 不读取 `daemon.json`。镜像拉取失败时，先在宿主机执行 `docker pull`，再通过 `kind load` 导入集群，不得为清单中的镜像名添加域名前缀。 
+大镜像拉取纪律：拉取超大镜像（数 GB 以上，如 vLLM 底座）前，先把 `daemon.json` 的 `max-concurrent-downloads` 临时调小（如 3），拉完恢复。镜像站域名失效（401/超时）时第一时间清出 mirror 列表再重试，不要让 Docker 按 mirror 列表回退重拉——各大镜像层进度不共享，大层中断整层重拉叠加多 mirror 回退，曾致单镜像拉取累计消耗 80GB 流量。
 故障升级策略：若拉取问题长时间无法解决，保留当前进度并中断操作，交由用户处理。
 
 ## Issue 协作规范

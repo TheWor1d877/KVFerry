@@ -323,10 +323,7 @@ def test_layered_wait_effective_and_distributed(monkeypatch):
         ok = _orig_write(vllm_block_id, data)
         if ok:
             snapshot = b"".join(
-                bytes(
-                    value & 0xFF
-                    for value in region.tensor[vllm_block_id].tolist()
-                )
+                bytes(value & 0xFF for value in region.tensor[vllm_block_id].tolist())
                 for region in ordered
             )
 
@@ -370,9 +367,7 @@ def test_layered_wait_effective_and_distributed(monkeypatch):
     # piecewise 下逐层等待生效（D112）：剩余段 prefill 的 24 层逐层回调，
     # 层 0 的等待真实阻塞到层事件聚合齐（取回延迟 50ms > 0），出口为
     # 装配齐；decode 段走整图不回调（R75 的引擎侧形态）。
-    assert len(wait_calls) == 24, (
-        f"命中轮等待回调未逐层调用: {len(wait_calls)} 次"
-    )
+    assert len(wait_calls) == 24, f"命中轮等待回调未逐层调用: {len(wait_calls)} 次"
     records = worker.drain_layer_waits()
     assembled = [r for r in records if r.exit_type == "assembled"]
     assert assembled, f"没有装配齐出口的等待记录: {records}"
@@ -382,9 +377,7 @@ def test_layered_wait_effective_and_distributed(monkeypatch):
     # 每层等待分布落盘（D114）：按层序号逐条记录，可按层聚合分布。
     by_layer: dict[int, int] = {}
     for record in records:
-        by_layer[record.layer_no] = (
-            by_layer.get(record.layer_no, 0) + record.wait_ms
-        )
+        by_layer[record.layer_no] = by_layer.get(record.layer_no, 0) + record.wait_ms
     assert by_layer, "没有按层聚合出的等待分布"
     # 数据就绪（D64 装配回执语义）：等待期间写块真实发生，写块返回后槽位
     # 内容与传输 payload 逐字节一致（读回在写块返回时点完成，避开 decode

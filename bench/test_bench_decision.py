@@ -37,7 +37,10 @@ def _load_bench_module(name: str, filename: str):
 
 @pytest.fixture(scope="module")
 def loadgen():
-    saved = {name: sys.modules.get(name) for name in ("config", "record", "overlap_groups", "loadgen")}
+    saved = {
+        name: sys.modules.get(name)
+        for name in ("config", "record", "overlap_groups", "loadgen")
+    }
     bench_config = _load_bench_module("bench_decision_config", "config.py")
     sys.modules["config"] = bench_config
     try:
@@ -152,9 +155,7 @@ def test_start_decision_injects_round_env_and_command(
 ):
     _setup_round_root(loadgen, monkeypatch, tmp_path)
     spawned, _ = decision_stubs
-    info = loadgen.start_decision_for_round(
-        "S", "kvferry", "p0-lenshort-low", "hot", 1
-    )
+    info = loadgen.start_decision_for_round("S", "kvferry", "p0-lenshort-low", "hot", 1)
     assert info["pid"] == 61001
     assert loadgen._managed_decision == {"pid": 61001}
     run_dir = loadgen.config.round_dir("S", "kvferry", "p0-lenshort-low", "hot", 1)
@@ -172,8 +173,12 @@ def test_start_decision_injects_round_env_and_command(
     ]
     cfg = loadgen.config
     assert item["env"][cfg.ENV_DECISION_RECORD_PATH] == str(run_dir / "decision.jsonl")
-    assert item["env"][cfg.ENV_DECISION_FALLBACK_EVENT_PATH] == str(run_dir / "fallback.jsonl")
-    assert item["env"][cfg.ENV_DECISION_RETENTION_EVENT_PATH] == str(run_dir / "evict.jsonl")
+    assert item["env"][cfg.ENV_DECISION_FALLBACK_EVENT_PATH] == str(
+        run_dir / "fallback.jsonl"
+    )
+    assert item["env"][cfg.ENV_DECISION_RETENTION_EVENT_PATH] == str(
+        run_dir / "evict.jsonl"
+    )
     assert item["log_path"] == loadgen.config.logs_dir("S") / "decision-kvferry-1.log"
 
 
@@ -340,7 +345,6 @@ def test_engine_hook_skips_decision_for_group_without_dependency(
         port=8000,
         gateway="http://127.0.0.1:9000",
         engine_ports=(8001,),
-
     )
     hook = bench.make_engine_hook(plan)
     hook("native", 1)

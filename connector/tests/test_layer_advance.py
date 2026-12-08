@@ -123,9 +123,7 @@ def _real_request(request_id: str, hashes: list[bytes]) -> Request:
 
 
 def _real_blocks(block_ids: list[int]) -> KVCacheBlocks:
-    return KVCacheBlocks(
-        ([KVCacheBlock(block_id=block_id) for block_id in block_ids],)
-    )
+    return KVCacheBlocks(([KVCacheBlock(block_id=block_id) for block_id in block_ids],))
 
 
 class FakeLookup:
@@ -199,9 +197,7 @@ def _make_connector(decision_call, hooks: HookAggregator):
         KVConnectorRole.SCHEDULER,
         None,
         lookup=FakeLookup(),
-        decision=DecisionClient(
-            call=decision_call, timeout_ms=100, clock=FakeClock(0)
-        ),
+        decision=DecisionClient(call=decision_call, timeout_ms=100, clock=FakeClock(0)),
         hooks=hooks,
         clock=FakeClock(0),
         block_size=BLOCK_SIZE,
@@ -356,9 +352,7 @@ def test_layer_reading_reported_in_decision_query(hub):
     agg = HookAggregator()
     reporter = HookReporter(sink=agg.feed, clock=FakeClock(0))
     reporter.on_layer_advance(layer_no=3)
-    call = FakeDecisionCall(
-        response=_retrieve_response(tuple(h.hex() for h in hashes))
-    )
+    call = FakeDecisionCall(response=_retrieve_response(tuple(h.hex() for h in hashes)))
     connector = _make_connector(call, agg)
     request = _real_request("r1", hashes)
     connector.get_num_new_matched_tokens(request, 0)
@@ -372,9 +366,7 @@ def test_binding_roundtrip_through_registrar(hub):
     sched, table, buffer, sent, aborts, dones, clock = _make(cap=4, slots=4)
     _arm_hub(hub, registrar=SchedulerRegistrar(sched))
     hashes = _hashes(3)
-    call = FakeDecisionCall(
-        response=_retrieve_response(tuple(h.hex() for h in hashes))
-    )
+    call = FakeDecisionCall(response=_retrieve_response(tuple(h.hex() for h in hashes)))
     connector = _make_connector(call, HookAggregator())
     request = _real_request("r1", hashes)
     connector.get_num_new_matched_tokens(request, 0)
@@ -435,7 +427,9 @@ def test_layer_event_log_fields(caplog):
     # 层事件聚合完成打点字段齐全：请求 id、层号、层块数、聚合完成时刻与
     # 档位块数，打点不改变业务行为。
     lines = [
-        r.getMessage() for r in caplog.records if "kvferry layer event" in r.getMessage()
+        r.getMessage()
+        for r in caplog.records
+        if "kvferry layer event" in r.getMessage()
     ]
     assert len(lines) == 1
     line = lines[0]
@@ -464,6 +458,7 @@ def test_layer_advance_log_fields(caplog):
     assert "delta_ms=0" in lines[0]
     assert "layer_no=3" in lines[1]
     assert "delta_ms=40" in lines[1]
+
 
 # ------------------------------------------------------- 层号读数回流（D135）
 
@@ -525,9 +520,7 @@ def test_decision_query_uses_roundtrip_reading(hub):
 
     hashes = _hashes(2)
     agg = HookAggregator()
-    call = FakeDecisionCall(
-        response=_retrieve_response(tuple(h.hex() for h in hashes))
-    )
+    call = FakeDecisionCall(response=_retrieve_response(tuple(h.hex() for h in hashes)))
     _arm_hub(hub, registrar=lambda binding: None)
     connector = _make_connector(call, agg)
     connector.update_connector_output(output)
