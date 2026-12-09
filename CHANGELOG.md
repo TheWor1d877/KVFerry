@@ -6,6 +6,8 @@ CHANGLOG不要长篇大论，每个version字数控制在500字之内
 
 ## 未发布
 
+## [v0.5.0] - 2026-12-09
+
 - 发布物新增引擎副本镜像与 connector wheel：kvferry-replica（vLLM 官方底座叠加 connector）随 L3 推 GHCR 供 deploy/overlays/real 部署拉取，kvferry-connector wheel 版本号与 git tag 逐字对应，Release 正文新增全部镜像 digest 清单节
 
 ## [v0.4.0] - 2026-12-08
