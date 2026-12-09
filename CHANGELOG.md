@@ -6,6 +6,8 @@ CHANGLOG不要长篇大论，每个version字数控制在500字之内
 
 ## 未发布
 
+- 发布物新增引擎副本镜像与 connector wheel：kvferry-replica（vLLM 官方底座叠加 connector）随 L3 推 GHCR 供 deploy/overlays/real 部署拉取，kvferry-connector wheel 版本号与 git tag 逐字对应，Release 正文新增全部镜像 digest 清单节
+
 ## [v0.4.0] - 2026-12-08
 
 - GDS 直连路径模块与行映射变更（D241-D256、R143-R148）：模块文档 13.0~13.3 与架构图入库，同主机登记块按装配期定档映射 nvme-direct 或 tcp-loopback 行（D91、R63、D183、D236 随改），cuFile 探测定档、connector 直连读通道、标定两口径、存储段 pin、决策快照与账本生命周期一并实现

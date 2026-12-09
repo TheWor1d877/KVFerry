@@ -9,10 +9,11 @@
 | 存储节点 | `ghcr.io/thewor1d877/kvferry/kvferry-storage` | `deploy/Dockerfile.storage` |
 | 决策服务 | `ghcr.io/thewor1d877/kvferry/kvferry-decision` | `deploy/Dockerfile.decision` |
 | 网关 | `ghcr.io/thewor1d877/kvferry/kvferry-gateway` | `deploy/Dockerfile.gateway` |
+| 引擎副本 | `ghcr.io/thewor1d877/kvferry/kvferry-replica` | `deploy/Dockerfile.replica` |
 
 - 镜像名固定，仓库内任何文件不写私有镜像站域名；Dockerfile 基础镜像写官方短名，拉取加速由宿主 docker daemon 的 `registry-mirrors` 处理。
 - 开发镜像用与仓库清单一致的版本标签；候选镜像打 `sha-<7 位短 sha>` 标签供人工复现；发布清单只用 `@sha256`。
-- 网关镜像由 `deploy/Dockerfile.gateway` 构建，三组件镜像同版本发布，不允许清单内镜像版本不一致。
+- 网关镜像由 `deploy/Dockerfile.gateway` 构建，四组件镜像同版本发布，不允许清单内镜像版本不一致；`install.yaml` 渲染只覆盖三组件 digest，引擎副本镜像供 `deploy/overlays/real` 部署拉取，不进 install.yaml。
 
 ## 构建与候选
 
@@ -32,6 +33,7 @@ docker build -f deploy/Dockerfile.storage \
 |---|---|
 | `install.yaml` | 单文件安装清单，三组件镜像用 `@sha256` digest 引用 |
 | `SHA256SUMS` | install.yaml 的校验和 |
+| `kvferry-connector-*.whl` | connector wheel，版本号与 git tag 逐字对应（不带 v） |
 | `CHANGELOG.md` | 版本条目随 Release 发布 |
 
 - `install.yaml` 由 kustomize 渲染产出：`deploy/kustomization.yaml` 的 `images:` 覆盖三组件镜像引用为对应 digest。组件 YAML 里的镜像标签不手改。
@@ -78,7 +80,7 @@ L3 流程：
 
 1. push tag `vX.Y.Z` 触发 `release.yml`。
 2. 门禁 job 对 tag 指向的 commit 重跑 L2 全量验证；验证实体以 L2 落地结果为准，L2 实现时回填本节。不通过则 workflow 失败，人工删 tag。
-3. 通过后构建三组件镜像并推 `:vX.Y.Z`，渲染 `install.yaml`（digest 引用），生成 `SHA256SUMS`。
+3. 通过后构建四组件镜像并推 `:vX.Y.Z`，构建 connector wheel，渲染 `install.yaml`（digest 引用），生成 `SHA256SUMS`。
 4. 建 GitHub Release，正文取 CHANGELOG 该版本标题下的段落，附件传发布物。
 
 ## CHANGELOG

@@ -1,7 +1,8 @@
 # L3 发布：push tag vX.Y.Z 触发。先对 tag commit 重跑 L2 全量验证（路径 C，
-# .github/PIPELINE.md），通过后构建三组件镜像推 GHCR（tag 与镜像 tag 逐字一致，
-# CLAUDE.md 版本规范），kustomization images 改写为 @sha256 digest 渲染
-# install.yaml，建 Release 并上传发布物（docs/RELEASE.md）。
+# .github/PIPELINE.md），通过后构建四组件镜像推 GHCR（tag 与镜像 tag 逐字一致，
+# CLAUDE.md 版本规范），构建 connector wheel，kustomization images 改写为
+# @sha256 digest 渲染 install.yaml，建 Release 传发布物并在正文列全部镜像
+# digest（docs/RELEASE.md）。
 name: Release
 
 on:
@@ -20,7 +21,7 @@ jobs:
   release:
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
       packages: write
@@ -52,7 +53,7 @@ jobs:
       - name: Build and push images
         run: |
           set -e
-          for img in kvferry-storage kvferry-decision kvferry-gateway; do
+          for img in kvferry-storage kvferry-decision kvferry-gateway kvferry-replica; do
             dockerfile="deploy/Dockerfile.${img#kvferry-}"
             docker build -f "$dockerfile" --build-arg VERSION="$TAG" \
               -t "$REGISTRY/$OWNER/kvferry/$img:$TAG" .
@@ -66,6 +67,8 @@ jobs:
               --format '{{index .RepoDigests 0}}'
           done > /tmp/digests.txt
           test "$(wc -l < /tmp/digests.txt)" -eq 3
+          docker image inspect "$REGISTRY/$OWNER/kvferry/kvferry-replica:$TAG" \
+            --format '{{index .RepoDigests 0}}' > /tmp/replica-digest.txt
 
       - name: Render install.yaml with digests
         run: |
@@ -95,9 +98,26 @@ jobs:
       - name: Checksums
         run: sha256sum install.yaml > SHA256SUMS
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build connector wheel
+        run: |
+          pip install build
+          python -m build connector/ --wheel --outdir dist/
+          test "$(ls dist/*.whl | wc -l)" -eq 1
+
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$TAG" --title "$TAG" --notes-file release-notes.md \
-            install.yaml SHA256SUMS
+          cat release-notes.md > release-body.md
+          echo "" >> release-body.md
+          echo "## 镜像" >> release-body.md
+          echo "" >> release-body.md
+          cat /tmp/digests.txt /tmp/replica-digest.txt | while read -r ref; do
+            echo "- \`$ref\`" >> release-body.md
+          done
+          gh release create "$TAG" --title "$TAG" --notes-file release-body.md \
+            install.yaml SHA256SUMS dist/*.whl

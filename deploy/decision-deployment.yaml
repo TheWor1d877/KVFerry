@@ -22,7 +22,7 @@ spec:
       containers:
         - name: kvferry-decision
           # 版本标签与仓库 git tag 逐字一致（CLAUDE.md 版本规范）。
-          image: ghcr.io/thewor1d877/kvferry/kvferry-decision:v0.2.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-decision:v0.5.0
           imagePullPolicy: IfNotPresent
           args:
             - "-listen"
