@@ -63,7 +63,7 @@ spec:
         # 配置渲染（D210）：以调度节点名替换 node_id 占位符，spec.json 原样
         # 复制；渲染以 root 执行，产物 0644 供主容器用户读。
         - name: render-config
-          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.5.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.4.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -84,7 +84,7 @@ spec:
       containers:
         - name: kvferry-storage
           # 版本标签与仓库 git tag 逐字一致（CLAUDE.md 版本规范）。
-          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.5.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.4.0
           imagePullPolicy: IfNotPresent
           args:
             - "--config"
