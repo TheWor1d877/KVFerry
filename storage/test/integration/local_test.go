@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -13,8 +14,13 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
+	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
+	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
+	"github.com/TheWor1d877/KVFerry/storage/internal/server"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
+	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 	"github.com/TheWor1d877/KVFerry/storage/test/node"
 )
 
@@ -208,6 +214,56 @@ func TestManifestReportMatchesSnapshot(t *testing.T) {
 	}
 }
 
+// TestS1AdminPrimitivesListDeleteStats 覆盖 S1 管理原语（D276、D277）：写两块后
+// 按前缀列出命中两条，释放一块后列出少一、Lookup 未命中、统计登记块数减一。
+// 管理端点装配在 kvferry-storage 的 main 包，跨包不可复用，本用例直接断言
+// 段层原语。
+func TestS1AdminPrimitivesListDeleteStats(t *testing.T) {
+	kv := spec.KVCacheSpec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
+	st, err := segment.Open(t.TempDir(), "node-1", kv, 256*8, segment.Options{
+		Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+	})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	data := make([]byte, 64)
+	for _, h := range []string{"aa01", "aa02"} {
+		if _, _, err := st.Put(h, data); err != nil {
+			t.Fatalf("put %s: %v", h, err)
+		}
+	}
+
+	before, err := st.ListByPrefix("aa", "", 0)
+	if err != nil {
+		t.Fatalf("list before: %v", err)
+	}
+	if len(before) != 2 {
+		t.Fatalf("list before = %d, want 2", len(before))
+	}
+
+	if _, ok := st.DropBlock("aa01", segment.ReasonExplicitRelease); !ok {
+		t.Fatal("drop aa01 = false, want true")
+	}
+
+	after, err := st.ListByPrefix("aa", "", 0)
+	if err != nil {
+		t.Fatalf("list after: %v", err)
+	}
+	if len(after) != 1 || after[0].BlockHash != "aa02" {
+		t.Fatalf("list after = %+v, want only aa02", after)
+	}
+	if _, _, _, ok := st.Lookup("aa01"); ok {
+		t.Error("lookup aa01 after drop = found, want false")
+	}
+	stats := st.Stats()
+	if stats.RegisteredBlocks != 1 || stats.UsedSegments != 1 {
+		t.Errorf("stats after drop registered/blocks = %d/%d, want 1/1",
+			stats.RegisteredBlocks, stats.UsedSegments)
+	}
+}
+
 // TestSnapshotReloadMatchesSegmentHeads 覆盖快照重启加载后位图与段头逐段一致（D49）。
 func TestSnapshotReloadMatchesSegmentHeads(t *testing.T) {
 	n := startNode(t, nil)
@@ -231,4 +287,229 @@ func TestSnapshotReloadMatchesSegmentHeads(t *testing.T) {
 		}
 	}
 	_ = spec.KVCacheSpec{}
+}
+
+type integrationClock struct {
+	t time.Time
+}
+
+func (c *integrationClock) Now() time.Time          { return c.t }
+func (c *integrationClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
+
+// TestBlockTTLSweepReleases 覆盖块 TTL 端到端（D278）：写入后推进时钟到期，
+// 扫描释放块，列表与查询回到空。
+func TestBlockTTLSweepReleases(t *testing.T) {
+	clock := &integrationClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	kv := spec.KVCacheSpec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
+	store, err := segment.Open(t.TempDir(), "node-1", kv, 256*16, segment.Options{
+		Log:      telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+		Now:      clock.Now,
+		BlockTTL: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer store.Close()
+
+	if _, _, err := store.Put("aa01", make([]byte, 64)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	clock.Advance(30 * time.Second)
+	released := store.SweepExpired(clock.Now())
+	if len(released) != 1 || released[0] != "aa01" {
+		t.Fatalf("released = %v, want [aa01]", released)
+	}
+	blocks, err := store.ListByPrefix("", "", 0)
+	if err != nil || len(blocks) != 0 {
+		t.Fatalf("blocks after sweep = %+v, err = %v, want empty", blocks, err)
+	}
+	if _, _, _, ok := store.Lookup("aa01"); ok {
+		t.Error("lookup after sweep = hit, want miss")
+	}
+}
+
+// TestBlockTTLRestartRecountsFromStartup 覆盖重启重算（D278）：关闭重开后块仍在，
+// TTL 从启动时刻重新起算，满一个周期后才释放。
+func TestBlockTTLRestartRecountsFromStartup(t *testing.T) {
+	dir := t.TempDir()
+	clock := &integrationClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	kv := spec.KVCacheSpec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
+	opts := segment.Options{
+		Log:      telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+		Now:      clock.Now,
+		BlockTTL: 30 * time.Second,
+	}
+	first, err := segment.Open(dir, "node-1", kv, 256*16, opts)
+	if err != nil {
+		t.Fatalf("open first: %v", err)
+	}
+	if _, _, err := first.Put("aa01", make([]byte, 64)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first: %v", err)
+	}
+
+	clock.Advance(time.Hour)
+	second, err := segment.Open(dir, "node-1", kv, 256*16, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer second.Close()
+
+	if released := second.SweepExpired(clock.Now()); len(released) != 0 {
+		t.Fatalf("released = %v right after restart, want none", released)
+	}
+	blocks, err := second.ListByPrefix("", "", 0)
+	if err != nil || len(blocks) != 1 || blocks[0].BlockHash != "aa01" {
+		t.Fatalf("blocks after restart = %+v, err = %v, want aa01", blocks, err)
+	}
+
+	clock.Advance(30 * time.Second)
+	released := second.SweepExpired(clock.Now())
+	if len(released) != 1 || released[0] != "aa01" {
+		t.Fatalf("released = %v, want [aa01]", released)
+	}
+}
+
+// migrateNode 是进程内远端迁移用例的存储节点：真 segment.Store 加 bufconn gRPC。
+type migrateNode struct {
+	nodeID string
+	store  *segment.Store
+	client api.BlockStoreClient
+	gsrv   *grpc.Server
+	conn   *grpc.ClientConn
+}
+
+func startMigrateNode(t *testing.T, nodeID string, kv spec.KVCacheSpec) *migrateNode {
+	t.Helper()
+	store, err := segment.Open(t.TempDir(), nodeID, kv, 256*16, segment.Options{Log: telemetry.New()})
+	if err != nil {
+		t.Fatalf("open segment store: %v", err)
+	}
+	lis := bufconn.Listen(1 << 20)
+	gsrv := grpc.NewServer(grpc.MaxRecvMsgSize(2 << 20))
+	api.RegisterBlockStoreServer(gsrv, server.New(server.Deps{
+		NodeID:          nodeID,
+		Store:           store,
+		Cache:           cache.New(0),
+		NodeSpec:        kv,
+		MaxMessageBytes: 1 << 20,
+		Ready:           func() bool { return true },
+		Log:             telemetry.New(),
+	}))
+	go func() { _ = gsrv.Serve(lis) }()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("dial node %s: %v", nodeID, err)
+	}
+	n := &migrateNode{
+		nodeID: nodeID,
+		store:  store,
+		client: api.NewBlockStoreClient(conn),
+		gsrv:   gsrv,
+		conn:   conn,
+	}
+	t.Cleanup(func() {
+		_ = n.conn.Close()
+		n.gsrv.Stop()
+		_ = n.store.Close()
+	})
+	return n
+}
+
+// TestRemoteMigrationMovesOwnedBlocks 覆盖进程内三存储节点完成一次迁移（D282）：
+// 旧成员 2、新成员 3，旧环归属本地且新副本不含本地的块迁到新节点，旧节点副本
+// 回收，新节点可读回。
+func TestRemoteMigrationMovesOwnedBlocks(t *testing.T) {
+	kv := spec.KVCacheSpec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8}
+	a := startMigrateNode(t, "mig-a", kv)
+	b := startMigrateNode(t, "mig-b", kv)
+	c := startMigrateNode(t, "mig-c", kv)
+	prev := remote.NewRing([]string{"mig-a", "mig-b"}, nil)
+	next := remote.NewRing([]string{"mig-a", "mig-b", "mig-c"}, nil)
+
+	var hashes []string
+	for i := 0; i < 20000 && len(hashes) < 2; i++ {
+		hash := fmt.Sprintf("migrate-hash-%d", i)
+		if prev.Pick(hash) != "mig-a" {
+			continue
+		}
+		owned := false
+		for _, replica := range next.Replicas(hash, 1) {
+			if replica == "mig-a" {
+				owned = true
+			}
+		}
+		if !owned {
+			hashes = append(hashes, hash)
+		}
+	}
+	if len(hashes) < 2 {
+		t.Fatalf("migration candidates = %v, want at least 2", hashes)
+	}
+	want := map[string][]byte{}
+	for i, hash := range hashes {
+		data := bytes.Repeat([]byte{byte(i%200 + 1)}, 64)
+		want[hash] = data
+		if _, _, err := a.store.Put(hash, data); err != nil {
+			t.Fatalf("seed %s: %v", hash, err)
+		}
+	}
+
+	byID := map[string]*migrateNode{"mig-a": a, "mig-b": b, "mig-c": c}
+	dial := func(addr string) (api.BlockStoreClient, func() error, error) {
+		n, ok := byID[addr]
+		if !ok {
+			return nil, nil, fmt.Errorf("unknown remote node %s", addr)
+		}
+		return n.client, func() error { return nil }, nil
+	}
+	cl := remote.New(remote.Options{
+		NodeID:            "engine-node",
+		Nodes:             []string{"mig-a", "mig-b", "mig-c"},
+		NodeSpec:          kv,
+		Dial:              dial,
+		ReplicationFactor: 1,
+	})
+	defer func() { _ = cl.Close() }()
+
+	stats := remote.Migrate(context.Background(), remote.MigrateOptions{
+		NodeID:            "mig-a",
+		PrevRing:          prev,
+		NewRing:           next,
+		ReplicationFactor: 1,
+		Blocks:            a.store.RegisteredHashes,
+		GetLocal: func(hash string) ([]byte, bool) {
+			data, _, err := a.store.Get(hash)
+			return data, err == nil
+		},
+		Drop: func(hash string) {
+			a.store.DropBlock(hash, segment.ReasonRebalance)
+		},
+		Put:         cl.PutBlock,
+		Concurrency: 4,
+		Retries:     3,
+		BackoffBase: time.Millisecond,
+		Log:         telemetry.New(),
+	})
+	if stats.Pushed != int64(len(hashes)) || stats.Retained != 0 {
+		t.Fatalf("migration stats = %+v, want pushed=%d", stats, len(hashes))
+	}
+	for _, hash := range hashes {
+		if _, _, err := a.store.Get(hash); err == nil {
+			t.Errorf("old owner still serves %s after migration", hash)
+		}
+		got, ok := cl.GetRemote(context.Background(), hash)
+		if !ok || !bytes.Equal(got, want[hash]) {
+			t.Errorf("new replica read %s = ok %v", hash, ok)
+		}
+		resp, err := c.client.GetBlock(context.Background(), &api.GetBlockRequest{BlockHash: hash, Spec: &api.KVSpec{BlockBytes: kv.BlockBytes, KvPrecision: kv.KVPrecision, BytesPerToken: kv.BytesPerToken}})
+		if err != nil || !bytes.Equal(resp.GetBlockData(), want[hash]) {
+			t.Errorf("new node direct get %s = err %v", hash, err)
+		}
+	}
 }

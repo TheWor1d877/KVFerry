@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import grpc
 
 from . import storage_pb2
+from .config import build_storage_channel
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +39,7 @@ class KVSpec:
 
 def build_channel(address: str) -> grpc.Channel:
     """按 D144 构造 PutBlock 通道：发送与接收消息上限 64 MiB。"""
-    options = [
-        ("grpc.max_send_message_length", MAX_PUT_MESSAGE_BYTES),
-        ("grpc.max_receive_message_length", MAX_PUT_MESSAGE_BYTES),
-    ]
-    return grpc.insecure_channel(address, options=options)
+    return build_storage_channel(address, None)
 
 
 class GrpcPutBlockClient:
@@ -53,8 +50,10 @@ class GrpcPutBlockClient:
         channel: grpc.Channel,
         timeout_ms: int = 5000,
         call: Callable[..., object] | None = None,
+        metadata: Sequence[tuple[str, str]] | None = None,
     ) -> None:
         self._timeout = timeout_ms / 1000.0
+        self._metadata = tuple(metadata or ())
         if call is not None:
             self._stub = call
         else:
@@ -79,7 +78,10 @@ class GrpcPutBlockClient:
             pin=False,
         )
         try:
-            self._stub(request, timeout=self._timeout)
+            if self._metadata:
+                self._stub(request, timeout=self._timeout, metadata=self._metadata)
+            else:
+                self._stub(request, timeout=self._timeout)
         except grpc.RpcError:
             logger.warning(
                 "kvferry put rpc block_id=%s bytes=%d result=rpc_error",

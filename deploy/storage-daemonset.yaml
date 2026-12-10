@@ -39,6 +39,28 @@ data:
     probe_interval_s: 30
     probe_fail_threshold: 3
     probe_success_threshold: 3
+    # 安全配置（D283、D285）：auth_required 开启后 gRPC 与管理面校验
+    # authorization: Bearer <token>，token 到租户的映射从 auth_tokens_file 读入；
+    # 白名单为空时启动报错。auth_required 缺省 false，不校验 token 也不计配额。
+    auth_required: false
+    auth_tokens_file: /etc/kvferry/auth/tokens.yaml
+    # 节点互调 token（D283）：auth_required=true 时远端副本读写携带该 token，
+    # 须同时写进 tokens.yaml 的白名单。
+    remote_token: ""
+    # 远端块服务成员（D281、D282）：单节点部署留空，多节点按存储机地址填入后
+    # 副本数与成员变化迁移才生效。
+    remote_nodes: []
+    remote_replication_factor: 1
+    # 租户驻留字节上限，键为租户名，值为非负整数；未列出的租户不计配额。
+    tenant_quotas: {}
+    # mTLS 三项（D283）：证书、私钥、CA 同配或全空；全空保持明文。
+    # 配置后挂载 kvferry-storage-tls Secret 的 tls.crt、tls.key、ca.crt：
+    #   tls_cert_file: /etc/kvferry/tls/tls.crt
+    #   tls_key_file: /etc/kvferry/tls/tls.key
+    #   tls_ca_file: /etc/kvferry/tls/ca.crt
+    tls_cert_file: ""
+    tls_key_file: ""
+    tls_ca_file: ""
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -91,9 +113,14 @@ spec:
             - "/etc/kvferry/config.yaml"
             - "--spec-file"
             - "/etc/kvferry/spec.json"
+            - "--admin-listen"
+            - ":9102"
           ports:
             - containerPort: 9100
               name: grpc
+            - containerPort: 9102
+              name: admin
+              hostPort: 9102
           volumeMounts:
             - name: config-out
               mountPath: /etc/kvferry
@@ -101,6 +128,14 @@ spec:
             - name: data-dir
               # 数据大文件、段清单快照与 pin 清单都落此目录（D43、D49、R34）。
               mountPath: /var/lib/kvferry
+            # 可选安全 Secret（D283）：缺失时挂载为空目录，不阻塞启动；
+            # auth_required=false 时缺 tokens.yaml 按空白名单处理。
+            - name: auth-tokens
+              mountPath: /etc/kvferry/auth
+              readOnly: true
+            - name: tls
+              mountPath: /etc/kvferry/tls
+              readOnly: true
           resources:
             requests:
               memory: "256Mi"
@@ -121,6 +156,17 @@ spec:
           hostPath:
             path: /var/lib/kvferry
             type: DirectoryOrCreate
+        # 可选 Secret（D283）：由部署方创建，键 tokens.yaml；缺失时 optional
+        # 让挂载为空目录，Pod 仍能启动。
+        - name: auth-tokens
+          secret:
+            secretName: kvferry-storage-auth
+            optional: true
+        # 可选 Secret（D283）：键 tls.crt、tls.key、ca.crt；缺失时同上。
+        - name: tls
+          secret:
+            secretName: kvferry-storage-tls
+            optional: true
       tolerations:
         # 存储节点与引擎副本同机，容忍控制面污点以便全机覆盖。
         - key: node-role.kubernetes.io/control-plane

@@ -60,10 +60,12 @@ nvme-direct 行测量注入与跳行（D242、D250）：定档 gds 或 compat �
 | 清单重报         | info/warn | node_id、spec、entries、duration_ms、reason、result                           |
 | 写入完成         | info      | trace_id、node_id、block_hash、segment_seq、bytes、result、layer              |
 | 写入拒收         | warn      | trace_id、node_id、block_hash、bytes、reason、result                          |
+| 读回命中         | info      | trace_id、node_id、block_hash、segment_seq、bytes、result、layer、duration_ms |
 | 读回返回         | info      | trace_id、node_id、block_hash、segment_seq、bytes、result、layer、duration_ms |
 | 读回失败         | warn      | trace_id、node_id、block_hash、reason、result、layer、duration_ms             |
+| 批量查询         | info      | trace_id、node_id、count、found、missing、result、duration_ms                 |
 | 段校验失败       | error     | node_id、block_hash、segment_seq、reason、result                              |
-| 驱逐             | info      | node_id、block_hash、segment_seq、reason、watermark_pct、result               |
+| 驱逐             | info      | node_id、block_hash、segment_seq、reason、result、layer、duration_ms          |
 | 下沉             | info/warn | node_id、block_hash、target、bytes、duration_ms、reason、result、layer        |
 | 下沉受理         | info      | trace_id、node_id、block_hash、duration_ms、result                            |
 | 心跳             | info/warn | node_id、shard_index、reason、result                                          |
@@ -84,6 +86,8 @@ nvme-direct 行测量注入与跳行（D242、D250）：定档 gds 或 compat �
 | 盘故障恢复       | info      | node_id、state_from、state_to、result                                         |
 
 `spec` 是口径四项的紧凑描述（block_bytes、precision、bytes_per_token、alignment_pad），启动四处打点必带；`result` 区分读回五类去向（hit_nvme、hit_cache、hit_remote、failed 与对账结果），命中率分层统计从这里聚合；pin 配额回收并入 pin 变更打点，事件流首次补传完成前跳过的心跳并入心跳打点（reason 记等待补传）。同一请求的完成与拒收打点经 trace_id 关联。缓冲覆盖打点只在被覆盖事件未确认时打（覆盖已确认事件不产生续传缺口），seq 记被覆盖事件序号，单次覆盖一条即区间起止，count 记覆盖条数。
+
+写入完成的 result 取 saved 或 existing，新写记 saved，覆写记 existing。读回命中是独立打点，命中本地缓存与 NVMe 时 layer 记 local，命中远端时 layer 记 remote，result 固定 hit。批量查询一次批量只打一条，count 记本次请求块数，found 与 missing 记命中与未命中块数，result 取 hit、partial、miss。段校验失败打点覆盖 crc 不符与块缺失，result 取 crc_mismatch 或 missing。驱逐打点带触发原因与摘键到释放的耗时，reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch、explicit_release、ttl_expired。
 
 暂存三源释放打点（D182、D184）：暂存由回执、撤读、rkey 超期三源任一到达即释放，回执与撤读共用同一打点位置，result 固定 staging_released，reason 区分 read_complete 与 read_abort，blocks 记本次释放块数，state_to 记回执携带的完成状态（撤读通知不带）；rkey 超期释放打点由暂存清扫周期任务输出，有释放才打，result 固定 staging_expired，过程级打点不带 trace_id 与 node_id。两类打点的 staging_bytes 记暂存驻留字节，staging_pct 记暂存占读缓存的比例上限（rdma_staging_pin_pct 配置值），不是当前占用百分比。批量查询打点在暂存启用时带两类读数，有块到比例上限延迟回地址时 reason 记 staging_deferred（D182），这些块本次按未命中返回、决策走重算（D184）。盘故障翻转与恢复打点由盘路径探测循环输出（D190）：result 取 flip_not_serving 与 restored_serving，state_from 与 state_to 记 serving 与 not_serving 前后值，翻转打点 reason 记探测失败原因，打点只在状态变化时输出，探测计数走盘路径探测计数指标。
 
@@ -166,7 +170,8 @@ RDMA 路径行选择与升温路径（D183、R117）：跨机登记块的取回�
 | frame_type          | 记数据通道帧类型                           |
 | conn_id             | 记数据通道连接标识                         |
 | hit、miss           | 记批量查询命中与未命中块数                 |
-| count               | 记事件缓冲覆盖条数                         |
+| found、missing      | 记批量查询命中与未命中块数                 |
+| count               | 记批量查询总块数或事件缓冲覆盖条数         |
 | blocks              | 记批级聚合块数                             |
 | node_count          | 记环成员节点数                             |
 | segments            | 记段总数                                   |

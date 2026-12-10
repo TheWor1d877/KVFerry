@@ -86,6 +86,36 @@ func (r *Ring) Pick(blockHash string) string {
 	return r.owner[r.keys[i]]
 }
 
+// Replicas 按键返回顺时针收集的 n 个不同物理节点（D281）：n 不大于 1 时结果与
+// Pick 一致；n 大于节点数时返回去重后的全部节点，顺序取环上首次出现的顺序；
+// 空环返回空。
+func (r *Ring) Replicas(blockHash string, n int) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.keys) == 0 {
+		return nil
+	}
+	h := hashKey(blockHash)
+	start := sort.Search(len(r.keys), func(i int) bool { return r.keys[i] >= h })
+	if start == len(r.keys) {
+		start = 0
+	}
+	if n <= 1 {
+		return []string{r.owner[r.keys[start]]}
+	}
+	out := make([]string, 0, n)
+	seen := make(map[string]struct{}, n)
+	for off := 0; off < len(r.keys) && len(out) < n; off++ {
+		node := r.owner[r.keys[(start+off)%len(r.keys)]]
+		if _, ok := seen[node]; ok {
+			continue
+		}
+		seen[node] = struct{}{}
+		out = append(out, node)
+	}
+	return out
+}
+
 // Nodes 返回环成员列表副本（D50）。
 func (r *Ring) Nodes() []string {
 	r.mu.RLock()

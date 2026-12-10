@@ -107,13 +107,24 @@ type testNode struct {
 
 func startTestNode(t *testing.T, nodeID string, nodeSpec spec.KVCacheSpec, capacity int64, rc *remote.Client) *testNode {
 	t.Helper()
+	return startTestNodeWithInterceptor(t, nodeID, nodeSpec, capacity, rc, nil)
+}
+
+// startTestNodeWithInterceptor 在测试节点服务端挂一元拦截器：鉴权用例用它校验
+// 节点互调携带的 Bearer metadata（D283）。
+func startTestNodeWithInterceptor(t *testing.T, nodeID string, nodeSpec spec.KVCacheSpec, capacity int64, rc *remote.Client, interceptor grpc.UnaryServerInterceptor) *testNode {
+	t.Helper()
 	dir := t.TempDir()
 	store, err := segment.Open(dir, nodeID, nodeSpec, capacity, segment.Options{Log: telemetry.New()})
 	if err != nil {
 		t.Fatalf("open segment store: %v", err)
 	}
 	lis := bufconn.Listen(1 << 20)
-	gsrv := grpc.NewServer(grpc.MaxRecvMsgSize(2 << 20))
+	serverOpts := []grpc.ServerOption{grpc.MaxRecvMsgSize(2 << 20)}
+	if interceptor != nil {
+		serverOpts = append(serverOpts, grpc.UnaryInterceptor(interceptor))
+	}
+	gsrv := grpc.NewServer(serverOpts...)
 	api.RegisterBlockStoreServer(gsrv, server.New(server.Deps{
 		NodeID:          nodeID,
 		Store:           store,
@@ -150,6 +161,21 @@ func (n *testNode) Close() {
 	_ = n.conn.Close()
 	n.gsrv.Stop()
 	_ = n.Store.Close()
+}
+
+// dialNodes 返回按节点编号路由到多个 testNode 的 Dialer（D50、D281）。
+func dialNodes(nodes ...*testNode) remote.Dialer {
+	byID := make(map[string]*testNode, len(nodes))
+	for _, n := range nodes {
+		byID[n.NodeID] = n
+	}
+	return func(addr string) (api.BlockStoreClient, func() error, error) {
+		n, ok := byID[addr]
+		if !ok {
+			return nil, nil, fmt.Errorf("unknown remote node %s", addr)
+		}
+		return n.Client, func() error { return nil }, nil
+	}
 }
 
 // dialOf 返回连接到本节点的 Dialer（D50）：真实跨机传输由装配方注入，测试注入 bufconn。

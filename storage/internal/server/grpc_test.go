@@ -23,6 +23,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
+	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
@@ -155,6 +156,70 @@ func getReq(hash string, s spec.KVCacheSpec) *api.GetBlockRequest {
 	return &api.GetBlockRequest{
 		BlockHash: hash,
 		Spec:      &api.KVSpec{BlockBytes: s.BlockBytes, KvPrecision: s.KVPrecision, BytesPerToken: s.BytesPerToken, AlignmentPad: s.AlignmentPad},
+	}
+}
+
+// TestPutBlockQuotaExceeded 覆盖租户配额拒收（D284）：租户从 context 取得，
+// 超过上限返回 ResourceExhausted，块不落盘且账本不增加。
+func TestPutBlockQuotaExceeded(t *testing.T) {
+	dir := t.TempDir()
+	store, err := segment.Open(dir, "node-1", baseSpec(), 256*4, segment.Options{Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	table := quota.New()
+	srv := New(Deps{
+		NodeID:          "node-1",
+		Store:           store,
+		Cache:           cache.New(0),
+		NodeSpec:        baseSpec(),
+		MaxMessageBytes: 1 << 20,
+		Ready:           func() bool { return true },
+		Log:             telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+		Quota:           table,
+		TenantQuotas:    map[string]int64{"tenant-a": 32},
+	})
+	ctx := context.WithValue(context.Background(), tenantContextKey{}, "tenant-a")
+	_, err = srv.PutBlock(ctx, putReq("hash-a", make([]byte, 64), baseSpec()))
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("PutBlock over quota error = %v, want ResourceExhausted", err)
+	}
+	if store.HasBlock("hash-a") {
+		t.Error("block stored despite quota rejection")
+	}
+	if got := table.Used("tenant-a"); got != 0 {
+		t.Errorf("quota used = %d, want 0", got)
+	}
+}
+
+// TestPutBlockQuotaZeroUnlimited 覆盖上限为 0 时按不限制处理（D284）：块正常落盘，
+// 账本照常记字节。
+func TestPutBlockQuotaZeroUnlimited(t *testing.T) {
+	dir := t.TempDir()
+	store, err := segment.Open(dir, "node-1", baseSpec(), 256*4, segment.Options{Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	table := quota.New()
+	srv := New(Deps{
+		NodeID:          "node-1",
+		Store:           store,
+		Cache:           cache.New(0),
+		NodeSpec:        baseSpec(),
+		MaxMessageBytes: 1 << 20,
+		Ready:           func() bool { return true },
+		Log:             telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+		Quota:           table,
+		TenantQuotas:    map[string]int64{"tenant-a": 0},
+	})
+	ctx := context.WithValue(context.Background(), tenantContextKey{}, "tenant-a")
+	if _, err := srv.PutBlock(ctx, putReq("hash-zero", make([]byte, 64), baseSpec())); err != nil {
+		t.Fatalf("PutBlock with zero limit: %v", err)
+	}
+	if !store.HasBlock("hash-zero") {
+		t.Fatal("block not stored with zero limit")
 	}
 }
 

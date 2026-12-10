@@ -13,6 +13,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
+	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
@@ -56,6 +57,12 @@ type Deps struct {
 	// Metrics 是 Prometheus 指标集合（D153），nil 时打点跳过。
 	Metrics *telemetry.StorageMetrics
 	Log     *telemetry.Logger
+	// Quota 是按租户的驻留字节账本（D284），nil 时不校验配额。
+	Quota *quota.Table
+	// TenantQuotas 是租户到字节上限的映射（D284）；租户不在映射内时不限配额。
+	TenantQuotas map[string]int64
+	// PersistQuota 在账本变化后落盘快照（D285），nil 时跳过。
+	PersistQuota func()
 }
 
 // Server 实现 kvferry.storage.v1.BlockStore 两个方法（D40）。
@@ -143,6 +150,43 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 		return nil, status.Error(block.MapError(err), err.Error())
 	}
 
+	// 按租户驻留字节配额（D284）：认证开启时拦截器写入租户，配置了该租户上限
+	// 才校验；超限不落盘，返回 ResourceExhausted。auth_required=false 时租户为空，
+	// 不校验配额。
+	tenant := TenantFromContext(ctx)
+	reserved := false
+	if tenant != "" && s.deps.Quota != nil {
+		if limit, ok := s.deps.TenantQuotas[tenant]; ok && limit > 0 {
+			added, qerr := s.deps.Quota.Reserve(tenant, hash, int64(len(data)), limit)
+			switch {
+			case errors.Is(qerr, quota.ErrQuotaExceeded):
+				s.log.Warn("quota rejected", telemetry.Fields{
+					TraceID:   traceID,
+					NodeID:    s.deps.NodeID,
+					BlockHash: hash,
+					Tenant:    tenant,
+					Limit:     limit,
+					Used:      s.deps.Quota.Used(tenant),
+					Bytes:     int64(len(data)),
+					Result:    "rejected",
+					Reason:    quota.ErrQuotaExceeded.Error(),
+					Layer:     "local",
+				})
+				s.deps.Metrics.IncQuotaRejected(tenant)
+				s.deps.Metrics.IncPut("rejected")
+				return nil, status.Error(codes.ResourceExhausted, quota.ErrQuotaExceeded.Error())
+			case qerr != nil:
+				s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), qerr.Error(), traceID))
+				s.deps.Metrics.IncPut("rejected")
+				return nil, status.Error(codes.Internal, qerr.Error())
+			}
+			reserved = added
+			if added && s.deps.PersistQuota != nil {
+				s.deps.PersistQuota()
+			}
+		}
+	}
+
 	// 写入限速（R33）：save 写速率按比例口径受限，取令牌在校验之后落盘之前，
 	// 校验失败的块不占限速配额；限速器未注入或关闭时写入按盘能力执行。
 	if s.deps.SaveLimiter != nil {
@@ -151,6 +195,12 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 
 	seq, isNew, err := s.deps.Store.Put(hash, data)
 	if err != nil {
+		if reserved {
+			s.deps.Quota.Rollback(tenant, hash)
+			if s.deps.PersistQuota != nil {
+				s.deps.PersistQuota()
+			}
+		}
 		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), err.Error(), traceID))
 		s.deps.Metrics.IncPut("rejected")
 		return nil, status.Error(block.MapError(err), err.Error())
@@ -179,7 +229,7 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 		BlockHash:  hash,
 		SegmentSeq: seq,
 		Bytes:      int64(len(data)),
-		Result:     "saved",
+		Result:     putResult(isNew),
 		Layer:      "local",
 	})
 	s.deps.Metrics.IncPut("saved")
@@ -231,6 +281,15 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 			Layer:      "local",
 			DurationMs: time.Since(start).Milliseconds(),
 		})
+		s.log.Info("block hit", telemetry.Fields{
+			TraceID:    traceID,
+			NodeID:     s.deps.NodeID,
+			BlockHash:  hash,
+			Bytes:      int64(len(data)),
+			Result:     "hit",
+			Layer:      "local",
+			DurationMs: time.Since(start).Milliseconds(),
+		})
 		s.deps.Metrics.IncGet("hit_cache")
 		return &api.GetBlockResponse{BlockData: data, FileDescriptor: 0, RegisteredMemory: 0}, nil
 	}
@@ -248,6 +307,15 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 					BlockHash:  hash,
 					Bytes:      int64(len(rdata)),
 					Result:     "hit_remote",
+					Layer:      "remote",
+					DurationMs: time.Since(start).Milliseconds(),
+				})
+				s.log.Info("block hit", telemetry.Fields{
+					TraceID:    traceID,
+					NodeID:     s.deps.NodeID,
+					BlockHash:  hash,
+					Bytes:      int64(len(rdata)),
+					Result:     "hit",
 					Layer:      "remote",
 					DurationMs: time.Since(start).Milliseconds(),
 				})
@@ -278,6 +346,16 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 		SegmentSeq: seq,
 		Bytes:      int64(len(data)),
 		Result:     "hit_nvme",
+		Layer:      "local",
+		DurationMs: time.Since(start).Milliseconds(),
+	})
+	s.log.Info("block hit", telemetry.Fields{
+		TraceID:    traceID,
+		NodeID:     s.deps.NodeID,
+		BlockHash:  hash,
+		SegmentSeq: seq,
+		Bytes:      int64(len(data)),
+		Result:     "hit",
 		Layer:      "local",
 		DurationMs: time.Since(start).Milliseconds(),
 	})
@@ -312,4 +390,12 @@ func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api
 // CRC 失败与段损坏等数据错误不转（D46、D51）。
 func isLocalMiss(err error) bool {
 	return errors.Is(err, segment.ErrNotFound) || errors.Is(err, segment.ErrHashMismatch)
+}
+
+// putResult 把写入结果映射为日志 result 取值（D279）：新写 saved，覆写 existing。
+func putResult(isNew bool) string {
+	if isNew {
+		return "saved"
+	}
+	return "existing"
 }

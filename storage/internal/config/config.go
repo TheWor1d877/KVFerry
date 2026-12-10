@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -44,25 +45,32 @@ const (
 
 // Config 是存储节点运行配置，字段口径见 D42。
 type Config struct {
-	NodeID              string
-	DecisionEndpoint    string
-	DataDir             string
-	CapacityBytes       int64
-	EngineEndpoint      string
-	Listen              string
-	ReadCacheBytes      int64
-	NVMEWatermarkPct    int
-	HeartbeatIntervalS  int
-	DownAfterS          int
-	SaveRateRatio       float64
-	PinQuotaBytes       int64
-	PinTTLS             int64
+	NodeID             string
+	DecisionEndpoint   string
+	DataDir            string
+	CapacityBytes      int64
+	EngineEndpoint     string
+	Listen             string
+	ReadCacheBytes     int64
+	NVMEWatermarkPct   int
+	HeartbeatIntervalS int
+	DownAfterS         int
+	SaveRateRatio      float64
+	PinQuotaBytes      int64
+	PinTTLS            int64
+	// BlockTTLS 是块写入后的存活时长（D278），秒；0 关闭 TTL 释放，负数拒绝。
+	BlockTTLS           int64
 	ManifestShardBlocks int
 	RemoteNodes         []string
-	RPCMaxMessageMB     int
-	AuditIntervalS      int
-	AuditSamplePct      int
-	AuditMaxMbps        int
+	// RemoteReplicationFactor 是远端块服务的副本数（D281），缺省 1；小于 1 在
+	// Load 阶段按键名报错。
+	RemoteReplicationFactor int
+	// RemoteToken 是节点互调携带的 Bearer token（D283），空串不附 metadata。
+	RemoteToken     string
+	RPCMaxMessageMB int
+	AuditIntervalS  int
+	AuditSamplePct  int
+	AuditMaxMbps    int
 	// EventBufferCapacity 是事件环形缓冲容量（D171），条数口径；取值按正式跑
 	// 最大单轮事件量乘安全系数，缺省 DefaultEventBufferCapacity。
 	EventBufferCapacity int
@@ -108,6 +116,19 @@ type Config struct {
 	// T1TablePath 是 T1 产物表文件路径（D253），键 t1_table_path；空表示未配置，
 	// 写入限速关闭。
 	T1TablePath string
+	// TLSCertFile、TLSKeyFile、TLSCAFile 是服务端 mTLS 证书、私钥与 CA（D283），
+	// 三项同配或全空；部分配置在 Load 阶段报错。
+	TLSCertFile string
+	TLSKeyFile  string
+	TLSCAFile   string
+	// AuthRequired 为 true 时 gRPC 与管理面校验 Bearer token（D283），缺省 false。
+	AuthRequired bool
+	// AuthTokens 是静态 token 到租户的映射（D283），内联键与文件合并后的结果。
+	AuthTokens map[string]string
+	// AuthTokensFile 是 token 映射文件路径（D283），可选。
+	AuthTokensFile string
+	// TenantQuotas 是租户到驻留字节上限的映射（D284），非负数。
+	TenantQuotas map[string]int64
 }
 
 type fileConfig struct {
@@ -124,13 +145,18 @@ type fileConfig struct {
 	SaveRateRatio       *float64 `yaml:"save_rate_ratio"`
 	PinQuotaBytes       *int64   `yaml:"pin_quota_bytes"`
 	PinTTLS             *int64   `yaml:"pin_ttl_s"`
+	BlockTTLS           *int64   `yaml:"block_ttl_s"`
 	ManifestShardBlocks *int     `yaml:"manifest_shard_blocks"`
 	RemoteNodes         []string `yaml:"remote_nodes"`
-	RPCMaxMessageMB     *int     `yaml:"rpc_max_message_mb"`
-	AuditIntervalS      *int     `yaml:"audit_interval_s"`
-	AuditSamplePct      *int     `yaml:"audit_sample_pct"`
-	AuditMaxMbps        *int     `yaml:"audit_max_mbps"`
-	EventBufferCapacity *int     `yaml:"event_buffer_capacity"`
+	// 空值表示未配置，缺省值由 defaults 补 1；远端副本数（D281）。
+	RemoteReplicationFactor *int `yaml:"remote_replication_factor"`
+	// 空串表示未配置；节点互调 token（D283）。
+	RemoteToken         string `yaml:"remote_token"`
+	RPCMaxMessageMB     *int   `yaml:"rpc_max_message_mb"`
+	AuditIntervalS      *int   `yaml:"audit_interval_s"`
+	AuditSamplePct      *int   `yaml:"audit_sample_pct"`
+	AuditMaxMbps        *int   `yaml:"audit_max_mbps"`
+	EventBufferCapacity *int   `yaml:"event_buffer_capacity"`
 	// 空串表示未配置，缺省值由 defaults 补 tcp；与其余字符串键的用法一致。
 	TransferPath string `yaml:"transfer_path"`
 	// 空串表示未配置，缺省值由 defaults 补 :9101；数据通道监听与 gRPC 分开。
@@ -161,6 +187,18 @@ type fileConfig struct {
 	PinGracePeriod string `yaml:"pin_grace_period"`
 	// 空串表示未配置，限速关闭；T1 产物表文件路径（D253）。
 	T1TablePath string `yaml:"t1_table_path"`
+	// 三项同配或全空；服务端 mTLS 证书、私钥与 CA（D283）。
+	TLSCertFile string `yaml:"tls_cert_file"`
+	TLSKeyFile  string `yaml:"tls_key_file"`
+	TLSCAFile   string `yaml:"tls_ca_file"`
+	// 未配置取 false；开启后缺 token 或 token 不在白名单一律 Unauthenticated（D283）。
+	AuthRequired *bool `yaml:"auth_required"`
+	// 静态 token 到租户的映射，空映射合法但 auth_required 为 true 时拒绝装载（D283）。
+	AuthTokens map[string]string `yaml:"auth_tokens"`
+	// 可选；YAML 映射文件，与内联 auth_tokens 合并，重复 token 报错（D283）。
+	AuthTokensFile string `yaml:"auth_tokens_file"`
+	// 租户到驻留字节上限的映射，非负数；负数按键名报错（D284）。
+	TenantQuotas map[string]int64 `yaml:"tenant_quotas"`
 }
 
 func defaults() Config {
@@ -173,16 +211,18 @@ func defaults() Config {
 		// save_rate_ratio 未配置时限速关闭（D253），取 0 表示关闭；ratio 配置正值
 		// 且 t1_table_path 未配置时限速关闭继续启动（装配打点 reason 记
 		// t1_table_path missing），写速率上限按 T1 产物写方向 p25 带宽乘比例折算。
-		SaveRateRatio:       0,
-		PinQuotaBytes:       0,
-		PinTTLS:             86400,
-		ManifestShardBlocks: 4096,
-		RemoteNodes:         []string{},
-		RPCMaxMessageMB:     10,
-		AuditIntervalS:      3600,
-		AuditSamplePct:      1,
-		AuditMaxMbps:        128,
-		EventBufferCapacity: DefaultEventBufferCapacity,
+		SaveRateRatio:           0,
+		PinQuotaBytes:           0,
+		PinTTLS:                 86400,
+		BlockTTLS:               0,
+		ManifestShardBlocks:     4096,
+		RemoteNodes:             []string{},
+		RemoteReplicationFactor: 1,
+		RPCMaxMessageMB:         10,
+		AuditIntervalS:          3600,
+		AuditSamplePct:          1,
+		AuditMaxMbps:            128,
+		EventBufferCapacity:     DefaultEventBufferCapacity,
 		// 段 pin 超期宽限缺省 30s（D254），零与负值在校验处拒绝。
 		PinGracePeriod: DefaultPinGracePeriod,
 		TransferPath:   "tcp",
@@ -204,6 +244,8 @@ func defaults() Config {
 		ProbeIntervalS:        DefaultProbeIntervalS,
 		ProbeFailThreshold:    DefaultProbeFailThreshold,
 		ProbeSuccessThreshold: DefaultProbeSuccessThreshold,
+		AuthTokens:            map[string]string{},
+		TenantQuotas:          map[string]int64{},
 	}
 }
 
@@ -260,11 +302,20 @@ func Load(path string) (Config, error) {
 	if fc.PinTTLS != nil {
 		cfg.PinTTLS = *fc.PinTTLS
 	}
+	if fc.BlockTTLS != nil {
+		cfg.BlockTTLS = *fc.BlockTTLS
+	}
 	if fc.ManifestShardBlocks != nil {
 		cfg.ManifestShardBlocks = *fc.ManifestShardBlocks
 	}
 	if len(fc.RemoteNodes) > 0 {
 		cfg.RemoteNodes = append([]string(nil), fc.RemoteNodes...)
+	}
+	if fc.RemoteReplicationFactor != nil {
+		cfg.RemoteReplicationFactor = *fc.RemoteReplicationFactor
+	}
+	if fc.RemoteToken != "" {
+		cfg.RemoteToken = fc.RemoteToken
 	}
 	if fc.RPCMaxMessageMB != nil {
 		cfg.RPCMaxMessageMB = *fc.RPCMaxMessageMB
@@ -330,6 +381,49 @@ func Load(path string) (Config, error) {
 	if fc.T1TablePath != "" {
 		cfg.T1TablePath = fc.T1TablePath
 	}
+	cfg.TLSCertFile = fc.TLSCertFile
+	cfg.TLSKeyFile = fc.TLSKeyFile
+	cfg.TLSCAFile = fc.TLSCAFile
+	if fc.AuthRequired != nil {
+		cfg.AuthRequired = *fc.AuthRequired
+	}
+	for token, tenant := range fc.AuthTokens {
+		if token == "" {
+			return Config{}, fmt.Errorf("auth_tokens token must not be empty")
+		}
+		if tenant == "" {
+			return Config{}, fmt.Errorf("auth_tokens[%q] tenant must not be empty", token)
+		}
+		cfg.AuthTokens[token] = tenant
+	}
+	cfg.AuthTokensFile = fc.AuthTokensFile
+	if cfg.AuthTokensFile != "" {
+		fileTokens, err := loadTokenFile(cfg.AuthTokensFile)
+		if err != nil {
+			// 部署清单把可选 Secret 挂到固定路径（D283）：Secret 缺失时
+			// auth_required=false 按空白名单继续启动，开启校验时仍报错。
+			if errors.Is(err, os.ErrNotExist) && !cfg.AuthRequired {
+				fileTokens = map[string]string{}
+			} else {
+				return Config{}, err
+			}
+		}
+		for token, tenant := range fileTokens {
+			if _, exists := cfg.AuthTokens[token]; exists {
+				return Config{}, fmt.Errorf("auth token configured both inline and in %s", cfg.AuthTokensFile)
+			}
+			cfg.AuthTokens[token] = tenant
+		}
+	}
+	for tenant, limit := range fc.TenantQuotas {
+		if tenant == "" {
+			return Config{}, fmt.Errorf("tenant_quotas tenant must not be empty")
+		}
+		if limit < 0 {
+			return Config{}, fmt.Errorf("tenant_quotas[%q] must be non-negative, got %d", tenant, limit)
+		}
+		cfg.TenantQuotas[tenant] = limit
+	}
 
 	var missing []string
 	if cfg.NodeID == "" {
@@ -359,6 +453,16 @@ func Load(path string) (Config, error) {
 	// 不静默兜底。
 	if cfg.PinGracePeriod <= 0 {
 		return Config{}, fmt.Errorf("pin_grace_period must be positive, got %s", cfg.PinGracePeriod)
+	}
+
+	// 块存活期取非负整数秒（D278）：0 表示关闭 TTL 释放，负值无意义，拒绝而不是按 0 处理。
+	if cfg.BlockTTLS < 0 {
+		return Config{}, fmt.Errorf("block_ttl_s must be non-negative, got %d", cfg.BlockTTLS)
+	}
+
+	// 远端副本数必须为正整数（D281）：0 与负值无意义，显式配置非法值拒绝。
+	if cfg.RemoteReplicationFactor < 1 {
+		return Config{}, fmt.Errorf("remote_replication_factor must be positive, got %d", cfg.RemoteReplicationFactor)
 	}
 
 	// 取值只允许 tcp 或 rdma，不做大小写归一，避免配置里的笔误被悄悄接受（D60）。
@@ -417,7 +521,56 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("probe_success_threshold must be positive, got %d", cfg.ProbeSuccessThreshold)
 	}
 
+	// TLS 三项同配或全空（D283）：部分配置无法建立 mTLS，报错列出缺项。
+	tlsSet := 0
+	var tlsMissing []string
+	if cfg.TLSCertFile != "" {
+		tlsSet++
+	} else {
+		tlsMissing = append(tlsMissing, "tls_cert_file")
+	}
+	if cfg.TLSKeyFile != "" {
+		tlsSet++
+	} else {
+		tlsMissing = append(tlsMissing, "tls_key_file")
+	}
+	if cfg.TLSCAFile != "" {
+		tlsSet++
+	} else {
+		tlsMissing = append(tlsMissing, "tls_ca_file")
+	}
+	if tlsSet > 0 && tlsSet < 3 {
+		return Config{}, fmt.Errorf("tls_cert_file, tls_key_file and tls_ca_file must be configured together; missing: %s", strings.Join(tlsMissing, ", "))
+	}
+
+	// auth_required 为 true 时白名单不能为空（D283）：空白名单会把全部请求
+	// 判为未认证，按启动错误处理。
+	if cfg.AuthRequired && len(cfg.AuthTokens) == 0 {
+		return Config{}, fmt.Errorf("auth_required requires at least one entry in auth_tokens or auth_tokens_file")
+	}
+
 	return cfg, nil
+}
+
+// loadTokenFile 读取 token 到租户的 YAML 映射文件（D283），空键或空租户报错。
+func loadTokenFile(path string) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read auth_tokens_file: %w", err)
+	}
+	tokens := map[string]string{}
+	if err := yaml.Unmarshal(raw, &tokens); err != nil {
+		return nil, fmt.Errorf("parse auth_tokens_file: %w", err)
+	}
+	for token, tenant := range tokens {
+		if token == "" {
+			return nil, fmt.Errorf("auth_tokens_file %s has an empty token", path)
+		}
+		if tenant == "" {
+			return nil, fmt.Errorf("auth_tokens_file %s token %q has an empty tenant", path, token)
+		}
+	}
+	return tokens, nil
 }
 
 // LoadT1WriteBandwidth 读 T1 产物表文件取写方向 p25 带宽（D253、D39）：t1_write

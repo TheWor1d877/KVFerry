@@ -108,6 +108,11 @@ spec:
             - name: model
               mountPath: /models/qwen3-1.7b
               readOnly: true
+            # 可选存储安全 Secret（D283）：缺失时挂载为空目录，不阻塞启动；
+            # 部署方把 storage_token 与三项文件路径填进引擎 ConfigMap。
+            - name: storage-auth
+              mountPath: /etc/kvferry/storage-auth
+              readOnly: true
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -126,3 +131,9 @@ spec:
             # DirectoryOrCreate：节点未挂载模型时不让 kubelet 目录检查把 Pod
             # 卡在 ContainerCreating，缺失由 check-model 显式报错（D219）。
             type: DirectoryOrCreate
+        # 可选 Secret（D283）：键 token、ca.crt、client.crt、client.key；缺失时
+        # optional 让挂载为空目录，引擎按四项全空走明文。
+        - name: storage-auth
+          secret:
+            secretName: kvferry-engine-storage-auth
+            optional: true

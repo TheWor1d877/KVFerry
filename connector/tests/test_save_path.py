@@ -14,7 +14,7 @@ from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
 import kvferry_connector.upstream as upstream
-from kvferry_connector.putblock import KVSpec, SaveUploader
+from kvferry_connector.putblock import GrpcPutBlockClient, KVSpec, SaveUploader
 from kvferry_connector.upstream import (
     KVFerryConnector,
     KVFerryConnectorMetadata,
@@ -430,3 +430,25 @@ def test_save_path_end_to_end_failed_block_releases_delay_free(hub, no_transfer)
     )
     assert "r1" not in scheduler._delay_freed
     assert scheduler.request_finished(_request(["h2"]), [9]) == (True, None)
+
+
+def test_grpc_put_client_attaches_token_metadata():
+    """存储调用附 token metadata（D283）：有 token 带 Bearer 头，无 token 不带。"""
+    spec = KVSpec(block_bytes=BLOCK_SPAN, kv_precision="fp16", bytes_per_token=16, alignment_pad=0)
+    calls = []
+
+    def fake_call(request, timeout=None, metadata=None):
+        calls.append(metadata)
+        return SimpleNamespace(ok=True, error="")
+
+    with_token = GrpcPutBlockClient(
+        None,
+        call=fake_call,
+        metadata=(("authorization", "Bearer token-a"),),
+    )
+    assert with_token.put("node-1", "hash-1", spec, b"data") is True
+    assert calls[-1] == (("authorization", "Bearer token-a"),)
+
+    without_token = GrpcPutBlockClient(None, call=fake_call)
+    assert without_token.put("node-1", "hash-2", spec, b"data") is True
+    assert calls[-1] is None

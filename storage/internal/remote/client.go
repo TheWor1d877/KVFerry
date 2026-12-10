@@ -2,13 +2,17 @@ package remote
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
@@ -37,7 +41,7 @@ type LocalPut func(blockHash string, data []byte) error
 type Outcome int
 
 const (
-	// SinkRemote 表示块已推到环上节点，同键幂等覆盖，全集群只留一份（D50、R26）。
+	// SinkRemote 表示块已推到环上全部目标，同键在每个目标各留一份（D281、R26）。
 	SinkRemote Outcome = iota + 1
 	// KeepLocal 表示远端写失败回退落同主机，块留同主机（D51）。
 	KeepLocal
@@ -55,10 +59,20 @@ type Options struct {
 	NodeSpec spec.KVCacheSpec
 	// Dial 为传输注入；nil 时用不加密 gRPC 连接（D50）。
 	Dial Dialer
+	// TLS 是到远端节点的客户端 TLS 配置（D283）；nil 时保持不加密连接。
+	TLS *tls.Config
+	// Token 是节点互调携带的 Bearer token（D283）：auth_required=true 时远端
+	// 节点按同一份白名单校验；空串不附 metadata，保持明文缺省行为。
+	Token string
 	// Emit 是事件发射回调，demote 与丢弃事件经它发布（D47）。
 	Emit segment.EmitFunc
 	// LocalPut 为回退落同主机入口（D51）；nil 时远端写失败按丢弃处理。
 	LocalPut LocalPut
+	// ReplicationFactor 是远端副本数（D281），缺省与小于 1 时按 1 处理。
+	ReplicationFactor int
+	// DataDir 是节点数据目录，成员快照 remote-ring.json 落在该目录下（D282）；
+	// 快照读写由装配方执行，客户端不触碰文件。
+	DataDir string
 	// Log 为结构化日志器，nil 时用默认 stdout 日志器。
 	Log *telemetry.Logger
 }
@@ -76,6 +90,8 @@ type Client struct {
 	dial     Dialer
 	emit     segment.EmitFunc
 	localPut LocalPut
+	rf       int
+	token    string
 	log      *telemetry.Logger
 
 	mu    sync.Mutex
@@ -89,7 +105,14 @@ func New(opts Options) *Client {
 	}
 	dial := opts.Dial
 	if dial == nil {
-		dial = defaultDial
+		tlsConfig := opts.TLS
+		dial = func(addr string) (api.BlockStoreClient, func() error, error) {
+			return dialWithTLS(addr, tlsConfig)
+		}
+	}
+	rf := opts.ReplicationFactor
+	if rf < 1 {
+		rf = 1
 	}
 	return &Client{
 		nodeID:   opts.NodeID,
@@ -98,6 +121,8 @@ func New(opts Options) *Client {
 		dial:     dial,
 		emit:     opts.Emit,
 		localPut: opts.LocalPut,
+		rf:       rf,
+		token:    opts.Token,
 		log:      opts.Log,
 		conns:    make(map[string]*peerConn),
 	}
@@ -133,35 +158,42 @@ func (c *Client) peer(target string) (*peerConn, error) {
 	return pc, nil
 }
 
-// Sink 把块字节连同块哈希发到环上节点（D50）：对端按同键幂等覆盖，全集群只留一份（R26）。
-// 远端写失败回退落同主机，块留同主机；同主机也写不进则丢弃并记事件（D51）。
-// 下沉由保留决策触发，决策侧触发器未实现，本方法即 Sink 调用入口，注入哈希与字节即可下沉。
-// 下沉成功后发 demote 事件（D47），同主机段按普通驱逐流程回收由装配方编排，本包不触碰段层。
+// Sink 把块字节连同块哈希发到 Replicas 选出的全部目标（D281）：对端按同键幂等
+// 覆盖，同键在每个目标各留一份。至少一个目标写成功即返回 SinkRemote 并发一次
+// demote 事件（D47）；全部目标失败回退落同主机，同主机也写不进则丢弃并记事件（D51）。
+// 日志 result 按 sunk、partial、fallback 区分，带目标列表与块字节数。
 func (c *Client) Sink(ctx context.Context, blockHash string, data []byte) (Outcome, error) {
-	target := c.ring.Pick(blockHash)
-	if target == "" {
+	targets := c.ring.Replicas(blockHash, c.rf)
+	if len(targets) == 0 {
 		return 0, ErrNoRing
 	}
 	start := time.Now()
-	var err error
-	pc, perr := c.peer(target)
-	if perr != nil {
-		err = perr
-	} else {
-		_, err = pc.client.PutBlock(ctx, &api.PutBlockRequest{
-			NodeId:    c.nodeID,
-			BlockHash: blockHash,
-			Spec:      toProtoSpec(c.spec),
-			BlockData: data,
-		})
+	succeeded := make([]string, 0, len(targets))
+	failed := make([]string, 0, len(targets))
+	var firstErr error
+	var reasons []string
+	for _, target := range targets {
+		if err := c.PutBlock(ctx, target, blockHash, data); err != nil {
+			failed = append(failed, target)
+			reasons = append(reasons, target+": "+err.Error())
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		succeeded = append(succeeded, target)
 	}
-	if err == nil {
+	if len(succeeded) > 0 {
+		result := "sunk"
+		if len(failed) > 0 {
+			result = "partial"
+		}
 		c.log.Info("block sink completed", telemetry.Fields{
 			NodeID:     c.nodeID,
 			BlockHash:  blockHash,
-			Target:     target,
+			Target:     strings.Join(succeeded, ","),
 			DurationMs: time.Since(start).Milliseconds(),
-			Result:     "sunk",
+			Result:     result,
 			Layer:      "remote",
 			Bytes:      int64(len(data)),
 		})
@@ -171,11 +203,12 @@ func (c *Client) Sink(ctx context.Context, blockHash string, data []byte) (Outco
 	c.log.Warn("remote sink write failed", telemetry.Fields{
 		NodeID:     c.nodeID,
 		BlockHash:  blockHash,
-		Target:     target,
+		Target:     strings.Join(failed, ","),
 		DurationMs: time.Since(start).Milliseconds(),
 		Result:     "fallback",
-		Reason:     err.Error(),
+		Reason:     strings.Join(reasons, "; "),
 		Layer:      "remote",
+		Bytes:      int64(len(data)),
 	})
 	if c.localPut != nil {
 		if lerr := c.localPut(blockHash, data); lerr == nil {
@@ -183,44 +216,73 @@ func (c *Client) Sink(ctx context.Context, blockHash string, data []byte) (Outco
 		}
 	}
 	c.emitDiscard(blockHash)
-	return Discard, err
+	return Discard, firstErr
 }
 
-// GetRemote 按键定位节点读回块字节（D50）：读失败或节点不可达按未命中返回，
-// 不换节点重试（D51）。
+// PutBlock 把块字节写到指定远端节点（D281）：连接建立失败或对端写失败都按错误
+// 返回，供多副本下沉与迁移复用。
+// authContext 在配置了远端 token 时附 Bearer metadata（D283）：对端按同一份
+// token 白名单校验；token 为空时原样返回，不改变明文缺省行为。
+func (c *Client) authContext(ctx context.Context) context.Context {
+	if c.token == "" {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+c.token)
+}
+
+func (c *Client) PutBlock(ctx context.Context, target, blockHash string, data []byte) error {
+	pc, err := c.peer(target)
+	if err != nil {
+		return err
+	}
+	_, err = pc.client.PutBlock(c.authContext(ctx), &api.PutBlockRequest{
+		NodeId:    c.nodeID,
+		BlockHash: blockHash,
+		Spec:      toProtoSpec(c.spec),
+		BlockData: data,
+	})
+	return err
+}
+
+// GetRemote 按键按副本顺序读回块字节（D281）：首个成功即返回；全部目标失败按
+// 未命中返回并打一条日志，带目标列表与结果。
 func (c *Client) GetRemote(ctx context.Context, blockHash string) ([]byte, bool) {
-	target := c.ring.Pick(blockHash)
-	if target == "" {
+	targets := c.ring.Replicas(blockHash, c.rf)
+	if len(targets) == 0 {
 		return nil, false
 	}
 	start := time.Now()
-	pc, err := c.peer(target)
-	if err != nil {
-		c.log.Warn("remote read failed", telemetry.Fields{
-			NodeID:     c.nodeID,
-			BlockHash:  blockHash,
-			Target:     target,
-			DurationMs: time.Since(start).Milliseconds(),
-			Result:     "miss",
-			Reason:     err.Error(),
-			Layer:      "remote",
-		})
-		return nil, false
+	failed := make([]string, 0, len(targets))
+	var lastErr error
+	for _, target := range targets {
+		pc, err := c.peer(target)
+		if err != nil {
+			failed = append(failed, target)
+			lastErr = err
+			continue
+		}
+		resp, err := pc.client.GetBlock(c.authContext(ctx), &api.GetBlockRequest{BlockHash: blockHash, Spec: toProtoSpec(c.spec)})
+		if err != nil {
+			failed = append(failed, target)
+			lastErr = err
+			continue
+		}
+		return resp.GetBlockData(), true
 	}
-	resp, err := pc.client.GetBlock(ctx, &api.GetBlockRequest{BlockHash: blockHash, Spec: toProtoSpec(c.spec)})
-	if err != nil {
-		c.log.Warn("remote read failed", telemetry.Fields{
-			NodeID:     c.nodeID,
-			BlockHash:  blockHash,
-			Target:     target,
-			DurationMs: time.Since(start).Milliseconds(),
-			Result:     "miss",
-			Reason:     err.Error(),
-			Layer:      "remote",
-		})
-		return nil, false
+	reason := ""
+	if lastErr != nil {
+		reason = lastErr.Error()
 	}
-	return resp.GetBlockData(), true
+	c.log.Warn("remote read failed", telemetry.Fields{
+		NodeID:     c.nodeID,
+		BlockHash:  blockHash,
+		Target:     strings.Join(failed, ","),
+		DurationMs: time.Since(start).Milliseconds(),
+		Result:     "miss",
+		Reason:     reason,
+		Layer:      "remote",
+	})
+	return nil, false
 }
 
 // emitDemote 发布下沉事件（D47）：demote 记下沉，经现有 EmitFunc 回调发布，登记层位转远端。
@@ -254,9 +316,14 @@ func (c *Client) emitDiscard(blockHash string) {
 	})
 }
 
-// defaultDial 建立到远端节点的 gRPC 连接（D50）：真实跨机传输协议未定前按网络地址直连。
-func defaultDial(addr string) (api.BlockStoreClient, func() error, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+// dialWithTLS 建立到远端节点的 gRPC 连接（D50、D283）：tlsConfig 为 nil 时走
+// 不加密连接，非 nil 时用同一 CA 与客户端证书做 mTLS。
+func dialWithTLS(addr string, tlsConfig *tls.Config) (api.BlockStoreClient, func() error, error) {
+	creds := insecure.NewCredentials()
+	if tlsConfig != nil {
+		creds = credentials.NewTLS(tlsConfig)
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, nil, fmt.Errorf("grpc dial %s: %w", addr, err)
 	}

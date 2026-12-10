@@ -31,10 +31,11 @@ KVFERRY_CACHE_ROOT="$HOME/.cache/kvferry"
 # GPU 资源上报等待窗口（秒）。
 GPU_WAIT_TIMEOUT_S=120
 
-# 预检目标端口：网关 HTTP :9000、存储业务 gRPC :9100、决策 gRPC :9200、
-# 决策管理端点 :9201，与 deploy 清单、deploy/overlays/mock/decision-patch.yaml
-# 及 4.4 手册的端口口径一致；拉起前确认宿主机无残留进程占用（D193）。
-HOST_PORTS=(9000 9100 9200 9201)
+# 预检目标端口：网关 HTTP :9000、存储业务 gRPC :9100、存储管理端点 :9102、
+# 决策 gRPC :9200、决策管理端点 :9201，与 deploy 清单、deploy/overlays/mock/
+# decision-patch.yaml 及 4.4 手册的端口口径一致；拉起前确认宿主机无残留进程
+# 占用（D193）。
+HOST_PORTS=(9000 9100 9102 9200 9201)
 # docker 数据根所在盘可用空间阈值（GiB），取 4.4 手册「建议可用量不低于
 # 20 GiB」，可用 KVFERRY_DOCKER_DISK_MIN_GIB 覆盖。
 DOCKER_DISK_MIN_GIB="${KVFERRY_DOCKER_DISK_MIN_GIB:-20}"

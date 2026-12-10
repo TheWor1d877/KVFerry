@@ -396,7 +396,7 @@ func run(args []string) int {
 		// 文件字节偏移，响应携带新游标（D189、D206），事件清单路径未注入时拉取
 		// 端点不挂载（D206）。
 		adminSrv := &http.Server{
-			Handler:           buildAdminMux(ready, metrics, promiseFetch),
+			Handler:           buildAdminMux(ready, metrics, promiseFetch, ix),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() { _ = adminSrv.Serve(adminLis) }()
@@ -449,17 +449,18 @@ func healthzHandler(ready func() bool) http.HandlerFunc {
 	}
 }
 
-// buildAdminMux 组装 admin HTTP 管理端点（D161、D189）：/healthz 按 D87 判据、
-// /metrics 输出指标注册器读数（D160），违约事件拉取端点 /promise-events 复用
-// 同一 admin 开关（D189）。违约事件清单路径未注入（fetcher 为 nil）时拉取端点
-// 不挂载（D206）。
-func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher) *http.ServeMux {
+// buildAdminMux 组装 admin HTTP 管理端点（D161、D189、D280）：/healthz 按 D87
+// 判据、/metrics 输出指标注册器读数（D160），违约事件拉取端点 /promise-events
+// 复用同一 admin 开关（D189），索引导出端点 /admin/index 导出节点登记哈希
+// （D280）。违约事件清单路径未注入（fetcher 为 nil）时拉取端点不挂载（D206）。
+func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher, ix *index.Index) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", healthzHandler(ready))
 	mux.Handle("/metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
 	if promiseFetch != nil {
 		mux.Handle("/promise-events", promiseFetch)
 	}
+	mux.Handle("/admin/index", server.IndexAdminHandler(ix))
 	return mux
 }
 

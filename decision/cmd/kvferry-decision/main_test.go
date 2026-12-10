@@ -13,6 +13,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
@@ -276,7 +277,8 @@ func TestAssemblePromiseWiresWriterAndFetcher(t *testing.T) {
 // mux 返回 200；/healthz 挂载不受影响。
 func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	ready := func() bool { return true }
-	without := buildAdminMux(ready, telemetry.NewMetrics(), nil)
+	ix := index.New()
+	without := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix)
 	rec := httptest.NewRecorder()
 	without.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
 	if rec.Code != http.StatusNotFound {
@@ -284,7 +286,7 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "promise.jsonl")
 	_, fetcher := assemblePromise(path, telemetry.New(), telemetry.NewMetrics())
-	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher)
+	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher, ix)
 	rec = httptest.NewRecorder()
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
 	if rec.Code != http.StatusOK {
@@ -294,6 +296,13 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Errorf("healthz code = %d, want 200", rec.Code)
+	}
+	// 索引导出端点随 admin 开关挂载（D280）：返回节点登记哈希。
+	ix.Insert("node-1", "hash-a", index.Record{})
+	rec = httptest.NewRecorder()
+	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/index?node=node-1", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hash-a") {
+		t.Errorf("admin index: code = %d body = %q, want 200 with hash-a", rec.Code, rec.Body.String())
 	}
 }
 

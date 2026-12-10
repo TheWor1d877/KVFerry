@@ -2547,7 +2547,9 @@ class _StubReceiptClient:
     recorded_addr: str | None = None
 
     @classmethod
-    def with_addr(cls, addr: str, *, timeout_ms: int = 500) -> "_StubReceiptClient":
+    def with_addr(
+        cls, addr: str, *, timeout_ms: int = 500, cfg=None
+    ) -> "_StubReceiptClient":
         cls.recorded_addr = addr
         return cls()
 

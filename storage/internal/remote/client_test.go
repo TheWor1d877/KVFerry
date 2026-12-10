@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
@@ -293,6 +296,122 @@ func TestRemoteLogHooksCaptureFourPoints(t *testing.T) {
 	}
 }
 
+// TestSinkWritesAllReplicasAndDemotesOnce 覆盖 RF=2 时两个目标都写入（D281）：
+// Replicas 选出的两个节点各存一份，第三个节点不存，demote 事件只发一次。
+func TestSinkWritesAllReplicasAndDemotesOnce(t *testing.T) {
+	nodeSpec := testSpec()
+	events := &eventSpy{}
+	n1 := startTestNode(t, "rf-1", nodeSpec, 64*4096, nil)
+	n2 := startTestNode(t, "rf-2", nodeSpec, 64*4096, nil)
+	n3 := startTestNode(t, "rf-3", nodeSpec, 64*4096, nil)
+	nodes := []string{"rf-1", "rf-2", "rf-3"}
+	cl := remote.New(remote.Options{
+		NodeID:            "node-1",
+		Nodes:             nodes,
+		NodeSpec:          nodeSpec,
+		Dial:              dialNodes(n1, n2, n3),
+		Emit:              events.record,
+		ReplicationFactor: 2,
+	})
+	defer func() { _ = cl.Close() }()
+	data := bytes.Repeat([]byte{0x3}, testBlockBytes)
+	out, err := cl.Sink(context.Background(), "hash-rf2", data)
+	if err != nil || out != remote.SinkRemote {
+		t.Fatalf("sink = %v, %v; want SinkRemote", out, err)
+	}
+	targets := remote.NewRing(nodes, nil).Replicas("hash-rf2", 2)
+	if len(targets) != 2 {
+		t.Fatalf("replicas = %v, want 2", targets)
+	}
+	byID := map[string]*testNode{"rf-1": n1, "rf-2": n2, "rf-3": n3}
+	for _, target := range targets {
+		resp, err := byID[target].Client.GetBlock(context.Background(), &api.GetBlockRequest{BlockHash: "hash-rf2", Spec: kvSpecProto(nodeSpec)})
+		if err != nil {
+			t.Fatalf("replica %s get: %v", target, err)
+		}
+		if !bytes.Equal(resp.BlockData, data) {
+			t.Errorf("replica %s bytes differ", target)
+		}
+	}
+	if events.count(event.KindDemote) != 1 {
+		t.Fatalf("demote events = %d, want 1", events.count(event.KindDemote))
+	}
+}
+
+// TestSinkPartialReplicaKeepsGoingAndDemotesOnce 覆盖一个副本失败另一个成功（D281）：
+// 结果仍为 SinkRemote，demote 只发一次，日志 result=partial 且 target 为成功节点。
+func TestSinkPartialReplicaKeepsGoingAndDemotesOnce(t *testing.T) {
+	nodeSpec := testSpec()
+	events := &eventSpy{}
+	logs := &logSpy{}
+	n1 := startTestNode(t, "part-1", nodeSpec, 64*4096, nil)
+	n2 := startTestNode(t, "part-2", nodeSpec, 64*4096, nil)
+	nodes := []string{"part-1", "part-2"}
+	base := dialNodes(n1, n2)
+	failing := &failingPeer{}
+	first := remote.NewRing(nodes, nil).Replicas("hash-partial", 2)[0]
+	cl := remote.New(remote.Options{
+		NodeID:            "node-1",
+		Nodes:             nodes,
+		NodeSpec:          nodeSpec,
+		ReplicationFactor: 2,
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			if addr == first {
+				return failing, func() error { return nil }, nil
+			}
+			return base(addr)
+		},
+		Emit: events.record,
+		Log:  telemetry.NewWithHook(logs.record),
+	})
+	defer func() { _ = cl.Close() }()
+	out, err := cl.Sink(context.Background(), "hash-partial", bytes.Repeat([]byte{0x4}, testBlockBytes))
+	if err != nil || out != remote.SinkRemote {
+		t.Fatalf("sink = %v, %v; want SinkRemote", out, err)
+	}
+	sunk := logs.byMsg("block sink completed")
+	if len(sunk) != 1 || sunk[0].f.Result != "partial" || sunk[0].f.Target == first {
+		t.Fatalf("partial sink log = %+v", sunk)
+	}
+	if events.count(event.KindDemote) != 1 {
+		t.Fatalf("demote events = %d, want 1", events.count(event.KindDemote))
+	}
+}
+
+// TestGetRemoteFallsBackToSecondReplica 覆盖首选副本不可达时按副本顺序读回退（D281）：
+// 第二个副本命中，首个副本只尝试一次。
+func TestGetRemoteFallsBackToSecondReplica(t *testing.T) {
+	nodeSpec := testSpec()
+	n1 := startTestNode(t, "fb-1", nodeSpec, 64*4096, nil)
+	n2 := startTestNode(t, "fb-2", nodeSpec, 64*4096, nil)
+	n3 := startTestNode(t, "fb-3", nodeSpec, 64*4096, nil)
+	nodes := []string{"fb-1", "fb-2", "fb-3"}
+	base := dialNodes(n1, n2, n3)
+	data := bytes.Repeat([]byte{0x6}, testBlockBytes)
+	failing := &failingPeer{}
+	first := remote.NewRing(nodes, nil).Replicas("hash-fallback", 2)[0]
+	dial := func(addr string) (api.BlockStoreClient, func() error, error) {
+		if addr == first {
+			return failing, func() error { return nil }, nil
+		}
+		return base(addr)
+	}
+	seed := remote.New(remote.Options{NodeID: "node-1", Nodes: nodes, NodeSpec: nodeSpec, Dial: base, ReplicationFactor: 2})
+	defer func() { _ = seed.Close() }()
+	if out, err := seed.Sink(context.Background(), "hash-fallback", data); err != nil || out != remote.SinkRemote {
+		t.Fatalf("seed sink = %v, %v", out, err)
+	}
+	cl := remote.New(remote.Options{NodeID: "node-1", Nodes: nodes, NodeSpec: nodeSpec, Dial: dial, ReplicationFactor: 2})
+	defer func() { _ = cl.Close() }()
+	got, ok := cl.GetRemote(context.Background(), "hash-fallback")
+	if !ok || !bytes.Equal(got, data) {
+		t.Fatalf("fallback read = ok %v, bytes equal %v", ok, bytes.Equal(got, data))
+	}
+	if n := failing.callCount(); n != 1 {
+		t.Fatalf("first replica get calls = %d, want 1", n)
+	}
+}
+
 // TestCrossNodeSinkAndReadOverBufconn 覆盖双进程加临时目录加注入传输模拟跨机：
 // 两个节点进程组件完成一次下沉与跨机读回，读回字节与写入一致（D50、D51）。
 func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
@@ -350,5 +469,49 @@ func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
 	}
 	if events.count(event.KindDemote) != 1 {
 		t.Errorf("demote events = %d, want 1", events.count(event.KindDemote))
+	}
+}
+
+// TestRemoteClientCarriesToken 覆盖节点互调鉴权（D283）：配置 Token 时远端请求带
+// Bearer metadata 并通过校验；未配置时对端按 Unauthenticated 拒绝，读回按未命中。
+func TestRemoteClientCarriesToken(t *testing.T) {
+	nodeSpec := testSpec()
+	var seen string
+	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		values := md.Get("authorization")
+		if len(values) == 0 || values[0] != "Bearer peer-token" {
+			return nil, status.Error(codes.Unauthenticated, "missing token")
+		}
+		seen = values[0]
+		return handler(ctx, req)
+	}
+	peer := startTestNodeWithInterceptor(t, "remote-1", nodeSpec, 64*4096, nil, interceptor)
+	cl := remote.New(remote.Options{
+		NodeID:   "node-1",
+		Nodes:    []string{"remote-1"},
+		NodeSpec: nodeSpec,
+		Dial:     peer.dialOf(),
+		Token:    "peer-token",
+	})
+	defer func() { _ = cl.Close() }()
+	data := bytes.Repeat([]byte{0x33}, testBlockBytes)
+	out, err := cl.Sink(context.Background(), "hash-token", data)
+	if err != nil || out != remote.SinkRemote {
+		t.Fatalf("sink with token = %v, %v; want SinkRemote", out, err)
+	}
+	if seen != "Bearer peer-token" {
+		t.Fatalf("peer saw authorization = %q, want Bearer peer-token", seen)
+	}
+
+	noToken := remote.New(remote.Options{
+		NodeID:   "node-1",
+		Nodes:    []string{"remote-1"},
+		NodeSpec: nodeSpec,
+		Dial:     peer.dialOf(),
+	})
+	defer func() { _ = noToken.Close() }()
+	if _, ok := noToken.GetRemote(context.Background(), "hash-token"); ok {
+		t.Fatal("GetRemote without token = hit, want miss after Unauthenticated")
 	}
 }

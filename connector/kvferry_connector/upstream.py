@@ -65,6 +65,9 @@ from .config import (
     direct_config_from_extra,
     merge_save_env,
     non_contiguous_hit_from_extra,
+    storage_metadata,
+    storage_security_config_from_extra,
+    storage_security_from_extra,
     validate_config,
 )
 from .conn import StepStatsHub
@@ -112,7 +115,8 @@ from .metrics import (
     OverlapMetrics,
 )
 from .path import RdmaUnavailable, select_path
-from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader, build_channel
+from .config import build_storage_channel
+from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader
 from .rdma import RdmaError
 from .report import (
     FETCH_FAILURE_KIND_BINDING_FAILED,
@@ -341,6 +345,9 @@ def _build_transfer_config(
         else:
             values[key] = convert(raw)
     values.update(direct_config_from_extra(extra))
+    # 存储安全四项（D283）：token 与 TLS 文件路径随传输配置携带，供直连与
+    # RDMA 回执通道共用。
+    values.update(storage_security_from_extra(extra))
     # 非连续命中开关（D268）：env 优先于 extra_config，缺省 true。
     values["non_contiguous_hit_enabled"] = non_contiguous_hit_from_extra(extra)
     if "recv_buffer_mib" not in extra:
@@ -393,7 +400,7 @@ def _assemble_direct_channel(
         reader, pool = assembled
         from .rdma import StagingReceiptClient
 
-        receipt = StagingReceiptClient.with_addr(storage_addr)
+        receipt = StagingReceiptClient.with_addr(storage_addr, cfg=cfg)
         return DirectChannel(mode=mode, reader=reader, pool=pool, receipt=receipt)
     except Exception as exc:
         logger.warning(
@@ -1881,8 +1888,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._uploader: SaveUploader | None = None
         if self._save_ready and role == KVConnectorRole.WORKER:
             # put 客户端注入口供测试替身使用；生产装配按 storage_addr 建通道。
+            storage_cfg = storage_security_config_from_extra(extra)
             self._put_client = put_client or GrpcPutBlockClient(
-                build_channel(save_storage_addr), timeout_ms=self._save_cfg.timeout_ms
+                build_storage_channel(save_storage_addr, storage_cfg),
+                timeout_ms=self._save_cfg.timeout_ms,
+                metadata=storage_metadata(storage_cfg),
             )
             self._uploader = self._build_uploader(self._save_cfg)
         # 保存计划登记（D141）：scheduler 角色在 request_finished 登记，
@@ -2100,8 +2110,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return _MissLookup()
         timeout_ms = int(extra.get("lookup_timeout_ms", 500))
+        storage_cfg = storage_security_config_from_extra(extra)
         return GrpcLookupClient(
-            grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
+            build_storage_channel(str(address), storage_cfg),
+            timeout_ms=timeout_ms,
+            metadata=storage_metadata(storage_cfg),
         )
 
     @staticmethod

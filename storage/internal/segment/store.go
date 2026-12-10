@@ -39,6 +39,10 @@ const (
 	ReasonPinQuota = "pin_quota_exceeded"
 	// ReasonAuditHash 是抽读校验不符的注销（D54）。
 	ReasonAuditHash = "audit_hash_mismatch"
+	// ReasonExplicitRelease 是管理面按块键显式释放（D277）。
+	ReasonExplicitRelease = "explicit_release"
+	// ReasonRebalance 是环成员变化后迁移成功回收本地副本（D282）。
+	ReasonRebalance = "rebalance"
 )
 
 var (
@@ -123,6 +127,13 @@ type Options struct {
 	WatermarkPct int
 	// Metrics 为 Prometheus 指标集合（D153），nil 时打点跳过。
 	Metrics *telemetry.StorageMetrics
+	// Now 是时钟注入点（D278），nil 时取 time.Now；写入时刻与 TTL 判定共用。
+	Now func() time.Time
+	// BlockTTL 是块写入后的存活时长（D278），0 关闭 TTL 释放。
+	BlockTTL time.Duration
+	// OnDrop 在块真正消失后调用（D284）：DropBlock、LRU 驱逐与 Reset 三条路径
+	// 在段锁释放后逐个回调，供装配方释放租户配额。
+	OnDrop func(hash string)
 }
 
 // Store 是数据大文件与段层管理器（D43）。
@@ -148,6 +159,17 @@ type Store struct {
 	accessGen int64
 	// evicting 记录已摘键尚未回位图的段号，补登窗口内拒绝采纳，防止驱逐与对账竞态。
 	evicting map[int64]bool
+	// writtenAt 记录块写入时刻，TTL 扫描据此判定到期（D278）；重启后按启动时刻重填。
+	writtenAt map[string]time.Time
+	// now 是写入时刻与 TTL 判定的时钟（D278），nil 时取 time.Now。
+	now func() time.Time
+	// blockTTL 是块存活时长（D278），0 关闭 TTL 释放。
+	blockTTL time.Duration
+	// onDrop 在块真正消失后回调（D284），可为 nil。
+	onDrop func(hash string)
+	// statsMu 保护 counters，与 mu 分开避免读路径持锁递增计数。
+	statsMu  sync.Mutex
+	counters Counters
 	// metrics 为 Prometheus 指标集合（D153），nil 时打点跳过。
 	metrics *telemetry.StorageMetrics
 }
@@ -234,9 +256,22 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		watermarkPct:  opts.WatermarkPct,
 		access:        make(map[string]int64),
 		evicting:      make(map[int64]bool),
+		writtenAt:     make(map[string]time.Time),
+		now:           opts.Now,
+		blockTTL:      opts.BlockTTL,
+		onDrop:        opts.OnDrop,
+		counters:      Counters{EvictByReason: make(map[string]int64)},
 		metrics:       opts.Metrics,
 	}
+	if s.now == nil {
+		s.now = time.Now
+	}
 	s.reconcile()
+	// 重启后已登记块按启动时刻重新起算完整 TTL，快照不存到期时刻（D278）。
+	started := s.now()
+	for hash := range s.index {
+		s.writtenAt[hash] = started
+	}
 	return s, nil
 }
 
@@ -445,7 +480,9 @@ func (s *Store) putLocked(blockHash string, data []byte) (int64, bool, error) {
 	}
 
 	s.index[blockHash] = seq
+	s.writtenAt[blockHash] = s.now()
 	s.touchLocked(blockHash)
+	s.incPut(isNew)
 
 	if s.emit != nil {
 		s.emit(Event{
@@ -468,6 +505,7 @@ func (s *Store) Get(blockHash string) ([]byte, int64, error) {
 	s.mu.Lock()
 	seq, ok := s.index[blockHash]
 	if !ok {
+		s.incMiss()
 		s.mu.Unlock()
 		return nil, 0, fmt.Errorf("%w: %s", ErrNotFound, blockHash)
 	}
@@ -519,6 +557,7 @@ func (s *Store) Get(blockHash string) ([]byte, int64, error) {
 		s.log.Error("segment crc verify failed", Fields(err, s.nodeID, blockHash, seq, "crc_mismatch"))
 		return nil, 0, err
 	}
+	s.incHit()
 	return data, seq, nil
 }
 
@@ -642,6 +681,7 @@ func (s *Store) watermarkExceeded() bool {
 // 先从内存映射摘键，等在途读计数归零，发 evict 事件，最后把段号写回位图；
 // 事件先于回位图，索引在事件到达前不会命中到已被复用的段。
 func (s *Store) evictOldest(reason string) bool {
+	start := time.Now()
 	s.mu.Lock()
 	hash, seq, cnt := s.pickVictimLocked()
 	if hash == "" {
@@ -650,13 +690,17 @@ func (s *Store) evictOldest(reason string) bool {
 	}
 	delete(s.index, hash)
 	delete(s.access, hash)
+	delete(s.writtenAt, hash)
 	s.evicting[seq] = true
 	s.mu.Unlock()
 
 	s.waitInflight(cnt)
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer func() {
+		s.mu.Unlock()
+		s.notifyDrop(hash)
+	}()
 	if s.emit != nil {
 		s.emit(Event{
 			Kind:       "evict",
@@ -669,15 +713,16 @@ func (s *Store) evictOldest(reason string) bool {
 		})
 	}
 	s.log.Info("block evicted", telemetry.Fields{
-		NodeID:       s.nodeID,
-		BlockHash:    hash,
-		SegmentSeq:   seq,
-		Result:       "evicted",
-		Reason:       reason,
-		Layer:        "local",
-		WatermarkPct: s.watermarkPctLocked(),
+		NodeID:     s.nodeID,
+		BlockHash:  hash,
+		SegmentSeq: seq,
+		Result:     "evicted",
+		Reason:     reason,
+		Layer:      "local",
+		DurationMs: time.Since(start).Milliseconds(),
 	})
 	s.metrics.IncEvict(reason)
+	s.incEvict(reason)
 	s.bm.Release(seq)
 	if cnt != nil {
 		delete(s.inflight, seq)
@@ -690,6 +735,7 @@ func (s *Store) evictOldest(reason string) bool {
 // 摘键、等在途读归零、发 evict 事件、段号回位图。映射无该键时返回 false。
 // pin 配额回收路径经装配回调进入本方法，按 ReasonPinQuota 打回收日志。
 func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
+	start := time.Now()
 	s.mu.Lock()
 	seq, ok := s.index[blockHash]
 	if !ok {
@@ -698,6 +744,7 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 	}
 	delete(s.index, blockHash)
 	delete(s.access, blockHash)
+	delete(s.writtenAt, blockHash)
 	cnt := s.inflight[seq]
 	s.evicting[seq] = true
 	s.mu.Unlock()
@@ -705,7 +752,10 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 	s.waitInflight(cnt)
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer func() {
+		s.mu.Unlock()
+		s.notifyDrop(blockHash)
+	}()
 	if s.emit != nil {
 		s.emit(Event{
 			Kind:       "evict",
@@ -726,8 +776,20 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 			Reason:     reason,
 			Layer:      "local",
 		})
+	}
+	s.log.Info("block evicted", telemetry.Fields{
+		NodeID:     s.nodeID,
+		BlockHash:  blockHash,
+		SegmentSeq: seq,
+		Result:     "evicted",
+		Reason:     reason,
+		Layer:      "local",
+		DurationMs: time.Since(start).Milliseconds(),
+	})
+	if reason != reasonSinkDemoted {
 		s.metrics.IncEvict(reason)
 	}
+	s.incEvict(reason)
 	s.bm.Release(seq)
 	if cnt != nil {
 		delete(s.inflight, seq)
@@ -753,8 +815,13 @@ func (s *Store) Reset() error {
 		// 摘键窗口拒绝对账采纳，与驱逐摘键同口径（D54）。
 		s.evicting[seq] = true
 	}
+	hashes := make([]string, 0, len(s.index))
+	for hash := range s.index {
+		hashes = append(hashes, hash)
+	}
 	s.index = make(map[string]int64)
 	s.access = make(map[string]int64)
+	s.writtenAt = make(map[string]time.Time)
 	s.mu.Unlock()
 
 	for _, cnt := range cnts {
@@ -762,14 +829,15 @@ func (s *Store) Reset() error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	zero := make([]byte, HeaderSize)
 	for _, seq := range occupied {
 		if _, err := s.f.WriteAt(zero, s.offset(seq)); err != nil {
+			s.mu.Unlock()
 			return fmt.Errorf("reset segment %d: %w", seq, err)
 		}
 	}
 	if err := s.f.Sync(); err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("reset sync: %w", err)
 	}
 	for _, seq := range occupied {
@@ -778,12 +846,23 @@ func (s *Store) Reset() error {
 		delete(s.evicting, seq)
 	}
 	s.bm.RecomputeHighWater()
+	s.mu.Unlock()
+	for _, hash := range hashes {
+		s.notifyDrop(hash)
+	}
 	s.log.Info("storage reset", telemetry.Fields{
 		NodeID:  s.nodeID,
 		Result:  "reset",
 		Entries: int64(len(occupied)),
 	})
 	return nil
+}
+
+// notifyDrop 在段锁释放后回调块消失通知（D284），避免装配方在锁内再次进入段层。
+func (s *Store) notifyDrop(hash string) {
+	if s.onDrop != nil {
+		s.onDrop(hash)
+	}
 }
 
 // waitInflight 在锁外等在途读计数归零，避免与读方互相持锁死锁（D43）。
@@ -861,6 +940,7 @@ func (s *Store) Adopt(blockHash string, seq int64) bool {
 	}
 	s.bm.Mark(seq)
 	s.index[blockHash] = seq
+	s.writtenAt[blockHash] = s.now()
 	s.touchLocked(blockHash)
 	return true
 }
@@ -879,10 +959,24 @@ func (s *Store) ReleaseCorrupt(seq int64) string {
 	if removed != "" {
 		delete(s.index, removed)
 		delete(s.access, removed)
+		delete(s.writtenAt, removed)
 	}
 	s.bm.Release(seq)
 	s.mu.Unlock()
+	if removed != "" {
+		// 损坏段释放走同一条驱逐计数口径（D157、D279）。
+		s.incEvict(ReasonAuditHash)
+		s.notifyDrop(removed)
+	}
 	return removed
+}
+
+// HasBlock 报告块哈希是否在内存映射中（D285），供启动配额对账。
+func (s *Store) HasBlock(blockHash string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.index[blockHash]
+	return ok
 }
 
 // RegisteredHashes 返回内存映射全部块哈希快照，抽读候选与清单如实上报共用（D54）。
