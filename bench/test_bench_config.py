@@ -433,13 +433,22 @@ def test_families_layered_configs_and_cells():
     assert config.FAMILIES["layered"]["cells"] == ("p50-lenmid-low", "p50-lenmid-high")
 
 
-def test_families_total_rounds_88():
-    # 每格每态默认跑 DEFAULT_REPS 轮：2×4 + 6×4 + 4×1 + 4×2 = 88。
+def test_families_total_rounds_160():
+    # 每格每态轮数按族取值（D261）：2×4 + 6×5 + 4×1 + 4×2 = 160。
     total = sum(
-        len(spec["configs"]) * len(spec["cells"]) * config.DEFAULT_REPS
-        for spec in config.FAMILIES.values()
+        len(spec["configs"]) * len(spec["cells"]) * config.FAMILY_REPS[family]
+        for family, spec in config.FAMILIES.items()
     )
-    assert total == 88
+    assert total == 160
+
+
+def test_family_reps_compare_is_five_others_two():
+    # 对照族每格每态 5 轮（三基组对称），其余族保持 DEFAULT_REPS（D261）。
+    assert config.FAMILY_REPS["compare"] == 5
+    assert config.FAMILY_REPS["baseline"] == config.DEFAULT_REPS
+    assert config.FAMILY_REPS["overlap"] == config.DEFAULT_REPS
+    assert config.FAMILY_REPS["layered"] == config.DEFAULT_REPS
+    assert set(config.FAMILY_REPS) == set(config.FAMILIES)
 
 
 def test_families_configs_all_parse_to_known_base_groups():
@@ -481,3 +490,38 @@ def test_default_group_is_valid_config_name():
     # DEFAULT_GROUP 取组态名；副本装配按基组名执行，与冷热无关（D232）。
     assert config.DEFAULT_GROUP == "native-cold"
     assert config.parse_group_config(config.DEFAULT_GROUP) == ("native", "cold")
+
+
+def test_machine_info_covers_machine_caliber_keys(monkeypatch):
+    # 机器口径段键集固定（D260）：GPU 型号、驱动、网卡、传输路径三声明键
+    # 生效值、引擎版本、量化精度，字段无空值；三声明键缺省镜像 decision 侧
+    # （tcp / pinned / disabled），量化精度按模型档取档位表。
+    for name in (
+        "KVFERRY_DECISION_TRANSFER_PATH",
+        "KVFERRY_DECISION_RDMA_TOPOLOGY",
+        "KVFERRY_DECISION_DIRECT_MODE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    info = config.machine_info("S")
+    assert set(info) == {
+        "gpu_name",
+        "driver_version",
+        "nic_model",
+        "transfer_path",
+        "rdma_topology",
+        "direct_mode",
+        "engine_version",
+        "kv_precision",
+    }
+    assert info["kv_precision"] == "fp16"
+    assert info["transfer_path"] == "tcp"
+    assert info["rdma_topology"] == "pinned"
+    assert info["direct_mode"] == "disabled"
+    for value in info.values():
+        assert value is not None and value != ""
+
+
+def test_machine_info_unknown_tier_degrades_precision(monkeypatch):
+    # 档位不可得时量化精度记 unknown，不抛错（machine_info 无空值纪律）。
+    info = config.machine_info("bogus")
+    assert info["kv_precision"] == "unknown"

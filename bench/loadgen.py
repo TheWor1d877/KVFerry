@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import layer_metrics
 import overlap_groups
 import record
 
@@ -862,6 +863,10 @@ async def _send_one(
         "cached_tokens": None,
         "completed": False,
         "error": None,
+        # 单调时刻（D259 固定窗口口径）：t_send_mono 为请求发车（到达）时刻，
+        # t_done_mono 为收到末个 token 的时刻，失败轮不记完成时刻。
+        "t_send_mono": t_send,
+        "t_done_mono": None,
     }
     try:
         # 组别头（D232）：发组态名标识轮次组态；网关不消费该头，不参与路由。
@@ -921,6 +926,7 @@ async def _send_one(
             if usage.get("completion_tokens") is not None:
                 result["usage_completion_tokens"] = int(usage["completion_tokens"])
         result["completed"] = True
+        result["t_done_mono"] = time.monotonic()
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
@@ -1209,6 +1215,32 @@ def _fetch_bytes_from_ledger(
     return total
 
 
+def _decision_actions_by_request(decision_path: Path | None) -> dict[str, str]:
+    """决策记录的动作映射（D258 与重算 token 数）：decision.jsonl 的 request
+    id 经 layer_metrics.external_request_id 归一回负载台 id 空间，同请求多行
+    按回填语义取末行。文件缺失或为空返回空表。"""
+    if decision_path is None or not decision_path.is_file():
+        return {}
+    actions: dict[str, str] = {}
+    with open(decision_path, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            request_id = layer_metrics.external_request_id(
+                str(row.get("request_id") or "")
+            )
+            if request_id:
+                actions[request_id] = str(row.get("action") or "")
+    return actions
+
+
 def _summarize(
     meta: dict[str, Any],
     requests: list[dict[str, Any]],
@@ -1216,6 +1248,7 @@ def _summarize(
     group: str,
     ledger_path: str | Path | None = None,
     ledger_window_ms: tuple[int, int] | None = None,
+    decision_path: Path | None = None,
 ) -> dict[str, Any]:
     completed = [item for item in results if item.get("completed")]
     failed = [item for item in results if not item.get("completed")]
@@ -1272,6 +1305,41 @@ def _summarize(
         }
         for request, item in zip(requests, results, strict=True)
     ]
+    # 固定窗口完成请求数（D259）：窗口自轮内首个请求发车时刻起算
+    # GOODPUT_WINDOW_S 秒，完成时刻（收到末个 token）落在窗口内且成功完成
+    # 的请求计入；超时与改路后仍失败的请求 completed 为 False，天然不计。
+    send_moments = [
+        float(item["t_send_mono"])
+        for item in results
+        if item.get("t_send_mono") is not None
+    ]
+    goodput_start = min(send_moments) if send_moments else None
+    goodput_completed = None
+    if goodput_start is not None:
+        window_end = goodput_start + float(config.GOODPUT_WINDOW_S)
+        goodput_completed = sum(
+            1
+            for item in results
+            if item.get("completed")
+            and item.get("t_done_mono") is not None
+            and goodput_start <= float(item["t_done_mono"]) < window_end
+        )
+    # 重算 token 数（4.3）：决策动作非取回（含 not_retrievable，与 recheck
+    # 的边映射一致）的请求的输入 token 总和；无决策记录的组态不采集。
+    recompute_tokens = None
+    recompute_note: str | None = None
+    if base_group_of(group) in config.DECISION_ARBITER_GROUPS:
+        actions = _decision_actions_by_request(decision_path)
+        if actions:
+            recompute_tokens = sum(
+                int(item["n_input"])
+                for item in results
+                if str(item["request_id"]) in actions
+                and actions[str(item["request_id"])] != "retrieve"
+            )
+            recompute_note = None if recompute_tokens > 0 else "决策记录无重算动作"
+        else:
+            recompute_note = "决策记录缺失或为空"
     return {
         "n_planned": len(requests),
         "n_completed": len(completed),
@@ -1283,6 +1351,7 @@ def _summarize(
         "ttft_ms": ttft,
         "ttft_p50_ms": _percentile(ttft, 50),
         "ttft_p90_ms": _percentile(ttft, 90),
+        "ttft_p99_ms": _percentile(ttft, 99),
         "cached_tokens": cached_tokens,
         "prefix_hit_rate": hit_rate,
         "hit_collected": cached_tokens is not None,
@@ -1290,6 +1359,10 @@ def _summarize(
         "fetch_bytes": fetch_bytes,
         "fetch_bytes_collected": fetch_collected,
         "fetch_bytes_note": fetch_note,
+        "goodput_window_s": config.GOODPUT_WINDOW_S,
+        "goodput_window_completed": goodput_completed,
+        "recompute_tokens": recompute_tokens,
+        "recompute_note": recompute_note,
     }
 
 
@@ -1437,6 +1510,45 @@ def judge_saturation(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def judge_decision_distribution(
+    group: str, decision_path: Path | None
+) -> dict[str, Any]:
+    """当轮决策分布观察（D258 的轮级输入）：带决策记录的组态汇总当轮
+    decision.jsonl 的动作分布，随 validity 入库供格级断言汇总；本函数只
+    观察，不参与轮次作废——取回占比落两端极值的判定在格收齐轮后由 run
+    按格汇总执行（D258），冷态首轮存储空导致的全重算是合法状态，轮级
+    极值不判。分母为 0 记 note；调试臂走 force 旁路不观察。"""
+    base = base_group_of(group)
+    if base not in config.DECISION_ARBITER_GROUPS:
+        return {
+            "ok": True,
+            "reason": None,
+            "note": "该组态不带决策记录，不判",
+            "n_decisions": 0,
+            "retrieve_ratio": None,
+        }
+    actions = _decision_actions_by_request(decision_path)
+    total = len(actions)
+    if total == 0:
+        return {
+            "ok": True,
+            "reason": None,
+            "note": "决策记录缺失或为空，不判",
+            "n_decisions": 0,
+            "retrieve_ratio": None,
+        }
+    retrieve_count = sum(1 for action in actions.values() if action == "retrieve")
+    ratio = retrieve_count / total
+    return {
+        "ok": True,
+        "reason": None,
+        "n_decisions": total,
+        "retrieve_count": retrieve_count,
+        "retrieve_ratio": round(ratio, 6),
+        "note": None,
+    }
+
+
 def judge_reconciliation(
     tier: str,
     group: str,
@@ -1445,28 +1557,40 @@ def judge_reconciliation(
     rep: int,
     metrics: dict[str, Any],
 ) -> dict[str, Any]:
-    previous = record.find_previous_round(tier, group, cell_id, mode, rep)
-    if previous is None:
-        return {"ok": True, "reason": "无同格上一有效轮，跳过对账", "previous": None}
-    old = previous.get("metrics") or {}
+    """组内对账（D10）：各轮完成请求数与 token 数同首轮精确相等，P50 TTFT
+    与组内有效轮（含当轮）中位数偏差不超过 10%，偏差超限的轮单独作废。
+    组内无既有有效轮时跳过。"""
+    peers = [meta for _, meta in record.iter_valid_round_metas(tier, group, cell_id, mode)]
+    if not peers:
+        return {"ok": True, "reason": "无同格同态有效轮，跳过对账", "peer_rounds": 0}
+    first = peers[0].get("metrics") or {}
     checks: dict[str, Any] = {}
     ok = True
     for name in ("n_completed", "input_tokens", "output_tokens"):
-        left = old.get(name)
+        left = first.get(name)
         right = metrics.get(name)
         equal = left == right
-        checks[name] = {"previous": left, "current": right, "equal": equal}
+        checks[name] = {"first": left, "current": right, "equal": equal}
         ok = ok and equal
-    old_p50 = old.get("ttft_p50_ms")
+    peer_p50 = [
+        float((peer.get("metrics") or {})["ttft_p50_ms"])
+        for peer in peers
+        if (peer.get("metrics") or {}).get("ttft_p50_ms") is not None
+    ]
     new_p50 = metrics.get("ttft_p50_ms")
-    if old_p50 is None or new_p50 is None:
-        checks["ttft_p50"] = {"previous": old_p50, "current": new_p50, "ok": True}
+    if not peer_p50 or new_p50 is None:
+        checks["ttft_p50"] = {
+            "peer_median": None,
+            "current": new_p50,
+            "ok": True,
+        }
     else:
-        denominator = max(abs(float(old_p50)), abs(float(new_p50)), 1e-9)
-        deviation = abs(float(old_p50) - float(new_p50)) / denominator
+        median = _percentile([*peer_p50, float(new_p50)], 50)
+        denominator = max(abs(float(median)), abs(float(new_p50)), 1e-9)
+        deviation = abs(float(median) - float(new_p50)) / denominator
         within = deviation <= 0.10
         checks["ttft_p50"] = {
-            "previous": old_p50,
+            "peer_median": median,
             "current": new_p50,
             "deviation": round(deviation, 6),
             "limit": 0.10,
@@ -1475,8 +1599,8 @@ def judge_reconciliation(
         ok = ok and within
     return {
         "ok": ok,
-        "reason": None if ok else "与同格上一轮对账不通过",
-        "previous_round": previous.get("mode"),
+        "reason": None if ok else "与组内有效轮对账不通过",
+        "peer_rounds": len(peers),
         "checks": checks,
     }
 
@@ -1544,6 +1668,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         base_group,
         _round_ledger_path(run_dir),
         (int(t0 * 1000), int(round_end_mono * 1000) + 1000),
+        decision_path=run_dir / "decision.jsonl",
     )
     # 重叠执行度量（D101/D102）：三时刻落盘表有行时逐请求标注占比并出
     # 轮级聚合与 pinned/pageable 分报；无行时字段不进 metrics（未采集）。
@@ -1570,6 +1695,9 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         "ok": signature_matched,
         "reason": None if signature_matched else "轮内代价表库签名与锁定值不一致",
     }
+    decision_distribution = judge_decision_distribution(
+        spec.group, run_dir / "decision.jsonl"
+    )
     reasons: list[str] = []
     if not reconciliation["ok"]:
         reasons.append(reconciliation["reason"] or "对账不通过")
@@ -1579,9 +1707,10 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         reasons.append(pressure["reason"] or "压力档不通过")
     if not signature_judge["ok"]:
         reasons.append(signature_judge["reason"] or "表签名不通过")
+
     valid = not reasons
 
-    machine = config.machine_info()
+    machine = config.machine_info(spec.tier)
     run_meta = {
         "schema_version": 1,
         "tier": spec.tier,
@@ -1626,6 +1755,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
             "saturation": saturation,
             "pressure": pressure,
             "signature": signature_judge,
+            "decision_distribution": decision_distribution,
         },
     }
     record.write_run_meta(run_dir, run_meta)
@@ -1640,6 +1770,7 @@ def run_round(spec: RoundSpec) -> dict[str, Any]:
         valid=valid,
         reasons=reasons,
         ttft_p50_ms=metrics["ttft_p50_ms"],
+        ttft_p99_ms=metrics["ttft_p99_ms"],
         n_completed=metrics["n_completed"],
     )
     logger.close()
