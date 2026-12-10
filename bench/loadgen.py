@@ -270,6 +270,10 @@ KVFERRY_CONNECTOR_GROUPS = (
     # 只在 layered_prefill_enabled 开关键（bench 按组装配注入两态）。
     "layered",
     "no-layered",
+    # 非连续命中开关两组（D275）：同样装配 KVFerryConnector，差异只在
+    # non_contiguous_hit_enabled 开关键（双键同值下发，D268）。
+    "nc-on",
+    "nc-off",
 )
 
 
@@ -308,6 +312,10 @@ def _kvferry_connector_transfer(
         # 两态，layered 组开、no-layered 组关回主干整请求预取。无开关语义的
         # 组不注入键，connector 缺省 true。
         extra["layered_prefill_enabled"] = layered_prefill
+    # 非连续命中开关（D275，双键同值下发的 connector 侧）：挂 connector 的
+    # 组全量显式注入，nc-on 组 true、其余组 false，与引擎环境变量同值
+    # （D268）；扩展包缺省 true 不作依赖，防止静默翻转主干口径。
+    extra["non_contiguous_hit_enabled"] = config.group_non_contiguous_hit(group)
 
     # 接收中转区容量（D63）：层间流水要等一层在全部块上收齐才放行，接收槽
     # 必须覆盖引擎 KV 池里的全部块，否则请求前缀深度超过槽数时，前一批块
@@ -394,6 +402,11 @@ def _engine_env(
     for key, value in config.group_launch_params(group).items():
         name = "KVFERRY_BENCH_" + key.upper().replace("-", "_")
         env[name] = "" if value is None else str(value)
+    # 非连续命中开关（D275，双键同值下发的引擎侧）：扩展包装进环境后缺省
+    # true 会静默翻转主干口径，全部组显式下发——nc-on 组 true，其余组 false。
+    env["KVFERRY_NON_CONTIGUOUS_HIT_ENABLED"] = (
+        "true" if config.group_non_contiguous_hit(group) else "false"
+    )
     return env
 
 

@@ -433,13 +433,13 @@ def test_families_layered_configs_and_cells():
     assert config.FAMILIES["layered"]["cells"] == ("p50-lenmid-low", "p50-lenmid-high")
 
 
-def test_families_total_rounds_160():
-    # 每格每态轮数按族取值（D261）：2×4 + 6×5 + 4×1 + 4×2 = 160。
+def test_families_total_rounds_176():
+    # 每格每态轮数按族取值（D261）：2×4 + 6×5 + 4×1 + 4×2 + 4×2 = 176。
     total = sum(
         len(spec["configs"]) * len(spec["cells"]) * config.FAMILY_REPS[family]
         for family, spec in config.FAMILIES.items()
     )
-    assert total == 160
+    assert total == 176
 
 
 def test_family_reps_compare_is_five_others_two():
@@ -448,7 +448,32 @@ def test_family_reps_compare_is_five_others_two():
     assert config.FAMILY_REPS["baseline"] == config.DEFAULT_REPS
     assert config.FAMILY_REPS["overlap"] == config.DEFAULT_REPS
     assert config.FAMILY_REPS["layered"] == config.DEFAULT_REPS
+    assert config.FAMILY_REPS["noncontig"] == config.DEFAULT_REPS
     assert set(config.FAMILY_REPS) == set(config.FAMILIES)
+
+
+def test_families_noncontig_configs_and_cells():
+    # 非连续命中开关族两臂各带冷热两态（D275），格取 p50 高压与 p80 低压
+    # （R158），两臂依赖与 kvferry 一致，开关读数 nc-on 开、nc-off 关，
+    # 主干与无 connector 组显式关（D268 双键同值纪律）。
+    assert config.FAMILIES["noncontig"]["configs"] == (
+        "nc-on-cold",
+        "nc-on-warm",
+        "nc-off-cold",
+        "nc-off-warm",
+    )
+    assert config.FAMILIES["noncontig"]["cells"] == (
+        "p50-lenmid-high",
+        "p80-lenmid-low",
+    )
+    for base in ("nc-on", "nc-off"):
+        spec = config.GROUP_SPEC[base]
+        assert spec["storage"] == "kvferry" and spec["fetch_policy"] == "online"
+        assert spec["non_contiguous_hit"] == ("on" if base == "nc-on" else "off")
+    assert config.group_non_contiguous_hit("nc-on") is True
+    assert config.group_non_contiguous_hit("nc-off") is False
+    assert config.group_non_contiguous_hit("kvferry") is False
+    assert config.group_non_contiguous_hit("native") is False
 
 
 def test_families_configs_all_parse_to_known_base_groups():

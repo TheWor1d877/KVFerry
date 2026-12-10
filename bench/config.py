@@ -228,6 +228,8 @@ GROUPS = (
     "serial",
     "layered",
     "no-layered",
+    "nc-on",
+    "nc-off",
 )
 
 GROUP_SPEC: dict[str, dict[str, Any]] = {
@@ -314,6 +316,26 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "offload": None,
         "layered_prefill": "off",
     },
+    # 非连续命中开关两组（D275）：组配置与 kvferry 组一致，共用同一批轨迹
+    # 与格子；开关承载在组配置（GROUP_SPEC 的 non_contiguous_hit），bench 按
+    # 组装配注入 kv_connector_extra_config.non_contiguous_hit_enabled 与
+    # 引擎环境变量 KVFERRY_NON_CONTIGUOUS_HIT_ENABLED（双键同值，D268）。
+    "nc-on": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "non_contiguous_hit": "on",
+    },
+    "nc-off": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "non_contiguous_hit": "off",
+    },
 }
 
 # force_action 旁路动作枚举值（D125）：与 decision/api/decision.proto 的
@@ -343,9 +365,13 @@ GROUP_DEPENDENCIES = {
     # 层间流水与主干两组依赖与 kvferry 一致（D113）。
     "layered": ("kvferry-storage", "decision-service", "fetch-engine"),
     "no-layered": ("kvferry-storage", "decision-service", "fetch-engine"),
+    # 非连续命中开关两组依赖与 kvferry 一致（D275）。
+    "nc-on": ("kvferry-storage", "decision-service", "fetch-engine"),
+    "nc-off": ("kvferry-storage", "decision-service", "fetch-engine"),
 }
 
-# 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列。
+# 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列；非连续
+# 命中开关两组与 kvferry 同存储（D275）。
 STORAGE_GROUPS = (
     "fetch-all",
     "recompute-all",
@@ -355,6 +381,8 @@ STORAGE_GROUPS = (
     "serial",
     "layered",
     "no-layered",
+    "nc-on",
+    "nc-off",
 )
 
 # 族定义（D231）：族 ID 到组态集与格集的映射，组态取组态名（D232）、格取格
@@ -404,6 +432,17 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "cells": ("p50-lenmid-low", "p50-lenmid-high"),
     },
+    # 非连续命中开关族（D275）：两臂组配置与 kvferry 一致，差异只在开关双键
+    # 同值下发；格取 p50 高压与 p80 低压两格，覆盖两类中间缺失形态（R158）。
+    "noncontig": {
+        "configs": (
+            "nc-on-cold",
+            "nc-on-warm",
+            "nc-off-cold",
+            "nc-off-warm",
+        ),
+        "cells": ("p50-lenmid-high", "p80-lenmid-low"),
+    },
 }
 
 # 族级 reps（D261）：对照族每格每态跑 5 轮，三基组对称取同轮数；其余族保持
@@ -413,6 +452,7 @@ FAMILY_REPS: dict[str, int] = {
     "compare": 5,
     "overlap": DEFAULT_REPS,
     "layered": DEFAULT_REPS,
+    "noncontig": DEFAULT_REPS,
 }
 
 SUMMARY_COLUMNS = (
@@ -944,6 +984,26 @@ def group_layered_prefill(group: str) -> bool | None:
     if value == "off":
         return False
     raise ValueError(f"组 {group} 的 layered_prefill 取 on/off，got {value!r}")
+
+
+def group_non_contiguous_hit(group: str) -> bool:
+    """非连续命中开关读数（D275）：nc-on 组开、nc-off 组关，开关承载在
+    bench 组配置（GROUP_SPEC 的 non_contiguous_hit），经引擎装配双键同值
+    下发（D268）：kv_connector_extra_config.non_contiguous_hit_enabled 与
+    引擎环境变量 KVFERRY_NON_CONTIGUOUS_HIT_ENABLED。挂 connector 的其余组
+    一律显式关（装扩展包后 connector 缺省会静默翻转主干口径），未挂
+    connector 的组无开关语义。"""
+    spec = GROUP_SPEC.get(group)
+    if spec is None:
+        return False
+    if "non_contiguous_hit" not in spec:
+        return False
+    value = str(spec["non_contiguous_hit"])
+    if value == "on":
+        return True
+    if value == "off":
+        return False
+    raise ValueError(f"组 {group} 的 non_contiguous_hit 取 on/off，got {value!r}")
 
 
 def group_launch_params(group: str) -> dict[str, Any]:

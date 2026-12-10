@@ -475,10 +475,14 @@ def test_kvferry_transfer_extra_carries_save_keys(loadgen, monkeypatch):
         "put_kv_concurrency",
         "put_kv_timeout_ms",
         "recv_buffer_mib",
+        # 非连续命中开关（D275）：挂 connector 的组全量显式注入，kvferry
+        # 主干显式关（扩展包缺省 true 不作依赖，防静默翻转主干口径）。
+        "non_contiguous_hit_enabled",
     }
     assert extra["recv_buffer_mib"] == 2048
     assert extra["kv_spec_block_bytes"] == 2359296
     assert extra["kv_spec_bytes_per_token"] == 147456
+    assert extra["non_contiguous_hit_enabled"] is False
 
 
 def test_kvferry_transfer_save_keys_default_shape(loadgen, monkeypatch):
