@@ -59,7 +59,7 @@ RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占�
 
 ## 决策服务
 
-决策服务经 `-admin-listen` 的 HTTP 管理端点暴露 /metrics（D161）：Prometheus 文本格式，与 /healthz 同端口同 ServeMux 同开关，`-admin-listen` 为空时指标与健康端点都不暴露。指标基建（D160）挂 decision/internal/telemetry：指标名统一 `kferry_decision_` 前缀，全部指标默认带 module=decision 标签，业务侧构造即登记。指标族与标签：
+决策服务经 `-admin-listen` 的 HTTP 管理端点暴露 /metrics（D161）：Prometheus 文本格式，与 /healthz 同端口同 ServeMux 同开关，`-admin-listen` 为空时指标与健康端点都不暴露；配置 admin token 后抓取需带 Bearer（D286）。指标基建（D160）挂 decision/internal/telemetry：指标名统一 `kferry_decision_` 前缀，全部指标默认带 module=decision 标签，业务侧构造即登记。指标族与标签：
 
 | 指标名                                   | 类型      | 标签   | 含义                                                |
 |------------------------------------------|-----------|--------|-----------------------------------------------------|

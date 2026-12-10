@@ -53,6 +53,14 @@ spec:
               value: fp16
             - name: KVFERRY_DECISION_FORM_ALIGNMENT_PAD
               value: "0"
+            # 管理端点鉴权（D286）：Secret 缺失时 env 为空，端点保持不校验，
+            # 仅供 kind 演练；正式部署创建 kvferry-decision-admin/token 后生效。
+            - name: KVFERRY_DECISION_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-admin
+                  key: token
+                  optional: true
           volumeMounts:
             - name: cost-tables
               mountPath: /var/lib/kvferry/tables

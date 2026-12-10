@@ -121,6 +121,10 @@ type Config struct {
 	TLSCertFile string
 	TLSKeyFile  string
 	TLSCAFile   string
+	// TLSClientCertFile、TLSClientKeyFile 是远端客户端独立证书与私钥（D283），
+	// 两项同配或全空；全空时回退到服务端证书，需其含 ClientAuth EKU。
+	TLSClientCertFile string
+	TLSClientKeyFile  string
 	// AuthRequired 为 true 时 gRPC 与管理面校验 Bearer token（D283），缺省 false。
 	AuthRequired bool
 	// AuthTokens 是静态 token 到租户的映射（D283），内联键与文件合并后的结果。
@@ -191,6 +195,9 @@ type fileConfig struct {
 	TLSCertFile string `yaml:"tls_cert_file"`
 	TLSKeyFile  string `yaml:"tls_key_file"`
 	TLSCAFile   string `yaml:"tls_ca_file"`
+	// 两项同配或全空；全空回退服务端证书做客户端证书（D283）。
+	TLSClientCertFile string `yaml:"tls_client_cert_file"`
+	TLSClientKeyFile  string `yaml:"tls_client_key_file"`
 	// 未配置取 false；开启后缺 token 或 token 不在白名单一律 Unauthenticated（D283）。
 	AuthRequired *bool `yaml:"auth_required"`
 	// 静态 token 到租户的映射，空映射合法但 auth_required 为 true 时拒绝装载（D283）。
@@ -384,6 +391,8 @@ func Load(path string) (Config, error) {
 	cfg.TLSCertFile = fc.TLSCertFile
 	cfg.TLSKeyFile = fc.TLSKeyFile
 	cfg.TLSCAFile = fc.TLSCAFile
+	cfg.TLSClientCertFile = fc.TLSClientCertFile
+	cfg.TLSClientKeyFile = fc.TLSClientKeyFile
 	if fc.AuthRequired != nil {
 		cfg.AuthRequired = *fc.AuthRequired
 	}
@@ -541,6 +550,15 @@ func Load(path string) (Config, error) {
 	}
 	if tlsSet > 0 && tlsSet < 3 {
 		return Config{}, fmt.Errorf("tls_cert_file, tls_key_file and tls_ca_file must be configured together; missing: %s", strings.Join(tlsMissing, ", "))
+	}
+
+	// 客户端证书两项同配或全空（D283）：单配无法建立 mTLS，且独立客户端证书
+	// 必须与 tls_ca_file 同配用于校验服务端。
+	if (cfg.TLSClientCertFile == "") != (cfg.TLSClientKeyFile == "") {
+		return Config{}, fmt.Errorf("tls_client_cert_file and tls_client_key_file must be configured together")
+	}
+	if cfg.TLSClientCertFile != "" && cfg.TLSCAFile == "" {
+		return Config{}, fmt.Errorf("tls_client_cert_file requires tls_ca_file")
 	}
 
 	// auth_required 为 true 时白名单不能为空（D283）：空白名单会把全部请求

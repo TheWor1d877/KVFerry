@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"flag"
 	"fmt"
 	"net"
@@ -84,6 +85,7 @@ func run(args []string) int {
 	fs.SetOutput(os.Stderr)
 	listen := fs.String("listen", ":9200", "gRPC 监听地址")
 	adminListen := fs.String("admin-listen", "", "HTTP 健康端点监听地址（/healthz 按 D87 判据），空为不监听")
+	adminToken := fs.String("admin-token", "", "管理端点 Bearer token，空则读 KVFERRY_DECISION_ADMIN_TOKEN，再空不校验（D286）")
 	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
 	sinkAddr := fs.String("sink-addr", "", "存储节点 SinkBlock 下发地址，逗号分隔多节点（D76），空为不下发")
 	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
@@ -99,6 +101,12 @@ func run(args []string) int {
 	if *keepaliveTimeS <= 0 || *keepaliveTimeoutS <= 0 {
 		fmt.Fprintln(os.Stderr, "grpc_keepalive_time_s and grpc_keepalive_timeout_s must be positive")
 		return 2
+	}
+	// 管理端点鉴权（D286）：flag 优先，其次环境变量；两者都空不校验。健康探针
+	// 始终放行，指标、违约事件与索引导出在配置 token 后要求 Bearer。
+	adminAuthToken := *adminToken
+	if adminAuthToken == "" {
+		adminAuthToken = os.Getenv("KVFERRY_DECISION_ADMIN_TOKEN")
 	}
 
 	log := telemetry.New()
@@ -389,14 +397,19 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, fmt.Errorf("listen admin %s: %w", *adminListen, err))
 			return 1
 		}
-		// 管理端点（D161、D189）：-admin-listen 的 HTTP 服务挂 ServeMux，/healthz
-		// 判据不变（D87），/metrics 输出决策服务指标注册器读数（D160），违约事件
-		// 拉取端点 /promise-events 复用同一 admin 开关（D189），-admin-listen 为
-		// 空时三者都不暴露。拉取端点按字节偏移游标返回违约事件清单增量：游标为
-		// 文件字节偏移，响应携带新游标（D189、D206），事件清单路径未注入时拉取
-		// 端点不挂载（D206）。
+		// 管理端点（D161、D189、D286）：-admin-listen 的 HTTP 服务挂 ServeMux，
+		// /healthz 判据不变（D87）且始终放行；/metrics、/promise-events 与
+		// /admin/index 在配置 admin token 后要求 Authorization: Bearer，未配置
+		// 时打 warn 提示端点未鉴权。-admin-listen 为空时全部不暴露。
+		if adminAuthToken == "" {
+			log.Warn("decision admin endpoints unauthenticated", telemetry.Fields{
+				NodeID: "decision",
+				Result: "unauthenticated",
+				Reason: "admin token not configured",
+			})
+		}
 		adminSrv := &http.Server{
-			Handler:           buildAdminMux(ready, metrics, promiseFetch, ix),
+			Handler:           buildAdminMux(ready, metrics, promiseFetch, ix, adminAuthToken),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() { _ = adminSrv.Serve(adminLis) }()
@@ -449,19 +462,40 @@ func healthzHandler(ready func() bool) http.HandlerFunc {
 	}
 }
 
-// buildAdminMux 组装 admin HTTP 管理端点（D161、D189、D280）：/healthz 按 D87
-// 判据、/metrics 输出指标注册器读数（D160），违约事件拉取端点 /promise-events
-// 复用同一 admin 开关（D189），索引导出端点 /admin/index 导出节点登记哈希
-// （D280）。违约事件清单路径未注入（fetcher 为 nil）时拉取端点不挂载（D206）。
-func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher, ix *index.Index) *http.ServeMux {
+// buildAdminMux 组装 admin HTTP 管理端点（D161、D189、D280、D286）：/healthz
+// 按 D87 判据且始终放行、/metrics 输出指标注册器读数（D160），违约事件拉取
+// 端点 /promise-events 复用同一 admin 开关（D189），索引导出端点 /admin/index
+// 导出节点登记哈希（D280）；token 非空时后三者要求 Bearer 鉴权。违约事件清单
+// 路径未注入（fetcher 为 nil）时拉取端点不挂载（D206）。
+func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher, ix *index.Index, token string) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", healthzHandler(ready))
-	mux.Handle("/metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
+	protected := func(next http.Handler) http.Handler { return requireBearerToken(next, token) }
+	mux.Handle("/metrics", protected(promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{})))
 	if promiseFetch != nil {
-		mux.Handle("/promise-events", promiseFetch)
+		mux.Handle("/promise-events", protected(promiseFetch))
 	}
-	mux.Handle("/admin/index", server.IndexAdminHandler(ix))
+	mux.Handle("/admin/index", protected(server.IndexAdminHandler(ix)))
 	return mux
+}
+
+// requireBearerToken 在 token 非空时要求 Authorization: Bearer <token>（D286）；
+// 空 token 保持原行为，未认证请求回 401 JSON 并带 WWW-Authenticate。
+func requireBearerToken(next http.Handler, token string) http.Handler {
+	if token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthenticated"}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // assemblePromise 按清单路径装配违约事件清单写入器与拉取口（D126、D206）：路

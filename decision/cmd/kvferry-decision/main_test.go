@@ -278,7 +278,7 @@ func TestAssemblePromiseWiresWriterAndFetcher(t *testing.T) {
 func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	ready := func() bool { return true }
 	ix := index.New()
-	without := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix)
+	without := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "")
 	rec := httptest.NewRecorder()
 	without.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
 	if rec.Code != http.StatusNotFound {
@@ -286,7 +286,7 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "promise.jsonl")
 	_, fetcher := assemblePromise(path, telemetry.New(), telemetry.NewMetrics())
-	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher, ix)
+	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher, ix, "")
 	rec = httptest.NewRecorder()
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
 	if rec.Code != http.StatusOK {
@@ -303,6 +303,48 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/index?node=node-1", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hash-a") {
 		t.Errorf("admin index: code = %d body = %q, want 200 with hash-a", rec.Code, rec.Body.String())
+	}
+}
+
+// TestAdminMuxRequiresBearerToken 覆盖管理端点鉴权（D286）：配置 token 后
+// /healthz 始终放行，指标与索引导出缺 token 或 token 不符回 401，正确 token 放行。
+func TestAdminMuxRequiresBearerToken(t *testing.T) {
+	ready := func() bool { return true }
+	ix := index.New()
+	ix.Insert("node-1", "hash-a", index.Record{})
+	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret")
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("healthz code = %d, want 200", rec.Code)
+	}
+
+	for _, path := range []string{"/metrics", "/admin/index?node=node-1"} {
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s without token: code = %d, want 401", path, rec.Code)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+			t.Errorf("%s WWW-Authenticate = %q, want Bearer", path, got)
+		}
+	}
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/index?node=node-1", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("wrong token: code = %d, want 401", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/admin/index?node=node-1", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hash-a") {
+		t.Errorf("valid token: code = %d body = %q, want 200 with hash-a", rec.Code, rec.Body.String())
 	}
 }
 

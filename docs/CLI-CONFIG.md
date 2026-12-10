@@ -76,7 +76,7 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 ## kvferry-decision
 
 ```
-kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-admin-listen ADDR]
+kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-admin-listen ADDR] [-admin-token TOKEN]
 ```
 
 | flag | 默认值 | 说明 |
@@ -85,6 +85,7 @@ kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-adm
 | `-nodes` | 空 | 存储节点编号名单，逗号分隔，作为重启后重建窗口的登记节点集合；须与各机 ConfigMap 的 `node_id` 一致 |
 | `-decision_rpc_timeout_ms` | `100` | 决策查询处理时限毫秒数，负值退 2 |
 | `-admin-listen` | 空，不启用 | HTTP 管理端点监听地址，挂 /healthz 与 /metrics（D87、D161），同开关，空为都不暴露 |
+| `-admin-token` | 空 | 管理端点 Bearer token，空则读 `KVFERRY_DECISION_ADMIN_TOKEN`，再空不校验；/healthz 始终放行（D286） |
 
 ### 环境变量
 
@@ -108,6 +109,7 @@ kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-adm
 | `KVFERRY_DECISION_FALLBACK_EVENT_PATH` | 空 | 退回事件表落盘路径，不设置时事件只打日志 |
 | `KVFERRY_DECISION_RETENTION_EVENT_PATH` | 空 | 驱逐事件表落盘路径，不设置时事件只打点 |
 | `KVFERRY_DECISION_PASSIVE_ENABLED` | 未设置 | 取 `1` 或 `true` 开启被动样本登记，决策查询完成按会话登记间隔样本（D167） |
+| `KVFERRY_DECISION_ADMIN_TOKEN` | 未设置 | 管理端点 Bearer token，`-admin-token` 未给时生效；两者都空不校验（D286） |
 
 健康判据：重建窗口关闭且无失联节点；窗口开着或存在失联节点时 grpc.health.v1 报不健康。
 

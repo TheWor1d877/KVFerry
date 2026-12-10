@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -315,11 +316,21 @@ func run(args []string) int {
 	go aud.Run(auditCtx)
 
 	// 远端块服务客户端（D50、D51）：remote_nodes 为空时不启用，行为与单机一致（D42）。
-	// 配置 mTLS 时用同一 CA 与客户端证书拨号（D283），三项全空保持不加密连接。
-	clientTLS, err := server.ClientTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSCAFile)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, fmt.Errorf("load storage client tls: %w", err))
-		return 1
+	// mTLS 优先用 tls_client_cert_file/tls_client_key_file 的独立客户端证书；
+	// 未配置时回退服务端证书，装配期校验 ClientAuth EKU（D283），证书用途不符
+	// 直接退出，不留到握手期才发现。没有远端节点且未配独立客户端证书时不装载
+	// 客户端 TLS，避免只做入站 mTLS 的部署被客户端 EKU 校验拦住。
+	var clientTLS *tls.Config
+	if len(cfg.RemoteNodes) > 0 || cfg.TLSClientCertFile != "" {
+		clientCertFile, clientKeyFile := cfg.TLSClientCertFile, cfg.TLSClientKeyFile
+		if clientCertFile == "" {
+			clientCertFile, clientKeyFile = cfg.TLSCertFile, cfg.TLSKeyFile
+		}
+		clientTLS, err = server.ClientTLSConfig(clientCertFile, clientKeyFile, cfg.TLSCAFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, fmt.Errorf("load storage client tls: %w", err))
+			return 1
+		}
 	}
 	var remoteClient *remote.Client
 	if len(cfg.RemoteNodes) > 0 {

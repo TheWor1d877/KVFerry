@@ -234,5 +234,18 @@ func (t *Table) Persist(path string) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("rename tenants snapshot: %w", err)
 	}
+	// 改名后同步目录项（D285）：只 fsync 临时文件不能保证改名落盘，掉电可能
+	// 回退到旧快照，目录 fsync 让改名持久化。
+	dirHandle, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open tenants snapshot dir: %w", err)
+	}
+	if err := dirHandle.Sync(); err != nil {
+		_ = dirHandle.Close()
+		return fmt.Errorf("sync tenants snapshot dir: %w", err)
+	}
+	if err := dirHandle.Close(); err != nil {
+		return fmt.Errorf("close tenants snapshot dir: %w", err)
+	}
 	return nil
 }

@@ -497,6 +497,44 @@ func TestTLSFilesMustBeConfiguredTogether(t *testing.T) {
 	}
 }
 
+// TestTLSClientFiles 覆盖独立客户端证书配置（D283）：两项同配或全空，单配
+// 报错；独立客户端证书要求 tls_ca_file；成对配置正常装载。
+func TestTLSClientFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{"cert only", "tls_client_cert_file: /tmp/client.crt\n", "tls_client_key_file"},
+		{"key only", "tls_client_key_file: /tmp/client.key\n", "tls_client_cert_file"},
+		{"missing ca", "tls_client_cert_file: /tmp/client.crt\ntls_client_key_file: /tmp/client.key\n", "tls_ca_file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, fullRequired+tc.extra))
+			if err == nil {
+				t.Fatal("partial client tls config accepted, want error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name %s", err, tc.want)
+			}
+		})
+	}
+
+	cfg, err := Load(writeConfig(t, fullRequired+`
+tls_cert_file: /tmp/server.crt
+tls_key_file: /tmp/server.key
+tls_ca_file: /tmp/ca.crt
+tls_client_cert_file: /tmp/client.crt
+tls_client_key_file: /tmp/client.key
+`))
+	if err != nil {
+		t.Fatalf("load with client certificate: %v", err)
+	}
+	if cfg.TLSClientCertFile != "/tmp/client.crt" || cfg.TLSClientKeyFile != "/tmp/client.key" {
+		t.Errorf("client tls = %q %q, want configured paths", cfg.TLSClientCertFile, cfg.TLSClientKeyFile)
+	}
+}
+
 func TestAuthTokensInlineAndFile(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "tokens.yaml")

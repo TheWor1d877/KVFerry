@@ -8,7 +8,7 @@ CHANGLOG不要长篇大论，每个version字数控制在500字之内
 
 - 存储节点新增块管理面与命令行（D276-D277、D279-D280）：段层 inspect 与 `/admin/blocks`、`/admin/stats`、`/admin/verify` 端点，`kvferry-storagectl` 子命令，部署清单接线
 - 块生命周期与可观测（D278、D282）：`block_ttl_s` 周期释放超期块，块级日志与计数器接入 `/admin/stats` 与 Prometheus
-- 远端复制、安全与恢复（D281、D283-D285）：环内副本选择与异步迁移、mTLS 与静态 token 白名单映射租户、租户驻留字节配额与快照落盘、决策 `/admin/index` 与索引漂移检查脚本
+- 远端复制、安全与恢复（D281、D283-D286）：环内副本选择与异步迁移、mTLS 独立客户端证书与启动期 EKU 校验、静态 token 白名单映射租户、租户驻留字节配额与快照落盘、决策管理端点 Bearer 鉴权、决策 `/admin/index` 与索引漂移检查脚本
 
 ## [v0.4.0] - 2026-12-08
 

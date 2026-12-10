@@ -120,6 +120,9 @@ func ServerTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load server tls key pair: %w", err)
 	}
+	if err := requireExtKeyUsage(cert, x509.ExtKeyUsageServerAuth, "server", certFile); err != nil {
+		return nil, err
+	}
 	pool, err := loadCAPool(caFile)
 	if err != nil {
 		return nil, err
@@ -154,6 +157,9 @@ func ClientTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load client tls key pair: %w", err)
 	}
+	if err := requireExtKeyUsage(cert, x509.ExtKeyUsageClientAuth, "client", certFile); err != nil {
+		return nil, err
+	}
 	pool, err := loadCAPool(caFile)
 	if err != nil {
 		return nil, err
@@ -163,6 +169,43 @@ func ClientTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 		RootCAs:      pool,
 		MinVersion:   tls.VersionTLS12,
 	}, nil
+}
+
+// requireExtKeyUsage 校验证书声明的扩展用途（D283）：未限定用途的证书视为
+// 任意用途可用，限定后必须含期望用途。服务端证书缺 ServerAuth 或客户端证书
+// 缺 ClientAuth 时在装配期报错，避免握手期才暴露。
+func requireExtKeyUsage(cert tls.Certificate, want x509.ExtKeyUsage, role, path string) error {
+	if len(cert.Certificate) == 0 {
+		return fmt.Errorf("%s certificate %s contains no leaf", role, path)
+	}
+	leaf := cert.Leaf
+	if leaf == nil {
+		parsed, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return fmt.Errorf("parse %s certificate %s: %w", role, path, err)
+		}
+		leaf = parsed
+	}
+	if len(leaf.ExtKeyUsage) == 0 {
+		return nil
+	}
+	for _, usage := range leaf.ExtKeyUsage {
+		if usage == want {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s certificate %s lacks %s EKU", role, path, extKeyUsageName(want))
+}
+
+func extKeyUsageName(usage x509.ExtKeyUsage) string {
+	switch usage {
+	case x509.ExtKeyUsageServerAuth:
+		return "ServerAuth"
+	case x509.ExtKeyUsageClientAuth:
+		return "ClientAuth"
+	default:
+		return fmt.Sprintf("ExtKeyUsage(%d)", int(usage))
+	}
 }
 
 func loadCAPool(path string) (*x509.CertPool, error) {

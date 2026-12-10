@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,6 +110,25 @@ func TestMTLSHandshake(t *testing.T) {
 	noCert.Certificates = nil
 	if err := handshake(serverCfg, noCert); err == nil {
 		t.Fatal("handshake without client certificate succeeded, want failure")
+	}
+}
+
+// TestTLSConfigRequiresMatchingEKU 覆盖证书用途校验（D283）：服务端证书不能
+// 直接当客户端证书用、客户端证书不能当服务端证书用，装配期按 EKU 名报错。
+func TestTLSConfigRequiresMatchingEKU(t *testing.T) {
+	caPEM, serverCertPEM, serverKeyPEM, clientCertPEM, clientKeyPEM := generateTLSMaterial(t)
+	dir := t.TempDir()
+	caFile := writePEM(t, dir, "ca.crt", caPEM)
+	serverCertFile := writePEM(t, dir, "server.crt", serverCertPEM)
+	serverKeyFile := writePEM(t, dir, "server.key", serverKeyPEM)
+	clientCertFile := writePEM(t, dir, "client.crt", clientCertPEM)
+	clientKeyFile := writePEM(t, dir, "client.key", clientKeyPEM)
+
+	if _, err := ClientTLSConfig(serverCertFile, serverKeyFile, caFile); err == nil || !strings.Contains(err.Error(), "ClientAuth") {
+		t.Errorf("server cert as client: err = %v, want ClientAuth error", err)
+	}
+	if _, err := ServerTLSConfig(clientCertFile, clientKeyFile, caFile); err == nil || !strings.Contains(err.Error(), "ServerAuth") {
+		t.Errorf("client cert as server: err = %v, want ServerAuth error", err)
 	}
 }
 
