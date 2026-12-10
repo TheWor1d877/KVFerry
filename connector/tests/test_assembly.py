@@ -415,3 +415,256 @@ def test_segment_queries_closed_after_block_completed():
     finally:
         a.close()
         b.close()
+
+
+from kvferry_connector.assembly import (  # noqa: E402
+    FailureReason,
+    plan_non_contiguous_assembly,
+)
+
+
+def _seg(start, count, action="retrieve"):
+    return {"start_block": start, "block_count": count, "action": action}
+
+
+def test_plan_non_contiguous_keeps_ready_segment_and_recompute_segment():
+    """齐段保留、重算段由本地 prefill 填充（D267）：无回退，retained 只含齐段。"""
+    plan = plan_non_contiguous_assembly(
+        [_seg(0, 2), _seg(2, 2, "recompute")],
+        {0, 1},
+        bitmap=b"\x0f",
+        bitmap_blocks=4,
+    )
+    assert plan.fallback is None
+    assert [(s.start_block, s.action, s.ready) for s in plan.segments] == [
+        (0, "retrieve", True),
+        (2, "recompute", True),
+    ]
+    assert [s.start_block for s in plan.retained] == [0]
+
+
+def test_plan_non_contiguous_missing_segment_falls_back_per_segment():
+    """缺段按段回退（D267）：失败段改重算，已取回段保留。"""
+    plan = plan_non_contiguous_assembly(
+        [_seg(0, 2), _seg(2, 2)],
+        {0, 1, 2},
+        bitmap=b"\x0f",
+        bitmap_blocks=4,
+    )
+    assert plan.fallback is not None
+    assert plan.fallback.scope == "segment"
+    assert [(f.start_block, f.block_count) for f in plan.fallback.failed] == [(2, 2)]
+    assert plan.fallback.failed[0].reason == FailureReason.ASSEMBLY_MISSING_SEGMENT
+    assert [s.start_block for s in plan.fallback.retained] == [0]
+
+
+def test_plan_non_contiguous_no_retrieved_block_falls_back_whole_request():
+    """全部取回段一块未组装时整请求回退（D267）。"""
+    plan = plan_non_contiguous_assembly(
+        [_seg(0, 2), _seg(2, 2)],
+        set(),
+        bitmap=b"\x0f",
+        bitmap_blocks=4,
+    )
+    assert plan.fallback is not None
+    assert plan.fallback.scope == "request"
+    assert len(plan.fallback.failed) == 2
+
+
+def test_plan_non_contiguous_input_bitmap_mismatch_falls_back_request():
+    """输入块集合与位图不一致时整请求回退（D267）。"""
+    plan = plan_non_contiguous_assembly(
+        [_seg(0, 2)],
+        {0},
+        bitmap=b"\x01",
+        bitmap_blocks=2,
+        input_blocks=[0, 1],
+    )
+    assert plan.fallback is not None
+    assert plan.fallback.scope == "request"
+    assert plan.fallback.failed[0].reason == FailureReason.INPUT_BITMAP_MISMATCH
+
+
+def test_plan_non_contiguous_bitmap_length_mismatch_falls_back_request():
+    """位图长度不等于 ceil(bitmap_blocks/8) 时整请求回退（D267）。"""
+    plan = plan_non_contiguous_assembly(
+        [_seg(0, 2)],
+        {0, 1},
+        bitmap=b"",
+        bitmap_blocks=3,
+    )
+    assert plan.fallback is not None
+    assert plan.fallback.scope == "request"
+
+
+def test_mark_segment_failed_rejects_unknown_reason():
+    """失败原因取 D267 九值，未知原因拒绝。"""
+    from kvferry_connector.assembly import mark_segment_failed
+
+    failed = mark_segment_failed(_seg(3, 2), FailureReason.TRANSFER_FAILED)
+    assert (failed.start_block, failed.block_count) == (3, 2)
+    with pytest.raises(ValueError):
+        mark_segment_failed(_seg(0, 1), "not-a-reason")
+
+
+# ------------------------------------------- 完成路径接入段装配计划（D267）
+
+
+def _recv_block(sender, receiver, asm, block_id: str) -> None:
+    """两段式收到一块：块槽进入装配回执账本，等 complete_assembly。"""
+    frame = Frame(
+        type=FRAME_DATA,
+        block_id=block_id,
+        segment_offset=OFFSET,
+        length=len(DATA),
+        data=DATA,
+    )
+    sender.sendall(encode(frame))
+    assert asm.receive_data(receiver, request_id="r1", source_node="nodeA") is True
+
+
+def _defer_assembly(pool):
+    events: list = []
+    failures: list = []
+    asm = Assembly(
+        pool,
+        lambda view, block_id, offset: None,
+        lambda event: None,
+        on_assembly_complete=events.append,
+        defer_slot_release=True,
+        on_segment_failed=lambda *args: failures.append(args),
+    )
+    return asm, events, failures
+
+
+def test_complete_assembly_ready_segment_keeps_existing_completion_path():
+    """齐段保留（D267）：段内取回块齐时照常释放槽并发装配完成事件。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES * 4, MAX_BLOCK_BYTES)
+    asm, events, failures = _defer_assembly(pool)
+    a, b = _pair()
+    try:
+        _recv_block(a, b, asm, "blk0")
+        _recv_block(a, b, asm, "blk1")
+        kwargs = dict(
+            segments=[_seg(0, 2)],
+            assembled_blocks={0, 1},
+            bitmap=b"\x03",
+            bitmap_blocks=2,
+            bitmap_version=3,
+        )
+        assert asm.complete_assembly("r1", "blk0", block_number=0, **kwargs) is True
+        assert asm.complete_assembly("r1", "blk1", block_number=1, **kwargs) is True
+        assert [event.block_id for event in events] == ["blk0", "blk1"]
+        assert failures == []
+        assert pool.free_count == 4
+    finally:
+        a.close()
+        b.close()
+
+
+def test_complete_assembly_missing_segment_falls_back_and_keeps_retrieved():
+    """缺段按段回退（D267）：失败段槽回池并上报，已取回段保留。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES * 4, MAX_BLOCK_BYTES)
+    asm, events, failures = _defer_assembly(pool)
+    a, b = _pair()
+    try:
+        for block_id in ("blk0", "blk1", "blk2", "blk3"):
+            _recv_block(a, b, asm, block_id)
+        kwargs = dict(
+            segments=[_seg(0, 2), _seg(2, 2)],
+            assembled_blocks={0, 1},
+            bitmap=b"\x0f",
+            bitmap_blocks=4,
+            bitmap_version=5,
+        )
+        # 齐段走既有完成路径。
+        assert asm.complete_assembly("r1", "blk0", block_number=0, **kwargs) is True
+        # 缺块段失败：当前块槽释放，失败经既有段上报回调通知。
+        assert asm.complete_assembly("r1", "blk2", block_number=2, **kwargs) is False
+        assert [event.block_id for event in events] == ["blk0"]
+        assert failures == [("r1", "blk2", -1, FailureReason.ASSEMBLY_MISSING_SEGMENT)]
+        # blk0 已装配回池、blk2 回退回池；blk1 与 blk3 未回退仍占槽。
+        assert pool.free_count == 2
+    finally:
+        a.close()
+        b.close()
+
+
+def test_complete_assembly_no_retrieved_block_falls_back_whole_request():
+    """整段不可组装时整请求回退（D267）：当前块释放槽，不产生装配完成事件。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES * 2, MAX_BLOCK_BYTES)
+    asm, events, failures = _defer_assembly(pool)
+    a, b = _pair()
+    try:
+        _recv_block(a, b, asm, "blk0")
+        kwargs = dict(
+            segments=[_seg(0, 2), _seg(2, 2)],
+            assembled_blocks=set(),
+            bitmap=b"\x0f",
+            bitmap_blocks=4,
+            bitmap_version=6,
+        )
+        assert asm.complete_assembly("r1", "blk0", block_number=0, **kwargs) is False
+        assert events == []
+        assert failures == [("r1", "blk0", -1, FailureReason.ASSEMBLY_MISSING_SEGMENT)]
+        assert pool.free_count == 2
+    finally:
+        a.close()
+        b.close()
+
+
+def test_complete_assembly_without_segments_keeps_original_path():
+    """无段信息时行为与既有完成路径一致：只释放槽并发装配完成事件。"""
+    pool = PinnedPool(MAX_BLOCK_BYTES, MAX_BLOCK_BYTES)
+    asm, events, failures = _defer_assembly(pool)
+    a, b = _pair()
+    try:
+        _recv_block(a, b, asm, "blk0")
+        assert asm.complete_assembly("r1", "blk0") is True
+        assert [event.stage for event in events] == ["assembled"]
+        assert failures == []
+        assert pool.free_count == 1
+    finally:
+        a.close()
+        b.close()
+
+
+def test_complete_assembly_fallback_event_fields(caplog):
+    """回退事件字段（D272）：按段回退时字段齐全。"""
+    import logging
+
+    pool = PinnedPool(MAX_BLOCK_BYTES * 4, MAX_BLOCK_BYTES)
+    asm, events, _ = _defer_assembly(pool)
+    a, b = _pair()
+    try:
+        for block_id in ("blk0", "blk1", "blk2", "blk3"):
+            _recv_block(a, b, asm, block_id)
+        with caplog.at_level(logging.WARNING):
+            asm.complete_assembly(
+                "r1",
+                "blk2",
+                block_number=2,
+                segments=[_seg(0, 2), _seg(2, 2)],
+                assembled_blocks={0, 1},
+                bitmap=b"\x0f",
+                bitmap_blocks=4,
+                bitmap_version=9,
+            )
+        assert events == []
+        text = caplog.text
+        for field in (
+            "event=non_contiguous_fallback",
+            "request_id=r1",
+            "reason=assembly_missing_segment",
+            "bitmap_version=9",
+            "start_block=2",
+            "block_count=2",
+            "action=recompute",
+            "enabled=true",
+            "scope=segment",
+            "result=fallback",
+        ):
+            assert field in text
+    finally:
+        a.close()
+        b.close()

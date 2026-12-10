@@ -41,6 +41,11 @@ def test_pinned_fallback_default_true():
     assert TransferConfig().pinned_fallback is True
 
 
+def test_non_contiguous_hit_default_true():
+    assert TransferConfig().non_contiguous_hit_enabled is True
+    validate_config(TransferConfig(non_contiguous_hit_enabled=False))
+
+
 def test_pinned_fallback_must_be_bool():
     with pytest.raises(ConfigError):
         validate_config(TransferConfig(pinned_fallback="yes"))  # type: ignore[arg-type]

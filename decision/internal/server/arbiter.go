@@ -65,6 +65,9 @@ func (s *ArbiterService) Decide(_ context.Context, req *api.DecisionQueryRequest
 	if !s.form.ChunkedRetrieval {
 		return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_NOT_RETRIEVABLE}
 	}
+	if len(req.GetHitBitmap()) > 0 && len(req.GetSegments()) > 0 {
+		return s.decideSegments(req)
+	}
 	in := s.locate(req)
 	if len(in.Blocks) == 0 {
 		return &api.DecisionQueryResponse{
@@ -78,6 +81,97 @@ func (s *ArbiterService) Decide(_ context.Context, req *api.DecisionQueryRequest
 	// 的真实命中数，决策记录行按它记 hit_depth，不再记请求全长。
 	resp.HitDepth = int64(len(in.Blocks))
 	return resp
+}
+
+// decideSegments 按段裁决（D264）：段范围按前缀内绝对块号定位，缺失块不进
+// 候选；缺失段不出现在响应中并按重算处理；段算术全部失败时整批按重算返回。
+func (s *ArbiterService) decideSegments(req *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	in := s.locateSegments(req)
+	decisions := s.arb.DecideSegments(in)
+	if len(decisions) == 0 {
+		return recomputeResponse(req)
+	}
+	resp := &api.DecisionQueryResponse{
+		Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE,
+	}
+	hits := 0
+	for _, b := range in.Blocks {
+		if b.Hash != "" && len(b.Replicas) > 0 {
+			hits++
+		}
+	}
+	for _, d := range decisions {
+		action := api.SegmentAction_SEGMENT_ACTION_RECOMPUTE
+		if d.Action == arbitrate.ActionRetrieve {
+			action = api.SegmentAction_SEGMENT_ACTION_RETRIEVE
+			resp.Action = api.DecisionAction_DECISION_ACTION_RETRIEVE
+		}
+		resp.Segments = append(resp.Segments, &api.SegmentDecision{
+			StartBlock:    int64(d.StartBlock),
+			BlockCount:    int64(d.BlockCount),
+			Action:        action,
+			DeadlineMs:    d.DeadlineMs,
+			Layer:         segmentLayerLabel(d.Layer),
+			BitmapVersion: d.BitmapVersion,
+		})
+	}
+	resp.HitDepth = int64(hits)
+	return resp
+}
+
+// locateSegments 把请求转成段级裁决输入（D264）：块候选按前缀块号占位，索引
+// 未登记或位图缺失的块留空，缺失块不进候选；段范围按请求顺序透传。
+func (s *ArbiterService) locateSegments(req *api.DecisionQueryRequest) arbitrate.SegmentInput {
+	in := arbitrate.SegmentInput{
+		Snapshot:           SnapshotFromRequest(req),
+		FormChunked:        s.form.ChunkedRetrieval,
+		BytesPerToken:      s.form.BytesPerToken,
+		ReplicaID:          req.GetReplicaId(),
+		InflightBytesPerMs: req.GetInflightBytesPerMs(),
+		Bitmap:             req.GetHitBitmap(),
+		BitmapBlocks:       int(req.GetBitmapBlocks()),
+		BitmapVersion:      req.GetBitmapVersion(),
+	}
+	in.Blocks = make([]arbitrate.HitBlock, len(req.GetPrefixHashes()))
+	for index, hash := range req.GetPrefixHashes() {
+		// 位图缺失块不进候选（D262、D264）：保留占位索引供段按绝对块号定位。
+		if len(req.GetHitBitmap()) > 0 && index >= int(req.GetBitmapBlocks()) {
+			continue
+		}
+		if len(req.GetHitBitmap()) > 0 &&
+			req.GetHitBitmap()[index/8]&(1<<uint(index%8)) == 0 {
+			continue
+		}
+		records := s.querier.Hits(hash, s.form.Spec)
+		if len(records) == 0 {
+			continue
+		}
+		b := arbitrate.HitBlock{Hash: hash, Bytes: s.form.Spec.BlockBytes}
+		for _, rec := range records {
+			b.Replicas = append(b.Replicas, arbitrate.Replica{Layer: s.pathOfLayer(rec.Layer), Node: rec.Node})
+		}
+		in.Blocks[index] = b
+	}
+	for _, seg := range req.GetSegments() {
+		in.Segments = append(in.Segments, arbitrate.SegmentRange{
+			StartBlock: int(seg.GetStartBlock()),
+			BlockCount: int(seg.GetBlockCount()),
+		})
+	}
+	return in
+}
+
+// segmentLayerLabel 把段来源层转成日志层位口径（D264）：同主机路径记 local，
+// 跨机路径记 remote，无法映射时留空。
+func segmentLayerLabel(p arbitrate.Path) string {
+	switch layerFromArbitration(p) {
+	case storageapi.BlockLayer_BLOCK_LAYER_LOCAL:
+		return "local"
+	case storageapi.BlockLayer_BLOCK_LAYER_REMOTE:
+		return "remote"
+	default:
+		return ""
+	}
 }
 
 // EnumerateRetrieve 旁路强制取回的块枚举（D125）：实现 RetrieveEnumerator，块

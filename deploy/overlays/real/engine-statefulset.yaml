@@ -108,7 +108,13 @@ spec:
             - name: model
               mountPath: /models/qwen3-1.7b
               readOnly: true
+            - name: shm
+              mountPath: /dev/shm
       volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Gi
         - name: config-src
           configMap:
             name: kvferry-replica-engine-config

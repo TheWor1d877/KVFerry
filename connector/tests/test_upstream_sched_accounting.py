@@ -37,9 +37,20 @@ NUM_BLOCKS = 56
 class FakeLookup:
     def __init__(self, found: set[str]) -> None:
         self.found = found
+        self.calls = 0
 
     def lookup(self, block_hashes):
+        self.calls += 1
         return [LookupResult(block_hash=h, found=h in self.found) for h in block_hashes]
+
+
+class FailingLookup:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def lookup(self, block_hashes):
+        self.calls += 1
+        raise RuntimeError("lookup unavailable")
 
 
 class _DummyFetch:
@@ -91,7 +102,9 @@ def _arm_hub(hub: AssemblyHub, lookup) -> None:
     )
 
 
-def _make_connector(found: set[str], *, layered: bool) -> KVFerryConnector:
+def _make_connector(
+    found: set[str], *, layered: bool, lookup=None
+) -> KVFerryConnector:
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
@@ -108,7 +121,7 @@ def _make_connector(found: set[str], *, layered: bool) -> KVFerryConnector:
         ),
         KVConnectorRole.SCHEDULER,
         None,
-        lookup=FakeLookup(found),
+        lookup=lookup or FakeLookup(found),
         block_size=BLOCK_SIZE,
     )
 
@@ -218,3 +231,82 @@ def test_layered_hit_sync_release_within_num_tokens(hub):
     ext1, is_async1 = connector.get_num_new_matched_tokens(request, local1)
     assert is_async1 is False
     _schedule_accounting(local1, ext1, request.num_tokens)
+
+
+def _found_without(hashes: list[bytes], missing: set[int]) -> set[str]:
+    return {
+        block_hash.hex()
+        for index, block_hash in enumerate(hashes)
+        if index not in missing
+    }
+
+
+def test_non_contiguous_alloc_skips_missing_blocks(hub):
+    """块位图带空洞时，只映射驻留块，缺失块不进 mappings（D263）。"""
+    hashes = _hashes(NUM_BLOCKS)
+    found = _found_without(hashes, {2})
+    _arm_hub(hub, FakeLookup(found))
+    connector = _make_connector(found, layered=True)
+    request = _real_request("r1", hashes)
+
+    external, _ = connector.get_num_new_matched_tokens(request, 0)
+    assert external == (NUM_BLOCKS - 1) * BLOCK_SIZE
+    _schedule_accounting(0, external, request.num_tokens)
+
+    connector.update_state_after_alloc(
+        request, _real_blocks(list(range(NUM_BLOCKS))), external
+    )
+    binding = connector._bindings["r1"]
+    sequences = [mapping.block_seq for mapping in binding.mappings]
+    assert 2 not in sequences
+    assert sequences == [index for index in range(NUM_BLOCKS) if index != 2]
+    assert binding.phase is upstream.BindingPhase.TRANSFERRING
+
+
+def test_non_contiguous_prefill_tokens_equal_missing_tokens(hub):
+    """prefill token 数等于缺失块 token 数，external + prefill 正好覆盖请求。"""
+    hashes = _hashes(NUM_BLOCKS)
+    found = _found_without(hashes, {2})
+    _arm_hub(hub, FakeLookup(found))
+    connector = _make_connector(found, layered=True)
+    request = _real_request("r1", hashes)
+
+    external, _ = connector.get_num_new_matched_tokens(request, 0)
+    prefill_tokens = request.num_tokens - external
+    assert prefill_tokens == 1 * BLOCK_SIZE
+    _schedule_accounting(0, external, request.num_tokens)
+
+
+def test_non_contiguous_replay_is_idempotent(hub):
+    """同一前缀重复查询不再扫存储，回放建绑时的 external 与位图版本。"""
+    hashes = _hashes(NUM_BLOCKS)
+    found = _found_without(hashes, {2})
+    lookup = FakeLookup(found)
+    _arm_hub(hub, lookup)
+    connector = _make_connector(found, layered=True, lookup=lookup)
+    request = _real_request("r1", hashes)
+
+    external0, _ = connector.get_num_new_matched_tokens(request, 0)
+    binding = connector._bindings["r1"]
+    version = binding.bitmap_version
+    external1, _ = connector.get_num_new_matched_tokens(request, 0)
+
+    assert external1 == external0
+    assert lookup.calls == 1
+    assert connector._bindings["r1"] is binding
+    assert binding.bitmap_version == version
+
+
+def test_non_contiguous_failed_lookup_returns_zero(hub):
+    """查询失败按全未命中回切重算，返回 0 且位图版本计数不推进。"""
+    hashes = _hashes(NUM_BLOCKS)
+    lookup = FailingLookup()
+    _arm_hub(hub, FakeLookup(set()))
+    connector = _make_connector(set(), layered=True, lookup=lookup)
+    request = _real_request("r1", hashes)
+    before = connector._bitmap_counter.current()
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert lookup.calls == 1
+    assert connector.get_non_contiguous_hit("r1") is None
+    assert connector._bitmap_counter.current() == before

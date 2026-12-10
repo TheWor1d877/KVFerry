@@ -144,6 +144,8 @@ class TransferConfig:
     # 必须为正整数。
     direct_read_enabled: bool = True
     direct_hbm_pool_mib: int | None = None
+    # 非连续命中开关（D268）：缺省 true；false 时回连续前缀与整块交付。
+    non_contiguous_hit_enabled: bool = True
 
 
 # GDS 直连两键的 kv_connector_extra_config 解析表（D244、D245）：键名与
@@ -177,6 +179,47 @@ def direct_config_from_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
             except (TypeError, ValueError):
                 raise ConfigError(f"{key} must be an integer, got {raw!r}") from None
     return values
+
+
+NON_CONTIGUOUS_HIT_ENV = "KVFERRY_NON_CONTIGUOUS_HIT_ENABLED"
+
+
+def non_contiguous_hit_from_extra(
+    extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+) -> bool:
+    """解析非连续命中开关（D268）：env 优先，缺省 true，非布尔拒绝启动。
+
+    env 只接受 true/false（大小写不敏感）；extra_config 值必须是布尔。
+    非法取值抛 ConfigError，与既有配置早失败口径一致。
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(NON_CONTIGUOUS_HIT_ENV)
+    if raw is not None and raw != "":
+        text = raw.strip().lower()
+        if text not in ("true", "false"):
+            raise ConfigError(
+                f"{NON_CONTIGUOUS_HIT_ENV} must be true or false, got {raw!r}"
+            )
+        return text == "true"
+    value = extra.get("non_contiguous_hit_enabled", True)
+    if not isinstance(value, bool):
+        raise ConfigError(
+            f"non_contiguous_hit_enabled must be a bool, got {value!r}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class NonContiguousHitConfig:
+    """非连续命中开关（D268）。"""
+
+    enabled: bool = True
+
+    @classmethod
+    def from_extra(
+        cls, extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+    ) -> "NonContiguousHitConfig":
+        return cls(enabled=non_contiguous_hit_from_extra(extra, environ))
 
 
 def validate_config(cfg: TransferConfig) -> None:

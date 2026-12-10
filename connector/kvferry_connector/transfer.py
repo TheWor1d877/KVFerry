@@ -18,7 +18,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .assembly import Assembly
@@ -29,7 +29,12 @@ from .cufile import CuFileError
 from .direct import DirectError
 from .frame import FRAME_REQUEST, Frame
 from .ledger import get_ledger
-from .scheduler import AbortEvent, RequestDoneEvent, Scheduler
+from .scheduler import (
+    AbortEvent,
+    RequestDoneEvent,
+    Scheduler,
+    SegmentDoneEvent,
+)
 from .state import BlockState, BlockTable
 
 logger = logging.getLogger(__name__)
@@ -47,8 +52,74 @@ class _DirectAccount:
     segment_offset: int
 
 
-# 取回分段计时开关（KVFERRY_TRANSFER_TIMING=1）：每块收齐层段后记一条
-# INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
+@dataclass
+class _SegmentScope:
+    """一个取回段的完成账（D266）：块 id 到段内块号与已完成/失败集合。
+
+    每块终态上报一次，段内块全部终态后产一条 SegmentDoneEvent 交调度器；
+    emitted 置位后迟到事件忽略，避免重复释放预留。
+    """
+
+    request_id: str
+    start_block: int
+    block_count: int
+    bitmap_version: int
+    deadline_ms: int
+    block_seq_by_id: dict[str, int]
+    completed: set[str] = field(default_factory=set)
+    failed: set[str] = field(default_factory=set)
+    transferred_bytes: int = 0
+    emitted: bool = False
+
+
+@dataclass(frozen=True)
+class _RequestAssemblyPlan:
+    """请求的段装配账（D267）：段范围、位图与版本。
+
+    装配回执到达时据此按段核账：段内块是否全部取回。segments 只含取回段，
+    与绑定裁决同源；bitmap 为绝对块号位图，长度 ceil(bitmap_blocks/8)。
+    """
+
+    segments: tuple[dict[str, object], ...]
+    bitmap: bytes
+    bitmap_blocks: int
+    bitmap_version: int
+
+
+def _binding_segments(binding: Any) -> tuple[Any, ...]:
+    """读取绑定上的段裁决（D264）：兼容属性名，无段时返回空按连续前缀。"""
+    for name in ("segments", "segment_decisions", "non_contiguous_segments"):
+        segments = getattr(binding, name, None)
+        if segments:
+            return tuple(segments)
+    return ()
+
+
+def _segment_field(segment: Any, name: str, default: Any = None) -> Any:
+    """取段字段（D264）：接受映射、带属性对象或二元组。"""
+    if isinstance(segment, dict):
+        return segment.get(name, default)
+    if hasattr(segment, name):
+        return getattr(segment, name)
+    if name == "start_block" and isinstance(segment, (tuple, list)) and segment:
+        return segment[0]
+    if name == "block_count" and isinstance(segment, (tuple, list)) and len(segment) > 1:
+        return segment[1]
+    return default
+
+
+def _is_retrieve_segment(segment: Any) -> bool:
+    """段动作是否为取回（D264）：接受字符串或枚举值。"""
+    action = _segment_field(segment, "action", "retrieve")
+    if isinstance(action, str):
+        return action.strip().lower() in ("retrieve", "segment_action_retrieve", "1")
+    try:
+        return int(action) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+# 取回分段计时开关（KVFERRY_TRANSFER_TIMING=1）：每块收齐层段后记一条# INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
 # 每块耗时口径排查；缺省关闭，不改变生产日志体积与行为。
 _TRANSFER_TIMING = os.environ.get("KVFERRY_TRANSFER_TIMING", "0") not in ("", "0")
 
@@ -139,6 +210,15 @@ class TransferEngine:
         self._direct_segments: dict[str, _DirectAccount] = {}
         self._direct_request_blocks: dict[str, list[str]] = {}
         self._direct_slots: dict[str, Any] = {}
+        # 段完成账（D266）：请求到段账列表、块 id 到段账。只登记取回段，
+        # 同请求重复登记覆盖；段内块全部终态后产 SegmentDoneEvent。
+        self._segment_lock = threading.Lock()
+        self._request_segments: dict[str, list[_SegmentScope]] = {}
+        self._block_scope: dict[str, _SegmentScope] = {}
+        # 段装配账（D267）：请求到取回段、绝对块号位图与版本；请求到块序到
+        # 块 id 的映射，供装配回执按段核账。请求终态时一并清理。
+        self._request_plans: dict[str, _RequestAssemblyPlan] = {}
+        self._request_seqs: dict[str, dict[int, str]] = {}
 
         self._table = BlockTable()
         self._buffer: PinnedPool | None = None
@@ -276,6 +356,10 @@ class TransferEngine:
         请求帧；其余块走既有段偏移账本。"""
         if not self._ensure_ready() or self._registrar is None:
             raise RuntimeError("transfer engine is not initialized")
+        segments = _binding_segments(binding)
+        if segments:
+            self._register_segments(binding, segments)
+            return
         start = binding.start_block
         end = start + binding.matched_blocks
         hashes = binding.block_hashes[start:end]
@@ -327,7 +411,235 @@ class TransferEngine:
 
         self._registrar(binding)
 
+    def _register_segments(self, binding: Any, segments: Sequence[Any]) -> None:
+        """段模式登记（D263、D264、D265）：只登记取回段，期限取段期限。
+
+        段块号为前缀内绝对块号，直接索引 binding.block_hashes；缺失段不进
+        传输，由本地重算。查询偏移、直连记账与块到请求映射只覆盖取回段；
+        段完成账同步建立，供终态折算 SegmentDoneEvent。
+        """
+        retrieve = [seg for seg in segments if _is_retrieve_segment(seg)]
+        scheduler = self._scheduler
+        assert scheduler is not None
+        if not retrieve:
+            scheduler.reserve_segments(binding.request_id, (), self._block_bytes)
+            return
+        scopes: list[_SegmentScope] = []
+        entries: list[tuple[str, int, int, int]] = []
+        for segment in retrieve:
+            start = int(_segment_field(segment, "start_block", 0))
+            count = int(_segment_field(segment, "block_count", 0))
+            if count <= 0:
+                continue
+            if start < 0 or start + count > len(binding.block_hashes):
+                raise RuntimeError(
+                    f"segment {start}+{count} exceeds block hashes "
+                    f"{len(binding.block_hashes)}"
+                )
+            deadline = int(_segment_field(segment, "deadline_ms", 0))
+            scope = _SegmentScope(
+                request_id=binding.request_id,
+                start_block=start,
+                block_count=count,
+                bitmap_version=int(_segment_field(segment, "bitmap_version", 0)),
+                deadline_ms=deadline,
+                block_seq_by_id={
+                    binding.block_hashes[seq]: seq
+                    for seq in range(start, start + count)
+                },
+            )
+            scopes.append(scope)
+            for seq in range(start, start + count):
+                entries.append((binding.block_hashes[seq], seq, start, count))
+        if not entries:
+            scheduler.reserve_segments(binding.request_id, (), self._block_bytes)
+            return
+
+        hashes = [block_hash for block_hash, _, _, _ in entries]
+        results = self._lookup.lookup(hashes)
+        if len(results) != len(hashes):
+            raise RuntimeError(
+                f"lookup returned {len(results)} entries for {len(hashes)} blocks"
+            )
+        offsets: list[int] = []
+        direct_accounts: dict[str, _DirectAccount] = {}
+        for index, result in enumerate(results):
+            if not result.found:
+                raise RuntimeError(
+                    f"block {hashes[index]!r} not found on storage {self._storage_addr}"
+                )
+            size = int(getattr(result, "block_bytes", 0) or 0)
+            if size and size != self._block_bytes:
+                raise RuntimeError(
+                    f"block {hashes[index]!r} size {size} != engine block "
+                    f"bytes {self._block_bytes}"
+                )
+            seg_path = str(getattr(result, "segment_path", "") or "")
+            source_crc = getattr(result, "source_crc", None)
+            if self._direct is not None and seg_path and source_crc:
+                direct_accounts[hashes[index]] = _DirectAccount(
+                    segment_path=seg_path,
+                    source_crc=int(source_crc),
+                    segment_offset=int(result.segment_offset),
+                )
+                continue
+            offsets.append(int(result.segment_offset))
+        with self._lock:
+            offset_hashes = [
+                block_hash for block_hash in hashes if block_hash not in direct_accounts
+            ]
+            for block_hash, offset in zip(offset_hashes, offsets, strict=True):
+                self._offsets[block_hash] = offset
+            for block_hash, account in direct_accounts.items():
+                self._direct_segments[block_hash] = account
+            if direct_accounts:
+                self._direct_request_blocks.setdefault(binding.request_id, []).extend(
+                    direct_accounts
+                )
+            for block_hash in hashes:
+                self._block_requests[block_hash] = binding.request_id
+            self._starts[binding.request_id] = time.monotonic_ns()
+        with self._segment_lock:
+            previous = self._request_segments.pop(binding.request_id, ())
+            for scope in previous:
+                for block_hash in scope.block_seq_by_id:
+                    self._block_scope.pop(block_hash, None)
+            self._request_segments[binding.request_id] = list(scopes)
+            for scope in scopes:
+                for block_hash in scope.block_seq_by_id:
+                    self._block_scope[block_hash] = scope
+            bitmap = getattr(binding, "bitmap", None)
+            self._request_plans[binding.request_id] = _RequestAssemblyPlan(
+                segments=tuple(
+                    {
+                        "start_block": scope.start_block,
+                        "block_count": scope.block_count,
+                        "action": "retrieve",
+                        "deadline_ms": scope.deadline_ms,
+                        "bitmap_version": scope.bitmap_version,
+                    }
+                    for scope in scopes
+                ),
+                bitmap=bytes(getattr(bitmap, "words", b"") or b""),
+                bitmap_blocks=int(getattr(bitmap, "n_blocks", 0) or 0),
+                bitmap_version=int(getattr(binding, "bitmap_version", 0) or 0),
+            )
+            self._request_seqs[binding.request_id] = {
+                seq: block_hash for block_hash, seq, _, _ in entries
+            }
+
+        scheduler.reserve_segments(
+            binding.request_id, retrieve, self._block_bytes
+        )
+        groups: dict[str, list[tuple[str, int, int]]] = {}
+        for block_hash, seq, seg_start, _ in entries:
+            scope = next(s for s in scopes if s.start_block == seg_start)
+            offset = seq - int(binding.start_block)
+            deadlines = binding.block_deadlines
+            if scope.deadline_ms > 0:
+                deadline = scope.deadline_ms
+            elif 0 <= offset < len(deadlines):
+                deadline = deadlines[offset]
+            else:
+                deadline = binding.deadline_ms
+            nodes = binding.block_nodes
+            node = (
+                nodes[offset]
+                if 0 <= offset < len(nodes) and nodes[offset]
+                else binding.source_node
+            )
+            groups.setdefault(node or "", []).append((block_hash, seq, deadline))
+        for node, blocks in groups.items():
+            scheduler.enqueue(binding.request_id, blocks, node)
+        scheduler.tick()
+
     # ------------------------------------------------------------- 内部
+
+    def _note_segment_block(self, block_id: str, ok: bool, nbytes: int = 0) -> None:
+        """累计段内块终态（D266）：段内块全部终态后产一条段完成事件。
+
+        块只计一次，重复完成或迟到事件忽略；成功块保留在完成集合，失败块
+        只进失败集合，二者不相交。段事件交调度器释放该段预留。
+        """
+        scope = self._block_scope.get(block_id)
+        if scope is None:
+            return
+        scheduler = self._scheduler
+        event: SegmentDoneEvent | None = None
+        with self._segment_lock:
+            if scope.emitted:
+                return
+            if block_id in scope.completed or block_id in scope.failed:
+                return
+            if ok:
+                scope.completed.add(block_id)
+                scope.transferred_bytes += nbytes or self._block_bytes
+            else:
+                scope.failed.add(block_id)
+            if len(scope.completed) + len(scope.failed) < scope.block_count:
+                return
+            scope.emitted = True
+            completed_seqs = frozenset(
+                scope.block_seq_by_id[block_id] for block_id in scope.completed
+            )
+            failed_seqs = frozenset(
+                scope.block_seq_by_id[block_id] for block_id in scope.failed
+            )
+            if not failed_seqs:
+                result = "ok"
+            elif not completed_seqs:
+                result = "failed"
+            else:
+                result = "partial"
+            event = SegmentDoneEvent(
+                request_id=scope.request_id,
+                start_block=scope.start_block,
+                block_count=scope.block_count,
+                result=result,
+                completed_blocks=completed_seqs,
+                failed_blocks=failed_seqs,
+                transferred_bytes=scope.transferred_bytes,
+                bitmap_version=scope.bitmap_version,
+                deadline_ms=scope.deadline_ms,
+                completed_ms=self._clock(),
+                reason="transfer_failed" if failed_seqs else "",
+            )
+            # 段完成与回退日志（D270/D272）：字段与段事件同源，可按请求编号回查。
+            logger.info(
+                "kvferry transfer segment request_id=%s start_block=%d "
+                "block_count=%d action=retrieve completed=%d failed=%d "
+                "bytes=%d deadline_ms=%d bitmap_version=%d result=%s",
+                scope.request_id,
+                scope.start_block,
+                scope.block_count,
+                len(completed_seqs),
+                len(failed_seqs),
+                scope.transferred_bytes,
+                scope.deadline_ms,
+                scope.bitmap_version,
+                result,
+            )
+            for block_hash in scope.block_seq_by_id:
+                self._block_scope.pop(block_hash, None)
+            scopes = self._request_segments.get(scope.request_id)
+            if scopes is not None:
+                scopes = [item for item in scopes if item is not scope]
+                if scopes:
+                    self._request_segments[scope.request_id] = scopes
+                else:
+                    self._request_segments.pop(scope.request_id, None)
+        if event is not None and scheduler is not None:
+            scheduler.on_segment_done(event)
+
+    def _drop_request_segments(self, request_id: str) -> None:
+        """请求终态清理段完成账（D266）：未完成段的块映射一并移除。"""
+        with self._segment_lock:
+            scopes = self._request_segments.pop(request_id, ())
+            for scope in scopes:
+                for block_hash in scope.block_seq_by_id:
+                    self._block_scope.pop(block_hash, None)
+            self._request_plans.pop(request_id, None)
+            self._request_seqs.pop(request_id, None)
 
     def _build_buffer(self) -> tuple[PinnedPool, SharedPinnedAllocator | None]:
         """构造接收落点缓冲（D63）：共享 pinned 中转区优先，建不起来退进程内池。
@@ -443,6 +755,7 @@ class TransferEngine:
         payload = self._payloads.get(event.block_id)
         if payload is None:
             return
+        self._note_segment_block(event.block_id, True, len(payload))
         scheduler = self._scheduler
         if scheduler is not None:
             scheduler.on_block_done(event.block_id, len(payload))
@@ -466,6 +779,7 @@ class TransferEngine:
         if scheduler is None:
             return
         request_id = self._block_requests.get(event.block_id)
+        self._note_segment_block(event.block_id, True, self._block_bytes)
         if request_id:
             scheduler.on_block_assembled(request_id, event.block_id)
 
@@ -476,6 +790,7 @@ class TransferEngine:
         # 重算的时延；在飞其余层段由段账本按 discarded 读掉丢弃。
         self._drop_pending_block(block_id)
         self._discard_failed_slots(request_id, (block_id,))
+        self._note_segment_block(block_id, False)
         scheduler = self._scheduler
         if scheduler is None:
             return
@@ -544,6 +859,7 @@ class TransferEngine:
             reason=getattr(event, "reason", "") or None,
         )
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
+        self._drop_request_segments(event.request_id)
         if self._on_abort is not None:
             self._on_abort(event)
 
@@ -562,6 +878,7 @@ class TransferEngine:
                 self._notify_pin_receipt(event.request_id, failed_blocks, "failed")
         self._first_frame_seen.discard(event.request_id)
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
+        self._drop_request_segments(event.request_id)
         self._log_request_done(event)
         if self._on_request_done is not None:
             self._on_request_done(event)
@@ -595,10 +912,42 @@ class TransferEngine:
 
         回执经 stats 通道从 worker 进程回流，scheduler 侧消费点调用本方法。
         已释放、已失败或迟到的回执返回 False，按迟到事件忽略。
+
+        段信息（D267）：请求登记过段裁决时按段核账。同段内先到的块不参与
+        核账（其余块仍在途），等请求内全部取回块终态后才判定缺段，避免把
+        正常在途块误判成缺块回退；缺段块按既有失败出口回退，已取回段保留。
         """
         if self._assembly is None:
             return False
-        return self._assembly.complete_assembly(request_id, block_id)
+        with self._segment_lock:
+            plan = self._request_plans.get(request_id)
+            seqs = self._request_seqs.get(request_id) if plan is not None else None
+        if plan is None or not plan.segments or not seqs:
+            return self._assembly.complete_assembly(request_id, block_id)
+        states = {
+            seq: self.state(request_id, block_hash)
+            for seq, block_hash in seqs.items()
+        }
+        if any(state == "pending" for state in states.values()):
+            # 还有取回块在途：先按单块既有口径推进，段核账等终态齐后再做。
+            return self._assembly.complete_assembly(request_id, block_id)
+        assembled = {seq for seq, state in states.items() if state == "done"}
+        number = next(
+            (seq for seq, block_hash in seqs.items() if block_hash == block_id),
+            None,
+        )
+        if number is not None:
+            assembled.add(number)
+        return self._assembly.complete_assembly(
+            request_id,
+            block_id,
+            segments=plan.segments,
+            assembled_blocks=assembled,
+            block_number=number,
+            bitmap=plan.bitmap,
+            bitmap_blocks=plan.bitmap_blocks,
+            bitmap_version=plan.bitmap_version,
+        )
 
     def _log_request_done(self, event: RequestDoneEvent) -> None:
         """取回批次完成打点（批级聚合）：blocks、bytes、耗时与结果。
@@ -831,6 +1180,7 @@ class TransferEngine:
                     return
             pool.mark_copied(slot)
             self._direct_slots.pop(block.block_id, None)
+            self._note_segment_block(block.block_id, True, self._block_bytes)
             if scheduler is not None:
                 for layer_no in range(self._num_layers):
                     scheduler.on_segment_assembled(request_id, block.block_id, layer_no)
@@ -866,6 +1216,7 @@ class TransferEngine:
         )
 
     def _direct_fail(self, request_id: str, block_id: str, reason: str) -> None:
+        self._note_segment_block(block_id, False)
         scheduler = self._scheduler
         if scheduler is not None:
             scheduler.on_block_failed(block_id, reason)
@@ -1007,6 +1358,7 @@ class TransferEngine:
             return
         for _, blocks in pending:
             for block in blocks:
+                self._note_segment_block(block.block_id, False)
                 scheduler.on_block_failed(block.block_id, reason)
 
     def _drop_pending(

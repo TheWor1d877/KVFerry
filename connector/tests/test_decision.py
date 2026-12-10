@@ -135,6 +135,11 @@ def _hashes(count: int) -> list[bytes]:
     return [bytes([index]) * 32 for index in range(count)]
 
 
+def _found(hashes: list[bytes]) -> set[str]:
+    """命中扫描要求的驻留块集合：按决策响应给出的块构造。"""
+    return {block_hash.hex() for block_hash in hashes}
+
+
 def _real_request(request_id: str, hashes: list[bytes]) -> Request:
     return Request(
         request_id=request_id,
@@ -518,7 +523,7 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
     _arm_hub(hub)
     hashes = _hashes(3)
     keys = [h.hex() for h in hashes]
-    lookup = FakeLookup(set())
+    lookup = FakeLookup(_found(hashes[:2]))
     call = FakeDecisionCall(
         _response(
             decision_pb2.DECISION_ACTION_RETRIEVE,
@@ -538,11 +543,17 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
     tokens, is_async = connector.get_num_new_matched_tokens(request, 0)
 
     assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
-    # 命中查询先调决策服务，不再直查存储节点（D67、D68）。
-    assert lookup.calls == []
+    # 先扫描存储建位图，再带位图与驻留段发决策查询。
+    assert lookup.calls == [keys]
     decision_request = call.requests[0]
     assert decision_request.prefix_hashes == keys
     assert decision_request.queue_length == 2
+    assert decision_request.bitmap_blocks == len(keys)
+    assert decision_request.hit_bitmap == b"\x03"
+    assert tuple(
+        (segment.start_block, segment.block_count)
+        for segment in decision_request.segments
+    ) == ((0, 2),)
 
     connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
 
@@ -575,7 +586,7 @@ def test_upstream_decision_deadlines_reattach_to_alloc_clock(hub):
     )
     connector = _make_connector(
         decision=DecisionClient(call, clock=FakeClock(1000)),
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes[:2])),
         clock=clock,
     )
     request = _real_request("r1", hashes)
@@ -607,7 +618,7 @@ def test_upstream_decision_excludes_hbm_hit_prefix(hub):
     )
     connector = _make_connector(
         decision=DecisionClient(call),
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes[1:3])),
         clock=FakeClock(),
     )
     request = _real_request("r1", hashes)
@@ -622,7 +633,8 @@ def test_upstream_decision_excludes_hbm_hit_prefix(hub):
 def test_upstream_decision_recompute_returns_zero(hub):
     _arm_hub(hub)
     hashes = _hashes(2)
-    lookup = FakeLookup({h.hex() for h in hashes})
+    keys = [h.hex() for h in hashes]
+    lookup = FakeLookup(set(keys))
     call = FakeDecisionCall(
         _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="deadline_short")
     )
@@ -630,19 +642,21 @@ def test_upstream_decision_recompute_returns_zero(hub):
     request = _real_request("r1", hashes)
 
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert lookup.calls == []  # 决策输出替代直查与「命中多少取多少」占位
+    # 先扫描存储建位图，再由决策动作决定是否取回。
+    assert lookup.calls == [keys]
 
 
 def test_upstream_decision_not_retrievable_returns_zero(hub):
     _arm_hub(hub)
     hashes = _hashes(2)
-    lookup = FakeLookup({h.hex() for h in hashes})
+    keys = [h.hex() for h in hashes]
+    lookup = FakeLookup(set(keys))
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE))
     connector = _make_connector(decision=DecisionClient(call), lookup=lookup)
     request = _real_request("r1", hashes)
 
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert lookup.calls == []
+    assert lookup.calls == [keys]
 
 
 def test_upstream_decision_timeout_returns_zero(hub):
@@ -654,7 +668,9 @@ def test_upstream_decision_timeout_returns_zero(hub):
         calls.append(request)
         raise TimeoutError("deadline exceeded")
 
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(_found(hashes))
+    )
     request = _real_request("r1", hashes)
 
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -670,7 +686,9 @@ def test_upstream_decision_hash_mismatch_returns_zero(hub):
             groups=((storage_pb2.BLOCK_LAYER_LOCAL, (("wrong-hash", 5000),)),),
         )
     )
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(_found(hashes))
+    )
     request = _real_request("r1", hashes)
 
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -687,7 +705,9 @@ def test_upstream_decision_blocks_truncated_to_remaining_tokens(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+        decision=DecisionClient(call),
+        lookup=FakeLookup(_found(hashes)),
+        clock=FakeClock(),
     )
     request = SimpleNamespace(
         request_id="r1",
@@ -717,7 +737,9 @@ def test_upstream_decision_carries_per_block_nodes(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+        decision=DecisionClient(call),
+        lookup=FakeLookup(_found(hashes[:3])),
+        clock=FakeClock(),
     )
     request = _real_request("r1", hashes)
 
@@ -742,7 +764,9 @@ def test_upstream_decision_carries_must_fetch_policy(hub):
             groups=((storage_pb2.BLOCK_LAYER_LOCAL, ((keys[0], 5000),)),),
         )
     )
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(_found(hashes[:1]))
+    )
     request = _real_request("r1", hashes)
     request.kv_transfer_params = {"n": "must_fetch"}
 
@@ -766,7 +790,9 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+        decision=DecisionClient(call),
+        lookup=FakeLookup(_found(hashes[:1])),
+        clock=FakeClock(),
     )
 
     for index, policy in enumerate(("pin", "release", None)):
@@ -798,7 +824,7 @@ def test_upstream_decision_carries_force_action_from_extra_config(hub):
     )
     connector = _make_connector(
         decision=DecisionClient(call),
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes[:1])),
         extra_config={"force_action": decision_pb2.FORCE_ACTION_RETRIEVE},
     )
     request = _real_request("r1", hashes)
@@ -824,7 +850,7 @@ def test_upstream_decision_carries_force_action_recompute_param(hub):
     )
     connector = _make_connector(
         decision=DecisionClient(call),
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes[:1])),
         force_action=decision_pb2.FORCE_ACTION_RECOMPUTE,
     )
     request = _real_request("r1", hashes)
@@ -849,7 +875,9 @@ def test_upstream_decision_force_action_defaults_unspecified(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(set()), clock=FakeClock()
+        decision=DecisionClient(call),
+        lookup=FakeLookup(_found(hashes[:1])),
+        clock=FakeClock(),
     )
     request = _real_request("r1", hashes)
 
@@ -879,7 +907,7 @@ def test_upstream_decision_assembly_carries_replica_id_from_extra_config(
     )
     monkeypatch.setattr(upstream.grpc, "insecure_channel", lambda address: channel)
     connector = _make_connector(
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes[:1])),
         extra_config={
             "decision_addr": "127.0.0.1:1",
             "replica_id": "replica-1",
@@ -907,7 +935,7 @@ def test_upstream_decision_assembly_replica_id_defaults_empty(hub, monkeypatch):
     )
     monkeypatch.setattr(upstream.grpc, "insecure_channel", lambda address: channel)
     connector = _make_connector(
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes[:1])),
         extra_config={"decision_addr": "127.0.0.1:1", "layered_prefill_enabled": False},
         clock=FakeClock(),
     )
@@ -931,7 +959,7 @@ def test_upstream_force_action_retrieve_walks_recompute_on_fallback(hub):
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
     connector = _make_connector(
         decision=DecisionClient(call),
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes)),
         extra_config={"force_action": decision_pb2.FORCE_ACTION_RETRIEVE},
     )
     request = _real_request("r1", hashes)
@@ -947,7 +975,7 @@ def test_upstream_force_action_recompute_walks_recompute(hub):
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
     connector = _make_connector(
         decision=DecisionClient(call),
-        lookup=FakeLookup(set()),
+        lookup=FakeLookup(_found(hashes)),
         extra_config={"force_action": decision_pb2.FORCE_ACTION_RECOMPUTE},
     )
     request = _real_request("r1", hashes)
@@ -1317,7 +1345,9 @@ def test_upstream_decision_carries_inflight_bytes_per_ms(hub):
         )
     )
     _arm_hub(hub)
-    connector = _make_connector(decision=DecisionClient(call), lookup=FakeLookup(set()))
+    connector = _make_connector(
+        decision=DecisionClient(call), lookup=FakeLookup(_found(_hashes(4)))
+    )
     hub.bind_transfer(fetch=_RateFetch())
     request = _real_request("r1", _hashes(4))
 
@@ -1329,7 +1359,8 @@ def test_upstream_decision_carries_inflight_bytes_per_ms(hub):
         _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
     )
     connector = _make_connector(
-        decision=DecisionClient(call_no_rate), lookup=FakeLookup(set())
+        decision=DecisionClient(call_no_rate),
+        lookup=FakeLookup(_found(_hashes(4))),
     )
     hub.bind_transfer(fetch=_DummyFetch())
     request = _real_request("r2", _hashes(4))
@@ -1571,3 +1602,68 @@ def test_upstream_on_blocks_evicted_no_sink_dispatch_on_connector():
     assert len(call.requests) == 1
     assert isinstance(call.requests[0], decision_pb2.RetentionQueryRequest)
     assert list(call.requests[0].block_hashes) == ["h1"]
+
+
+def test_request_carries_bitmap_segments_fields():
+    """位图、块数、版本与段范围随请求携带（D262、D263、D264）：段接受映射
+    与属性对象，旧调用不传时保持零值。"""
+    call = FakeDecisionCall(
+        decision_pb2.DecisionQueryResponse(
+            action=decision_pb2.DECISION_ACTION_RETRIEVE
+        )
+    )
+    client = DecisionClient(call)
+    client.query(
+        prefix_hashes=["h0", "h1"],
+        queue_length=0,
+        hit_bitmap=b"\x03",
+        bitmap_blocks=2,
+        bitmap_version=5,
+        segments=[
+            {"start_block": 0, "block_count": 1},
+            SimpleNamespace(start_block=1, block_count=1),
+        ],
+    )
+    request = call.requests[0]
+    assert request.hit_bitmap == b"\x03"
+    assert request.bitmap_blocks == 2
+    assert request.bitmap_version == 5
+    assert [(seg.start_block, seg.block_count) for seg in request.segments] == [
+        (0, 1),
+        (1, 1),
+    ]
+
+
+def test_response_segments_parsed_with_deadline_layer_and_version():
+    """响应段解析为 DecisionOutcome.segments（D264）：动作取 retrieve 或
+    recompute，期限、来源层与位图版本原样保留，段存在时 retrieve 不降级。"""
+    response = decision_pb2.DecisionQueryResponse(
+        action=decision_pb2.DECISION_ACTION_RETRIEVE
+    )
+    response.segments.add(
+        start_block=0,
+        block_count=2,
+        action=decision_pb2.SEGMENT_ACTION_RETRIEVE,
+        deadline_ms=1500,
+        layer="remote",
+        bitmap_version=9,
+    )
+    response.segments.add(
+        start_block=2,
+        block_count=2,
+        action=decision_pb2.SEGMENT_ACTION_RECOMPUTE,
+        bitmap_version=9,
+    )
+    outcome = DecisionClient(FakeDecisionCall(response)).query(
+        prefix_hashes=["h0", "h1", "h2", "h3"], queue_length=0
+    )
+    assert outcome.action == ACTION_RETRIEVE
+    assert len(outcome.segments) == 2
+    first, second = outcome.segments
+    assert (first.start_block, first.block_count) == (0, 2)
+    assert first.action == "retrieve"
+    assert first.deadline_ms == 1500
+    assert first.layer == "remote"
+    assert first.bitmap_version == 9
+    assert second.action == "recompute"
+    assert second.deadline_ms == 0

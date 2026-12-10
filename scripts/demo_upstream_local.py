@@ -82,15 +82,24 @@ class DemoEngine:
             on_done,
             8,
         )
+        threading.Thread(target=self._tick_loop, daemon=True).start()
 
-    def _send(self, block) -> None:
-        self.sent.append(block.block_id)
-        if self.send_delay_s <= 0:
-            self._complete(block)
-        else:
-            timer = threading.Timer(self.send_delay_s, self._complete, args=(block,))
-            timer.daemon = True
-            timer.start()
+    def _tick_loop(self) -> None:
+        while True:
+            time.sleep(0.05)
+            self.tick()
+
+    def _send(self, blocks) -> None:
+        for block in blocks:
+            self.sent.append(block.block_id)
+            if self.send_delay_s <= 0:
+                self._complete(block)
+            else:
+                timer = threading.Timer(
+                    self.send_delay_s, self._complete, args=(block,)
+                )
+                timer.daemon = True
+                timer.start()
 
     def _complete(self, block) -> None:
         payload = self.payloads.get(block.block_id)
@@ -281,6 +290,11 @@ def main() -> int:
     print("--- 第二条请求（命中路径） ---")
     _print_outputs(out2, second_ms)
     print(f"lookup_calls={len(lookup.seen)} hit_prefixes={lookup.hit_prefixes}")
+    if args.scenario == "retract":
+        # 期限撤读由后台 tick 在请求完成后触发，主线程先等到事件落账。
+        wait_until = time.monotonic() + args.send_delay + args.deadline_ms / 1000.0 + 2.0
+        while not engine.dones and time.monotonic() < wait_until:
+            time.sleep(0.05)
     print(f"transfer_sent={len(engine.sent)} done_events={len(engine.dones)}")
 
     if args.scenario == "hit":

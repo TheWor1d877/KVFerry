@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import grpc
@@ -30,10 +30,18 @@ ACTION_RETRIEVE = "retrieve"
 ACTION_RECOMPUTE = "recompute"
 ACTION_NOT_RETRIEVABLE = "not_retrievable"
 
+SEGMENT_ACTION_RETRIEVE = "retrieve"
+SEGMENT_ACTION_RECOMPUTE = "recompute"
+
 _ACTIONS = {
     decision_pb2.DECISION_ACTION_RETRIEVE: ACTION_RETRIEVE,
     decision_pb2.DECISION_ACTION_RECOMPUTE: ACTION_RECOMPUTE,
     decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE: ACTION_NOT_RETRIEVABLE,
+}
+
+_SEGMENT_ACTIONS = {
+    decision_pb2.SEGMENT_ACTION_RETRIEVE: SEGMENT_ACTION_RETRIEVE,
+    decision_pb2.SEGMENT_ACTION_RECOMPUTE: SEGMENT_ACTION_RECOMPUTE,
 }
 
 # 保留决策三态输出与处置指令对应动作（D129、D76）：留近层跳过驱逐、沉远层
@@ -79,6 +87,16 @@ def _monotonic_ms() -> float:
     return time.monotonic_ns() / 1e6
 
 
+def _segment_range(segment: object) -> tuple[int, int]:
+    """取段的起始块号与块数（D264）：接受映射、带属性对象或二元组。"""
+    if isinstance(segment, Mapping):
+        return int(segment["start_block"]), int(segment["block_count"])
+    if hasattr(segment, "start_block") and hasattr(segment, "block_count"):
+        return int(segment.start_block), int(segment.block_count)
+    start_block, block_count = segment  # type: ignore[misc]
+    return int(start_block), int(block_count)
+
+
 @dataclass(frozen=True)
 class DecisionBlock:
     """决策响应的单个取回块：块哈希、块期限与来源节点，期限为绝对时刻（D68、D56、R54）。
@@ -91,6 +109,22 @@ class DecisionBlock:
     deadline_ms: int
     node_id: str = ""
     layer_no: int | None = None
+
+
+@dataclass(frozen=True)
+class DecisionSegment:
+    """决策响应的单个段裁决（D264）：段范围、动作、绝对期限、来源层与位图版本。
+
+    action 取 retrieve 或 recompute；重算段期限为 0；layer 取 local 或 remote，
+    无法映射时为空。
+    """
+
+    start_block: int
+    block_count: int
+    action: str
+    deadline_ms: int = 0
+    layer: str = ""
+    bitmap_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -137,6 +171,7 @@ class DecisionOutcome:
     reason: str = ""
     layers: tuple[tuple[str, str], ...] = ()
     warmup: tuple[DecisionWarmup, ...] = ()
+    segments: tuple[DecisionSegment, ...] = ()
 
 
 def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
@@ -153,14 +188,25 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
                 DecisionBlock(entry.block_hash, int(entry.deadline_ms), entry.node_id)
             )
             layers.append((entry.block_hash, layer))
-    if action == ACTION_RETRIEVE and not blocks:
+    segments = tuple(
+        DecisionSegment(
+            start_block=int(seg.start_block),
+            block_count=int(seg.block_count),
+            action=_SEGMENT_ACTIONS.get(seg.action, ACTION_RECOMPUTE),
+            deadline_ms=int(seg.deadline_ms),
+            layer=seg.layer,
+            bitmap_version=int(seg.bitmap_version),
+        )
+        for seg in response.segments
+    )
+    if action == ACTION_RETRIEVE and not blocks and not segments:
         return DecisionOutcome(ACTION_RECOMPUTE, reason="empty_block_list")
     warmup = tuple(
         DecisionWarmup(i.source_node, tuple(i.block_hashes), int(i.rate_limit_mbps))
         for i in response.warmup
     )
     return DecisionOutcome(
-        action, tuple(blocks), response.reason, tuple(layers), warmup
+        action, tuple(blocks), response.reason, tuple(layers), warmup, segments
     )
 
 
@@ -215,6 +261,10 @@ class DecisionClient:
         must_fetch: bool = False,
         last_layer_no: int = 0,
         inflight_bytes_per_ms: int = 0,
+        hit_bitmap: bytes = b"",
+        bitmap_blocks: int = 0,
+        bitmap_version: int = 0,
+        segments: Sequence[object] = (),
     ) -> DecisionOutcome:
         """发起一次决策查询；超时与不可达按重算返回，不重试不阻塞（D69、R58）。
 
@@ -228,7 +278,9 @@ class DecisionClient:
         层号读数（D110），层号从 0 起计数，零值表示 prefill 未推进（D110）。
         inflight_bytes_per_ms 是在途取回的窗口聚合搬运速率，字节/毫秒（D100
         窗口实测口径），随请求携带（D88 快照随查询携带）；零值表示无数据或
-        无在途传输，决策侧保持现状口径。
+        无在途传输，决策侧保持现状口径。hit_bitmap、bitmap_blocks 与
+        bitmap_version 是命中位图与版本（D262），segments 是驻留段范围
+        （D263），逐段携带起始块号与块数；默认空值保持连续前缀查询口径。
         """
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
@@ -246,7 +298,15 @@ class DecisionClient:
             replica_id=self._replica_id,
             force_action=int(force_action),
             must_fetch=bool(must_fetch),
+            hit_bitmap=bytes(hit_bitmap),
+            bitmap_blocks=max(0, int(bitmap_blocks)),
+            bitmap_version=max(0, int(bitmap_version)),
         )
+        for segment in segments:
+            start_block, block_count = _segment_range(segment)
+            request.segments.add(
+                start_block=start_block, block_count=block_count
+            )
         started = self._clock()
         try:
             response = self._call(request, self._timeout)
@@ -278,6 +338,19 @@ class DecisionClient:
             layer_text or "none",
             duration_ms,
         )
+        for seg in outcome.segments:
+            logger.info(
+                "kvferry decision segment trace_id=%s request_id=%s start_block=%d "
+                "block_count=%d action=%s deadline_ms=%d layer=%s bitmap_version=%d",
+                trace_id,
+                request_id,
+                seg.start_block,
+                seg.block_count,
+                seg.action,
+                seg.deadline_ms,
+                seg.layer or "none",
+                seg.bitmap_version,
+            )
         return outcome
 
     def _degrade(
