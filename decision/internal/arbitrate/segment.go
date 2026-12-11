@@ -83,11 +83,12 @@ func (a *Arbiter) DecideSegments(in SegmentInput) []SegmentDecision {
 			decisions = append(decisions, decision)
 			continue
 		}
-		decision.DeadlineMs = segment_deadline(
+		decision.DeadlineMs = a.segmentDeadline(
 			a.nowMs(),
 			sub.Snapshot.QueueLength,
 			sub.Snapshot.AvgDecodeStepSec,
 			retrieve,
+			blocksBytes(blocks),
 		)
 		decisions = append(decisions, decision)
 	}
@@ -124,9 +125,9 @@ func bitSet(bitmap []byte, i int) bool {
 	return bitmap[byteIndex]&(1<<uint(i%8)) != 0
 }
 
-// segment_deadline 复用传输账期限算式（D264、D71）：等待队列长度乘近期平均
-// decode 步时间乘保守系数，加取回传输估计乘保守系数；传输项为正时加 1200
-// 毫秒尾部宽限，等待项不放大。
-func segment_deadline(nowMs int64, queueLength int, avgStepSec, transmitSec float64) int64 {
-	return computeDeadlineMs(nowMs, queueLength, avgStepSec, transmitSec)
+// segmentDeadline 复用传输账期限算式（D264、D71）：等待队列长度乘近期平均
+// decode 步时间乘保守系数，加传输项（段传输估计乘保守系数与段块字节按带宽
+// 下界折算时间的较大者），再把偏移夹在期限上下限之间。
+func (a *Arbiter) segmentDeadline(nowMs int64, queueLength int, avgStepSec, transmitSec float64, bytes int64) int64 {
+	return a.computeDeadlineMs(nowMs, queueLength, avgStepSec, transmitSec, bytes)
 }

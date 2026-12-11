@@ -41,12 +41,19 @@ RDMA_PATHS = ("rdma-hbm", "rdma-pinned")
 MIN_FIT_BLOCK_MIB = 8
 MEASURE_REPS = 5
 
+# 工作点锚点：真实块字节（tokens 乘每 token 字节，部署形态决定）折算的 MiB 档。
+# 最小档必须落在真实工作点上直测，否则决策侧拿最小档折算法估块耗时会把带宽项
+# 丢掉，估计与实际差出两个数量级。块字节不保证整 MiB，锚点档按小数 MiB 记，
+# 实测字节数按四舍五入取值。未调用 set_block_bytes 时按档位表首档，与旧口径一致。
+_BLOCK_ANCHOR_BYTES: int | None = None
+
 
 _MIB_BYTES = 1024**2
 _GIB_BYTES = 1024**3
 MR_REGISTER_BYTES = 64 * _MIB_BYTES  # D181：MR 注册探针字节量
 _IO_CHUNK_BYTES = 64 * _MIB_BYTES
 _FILL_CHUNK_BYTES = 4 * _MIB_BYTES
+_OVERHEAD_PROBE_BYTES = 7 * _MIB_BYTES  # 接收侧开销探针字节上限，测一段按块字节折算
 _BENCH_DIR = ".fetchbench"
 _GAP_DEVIATION_LIMIT = 0.10  # 相邻档隐含带宽偏差阈值（D31）
 _NOMINAL_RATIO = 0.80  # 带宽低于标称 80% 记违规（D31）
@@ -69,6 +76,48 @@ def set_rdma_sink(addr: str | None) -> None:
     global _RDMA_SINK
     text = (addr or "").strip()
     _RDMA_SINK = text or None
+
+
+def set_block_bytes(block_bytes: int | None) -> None:
+    """声明真实块字节（工作点锚点）：最小档按该字节直测，决策侧按该档折算
+    低于最小档的块。零值或 None 清除声明，最小档回落档位表首档。"""
+    global _BLOCK_ANCHOR_BYTES
+    if block_bytes is None or block_bytes <= 0:
+        _BLOCK_ANCHOR_BYTES = None
+        return
+    _BLOCK_ANCHOR_BYTES = int(block_bytes)
+
+
+def block_anchor_mib() -> float | None:
+    """真实块字节折算的 MiB 档（可为小数），未声明时返回 None。"""
+    if _BLOCK_ANCHOR_BYTES is None:
+        return None
+    return _BLOCK_ANCHOR_BYTES / _MIB_BYTES
+
+
+def _ladder_for(path: str) -> tuple[float, ...]:
+    """路径实测档位：档位表加工作点锚点，升序去重（D27）。"""
+    ladder: list[float] = list(PATH_BLOCK_LADDERS[path])
+    anchor = block_anchor_mib()
+    if anchor is not None and anchor not in ladder:
+        ladder.append(anchor)
+    return tuple(sorted(ladder))
+
+
+def _fit_floor_mib() -> float:
+    """不进拟合与线性检查的档位上限：取最小档常量与工作点锚点的较大者。
+    最小档是直测参考，不参与稳态拟合（D31）；锚点低于 8 MiB 时仍沿用 8 MiB
+    的分界，保持拟合档位集合不因锚点引入而变动。"""
+    anchor = block_anchor_mib()
+    if anchor is None:
+        return float(MIN_FIT_BLOCK_MIB)
+    return max(float(MIN_FIT_BLOCK_MIB), anchor)
+
+
+def _fit_blocks(blocks: list[float]) -> list[float]:
+    """拟合与线性检查用的档位集合：剔除不大于分界的档（D31）。"""
+    floor = _fit_floor_mib()
+    return [block for block in sorted(blocks) if block > floor]
 
 
 def set_rdma_measure(measure: Callable[[str, int, int], list[float]] | None) -> None:
@@ -164,8 +213,8 @@ def serve_remote_sink(port: int) -> None:
 @dataclass(frozen=True)
 class BlockSample:
     path: str
-    block_mib: int
-    elapsed_s: tuple[float, ...]  # 原始耗时序列，单位秒
+    block_mib: float
+    elapsed_s: tuple[float, ...]  # 原始耗时序列（含接收侧校验与池拷贝），单位秒
 
 
 @dataclass(frozen=True)
@@ -174,13 +223,18 @@ class FitResult:
     bandwidth_gib_s_p25: float
     fixed_cost_s_median: float
     fixed_cost_s_p25: float
-    residuals_s: dict[int, float]  # 键为字节档，值为中位数拟合残差，单位秒
+    residuals_s: dict[float, float]  # 键为字节档，值为中位数拟合残差，单位秒
 
 
-def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockSample:
+def _block_bytes(block_mib: float) -> int:
+    """档位 MiB 折算字节，小数档四舍五入（工作点锚点可能不是整 MiB）。"""
+    return int(round(block_mib * _MIB_BYTES))
+
+
+def measure_block(path: str, block_mib: float, reps: int = MEASURE_REPS) -> BlockSample:
     if path not in PATH_BLOCK_LADDERS:
         raise RuntimeError(f"未知传输路径: {path}（R21）")
-    block_bytes = block_mib * _MIB_BYTES
+    block_bytes = _block_bytes(block_mib)
     if path == "dram":
         times = _measure_dram(block_bytes, reps)
     elif path == "nvme-direct":
@@ -193,7 +247,59 @@ def measure_block(path: str, block_mib: int, reps: int = MEASURE_REPS) -> BlockS
         times = _measure_tcp_remote(block_bytes, reps)
     else:
         times = _measure_tcp_loopback(block_bytes, reps)
-    return BlockSample(path=path, block_mib=block_mib, elapsed_s=tuple(times))
+    # 接收侧校验与池拷贝：真实取回的块可用时刻在 CRC32C 校验与拷贝进池之后，
+    # 探针只计传输会把这两项丢掉（纯 Python CRC 一块 7 MB 要半秒以上）。逐轮
+    # 加在同一块字节对应的实测耗时上（D31）。
+    overhead = _recv_overhead_s(block_bytes)
+    return BlockSample(
+        path=path, block_mib=block_mib, elapsed_s=tuple(t + overhead for t in times)
+    )
+
+
+# 接收侧开销测量可注入：单测注入确定值，生产用下方真实现（与 cuFile、RDMA 两个
+# 注入点同构，测量口径不写死在调用链里）
+_RECV_OVERHEAD_MEASURE: Callable[[int], float] | None = None
+
+
+def set_recv_overhead_measure(measure: Callable[[int], float] | None) -> None:
+    """注入接收侧开销测量（参数为块字节，返回秒）；None 清除，回落真实现。"""
+    global _RECV_OVERHEAD_MEASURE
+    _RECV_OVERHEAD_MEASURE = measure
+
+
+def _recv_overhead_s(block_bytes: int) -> float:
+    if _RECV_OVERHEAD_MEASURE is not None:
+        return float(_RECV_OVERHEAD_MEASURE(block_bytes))
+    return receive_side_overhead_s(block_bytes)
+
+
+def receive_side_overhead_s(block_bytes: int, reps: int = 3) -> float:
+    """测接收侧开销：整块 CRC32C 校验加一次整块拷贝进预分配缓冲，返回中位数
+    秒（D31）。校验实现取 connector 数据面同一个 crc32c，扩展缺失时按 connector
+    的降级口径计价——标定与环境实测同源，不另立一套。校验与拷贝都按字节线性，
+    探针只测不超过 7 MiB 的一段再按块字节折算，避免为 4 GiB 档再分配两份缓冲。"""
+    crc = _import_crc32c()
+    probe_bytes = min(block_bytes, _OVERHEAD_PROBE_BYTES)
+    src = bytearray(probe_bytes)
+    _fill_buffer(src, probe_bytes)
+    dst = bytearray(probe_bytes)
+    times: list[float] = []
+    for _ in range(reps):
+        start = time.perf_counter()
+        crc(src)
+        dst[:] = src
+        times.append(time.perf_counter() - start)
+    return _median(times) * block_bytes / probe_bytes
+
+
+def _import_crc32c() -> Callable[[bytes], int]:
+    """动态引入 connector 的 CRC32C 实现（与数据面同一个函数）。"""
+    connector_dir = Path(__file__).resolve().parents[1] / "connector"
+    if str(connector_dir) not in sys.path:
+        sys.path.insert(0, str(connector_dir))
+    from kvferry_connector.frame import crc32c
+
+    return crc32c
 
 
 def _measure_rdma(path: str, block_mib: int, reps: int) -> list[float]:
@@ -230,18 +336,18 @@ def fit_bandwidth(samples: list[BlockSample]) -> FitResult:
     seqs = _seqs_by_block(samples)
     med_by_block = {block: _median(seq) for block, seq in seqs.items()}
     p25_by_block = {block: _p25(seq) for block, seq in seqs.items()}
-    fit_blocks = sorted(block for block in med_by_block if block != MIN_FIT_BLOCK_MIB)
+    fit_blocks = _fit_blocks(list(med_by_block))
     if len(fit_blocks) < 2:
         raise RuntimeError(
-            f"剔除最小档 {MIN_FIT_BLOCK_MIB} MiB 后不足两档，无法拟合（D27）"
+            f"剔除不大于 {_fit_floor_mib():g} MiB 的档位后不足两档，无法拟合（D27）"
         )
-    xs = [block * _MIB_BYTES for block in fit_blocks]
+    xs = [_block_bytes(block) for block in fit_blocks]
     slope_med, ic_med = _least_squares(xs, [med_by_block[b] for b in fit_blocks])
     slope_p25, ic_p25 = _least_squares(xs, [p25_by_block[b] for b in fit_blocks])
     if slope_med <= 0 or slope_p25 <= 0:
         raise RuntimeError("拟合斜率非正，稳态带宽无意义（D27）")
     residuals = {
-        block: med_by_block[block] - (slope_med * (block * _MIB_BYTES) + ic_med)
+        block: med_by_block[block] - (slope_med * _block_bytes(block) + ic_med)
         for block in sorted(med_by_block)
     }
     return FitResult(
@@ -263,7 +369,7 @@ def check_fit(
     # 最小档是直测参考不进拟合（fit_bandwidth 同口径排除），线性检查与残差
     # 检查对齐拟合档位集合：最小档相邻档边际受固定开销与传输噪声支配，把
     # 它卷进检查会让回环等噪声大的路径永远过不了三重检查（D31）。
-    check_blocks = [block for block in blocks if block != MIN_FIT_BLOCK_MIB]
+    check_blocks = _fit_blocks(blocks)
     for lo, hi in zip(check_blocks, check_blocks[1:], strict=False):
         delta = med_by_block[hi] - med_by_block[lo]
         if delta <= 0:
@@ -310,7 +416,8 @@ def build_t1_with_mr(
 ) -> tuple[dict[str, tables.PathFit], tables.MrRegistration | None]:
     result: dict[str, tables.PathFit] = {}
     mr_registration: tables.MrRegistration | None = None
-    for path, ladder in PATH_BLOCK_LADDERS.items():
+    for path in PATH_BLOCK_LADDERS:
+        ladder = _ladder_for(path)
         if path == "nvme-direct" and _DIRECT_MEASURE is None:
             # D242/D250：定档退 pinned 时测量未注入，行跳过不产出，gds_mode
             # 记 unavailable；跳行模式与 tcp-remote、RDMA 两行既有跳过同构
@@ -364,16 +471,15 @@ def build_t1_with_mr(
 
 
 def remeasure_path(path: str, nominal_gib_s: float | None) -> tables.PathFit:
-    ladder = PATH_BLOCK_LADDERS.get(path)
-    if ladder is None:
+    if path not in PATH_BLOCK_LADDERS:
         raise RuntimeError(f"未知传输路径: {path}（R21）")
-    return _calibrate_path(path, ladder, nominal_gib_s)
+    return _calibrate_path(path, _ladder_for(path), nominal_gib_s)
 
 
 def _calibrate_path(
-    path: str, ladder: tuple[int, ...], nominal_gib_s: float | None
+    path: str, ladder: tuple[float, ...], nominal_gib_s: float | None
 ) -> tables.PathFit:
-    samples: dict[int, BlockSample] = {
+    samples: dict[float, BlockSample] = {
         block: measure_block(path, block) for block in ladder
     }
     fit = fit_bandwidth(list(samples.values()))
@@ -396,9 +502,9 @@ def _calibrate_path(
     return _path_fit(path, samples, fit)
 
 
-def _refine_midpoints(samples: list[BlockSample], fit: FitResult) -> list[int]:
+def _refine_midpoints(samples: list[BlockSample], fit: FitResult) -> list[float]:
     existing = {sample.block_mib for sample in samples}
-    mids: list[int] = []
+    mids: list[float] = []
     for lo, hi in _violated_gaps(samples, fit):
         mid = _geometric_midpoint(lo, hi)
         if mid not in existing and mid not in mids:
@@ -406,12 +512,18 @@ def _refine_midpoints(samples: list[BlockSample], fit: FitResult) -> list[int]:
     return mids
 
 
-def _violated_gaps(samples: list[BlockSample], fit: FitResult) -> list[tuple[int, int]]:
+def _geometric_midpoint(lo: float, hi: float) -> float:
+    return 2 ** math.ceil((math.log2(lo) + math.log2(hi)) / 2)
+
+
+def _violated_gaps(
+    samples: list[BlockSample], fit: FitResult
+) -> list[tuple[float, float]]:
     med_by_block = _median_by_block(samples)
     # 与 check_fit 同口径：最小档是直测参考不进线性检查（D31）。
-    blocks = [b for b in sorted(med_by_block) if b != MIN_FIT_BLOCK_MIB]
+    blocks = _fit_blocks(list(med_by_block))
     fit_mib_s = fit.bandwidth_gib_s_median * 1024.0
-    gaps: list[tuple[int, int]] = []
+    gaps: list[tuple[float, float]] = []
     for lo, hi in zip(blocks, blocks[1:], strict=False):
         delta = med_by_block[hi] - med_by_block[lo]
         if delta <= 0:
@@ -423,12 +535,8 @@ def _violated_gaps(samples: list[BlockSample], fit: FitResult) -> list[tuple[int
     return gaps
 
 
-def _geometric_midpoint(lo: int, hi: int) -> int:
-    return 2 ** math.ceil((math.log2(lo) + math.log2(hi)) / 2)
-
-
 def _path_fit(
-    path: str, samples: dict[int, BlockSample], fit: FitResult
+    path: str, samples: dict[float, BlockSample], fit: FitResult
 ) -> tables.PathFit:
     min_block = min(samples)
     seq = sorted(samples[min_block].elapsed_s)
@@ -445,18 +553,18 @@ def _path_fit(
     )
 
 
-def _seqs_by_block(samples: list[BlockSample]) -> dict[int, list[float]]:
-    seqs: dict[int, list[float]] = {}
+def _seqs_by_block(samples: list[BlockSample]) -> dict[float, list[float]]:
+    seqs: dict[float, list[float]] = {}
     for sample in samples:
         seqs.setdefault(sample.block_mib, []).extend(sample.elapsed_s)
     return seqs
 
 
-def _median_by_block(samples: list[BlockSample]) -> dict[int, float]:
+def _median_by_block(samples: list[BlockSample]) -> dict[float, float]:
     return {block: _median(seq) for block, seq in _seqs_by_block(samples).items()}
 
 
-def _spread_by_block(samples: list[BlockSample]) -> dict[int, float]:
+def _spread_by_block(samples: list[BlockSample]) -> dict[float, float]:
     return {
         block: max(seq) - min(seq) for block, seq in _seqs_by_block(samples).items()
     }
@@ -809,12 +917,13 @@ def _recv_exact(conn: socket.socket, want: int) -> bytes:
     return bytes(buf)
 
 
-def _block_file(block_mib: int) -> Path:
+def _block_file(block_mib: float) -> Path:
     root = config.load_runtime_config().table_root  # D36：标定命令同样经该键定位表库根
     directory = root / _BENCH_DIR
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"block-{block_mib}.bin"
-    size = block_mib * _MIB_BYTES
+    # 小数档（工作点锚点）文件名带小数，整档文件名与旧口径一致
+    target = directory / f"block-{block_mib:g}.bin"
+    size = _block_bytes(block_mib)
     if target.is_file() and target.stat().st_size == size:
         return target
     with open(target, "wb") as handle:

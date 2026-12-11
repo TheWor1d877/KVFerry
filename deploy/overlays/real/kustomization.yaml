@@ -20,4 +20,4 @@ patches:
   - path: gateway-config-patch.yaml
 images:
   - name: ghcr.io/thewor1d877/kvferry/kvferry-replica
-    newTag: v0.6.0
+    newTag: v0.6.1

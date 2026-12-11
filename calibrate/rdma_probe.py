@@ -385,7 +385,9 @@ class PyverbsProbe:
     def gid_index(self) -> int:
         return self._gid_index
 
-    def measure_block_times(self, path: str, block_mib: int, reps: int) -> list[float]:
+    def measure_block_times(
+        self, path: str, block_mib: float, reps: int
+    ) -> list[float]:
         """单档多次 READ 计时，返回不含预热的耗时列表，单位秒（D238）。"""
         if path == "rdma-pinned":
             return self._measure(block_mib, reps, host_buffer=True)
@@ -408,8 +410,9 @@ class PyverbsProbe:
         self._pd.close()
         self._ctx.close()
 
-    def _measure(self, block_mib: int, reps: int, host_buffer: bool) -> list[float]:
-        block_bytes = block_mib * _MIB_BYTES
+    def _measure(self, block_mib: float, reps: int, host_buffer: bool) -> list[float]:
+        # 小数档（工作点锚点）按四舍五入折算字节数
+        block_bytes = int(round(block_mib * _MIB_BYTES))
         plan = read_segment_plan(block_bytes)
         mr = self._register_local_buffer(block_bytes, host_buffer)
         try:

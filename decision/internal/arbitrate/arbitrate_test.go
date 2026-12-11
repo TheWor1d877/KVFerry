@@ -852,10 +852,11 @@ func TestRetrieveCostAllMissingRowsInfeasible(t *testing.T) {
 // D92 部分取回口径）：可行时输出截断段的块列表与两笔耗时，期限按截断段的传输账
 // 计（D71 传输项）。
 // 手算：retrieve 0.8101（第 1 块 DRAM，512000000B / 6.4e8 = 0.8 + 1e-4 + 0.01）；
-// recompute = 512000 × 2e-6 × 1.5 = 1.536；期限 = 100000 + round(0.8101×1.5×1000)
-// = 100000 + 1215 + 1200（D177）= 102415。
+// recompute = 512000 × 2e-6 × 1.5 = 1.536；截断段 512000000 字节按下界 1 GB/s
+// 折算 0.6144 秒小于估计项 1.21515，传输项取估计项；
+// 期限 = 100000 + round(0.8101×1.5×1000) + 100 = 100000 + 1215 + 100 = 101315。
 func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
-	a := New(newFake())
+	a := newDeadlineArbiter(t, newFake())
 	a.nowMs = func() int64 { return 100000 }
 	in := Input{
 		PrefixHashes: []string{"h1", "h2"},
@@ -884,8 +885,8 @@ func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	if !almostEq(d.RecomputeSec, 1.536) {
 		t.Errorf("RecomputeSec = %v, want 1.536（按截断段计）", d.RecomputeSec)
 	}
-	if d.DeadlineMs != 102415 {
-		t.Errorf("DeadlineMs = %d, want 102415", d.DeadlineMs)
+	if d.DeadlineMs != 101315 {
+		t.Errorf("DeadlineMs = %d, want 101315", d.DeadlineMs)
 	}
 }
 
@@ -926,7 +927,7 @@ func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 // keep = 0.8，有效带宽 = 1e9 × 0.8 × 0.8 = 6.4e8。
 // 手算（快照在途占用零值）：零值账 = 0.01 + 1e-4 + 640000000 ÷ 8e8 = 0.8101，
 // 上报账 = 0.01 + 1e-4 + 640000000 ÷ 6.4e8 = 1.0101，账随 keep 效应变大；
-// 固定决策时刻下期限随传输项变长（D71）：102415 → 102715。零值时与快照
+// 固定决策时刻下期限随传输项变长（D71）：101315 → 101615。零值时与快照
 // 原值口径完全一致。
 func TestDecideInflightRateShrinksEffectiveBandwidth(t *testing.T) {
 	in := func(hash string) Input {
@@ -938,16 +939,16 @@ func TestDecideInflightRateShrinksEffectiveBandwidth(t *testing.T) {
 			BytesPerToken: 1000,
 		}
 	}
-	zero := New(newFake())
+	zero := newDeadlineArbiter(t, newFake())
 	zero.nowMs = func() int64 { return 100000 }
 	d0 := zero.Decide(in("h-zero"))
 	if d0.Action != ActionRetrieve || !almostEq(d0.RetrieveSec, 0.01+1e-4+640000000.0/8e8) {
 		t.Fatalf("zero action/retrieve = %v/%v, want 取回 0.8101", d0.Action, d0.RetrieveSec)
 	}
-	if d0.DeadlineMs != 102415 {
-		t.Errorf("zero deadline = %d, want 102415", d0.DeadlineMs)
+	if d0.DeadlineMs != 101315 {
+		t.Errorf("zero deadline = %d, want 101315", d0.DeadlineMs)
 	}
-	rate := New(newFake())
+	rate := newDeadlineArbiter(t, newFake())
 	rate.nowMs = func() int64 { return 100000 }
 	inRate := in("h-rate")
 	inRate.InflightBytesPerMs = 200000 // 200000 × 1000 = 2e8 字节/秒 ÷ 1e9 = 0.2
@@ -955,8 +956,8 @@ func TestDecideInflightRateShrinksEffectiveBandwidth(t *testing.T) {
 	if d1.Action != ActionRetrieve || !almostEq(d1.RetrieveSec, 0.01+1e-4+640000000.0/6.4e8) {
 		t.Fatalf("rate action/retrieve = %v/%v, want 取回 1.0101", d1.Action, d1.RetrieveSec)
 	}
-	if d1.DeadlineMs != 102715 {
-		t.Errorf("rate deadline = %d, want 102715", d1.DeadlineMs)
+	if d1.DeadlineMs != 101615 {
+		t.Errorf("rate deadline = %d, want 101615", d1.DeadlineMs)
 	}
 }
 
@@ -1038,8 +1039,8 @@ func TestDecideInflightRateZeroKeepsSnapshotRatio(t *testing.T) {
 // 一致（D125）：同输入上报速率后枚举的传输账与期限按 keep 折算（D88 快照随
 // 查询携带、D173 keep 项）。手算（h2 tcp-remote 缺行截断，取 h1 单块）：零值 =
 // 0.01 + 1e-4 + 512000000 ÷ 8e8 = 0.6501，期限 = 100000 + round(0.6501×1.5×1000)
-// = 100000 + 975 + 1200（D177）= 102175；上报 200000 字节/毫秒（分母取首个有表行 dram 行带宽 1e9）后
-// keep = 0.8，账 = 0.8101，期限 = 100000 + 1215 + 1200 = 102415。
+// + 100 = 100000 + 975 + 100 = 101075；上报 200000 字节/毫秒（分母取首个有表行 dram 行带宽 1e9）后
+// keep = 0.8，账 = 0.8101，期限 = 100000 + 1215 + 100 = 101315。
 func TestEnumerateRetrieveAppliesInflightRate(t *testing.T) {
 	in := func() Input {
 		return Input{
@@ -1053,14 +1054,14 @@ func TestEnumerateRetrieveAppliesInflightRate(t *testing.T) {
 			BytesPerToken: 1000,
 		}
 	}
-	a := New(newFake())
+	a := newDeadlineArbiter(t, newFake())
 	a.nowMs = func() int64 { return 100000 }
 	d0, ok := a.EnumerateRetrieve(in())
 	if !ok || d0.Action != ActionRetrieve || !almostEq(d0.RetrieveSec, 0.01+1e-4+512000000.0/8e8) {
 		t.Fatalf("zero enum = (%+v, %v), want 取回 0.6501", d0, ok)
 	}
-	if d0.DeadlineMs != 102175 {
-		t.Errorf("zero deadline = %d, want 102175", d0.DeadlineMs)
+	if d0.DeadlineMs != 101075 {
+		t.Errorf("zero deadline = %d, want 101075", d0.DeadlineMs)
 	}
 	inRate := in()
 	inRate.InflightBytesPerMs = 200000
@@ -1068,7 +1069,7 @@ func TestEnumerateRetrieveAppliesInflightRate(t *testing.T) {
 	if !ok || d1.Action != ActionRetrieve || !almostEq(d1.RetrieveSec, 0.01+1e-4+512000000.0/6.4e8) {
 		t.Fatalf("rate enum = (%+v, %v), want 取回 0.8101", d1, ok)
 	}
-	if d1.DeadlineMs != 102415 {
-		t.Errorf("rate deadline = %d, want 102415", d1.DeadlineMs)
+	if d1.DeadlineMs != 101315 {
+		t.Errorf("rate deadline = %d, want 101315", d1.DeadlineMs)
 	}
 }

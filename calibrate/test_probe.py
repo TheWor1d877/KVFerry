@@ -34,14 +34,16 @@ def _prov() -> config.Provenance:
 
 
 def _make_fit(bandwidth: float = 2.0) -> tables.PathFit:
+    # 最小档取 8 MiB 在该行 p25 带宽下的时间，保证直测与拟合自洽（D27）
+    anchor_s = 8 / (bandwidth * 0.9) / 1024
     return tables.PathFit(
         bandwidth_gib_s_median=bandwidth,
         bandwidth_gib_s_p25=bandwidth * 0.9,
         fixed_cost_s_median=0.0,
         fixed_cost_s_p25=0.0,
         min_block_mib=8,
-        min_block_s_median=5e-4,
-        min_block_s_p25=5.5e-4,
+        min_block_s_median=anchor_s * 0.9,
+        min_block_s_p25=anchor_s,
     )
 
 
@@ -226,10 +228,12 @@ def test_probe_once_expected_uses_median_formula(tmp_path, monkeypatch):
 def test_probe_once_scales_min_block_below_ladder(tmp_path, monkeypatch):
     measure_calls: list[str] = []
     recalib_calls: list[tuple] = []
+    fit = _make_fit()
+    observed_s = fit.min_block_s_median * 0.5 * 1.25
     loop, _, _ = _make_loop(
         tmp_path,
         monkeypatch,
-        3.125e-4,
+        observed_s,
         measure_calls,
         [],
         recalib_calls,
@@ -238,7 +242,7 @@ def test_probe_once_scales_min_block_below_ladder(tmp_path, monkeypatch):
     # 4 MiB 小于最小档 8 MiB：表值按最小档直测耗时折算（D33）
     assert loop.probe_once(_PATH, loop._tables) is True
     expected, observed, deviation_pct = loop._last[_PATH]
-    assert expected == pytest.approx(5e-4 * (4 / 8))
+    assert expected == pytest.approx(fit.min_block_s_median * (4 / 8))
     assert deviation_pct == pytest.approx(25.0)
 
 

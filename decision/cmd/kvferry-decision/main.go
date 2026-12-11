@@ -60,6 +60,12 @@ const (
 	envDecisionRDMATopology = "KVFERRY_DECISION_RDMA_TOPOLOGY" // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
 	envDecisionDirectMode   = "KVFERRY_DECISION_DIRECT_MODE"   // 装配期直连定档（D248），gds、compat 或 disabled，缺省 disabled
 
+	// 期限算式口径（D71）：带宽下界与期限上下限随机器与部署形态变，装配期经
+	// 环境变量注入；未设置时用包内缺省。
+	envDecisionFetchFloorBytesPerSec = "KVFERRY_DECISION_FETCH_FLOOR_BYTES_PER_SEC" // 取回带宽下界（字节/秒），正数
+	envDecisionDeadlineFloorMs       = "KVFERRY_DECISION_DEADLINE_FLOOR_MS"         // 期限偏移下限毫秒，正数
+	envDecisionDeadlineCapMs         = "KVFERRY_DECISION_DEADLINE_CAP_MS"           // 期限偏移上限毫秒，正数
+
 	// 决策 gRPC 服务端 keepalive 缺省参数（D227）：ping 间隔与 ack 等待合计不超
 	// 过 30 秒，静默失联的连接在此窗口内被探测断开并进入失联判定（D51）。
 	keepaliveDefaultTimeS    = 15 // grpc_keepalive_time_s 缺省值
@@ -220,7 +226,17 @@ func run(args []string) int {
 	// 取槽折扣有效带宽（D116、R78）；请求到仲裁输入的定位与层位映射由
 	// ArbiterService 承载（D67、D89、D91），装配期路径与拓扑经 Option 注入
 	// （D183），装配期直连定档经 Option 注入（D248）。
-	arb := arbitrate.New(provider, arbitrate.WithGearSource(gears))
+	// 期限算式口径（D71）：带宽下界与上下限随机器与部署形态变，装配期从环境
+	// 变量读；非法取值报错退出。
+	deadlineParams, err := loadDeadlineParams(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	arb := arbitrate.New(provider,
+		arbitrate.WithGearSource(gears),
+		arbitrate.WithDeadlineParams(deadlineParams),
+	)
 	arbSvc := server.NewArbiterService(querier, formCfg, arb, server.WithTransferPath(tp, topo), server.WithDirectMode(dm))
 
 	// 指标注册器（D160）：决策查询计数、耗时分布与在飞裁决 gauge 经服务侧
@@ -637,6 +653,63 @@ func loadDirectMode(getenv func(string) string) (arbitrate.DirectMode, error) {
 	default:
 		return "", fmt.Errorf("%s must be gds, compat or disabled, got %q", envDecisionDirectMode, v)
 	}
+}
+
+// loadDeadlineParams 读期限算式口径（D71）：带宽下界与上下限三项均为可选，未
+// 设置或为空取包内缺省；设置后必须是正数，取值非法报错退出，不静默吞配置。
+func loadDeadlineParams(getenv func(string) string) (arbitrate.DeadlineParams, error) {
+	params := arbitrate.DefaultDeadlineParams()
+	floorBytes, err := positiveEnvFloat(getenv, envDecisionFetchFloorBytesPerSec)
+	if err != nil {
+		return params, err
+	}
+	floorMs, err := positiveEnvInt(getenv, envDecisionDeadlineFloorMs)
+	if err != nil {
+		return params, err
+	}
+	capMs, err := positiveEnvInt(getenv, envDecisionDeadlineCapMs)
+	if err != nil {
+		return params, err
+	}
+	if floorBytes > 0 {
+		params.FetchFloorBytesPerSec = floorBytes
+	}
+	if floorMs > 0 {
+		params.FloorMs = floorMs
+	}
+	if capMs > 0 {
+		params.CapMs = capMs
+	}
+	if params.FloorMs > params.CapMs {
+		return params, fmt.Errorf("%s %d exceeds %s %d", envDecisionDeadlineFloorMs, params.FloorMs, envDecisionDeadlineCapMs, params.CapMs)
+	}
+	return params, nil
+}
+
+// positiveEnvFloat 读正浮点环境变量：未设置返回零值按未配置处理，非法或非正报错。
+func positiveEnvFloat(getenv func(string) string, name string) (float64, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("%s must be a positive number, got %q", name, raw)
+	}
+	return v, nil
+}
+
+// positiveEnvInt 读正整型环境变量：未设置返回零值按未配置处理，非法或非正报错。
+func positiveEnvInt(getenv func(string) string, name string) (int64, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", name, raw)
+	}
+	return v, nil
 }
 
 // passiveEnabled 读被动聚合样本登记开关（D167）：取 1 或 true 开启，其余取值

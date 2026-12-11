@@ -27,7 +27,7 @@ spec:
             # sink_remote 下发地址（D76、D281）：只填本地存储地址（引擎节点
             # :9100），远端存储由本地存储经 remote_entry 调入，不进本参数。
             - "-sink-addr"
-            - "172.19.0.2:9100"
+            - "172.19.0.4:9100"
             - "-admin-listen"
             - ":9201"
           env:
@@ -39,6 +39,11 @@ spec:
               value: /tmp/kvferry-decision-promise-events.jsonl
             - name: KVFERRY_COST_TABLE_ROOT
               value: /var/lib/kvferry/tables
+            # 期限算式口径（D71）：尾部项按取回带宽下界折算，块字节与块数一起
+            # 定宽限。下界取该部署实测的带宽下界，换机器或换模型时按实测改这一项，
+            # 代码里不再放全局固定宽限。
+            - name: KVFERRY_DECISION_FETCH_FLOOR_BYTES_PER_SEC
+              value: "20971520"
             - name: KVFERRY_DECISION_FORM_BLOCK_BYTES
               value: "7340032"
             - name: KVFERRY_DECISION_FORM_BYTES_PER_TOKEN

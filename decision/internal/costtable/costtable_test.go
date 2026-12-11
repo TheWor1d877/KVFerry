@@ -555,3 +555,36 @@ func TestOverheadBaselineQueries(t *testing.T) {
 		t.Errorf("rpc_s = (%v, %v), want (2e-04, true)", rpc, ok)
 	}
 }
+
+// TestLoadRejectsInconsistentMinBlock 断言最小档直测与带宽拟合不自洽的表拒绝
+// 加载（D27）：8 MiB 实测 0.15ms 隐含约 52 GiB/s，远超拟合 p25 带宽 2 GiB/s，
+// 说明两处不是同一条链路，这种表会把块耗时估成微秒级。
+func TestLoadRejectsInconsistentMinBlock(t *testing.T) {
+	root, version := writeFixture(t, func(files map[string]map[string]any) {
+		row := files[t1File]["t1"].(map[string]any)["dram"].(map[string]any)
+		row["min_block_s_p25"] = 1.5e-4
+		row["min_block_s_median"] = 1.4e-4
+	}, nil)
+	if _, err := Load(root, version); err == nil {
+		t.Fatal("最小档与带宽不自洽应拒绝加载（D27）")
+	}
+}
+
+// TestLoadAcceptsFractionalMinBlock 断言最小档按真实块字节（小数 MiB）加载，
+// 字节数按四舍五入还原，等于最小档的块走直测值（D27）。
+func TestLoadAcceptsFractionalMinBlock(t *testing.T) {
+	root, version := writeFixture(t, func(files map[string]map[string]any) {
+		row := files[t1File]["t1"].(map[string]any)["dram"].(map[string]any)
+		row["min_block_mib"] = 7.0
+		row["min_block_s_p25"] = 0.012
+		row["min_block_s_median"] = 0.013
+	}, nil)
+	tb, err := Load(root, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minBytes, minSec, ok := tb.FetchMinBlock(arbitrate.PathDRAM)
+	if !ok || minBytes != 7<<20 || !almostEq(minSec, 0.012) {
+		t.Fatalf("最小档 = (%d, %v, %v), want (%d, 0.012, true)", minBytes, minSec, ok, 7<<20)
+	}
+}
