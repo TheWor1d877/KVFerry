@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from .buffer import PinnedPool, SlotState
@@ -32,6 +32,10 @@ from .frame import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _now_ms() -> int:
+    return int(time.monotonic() * 1000)
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,241 @@ class _SegmentLedger:
         self.slot = slot
         self.received: set[int] = set()
         self.discarded = False
+
+
+class FailureReason:
+    """段与整请求回退原因（D267）：九个取值，失败段只取其中之一。"""
+
+    LOOKUP_FAILED = "lookup_failed"
+    LOOKUP_TIMEOUT = "lookup_timeout"
+    BITMAP_VERSION_MISMATCH = "bitmap_version_mismatch"
+    BITMAP_STALE = "bitmap_stale"
+    TRANSFER_FAILED = "transfer_failed"
+    DEADLINE_EXPIRED = "deadline_expired"
+    ASSEMBLY_MISSING_SEGMENT = "assembly_missing_segment"
+    INPUT_BITMAP_MISMATCH = "input_bitmap_mismatch"
+    VERSION_MISMATCH = "version_mismatch"
+
+    ALL = frozenset(
+        {
+            LOOKUP_FAILED,
+            LOOKUP_TIMEOUT,
+            BITMAP_VERSION_MISMATCH,
+            BITMAP_STALE,
+            TRANSFER_FAILED,
+            DEADLINE_EXPIRED,
+            ASSEMBLY_MISSING_SEGMENT,
+            INPUT_BITMAP_MISMATCH,
+            VERSION_MISMATCH,
+        }
+    )
+
+
+@dataclass(frozen=True)
+class FailedSegment:
+    """失败段（D267）：段范围与原因，动作按重算处理，已取回块不回滚。"""
+
+    start_block: int
+    block_count: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class FallbackDecision:
+    """回退决策（D267）：scope 取 segment 或 request，failed 为失败段集合，
+    retained 为回退时保留的已取回段。"""
+
+    scope: str
+    failed: tuple[FailedSegment, ...] = ()
+    retained: tuple[object, ...] = ()
+
+
+@dataclass(frozen=True)
+class SegmentAssembly:
+    """一段的装配视图（D267）：动作、是否齐、缺失块号与是否已完整取回。"""
+
+    start_block: int
+    block_count: int
+    action: str
+    ready: bool
+    missing_blocks: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class NonContiguousAssemblyPlan:
+    """非连续装配计划（D267）：逐段装配视图与回退决策。
+
+    segments 与输入段同序；fallback 为空表示无回退；retained 是已完整取回
+    且可保留的段。
+    """
+
+    segments: tuple[SegmentAssembly, ...] = ()
+    fallback: FallbackDecision | None = None
+    retained: tuple[SegmentAssembly, ...] = ()
+
+
+def _segment_field(segment: object, name: str, default: object = None) -> object:
+    """取段字段：接受映射、带属性对象或二元组。"""
+    if isinstance(segment, Mapping):
+        return segment.get(name, default)
+    if hasattr(segment, name):
+        return getattr(segment, name)
+    if name == "start_block" and isinstance(segment, (tuple, list)) and segment:
+        return segment[0]
+    if name == "block_count" and isinstance(segment, (tuple, list)) and len(segment) > 1:
+        return segment[1]
+    return default
+
+
+def _segment_action(segment: object) -> str:
+    """归一化段动作（D264）：只输出 retrieve 或 recompute。"""
+    action = _segment_field(segment, "action", "retrieve")
+    if isinstance(action, str):
+        return "retrieve" if action.strip().lower() in (
+            "retrieve",
+            "segment_action_retrieve",
+            "1",
+        ) else "recompute"
+    try:
+        return "retrieve" if int(action) == 1 else "recompute"
+    except (TypeError, ValueError):
+        return "recompute"
+
+
+def _bitmap_resident(bitmap: bytes, block_no: int) -> bool:
+    """读位图第 block_no 位，字节内低位在前（D262）。"""
+    if block_no < 0:
+        return False
+    index = block_no // 8
+    if index >= len(bitmap):
+        return False
+    return bitmap[index] & (1 << (block_no % 8)) != 0
+
+
+def _log_fallback(
+    scope: str,
+    failed: tuple[FailedSegment, ...],
+    bitmap_version: int,
+    request_id: str,
+) -> None:
+    """回退事件（D272）：字段齐全，不改业务状态。"""
+    first = failed[0] if failed else None
+    logger.warning(
+        "event=non_contiguous_fallback t_ms=%d request_id=%s reason=%s "
+        "bitmap_version=%d start_block=%d block_count=%d action=recompute "
+        "vllm_version=%s ext_version=%s enabled=true scope=%s result=fallback",
+        _now_ms(),
+        request_id or "",
+        first.reason if first is not None else "assembly_missing_segment",
+        int(bitmap_version),
+        first.start_block if first is not None else 0,
+        first.block_count if first is not None else 0,
+        "",
+        "",
+        scope,
+    )
+
+
+def mark_segment_failed(segment: object, reason: str) -> FailedSegment:
+    """把段标为失败（D267）：动作改重算，返回带原因与段范围的 FailedSegment。"""
+    if reason not in FailureReason.ALL:
+        raise ValueError(f"unknown failure reason: {reason!r}")
+    return FailedSegment(
+        start_block=int(_segment_field(segment, "start_block", 0)),
+        block_count=int(_segment_field(segment, "block_count", 0)),
+        reason=reason,
+    )
+
+
+def plan_non_contiguous_assembly(
+    segments: Sequence[object],
+    assembled_blocks: Sequence[int] | set[int],
+    *,
+    bitmap: bytes = b"",
+    bitmap_blocks: int = 0,
+    input_blocks: Sequence[int] | None = None,
+    bitmap_version: int = 0,
+    request_id: str = "",
+) -> NonContiguousAssemblyPlan:
+    """按段检查取回块是否齐（D267）：齐段保留，缺块段回退重算。
+
+    输入与位图不一致（位图长度不符、输入块集合与位图驻留集合不符）时整请求
+    回退；全部取回段都未组装出任何块时整请求回退；其余缺段按段回退。回退
+    只改动作，不移除已取回块。重算段由本地 prefill 填充，计划里动作记
+    recompute。本函数只做装配账本判定，不写 HBM。
+    """
+    assembled = {int(block) for block in assembled_blocks}
+    if bitmap_blocks < 0 or len(bitmap) != (bitmap_blocks + 7) // 8:
+        failed = tuple(mark_segment_failed(seg, FailureReason.INPUT_BITMAP_MISMATCH) for seg in segments)
+        _log_fallback("request", failed, bitmap_version, request_id)
+        return NonContiguousAssemblyPlan(
+            fallback=FallbackDecision("request", failed)
+        )
+    if input_blocks is not None:
+        expected = tuple(
+            block for block in range(bitmap_blocks) if _bitmap_resident(bitmap, block)
+        )
+        if set(int(block) for block in input_blocks) != set(expected):
+            failed = tuple(
+                mark_segment_failed(seg, FailureReason.INPUT_BITMAP_MISMATCH)
+                for seg in segments
+            )
+            _log_fallback("request", failed, bitmap_version, request_id)
+            return NonContiguousAssemblyPlan(
+                fallback=FallbackDecision("request", failed)
+            )
+
+    views: list[SegmentAssembly] = []
+    retained: list[SegmentAssembly] = []
+    retrieve_views: list[SegmentAssembly] = []
+    for segment in segments:
+        start = int(_segment_field(segment, "start_block", 0))
+        count = int(_segment_field(segment, "block_count", 0))
+        action = _segment_action(segment)
+        if action != "retrieve":
+            views.append(SegmentAssembly(start, count, "recompute", True))
+            continue
+        expected = tuple(range(start, start + max(count, 0)))
+        missing = tuple(block for block in expected if block not in assembled)
+        view = SegmentAssembly(start, count, "retrieve", not missing, missing)
+        views.append(view)
+        retrieve_views.append(view)
+        if not missing:
+            retained.append(view)
+
+    if retrieve_views and not any(
+        len(view.missing_blocks) < view.block_count for view in retrieve_views
+    ):
+        # 所有取回段一块都未组装：整请求回退（D267）。
+        failed = tuple(
+            mark_segment_failed(
+                {
+                    "start_block": view.start_block,
+                    "block_count": view.block_count,
+                },
+                FailureReason.ASSEMBLY_MISSING_SEGMENT,
+            )
+            for view in retrieve_views
+        )
+        _log_fallback("request", failed, bitmap_version, request_id)
+        return NonContiguousAssemblyPlan(
+            tuple(views), FallbackDecision("request", failed, tuple(retained))
+        )
+
+    failed_views = [view for view in retrieve_views if view.missing_blocks]
+    if not failed_views:
+        return NonContiguousAssemblyPlan(tuple(views), None, tuple(retained))
+    failed = tuple(
+        mark_segment_failed(
+            {"start_block": view.start_block, "block_count": view.block_count},
+            FailureReason.ASSEMBLY_MISSING_SEGMENT,
+        )
+        for view in failed_views
+    )
+    _log_fallback("segment", failed, bitmap_version, request_id)
+    return NonContiguousAssemblyPlan(
+        tuple(views), FallbackDecision("segment", failed, tuple(retained))
+    )
 
 
 class Assembly:
@@ -402,15 +641,54 @@ class Assembly:
         rel = layer_no * self._layer_bytes
         return ledger.slot.view[rel : rel + self._layer_bytes]
 
-    def complete_assembly(self, request_id: str, block_id: str) -> bool:
+    def complete_assembly(
+        self,
+        request_id: str,
+        block_id: str,
+        *,
+        segments: Sequence[object] | None = None,
+        assembled_blocks: Sequence[int] | set[int] | None = None,
+        block_number: int | None = None,
+        bitmap: bytes = b"",
+        bitmap_blocks: int = 0,
+        input_blocks: Sequence[int] | None = None,
+        bitmap_version: int = 0,
+    ) -> bool:
         """worker 侧拷贝完成后按请求与块调用：释放槽并发装配完成事件（D64）。
 
         账本键取块 id；已并入失败或重复回执的块不在此映射里，返回 False 由
         调用方按迟到事件忽略。
+
+        段信息（D267）由完成事件或 binding 提供时，先按段核账：取回块齐的段
+        保留并走上面既有完成逻辑，当前块落在缺块段或整请求回退范围时改走
+        既有失败出口（discard 释放槽，on_segment_failed 上报），已取回段不
+        回滚。没有段信息（segments 为空或未提供已组装块集合）时行为与既有
+        路径完全一致。
         """
-        slot = self._pending_slots.pop(block_id, None)
+        slot = self._pending_slots.get(block_id)
         if slot is None:
             return False
+        if segments and assembled_blocks is not None:
+            plan = plan_non_contiguous_assembly(
+                segments,
+                assembled_blocks,
+                bitmap=bitmap,
+                bitmap_blocks=bitmap_blocks,
+                input_blocks=input_blocks,
+                bitmap_version=bitmap_version,
+                request_id=request_id,
+            )
+            if plan.fallback is not None:
+                number = self._block_number_of(block_id, block_number)
+                if self._in_fallback_scope(number, plan.fallback):
+                    reason = self._fallback_reason(number, plan.fallback)
+                    # 失败段改重算：槽按既有 discard 回池，失败按既有段上报回调
+                    # 通知调度侧；已取回段的回执不受影响。
+                    self.discard(request_id, block_id)
+                    if self._on_segment_failed is not None:
+                        self._on_segment_failed(request_id, block_id, -1, reason)
+                    return False
+        self._pending_slots.pop(block_id, None)
         if self._owns_slot:
             self._pool.mark_copied(slot)  # type: ignore[arg-type]
         if self._on_assembly_complete is not None:
@@ -422,6 +700,46 @@ class Assembly:
                 )
             )
         return True
+
+    @staticmethod
+    def _block_number_of(block_id: str, block_number: int | None) -> int | None:
+        """块号来源：调用方显式给出优先，否则按纯数字块 id 兜底。"""
+        if block_number is not None:
+            return int(block_number)
+        try:
+            return int(block_id)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _in_fallback_scope(
+        cls, block_number: int | None, fallback: FallbackDecision
+    ) -> bool:
+        """当前块是否落在回退范围：整请求回退覆盖全部块，段回退只覆盖失败段。"""
+        if fallback.scope == "request":
+            return True
+        number = block_number
+        if number is None:
+            return False
+        return any(
+            failed.start_block <= number < failed.start_block + failed.block_count
+            for failed in fallback.failed
+        )
+
+    @classmethod
+    def _fallback_reason(cls, block_number: int | None, fallback: FallbackDecision) -> str:
+        """当前块所属失败段的原因；整请求回退取首个失败段原因。"""
+        if block_number is not None:
+            for failed in fallback.failed:
+                if (
+                    failed.start_block
+                    <= block_number
+                    < failed.start_block + failed.block_count
+                ):
+                    return failed.reason
+        if fallback.failed:
+            return fallback.failed[0].reason
+        return FailureReason.ASSEMBLY_MISSING_SEGMENT
 
     def discard(self, request_id: str, block_id: str) -> bool:
         """失败或撤读路径释放已收块占用的槽（D64）。
@@ -450,6 +768,32 @@ class Assembly:
                 ledger.discarded = True
                 ledger.slot = None
         return released
+
+    def plan_non_contiguous(
+        self,
+        segments: Sequence[object],
+        assembled_blocks: Sequence[int] | set[int],
+        *,
+        bitmap: bytes = b"",
+        bitmap_blocks: int = 0,
+        input_blocks: Sequence[int] | None = None,
+        bitmap_version: int = 0,
+        request_id: str = "",
+    ) -> NonContiguousAssemblyPlan:
+        """按段装配计划（D267）：委托模块级判定，供 worker 侧装配前检查。
+
+        取回段齐则保留，缺块段回退重算；重算段由本地 prefill 填充。HBM 写入
+        仍走既有 copy_to_hbm 与装配回执，本方法只产出段级判定与回退决策。
+        """
+        return plan_non_contiguous_assembly(
+            segments,
+            assembled_blocks,
+            bitmap=bitmap,
+            bitmap_blocks=bitmap_blocks,
+            input_blocks=input_blocks,
+            bitmap_version=bitmap_version,
+            request_id=request_id,
+        )
 
     def _send_ack(self, sock: socket.socket, block_id: str, result: int) -> None:
         sock.sendall(encode(Frame(type=FRAME_ACK, result=result, block_id=block_id)))

@@ -617,8 +617,8 @@ func TestExpiredPinReleasedThenNotFound(t *testing.T) {
 }
 
 // TestSegmentBlockHash 校验发送端归属校验的取数口径：已写段返回段头哈希，
-// 未写段与越界段号返回 ok=false；驱逐只摘键不清盘，段未被复用前段头哈希
-// 仍是原块，发送端据此放行数据尚未被覆盖的段。
+// 未写段与越界段号返回 ok=false；释放清段头（D294）后该段号返回 ok=false，
+// 发送端据此拒绝直发已释放的段。
 func TestSegmentBlockHash(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256*4, nil)
@@ -647,8 +647,8 @@ func TestSegmentBlockHash(t *testing.T) {
 	if _, ok := s.DropBlock("hash-a", "test"); !ok {
 		t.Fatal("drop block")
 	}
-	if h, ok := s.SegmentBlockHash(seq); !ok || h != "hash-a" {
-		t.Fatalf("SegmentBlockHash after drop = %q, %v, want hash-a, true", h, ok)
+	if h, ok := s.SegmentBlockHash(seq); ok {
+		t.Fatalf("SegmentBlockHash after drop = %q, %v, want cleared header", h, ok)
 	}
 }
 

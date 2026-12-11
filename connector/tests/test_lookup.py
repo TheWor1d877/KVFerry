@@ -173,3 +173,38 @@ def test_lookup_result_defaults_keep_frame_path():
 
     assert result.segment_path == ""
     assert result.source_crc is None
+
+
+class _RecordingStub:
+    def __init__(self, response, calls):
+        self._response = response
+        self._calls = calls
+
+    def __call__(self, request, timeout=None, metadata=None):
+        self._calls.append(metadata)
+        return self._response
+
+
+class _RecordingChannel:
+    def __init__(self, response, calls):
+        self._response = response
+        self._calls = calls
+
+    def unary_unary(self, method, request_serializer=None, response_deserializer=None):
+        return _RecordingStub(self._response, self._calls)
+
+
+def test_grpc_lookup_attaches_token_metadata():
+    """存储查询附 token metadata（D283）：有 token 带 Bearer 头，无 token 不带。"""
+    response = storage_pb2.LookupBlocksResponse(
+        entries=[storage_pb2.LookupEntry(block_hash="a", found=True)]
+    )
+    calls = []
+    GrpcLookupClient(
+        _RecordingChannel(response, calls),
+        metadata=(("authorization", "Bearer token-a"),),
+    ).lookup(["a"])
+    assert calls[-1] == (("authorization", "Bearer token-a"),)
+
+    GrpcLookupClient(_RecordingChannel(response, calls)).lookup(["a"])
+    assert calls[-1] is None

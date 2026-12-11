@@ -115,7 +115,8 @@ CUT_BASELINE_S = 60
 CUT_SEGMENT_S = 60
 RECOVER_SEGMENT_S = 40
 REHEARSAL_COMPONENT_LABELS = {
-    "storage": "kvferry-storage",
+    # 存储拆成两个工作负载后按角色取 app 标签：彩排节点跑引擎，存储为本地角色。
+    "storage": "kvferry-storage-local",
     "replica": "kvferry-replica-mock",
     "decision": "kvferry-decision",
 }
@@ -473,16 +474,17 @@ def drill_collect(record_path: Path, verify: bool) -> tuple[bool, str]:
 
 
 def drillload_env() -> dict[str, str]:
-    """演练写入块口径四项（D221）：从部署存储 ConfigMap 的 spec.json 读出，
+    """演练写入块口径四项（D221）：从部署本地存储 ConfigMap 的 spec.json 读出，
     转成 drillload 的四个 KVFERRY_KV_SPEC_* 环境变量。口径单一写点在部署
-    清单（scripts/gen_model_spec.py 生成并六处校验，D198），drill 不自持数字；
+    清单（scripts/gen_model_spec.py 生成并七处校验，D198），drill 不自持数字；
+    演练写块落引擎同机的本地存储（D281），故取 local 角色 ConfigMap；
     ConfigMap 取不到或键缺失即抛 DrillAbort，不回落缺省。"""
     result = subprocess.run(
         [
             "kubectl",
             "get",
             "configmap",
-            "kvferry-storage-config",
+            "kvferry-storage-local",
             "-n",
             "kvferry",
             "-o",
@@ -516,7 +518,7 @@ def verify_seed_blocks(run_dir: Path, hashes: str) -> tuple[bool, str]:
     是否一致与探针输出；目标存储节点 IP 按演练节点重新解析（动作重启后
     Pod IP 可能变化）。"""
     node = str(record.read_run_meta(run_dir).get("node") or "")
-    storage_ip = pod_ip_on_node("kvferry-storage", node)
+    storage_ip = pod_ip_on_node("kvferry-storage-local", node)
     if not storage_ip:
         return False, f"节点 {node} 上没有存储 Pod IP"
     result = subprocess.run(
@@ -1021,7 +1023,7 @@ def run_kill_storage(
     run_dir: Path, node: str, record_path: Path
 ) -> tuple[dict, list[str]]:
     blockers: list[str] = []
-    storage_ip = pod_ip_on_node("kvferry-storage", node)
+    storage_ip = pod_ip_on_node("kvferry-storage-local", node)
     if not storage_ip:
         raise DrillAbort(f"节点 {node} 上没有存储 Pod IP")
     seed = subprocess.run(
@@ -1067,7 +1069,7 @@ def run_kill_storage(
     rc = drill_run(["kill-storage", node], record_path)
     if rc != 0:
         raise DrillAbort(f"kill-storage 动作退出码 {rc}")
-    if not wait_pod_ready("kvferry-storage"):
+    if not wait_pod_ready("kvferry-storage-local"):
         blockers.append("存储 Pod 未在 150s 内回到 Ready")
     load.wait(timeout=FETCH_DURATION_S + 60)
     hits = collect.read_hits(hits_path)
@@ -1256,8 +1258,12 @@ def run_cut_data_plane(
     run_dir: Path, node: str, record_path: Path
 ) -> tuple[dict, list[str]]:
     blockers: list[str] = []
-    node_storage_ip = pod_ip_on_node("kvferry-storage", node)
-    storage_ips = [ip for ip in pod_ips("kvferry-storage") if ip != node_storage_ip]
+    node_storage_ip = pod_ip_on_node("kvferry-storage-local", node)
+    # 断数据面探针打远端存储入口：远端角色两个 Pod 两个 IP，取首个即可，
+    # 本地角色的目标节点 IP 不在该列表内，过滤保留以防同机重复。
+    storage_ips = [
+        ip for ip in pod_ips("kvferry-storage-remote") if ip != node_storage_ip
+    ]
     if not storage_ips:
         raise DrillAbort("未找到目标存储 Pod IP")
     probe_target = f"{storage_ips[0]}:9100"

@@ -92,8 +92,8 @@ func TestLookupBlocksAllHit(t *testing.T) {
 	if resp.Entries[1].SegmentOffset >= resp.Entries[0].SegmentOffset {
 		t.Errorf("hash-a offset %d should be smaller than hash-b offset %d", resp.Entries[1].SegmentOffset, resp.Entries[0].SegmentOffset)
 	}
-	got := logs.byMsg("lookupblocks returned")
-	if len(got) != 1 || got[0].f.Result != "hit" || got[0].f.Hit != 3 || got[0].f.Miss != 0 {
+	got := logs.byMsg("lookup batch")
+	if len(got) != 1 || got[0].f.Result != "hit" || got[0].f.Found != 3 || got[0].f.Missing != 0 {
 		t.Errorf("lookup logs = %+v, want one hit with hit=3 miss=0", got)
 	}
 }
@@ -125,8 +125,8 @@ func TestLookupBlocksPartialHit(t *testing.T) {
 	if resp.Entries[0].SegmentOffset >= resp.Entries[2].SegmentOffset {
 		t.Errorf("entries not in request order: %d >= %d", resp.Entries[0].SegmentOffset, resp.Entries[2].SegmentOffset)
 	}
-	got := logs.byMsg("lookupblocks returned")
-	if len(got) != 1 || got[0].f.Result != "partial" || got[0].f.Hit != 2 || got[0].f.Miss != 1 {
+	got := logs.byMsg("lookup batch")
+	if len(got) != 1 || got[0].f.Result != "partial" || got[0].f.Found != 2 || got[0].f.Missing != 1 {
 		t.Errorf("lookup logs = %+v, want one partial with hit=2 miss=1", got)
 	}
 }
@@ -149,8 +149,8 @@ func TestLookupBlocksAllMiss(t *testing.T) {
 			t.Errorf("entry %d = %+v, want %s not found with zero offset and bytes", i, e, h)
 		}
 	}
-	got := logs.byMsg("lookupblocks returned")
-	if len(got) != 1 || got[0].f.Result != "miss" || got[0].f.Hit != 0 || got[0].f.Miss != 2 {
+	got := logs.byMsg("lookup batch")
+	if len(got) != 1 || got[0].f.Result != "miss" || got[0].f.Found != 0 || got[0].f.Missing != 2 {
 		t.Errorf("lookup logs = %+v, want one miss with hit=0 miss=2", got)
 	}
 }

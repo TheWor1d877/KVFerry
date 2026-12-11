@@ -41,6 +41,7 @@
   <text x="942" y="46" class="zl" fill="#1f5f9e" text-anchor="middle">KVFerry 引擎层</text>
   <text x="942" y="64" class="zs" text-anchor="middle">引擎副本 ×N · 决策服务 ×1</text>
   <text x="1420" y="52" class="zl" fill="#0f766e" text-anchor="middle">存储层</text>
+  <text x="1420" y="68" class="zs" text-anchor="middle">本地 ×N 与引擎同机 · 远端 ×M 独立</text>
 
   <!-- 引擎副本虚线框 -->
   <rect x="660" y="340" width="596" height="350" rx="12" fill="none" stroke="#1f5f9e" stroke-width="1" stroke-dasharray="6 5" opacity="0.4"/>
@@ -119,15 +120,27 @@
     <text x="1034" y="470" class="b">直连 / 中转</text>
   </g>
 
-  <!-- 存储节点 -->
+  <!-- 存储：本地与远端两类 -->
   <g>
-    <rect x="1320" y="380" width="220" height="150" rx="10" fill="#ffffff" stroke="#9ccbbd" stroke-width="1.5"/>
-    <rect x="1326" y="392" width="4" height="126" rx="2" fill="#0f766e"/>
-    <text x="1344" y="414" class="t" fill="#0f766e">存储节点 ×M</text>
-    <text x="1344" y="446" class="b">DRAM 写缓冲 · 读缓存（内部）</text>
-    <text x="1344" y="470" class="b">NVMe</text>
-    <text x="1344" y="494" class="b">远端块服务</text>
+    <rect x="1320" y="380" width="220" height="140" rx="10" fill="#ffffff" stroke="#9ccbbd" stroke-width="1.5"/>
+    <rect x="1326" y="392" width="4" height="116" rx="2" fill="#0f766e"/>
+    <text x="1344" y="414" class="t" fill="#0f766e">本地存储 ×N</text>
+    <text x="1344" y="446" class="b">与引擎副本同机 · 一机一个</text>
+    <text x="1344" y="470" class="b">DRAM 写缓冲 · NVMe 段文件</text>
+    <text x="1344" y="494" class="b">只配 remote_entry · 不建环</text>
   </g>
+  <g>
+    <rect x="1320" y="548" width="220" height="124" rx="10" fill="#ffffff" stroke="#9ccbbd" stroke-width="1.5"/>
+    <rect x="1326" y="560" width="4" height="100" rx="2" fill="#0f766e"/>
+    <text x="1344" y="582" class="t" fill="#0f766e">远端存储 ×M</text>
+    <text x="1344" y="614" class="b">独立主机 · 任意可作入口</text>
+    <text x="1344" y="638" class="b">环放置 rf 台 · min_ack</text>
+    <text x="1344" y="662" class="b">只接收下沉与读回退</text>
+  </g>
+
+  <!-- 箭头：本地存储 ↔ 远端存储 -->
+  <line x1="1470" y1="520" x2="1470" y2="548" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arw-store)"/>
+  <text x="1458" y="539" class="lab-s" text-anchor="end">下沉 · 读回退</text>
 
   <!-- 重叠执行 -->
   <g>

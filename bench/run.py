@@ -26,13 +26,15 @@ _INVALID_CATEGORY_SUT = "sut"
 _INVALID_CATEGORY_HARNESS = "harness"
 _INVALID_CATEGORY_MIXED = "mixed"
 
-# 判据关键字到类别的映射：现有 four 条判据（对账、饱和、压力档、表签名）都是
-# 装置侧读数校验，归装置；其余命中完成数/报错的归被测系统。未命中按装置。
+# 判据关键字到类别的映射：现有五条判据（对账、饱和、压力档、表签名、决策
+# 分布）都是装置侧读数校验，归装置；其余命中完成数/报错的归被测系统。未命中
+# 按装置。
 _REASON_CATEGORY_KEYWORDS = (
     ("对账", _INVALID_CATEGORY_HARNESS),
     ("饱和", _INVALID_CATEGORY_HARNESS),
     ("压力档", _INVALID_CATEGORY_HARNESS),
     ("签名", _INVALID_CATEGORY_HARNESS),
+    ("决策分布", _INVALID_CATEGORY_HARNESS),
     ("完成", _INVALID_CATEGORY_SUT),
     ("error", _INVALID_CATEGORY_SUT),
 )
@@ -63,7 +65,10 @@ def _add_run_knobs(parser: argparse.ArgumentParser) -> None:
         "--replicas", type=int, default=None, help="引擎副本数，全族同值"
     )
     parser.add_argument(
-        "--reps", type=int, default=config.DEFAULT_REPS, help="每格跑的轮数"
+        "--reps",
+        type=int,
+        default=None,
+        help="每格每态跑的轮数；族编排未显式给出时按族取值（D261，对照族 5 其余 2），单格跑缺省 2",
     )
 
 
@@ -317,6 +322,55 @@ def build_cell_acceptance(
     }
 
 
+def build_decision_distribution_verdict(
+    tier: str,
+    group: str,
+    cell_id: str,
+    mode: str,
+) -> dict[str, Any]:
+    """决策分布断言（D258，格级）：格收齐轮后汇总该格该组态全部有效轮的
+    decision.jsonl 动作分布，取回占比为 0 或 1 判代价表错误或装配错误，
+    该格该组态的全部读数不进结论。跨轮按行累加（同轮内同请求按回填语义
+    取末行）；分母为 0 不判；调试臂走 force 旁路不判。"""
+    import loadgen
+
+    base = loadgen.base_group_of(group)
+    if base not in config.DECISION_ARBITER_GROUPS:
+        return {
+            "ok": True,
+            "note": "该组态不带决策记录，不判",
+            "n_decisions": 0,
+            "retrieve_ratio": None,
+        }
+    total = 0
+    retrieve_count = 0
+    rounds = 0
+    for round_dir, _meta in record.iter_valid_round_metas(tier, group, cell_id, mode):
+        rounds += 1
+        actions = loadgen._decision_actions_by_request(round_dir / "decision.jsonl")
+        total += len(actions)
+        retrieve_count += sum(1 for action in actions.values() if action == "retrieve")
+    if total == 0:
+        return {
+            "ok": True,
+            "note": "决策记录缺失或无行，不判",
+            "rounds": rounds,
+            "n_decisions": 0,
+            "retrieve_ratio": None,
+        }
+    ratio = retrieve_count / total
+    ok = 0.0 < ratio < 1.0
+    return {
+        "ok": ok,
+        "reason": None if ok else "决策分布断言不通过：取回占比落两端极值",
+        "rounds": rounds,
+        "n_decisions": total,
+        "retrieve_count": retrieve_count,
+        "retrieve_ratio": round(ratio, 6),
+        "note": None,
+    }
+
+
 def write_cell_acceptance(cell_dir: Path, payload: dict[str, Any]) -> Path:
     """验收结论落盘到格目录：先写临时文件再原子替换，避免半截文件。"""
     cell_dir.mkdir(parents=True, exist_ok=True)
@@ -360,10 +414,11 @@ def _row_valid_reps(row: dict[str, str]) -> int:
 
 def _resolve_run_plan(
     args: argparse.Namespace,
-) -> tuple[tuple[str, ...], tuple[config.Cell, ...]]:
+) -> tuple[tuple[str, ...], tuple[config.Cell, ...], str | None]:
     """run 的编排仲裁（D235）：--family 给定时组态集取族表（D231），--cell
     all 表示该族格集串行，--group 不参与编排（显式同时给出报错）；单格跑
-    取 --cell 单个格 ID 与 --group 单个组态名。"""
+    取 --cell 单个格 ID 与 --group 单个组态名。返回族 ID 供 reps 按族取值
+    （D261），单格跑族 ID 为 None。"""
     cell_arg = (args.cell or "").strip()
     if getattr(args, "family", None) is not None:
         if args.group is not None:
@@ -378,14 +433,14 @@ def _resolve_run_plan(
             if cell_arg == "all"
             else (config.parse_cell(cell_arg),)
         )
-        return configs, cells
+        return configs, cells, args.family
     if cell_arg == "all":
         raise ValueError(
             "--cell all 需要 --family：该族格集串行按族跑法执行（D235），"
             "单格跑用 --cell <格 ID> --group <组态名>"
         )
     configs = (args.group if args.group is not None else config.DEFAULT_GROUP,)
-    return configs, (config.parse_cell(cell_arg),)
+    return configs, (config.parse_cell(cell_arg),), None
 
 
 def find_missing_smoke_rows(
@@ -415,14 +470,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     import loadgen
 
     tier = config.normalize_tier(args.tier)
-    configs, cells = _resolve_run_plan(args)
+    configs, cells, family_id = _resolve_run_plan(args)
     parsed_configs: list[tuple[str, str, str]] = []
     for config_name in configs:
         # 组态名解析（D232）：基组名承载副本装配，态承载冷热规程。
         base, state = config.parse_group_config(config_name)
         parsed_configs.append((config_name, base, state))
 
-    if args.reps <= 0:
+    # reps 按族取值（D261）：族编排未显式传 --reps 时取族级轮数（对照族 5，
+    # 其余族 2），显式传值覆盖族值；单格跑缺省 DEFAULT_REPS。
+    if args.reps is not None:
+        reps = args.reps
+    elif family_id is not None:
+        reps = config.FAMILY_REPS[family_id]
+    else:
+        reps = config.DEFAULT_REPS
+    if reps <= 0:
         raise ValueError("--reps 必须为正整数")
     if getattr(args, "stage", None) is not None:
         # --stage 显式声明时写回环境变量：逐轮产物、日志、汇总与冒烟核对同根
@@ -453,12 +516,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"run stage={stage} tier={tier}{family_text}"
             f" configs={','.join(name for name, _, _ in parsed_configs)}"
             f" cells={len(cells)}"
-            f" reps={args.reps}"
+            f" reps={reps}"
             f" kv_pool_gib={kv_pool_gib} replicas={replicas}"
         )
         for cell in cells:
             for config_name, _, _ in parsed_configs:
-                for rep in range(1, args.reps + 1):
+                for rep in range(1, reps + 1):
                     print(f"{cell.cell_id}\t{config_name}-{rep}")
         return 0
     if registry is None:
@@ -491,7 +554,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         for config_name, base, state in parsed_configs:
             group_params = config.group_launch_params(base)
             cell_config_rounds: list[dict[str, Any]] = []
-            for rep in range(1, args.reps + 1):
+            for rep in range(1, reps + 1):
                 spec = loadgen.RoundSpec(
                     tier=tier,
                     cell=cell,
@@ -559,9 +622,19 @@ def cmd_run(args: argparse.Namespace) -> int:
             acceptance = build_cell_acceptance(
                 tier, config_name, stage, cell.cell_id, cell_config_rounds
             )
+            decision_verdict = build_decision_distribution_verdict(
+                tier, config_name, cell.cell_id, state
+            )
+            acceptance["decision_distribution"] = decision_verdict
             accept_path = write_cell_acceptance(
                 config.cell_dir(tier, config_name, cell.cell_id), acceptance
             )
+            if not decision_verdict["ok"]:
+                print(
+                    f"  决策分布断言不通过（D258 格级）：取回占比"
+                    f" {decision_verdict['retrieve_ratio']}"
+                    f"，该格该组态读数不进结论"
+                )
             by_category = acceptance["invalid_by_category"]
             extras = (
                 f" / 混合 {by_category[_INVALID_CATEGORY_MIXED]}"
@@ -645,6 +718,7 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
             {
                 "reps": 0,
                 "ttft": [],
+                "round_p50": [],
                 "hit_input": 0,
                 "cached": 0,
                 "hit_collected": False,
@@ -655,6 +729,8 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "ttft_pinned": [],
                 "ttft_pageable": [],
                 "hit_recovery_requests": [],
+                "goodput_window_completed": [],
+                "recompute_tokens": [],
             },
         )
         bucket["reps"] += 1
@@ -696,6 +772,19 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
         recovery = metrics.get("hit_recovery")
         if isinstance(recovery, dict) and recovery.get("recovery_requests") is not None:
             bucket["hit_recovery_requests"].append(float(recovery["recovery_requests"]))
+        # 对照族区间三列（D261）：收各有效轮的 TTFT P50 轮值，区间是轮级
+        # P50 序列的分位；非对照族行后续留空。
+        if metrics.get("ttft_p50_ms") is not None:
+            bucket["round_p50"].append(float(metrics["ttft_p50_ms"]))
+        # 固定窗口完成请求数（D259）：收各有效轮的窗口口径计数取均值，与
+        # 轨迹回放口径的完成数分开报。
+        if metrics.get("goodput_window_completed") is not None:
+            bucket["goodput_window_completed"].append(
+                float(metrics["goodput_window_completed"])
+            )
+        # 重算 token 数（4.3）：收各有效轮的轮值求和，无决策记录的组态不收。
+        if metrics.get("recompute_tokens") is not None:
+            bucket["recompute_tokens"].append(int(metrics["recompute_tokens"]))
 
     rows: list[dict[str, Any]] = []
     for (group_name, cell_id, mode), bucket in sorted(
@@ -708,6 +797,14 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
             if bucket["hit_collected"] and bucket["hit_input"] > 0
             else None
         )
+        # 对照族区间三列（D261）：基组属对照族才填值，区间是各轮 P50 的
+        # 分位，非对照族行留空。
+        try:
+            base_group = config.parse_group_config(group_name)[0]
+        except ValueError:
+            base_group = group_name
+        is_compare = base_group in config.COMPARE_BASE_GROUPS
+        round_p50 = bucket["round_p50"]
         rows.append(
             {
                 "tier": tier,
@@ -717,6 +814,7 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "valid_reps": bucket["reps"],
                 "ttft_p50_ms": _percentile(ttft, 50),
                 "ttft_p90_ms": _percentile(ttft, 90),
+                "ttft_p99_ms": _percentile(ttft, 99),
                 "prefix_hit_rate": hit_rate,
                 "prompt_tokens": bucket["hit_input"]
                 if bucket["hit_collected"]
@@ -728,6 +826,21 @@ def aggregate(tier: str, group: str | None) -> list[dict[str, Any]]:
                 "ttft_p50_pinned_ms": _percentile(bucket["ttft_pinned"], 50),
                 "ttft_p50_pageable_ms": _percentile(bucket["ttft_pageable"], 50),
                 "hit_recovery_requests": _mean(bucket["hit_recovery_requests"]),
+                "ttft_p50_median_ms": (
+                    _percentile(round_p50, 50) if is_compare else None
+                ),
+                "ttft_p50_p25_ms": (
+                    _percentile(round_p50, 25) if is_compare else None
+                ),
+                "ttft_p50_p75_ms": (
+                    _percentile(round_p50, 75) if is_compare else None
+                ),
+                "goodput_window_completed": _mean(bucket["goodput_window_completed"]),
+                "recompute_tokens": (
+                    sum(bucket["recompute_tokens"])
+                    if bucket["recompute_tokens"]
+                    else None
+                ),
             }
         )
     return rows
@@ -804,6 +917,12 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     _fmt(row["overlap_ratio_pageable"], 6),
                     _fmt(row["ttft_p50_pinned_ms"], 3),
                     _fmt(row["ttft_p50_pageable_ms"], 3),
+                    _fmt(row["ttft_p99_ms"], 3),
+                    _fmt(row["recompute_tokens"]),
+                    _fmt(row["goodput_window_completed"], 1),
+                    _fmt(row["ttft_p50_median_ms"], 3),
+                    _fmt(row["ttft_p50_p25_ms"], 3),
+                    _fmt(row["ttft_p50_p75_ms"], 3),
                 ]
             )
     print(f"写入 {len(rows)} 行: {path}")

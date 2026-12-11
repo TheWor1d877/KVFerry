@@ -1863,3 +1863,104 @@ func TestQueryDecisionRecordPathRowFollowsTransferPath(t *testing.T) {
 		t.Errorf("record path_row = %q, want empty without block list（D84）", got.PathRow)
 	}
 }
+
+// TestQueryDecisionValidatesBitmapAndSegments 覆盖位图与段字段校验（D262、
+// D264）：位图长度须等于 ceil(bitmap_blocks/8)，块数与段字段非负，段不得越过
+// 前缀长度，非法输入按 InvalidArgument 拒绝。
+func TestQueryDecisionValidatesBitmapAndSegments(t *testing.T) {
+	client, _ := startDecision(t)
+	cases := []struct {
+		name string
+		req  *api.DecisionQueryRequest
+	}{
+		{
+			name: "negative_bitmap_blocks",
+			req: &api.DecisionQueryRequest{
+				PrefixHashes: []string{"h0"}, BitmapBlocks: -1,
+			},
+		},
+		{
+			name: "bitmap_length_mismatch",
+			req: &api.DecisionQueryRequest{
+				PrefixHashes: []string{"h0", "h1"},
+				HitBitmap:    []byte{0x03},
+				BitmapBlocks: 9,
+			},
+		},
+		{
+			name: "negative_segment_start",
+			req: &api.DecisionQueryRequest{
+				PrefixHashes: []string{"h0"},
+				Segments:     []*api.SegmentRange{{StartBlock: -1, BlockCount: 1}},
+			},
+		},
+		{
+			name: "zero_segment_count",
+			req: &api.DecisionQueryRequest{
+				PrefixHashes: []string{"h0"},
+				Segments:     []*api.SegmentRange{{StartBlock: 0, BlockCount: 0}},
+			},
+		},
+		{
+			name: "segment_exceeds_prefix",
+			req: &api.DecisionQueryRequest{
+				PrefixHashes: []string{"h0"},
+				Segments:     []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := client.QueryDecision(ctx, tc.req)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("err = %v, want InvalidArgument", err)
+			}
+		})
+	}
+}
+
+// TestQueryDecisionTimeoutReturnsRecomputeSegments 覆盖时限整批按重算返回
+// （D264）：携带位图与段时，超时响应的驻留段动作置重算、期限清零、版本回显；
+// 位图缺失段不出现在响应。
+func TestQueryDecisionTimeoutReturnsRecomputeSegments(t *testing.T) {
+	client, _ := startDecision(t,
+		WithTimeout(20*time.Millisecond),
+		WithArbiter(slowArbiter{delay: 200 * time.Millisecond}),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes:  []string{"h0", "h1", "h2", "h3"},
+		HitBitmap:     []byte{0x0d}, // 块 0、2、3 驻留
+		BitmapBlocks:  4,
+		BitmapVersion: 3,
+		Segments: []*api.SegmentRange{
+			{StartBlock: 0, BlockCount: 2},
+			{StartBlock: 2, BlockCount: 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("QueryDecision: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Fatalf("action = %v, want recompute", resp.GetAction())
+	}
+	if len(resp.GetSegments()) != 1 {
+		t.Fatalf("segments = %+v, want only resident 2+2", resp.GetSegments())
+	}
+	seg := resp.GetSegments()[0]
+	if seg.GetStartBlock() != 2 || seg.GetBlockCount() != 2 {
+		t.Errorf("segment = %d+%d, want 2+2", seg.GetStartBlock(), seg.GetBlockCount())
+	}
+	if seg.GetAction() != api.SegmentAction_SEGMENT_ACTION_RECOMPUTE {
+		t.Errorf("action = %v, want recompute", seg.GetAction())
+	}
+	if seg.GetDeadlineMs() != 0 {
+		t.Errorf("deadline = %d, want 0", seg.GetDeadlineMs())
+	}
+	if seg.GetBitmapVersion() != 3 {
+		t.Errorf("bitmap_version = %d, want 3", seg.GetBitmapVersion())
+	}
+}

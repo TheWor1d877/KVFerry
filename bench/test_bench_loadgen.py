@@ -475,10 +475,14 @@ def test_kvferry_transfer_extra_carries_save_keys(loadgen, monkeypatch):
         "put_kv_concurrency",
         "put_kv_timeout_ms",
         "recv_buffer_mib",
+        # 非连续命中开关（D275）：挂 connector 的组全量显式注入，kvferry
+        # 主干显式关（扩展包缺省 true 不作依赖，防静默翻转主干口径）。
+        "non_contiguous_hit_enabled",
     }
     assert extra["recv_buffer_mib"] == 2048
     assert extra["kv_spec_block_bytes"] == 2359296
     assert extra["kv_spec_bytes_per_token"] == 147456
+    assert extra["non_contiguous_hit_enabled"] is False
 
 
 def test_kvferry_transfer_save_keys_default_shape(loadgen, monkeypatch):
@@ -726,3 +730,262 @@ def test_send_one_group_header_carries_config_name(loadgen, tmp_path):
     assert client.headers["X-KVFerry-Group"] == "kvferry-cold"
     assert client.headers["X-Request-Id"] == "cold1-000000"
     assert result["error"] is not None
+
+# ---- 组内对账（D10）：请求数与首轮精确相等，P50 与组内有效轮中位数比 ----
+
+
+def _write_peer_round(loadgen, monkeypatch, tmp_path, rep: int, p50: float) -> None:
+    config, record = loadgen.config, loadgen.record
+    monkeypatch.setenv(config.ENV_DATA_ROOT, str(tmp_path / "data"))
+    monkeypatch.setenv(config.ENV_RECHECK_STAGE, "prod")
+    run_dir = config.round_dir(
+        "M", "kvferry-warm", "p50-lenmid-high", "warm", rep, "prod"
+    )
+    record.init_round_tables(run_dir)
+    record.write_run_meta(
+        run_dir,
+        {
+            "group": "kvferry-warm",
+            "cell": "p50-lenmid-high",
+            "mode": "warm",
+            "rep": rep,
+            "metrics": {
+                "n_completed": 6,
+                "input_tokens": 60,
+                "output_tokens": 12,
+                "ttft_p50_ms": p50,
+            },
+            "validity": {"valid": True},
+        },
+    )
+
+
+def test_judge_reconciliation_group_median_scope(loadgen, tmp_path, monkeypatch):
+    # 组内两轮既有有效轮（p50 100 与 120），当轮 110 落中位附近 → 通过。
+    for rep, p50 in ((1, 100.0), (2, 120.0)):
+        _write_peer_round(loadgen, monkeypatch, tmp_path, rep, p50)
+    metrics = {
+        "n_completed": 6,
+        "input_tokens": 60,
+        "output_tokens": 12,
+        "ttft_p50_ms": 110.0,
+    }
+    judge = loadgen.judge_reconciliation(
+        "M", "kvferry-warm", "p50-lenmid-high", "warm", 3, metrics
+    )
+    assert judge["ok"] is True
+    assert judge["peer_rounds"] == 2
+
+    # 请求数与首轮不相等 → 对账不通过，超限轮单独作废。
+    bad = {"n_completed": 5, "input_tokens": 60, "output_tokens": 12, "ttft_p50_ms": 110.0}
+    judge = loadgen.judge_reconciliation(
+        "M", "kvferry-warm", "p50-lenmid-high", "warm", 3, bad
+    )
+    assert judge["ok"] is False
+    assert judge["checks"]["n_completed"]["equal"] is False
+
+    # 当轮 P50 偏离组内中位数（120）超过 10% → 对账不通过。
+    far = {"n_completed": 6, "input_tokens": 60, "output_tokens": 12, "ttft_p50_ms": 150.0}
+    judge = loadgen.judge_reconciliation(
+        "M", "kvferry-warm", "p50-lenmid-high", "warm", 3, far
+    )
+    assert judge["ok"] is False
+    assert judge["checks"]["ttft_p50"]["deviation"] > 0.10
+
+
+def test_judge_reconciliation_without_peers_skips(loadgen):
+    # 组内无既有有效轮时跳过对账。
+    judge = loadgen.judge_reconciliation(
+        "M", "kvferry-warm", "p50-lenmid-high", "warm", 1, {"n_completed": 6}
+    )
+    assert judge["ok"] is True
+    assert judge["peer_rounds"] == 0
+
+
+# ---- 决策分布观察（D258 轮级输入）：轮级只记录分布，极值判定在格级 ----
+
+
+def test_judge_decision_distribution_extremes(loadgen, tmp_path):
+    # 轮级观察恒不判作废（ok 恒 True）：非决策组态与调试臂不观察。
+    assert loadgen.judge_decision_distribution("native-cold", None)["ok"] is True
+    bypass = loadgen.judge_decision_distribution("fetch-all-cold", None)
+    assert bypass["ok"] is True and bypass["note"]
+
+    # 决策记录缺失或无行不观察，记 note。
+    judge = loadgen.judge_decision_distribution("kvferry-warm", None)
+    assert judge["ok"] is True and judge["retrieve_ratio"] is None
+
+    path = tmp_path / "decision.jsonl"
+    # 混合分布：记录占比，不参与轮次作废。
+    path.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                {"request_id": "warm1-000000", "action": "retrieve"},
+                {"request_id": "warm1-000001", "action": "recompute"},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    judge = loadgen.judge_decision_distribution("kvferry-warm", path)
+    assert judge["ok"] is True
+    assert judge["retrieve_ratio"] == 0.5
+
+    # 全部取回：轮级只记录占比为 1，不作废（格级断言汇总后判）。
+    path.write_text(
+        json.dumps({"request_id": "warm1-000000", "action": "retrieve"}) + "\n",
+        encoding="utf-8",
+    )
+    judge = loadgen.judge_decision_distribution("kvferry-warm", path)
+    assert judge["ok"] is True and judge["retrieve_ratio"] == 1.0
+
+    # 全部重算（冷态首轮存储空为合法状态）：轮级只记录占比为 0。
+    path.write_text(
+        json.dumps({"request_id": "warm1-000000", "action": "recompute"}) + "\n",
+        encoding="utf-8",
+    )
+    judge = loadgen.judge_decision_distribution("kvferry-warm", path)
+    assert judge["ok"] is True and judge["retrieve_ratio"] == 0.0
+
+
+# ---- 新指标：TTFT P99、固定窗口完成请求数（D259）与重算 token 数 ----
+
+
+def test_summarize_new_metrics_p99_goodput_recompute(loadgen, tmp_path):
+    requests = [{"n_input": 10}, {"n_input": 20}, {"n_input": 30}]
+    results = [
+        {
+            "request_id": "cold1-000000",
+            "n_input": 10,
+            "ttft_ms": 100.0,
+            "output_tokens": 4,
+            "cached_tokens": None,
+            "completed": True,
+            "error": None,
+            "t_send_mono": 10.0,
+            "t_done_mono": 15.0,
+        },
+        {
+            "request_id": "cold1-000001",
+            "n_input": 20,
+            "ttft_ms": 200.0,
+            "output_tokens": 4,
+            "cached_tokens": None,
+            "completed": True,
+            "error": None,
+            "t_send_mono": 20.0,
+            "t_done_mono": 40.0,
+        },
+        {
+            "request_id": "cold1-000002",
+            "n_input": 30,
+            "ttft_ms": None,
+            "output_tokens": 0,
+            "cached_tokens": None,
+            "completed": False,
+            "error": "httpx.ReadTimeout: timed out",
+            "t_send_mono": 30.0,
+            "t_done_mono": None,
+        },
+    ]
+    decision = tmp_path / "decision.jsonl"
+    decision.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                {"request_id": "cold1-000000", "action": "retrieve"},
+                {"request_id": "cold1-000001", "action": "recompute"},
+                {"request_id": "cold1-000002", "action": "recompute"},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    metrics = loadgen._summarize(
+        {}, requests, results, "kvferry", decision_path=decision
+    )
+    # P99 按 TTFT 序列 [100, 200] 线性插值得 199。
+    assert metrics["ttft_p99_ms"] == pytest.approx(199.0)
+    # 窗口自首个请求发车（10.0）起算 GOODPUT_WINDOW_S，两个完成时刻落窗内；
+    # 超时请求不计。
+    assert metrics["goodput_window_s"] == loadgen.config.GOODPUT_WINDOW_S
+    assert metrics["goodput_window_completed"] == 2
+    # 重算 token = 20（recompute）+ 30（超时请求决策也是重算）= 50。
+    assert metrics["recompute_tokens"] == 50
+
+    # 非决策组态不采集重算 token，窗口计数照常。
+    metrics = loadgen._summarize({}, requests, results, "native")
+    assert metrics["recompute_tokens"] is None
+    assert metrics["goodput_window_completed"] == 2
+
+
+# ---- 格级决策分布断言（D258）：run 收齐轮后按格汇总判定 ----
+
+
+def test_build_decision_distribution_verdict_group_level(
+    loadgen, tmp_path, monkeypatch
+):
+    config, record = loadgen.config, loadgen.record
+    monkeypatch.setenv(config.ENV_DATA_ROOT, str(tmp_path / "data"))
+    monkeypatch.setenv(config.ENV_RECHECK_STAGE, "prod")
+    sys.modules.setdefault("loadgen", loadgen)
+    run = _load_bench_module("bench_loadgen_run", "run.py")
+
+    def _write_round(rep: int, actions: list[str]) -> None:
+        run_dir = config.round_dir(
+            "S", "kvferry-warm", "p50-lenmid-low", "warm", rep, "prod"
+        )
+        record.init_round_tables(run_dir)
+        record.write_run_meta(
+            run_dir,
+            {
+                "group": "kvferry-warm",
+                "cell": "p50-lenmid-low",
+                "mode": "warm",
+                "rep": rep,
+                "metrics": {"n_completed": 6, "ttft_p50_ms": 10.0},
+                "validity": {"valid": True},
+            },
+        )
+        with open(run_dir / "decision.jsonl", "w", encoding="utf-8") as handle:
+            for index, action in enumerate(actions):
+                handle.write(
+                    json.dumps({"request_id": f"warm{rep}-{index:06d}", "action": action})
+                    + "\n"
+                )
+
+    # 两轮混合分布：2 retrieve + 1 retrieve + 1 recompute → 占比 0.75 → 通过。
+    _write_round(1, ["retrieve", "recompute"])
+    _write_round(2, ["retrieve", "retrieve"])
+    verdict = run.build_decision_distribution_verdict(
+        "S", "kvferry-warm", "p50-lenmid-low", "warm"
+    )
+    assert verdict["ok"] is True
+    assert verdict["rounds"] == 2 and verdict["n_decisions"] == 4
+    assert verdict["retrieve_ratio"] == 0.75
+
+    # 全部取回 → 不通过。
+    _write_round(1, ["retrieve", "retrieve"])
+    _write_round(2, ["retrieve", "retrieve"])
+    verdict = run.build_decision_distribution_verdict(
+        "S", "kvferry-warm", "p50-lenmid-low", "warm"
+    )
+    assert verdict["ok"] is False and verdict["retrieve_ratio"] == 1.0
+
+    # 全部重算 → 不通过。
+    _write_round(1, ["recompute", "recompute"])
+    _write_round(2, ["recompute", "recompute"])
+    verdict = run.build_decision_distribution_verdict(
+        "S", "kvferry-warm", "p50-lenmid-low", "warm"
+    )
+    assert verdict["ok"] is False and verdict["retrieve_ratio"] == 0.0
+
+    # 非决策组态不判；决策记录无行不判。
+    assert run.build_decision_distribution_verdict(
+        "S", "native-cold", "p50-lenmid-low", "cold"
+    )["ok"] is True
+    verdict = run.build_decision_distribution_verdict(
+        "S", "sticky-static-warm", "p50-lenmid-low", "warm"
+    )
+    assert verdict["ok"] is True and verdict["n_decisions"] == 0

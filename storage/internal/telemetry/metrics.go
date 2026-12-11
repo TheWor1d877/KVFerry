@@ -52,10 +52,18 @@ type StorageMetrics struct {
 	GetTotal *prometheus.CounterVec
 	// PutTotal 是写入计数（D156），result 取 saved、rejected。
 	PutTotal *prometheus.CounterVec
-	// EvictTotal 是驱逐计数（D157），reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch。
+	// EvictTotal 是驱逐计数（D157），reason 取 watermark_exceeded、pin_quota_exceeded、
+	// audit_hash_mismatch、explicit_release、ttl_expired。
 	EvictTotal *prometheus.CounterVec
+	// VerifyTotal 是逐块校验计数（D279），result 取 ok、fail。
+	VerifyTotal *prometheus.CounterVec
 	// ProbeTotal 是盘路径探测计数（D190），result 取 ok、failed。
 	ProbeTotal *prometheus.CounterVec
+	// MigrationTotal 是环成员变化后的迁移块计数（D282），result 取 pushed、
+	// retained、failed、skipped。
+	MigrationTotal *prometheus.CounterVec
+	// QuotaRejectedTotal 是按租户的配额拒收计数（D285），标签 tenant。
+	QuotaRejectedTotal *prometheus.CounterVec
 }
 
 // NewStorageMetrics 建立指标集合（D153）：独立 Registry，counter 名加 kferry_storage_
@@ -75,7 +83,10 @@ func NewStorageMetrics(nodeID string) *StorageMetrics {
 	m.GetTotal = counter("get_total", "读回请求计数。", "result")
 	m.PutTotal = counter("put_total", "写入计数。", "result")
 	m.EvictTotal = counter("evict_total", "驱逐计数。", "reason")
+	m.VerifyTotal = counter("verify_total", "逐块校验计数。", "result")
 	m.ProbeTotal = counter("probe_total", "盘路径探测计数。", "result")
+	m.MigrationTotal = counter("migration_total", "环成员变化后的迁移块计数。", "result")
+	m.QuotaRejectedTotal = counter("quota_rejected_total", "按租户的配额拒收计数。", "tenant")
 	reg.MustRegister(m)
 	return m
 }
@@ -118,12 +129,41 @@ func (m *StorageMetrics) IncEvict(reason string) {
 	m.EvictTotal.WithLabelValues(reason).Inc()
 }
 
+// IncVerify 记逐块校验计数（D279），result 取 ok、fail。
+func (m *StorageMetrics) IncVerify(result string) {
+	if m == nil {
+		return
+	}
+	m.VerifyTotal.WithLabelValues(result).Inc()
+}
+
 // IncProbe 记盘路径探测计数（D190）。
 func (m *StorageMetrics) IncProbe(result string) {
 	if m == nil {
 		return
 	}
 	m.ProbeTotal.WithLabelValues(result).Inc()
+}
+
+// IncMigration 记迁移块计数（D282），result 取 pushed、retained、failed、skipped。
+func (m *StorageMetrics) IncMigration(result string) {
+	m.AddMigration(result, 1)
+}
+
+// IncQuotaRejected 记按租户的配额拒收计数（D285）。
+func (m *StorageMetrics) IncQuotaRejected(tenant string) {
+	if m == nil {
+		return
+	}
+	m.QuotaRejectedTotal.WithLabelValues(tenant).Inc()
+}
+
+// AddMigration 按块数累加迁移块计数（D282），供一次迁移结束后按统计快照累加。
+func (m *StorageMetrics) AddMigration(result string, n int64) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.MigrationTotal.WithLabelValues(result).Add(float64(n))
 }
 
 // Describe 输出两个抓取期 gauge 的描述（D158、D159）。

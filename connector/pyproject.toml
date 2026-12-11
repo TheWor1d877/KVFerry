@@ -10,10 +10,10 @@ select = ["E4", "E7", "E9", "F", "B", "I", "UP"]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-# 版本口径：wheel 版本号不带 v 前缀，与 git tag v0.4.0 对应。
+# 版本口径：wheel 版本号不带 v 前缀，与 git tag v0.5.0 对应。
 [project]
 name = "kvferry-connector"
-version = "0.4.0"
+version = "0.5.0"
 description = "KVFerry KV 传输引擎 connector，嵌入 vLLM 引擎进程做命中装配与块传输"
 requires-python = ">=3.12"
 dependencies = [

@@ -4,14 +4,18 @@
 """
 
 from dataclasses import fields
+from types import SimpleNamespace
 
 from kvferry_connector.buffer import PinnedPool
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.scheduler import (
     AbortEvent,
+    AdmissionReservation,
     RequestDoneEvent,
     ScheduledBlock,
     Scheduler,
+    SegmentDoneEvent,
+    segment_done_from_block,
 )
 from kvferry_connector.state import BlockState, BlockTable
 
@@ -435,3 +439,166 @@ def test_tick_batches_same_request_and_flushes_before_abort():
     assert sender.batches == [["a0", "a1"], ["b0"]]
     assert len(aborts) == 1
     assert aborts[0].request_id == "p"
+
+
+def _segment_decisions():
+    """两段取回、一段重算的段裁决，段期限不同。"""
+    return [
+        {
+            "start_block": 0,
+            "block_count": 2,
+            "action": "retrieve",
+            "deadline_ms": 900,
+            "bitmap_version": 3,
+        },
+        {
+            "start_block": 2,
+            "block_count": 2,
+            "action": "recompute",
+            "deadline_ms": 0,
+            "bitmap_version": 3,
+        },
+        {
+            "start_block": 4,
+            "block_count": 2,
+            "action": "retrieve",
+            "deadline_ms": 1200,
+            "bitmap_version": 3,
+        },
+    ]
+
+
+def test_reserve_segments_only_retrieve_and_earliest_deadline():
+    """预留只登记取回段（D264、D265）：字节按段块数，期限取最早期限。"""
+    sched, *_ = _make(block_bytes=64)
+    res = sched.reserve_segments("r", _segment_decisions(), 64)
+    assert isinstance(res, AdmissionReservation)
+    assert res.state == "held"
+    assert [(s.start_block, s.block_count) for s in res.segments] == [(0, 2), (4, 2)]
+    assert res.reserved_bytes == 4 * 64
+    assert res.deadline_ms == 900
+    assert sched.reservation_of("r") == res
+
+
+def test_reserve_segments_same_request_overrides_not_accumulates():
+    """同请求重复登记覆盖不叠加（D265）。"""
+    sched, *_ = _make(block_bytes=64)
+    sched.reserve_segments("r", _segment_decisions(), 64)
+    res = sched.reserve_segments(
+        "r",
+        [{"start_block": 8, "block_count": 1, "action": "retrieve", "deadline_ms": 50}],
+        64,
+    )
+    assert len(res.segments) == 1
+    assert res.segments[0].start_block == 8
+    assert res.reserved_bytes == 64
+    assert res.deadline_ms == 50
+    assert sched.reservation_of("r") == res
+
+
+def test_reserve_segments_without_retrieve_registers_nothing():
+    """无取回段返回零值并清除同请求旧预留（D265）。"""
+    sched, *_ = _make(block_bytes=64)
+    sched.reserve_segments("r", _segment_decisions(), 64)
+    res = sched.reserve_segments(
+        "r",
+        [{"start_block": 2, "block_count": 2, "action": "recompute"}],
+        64,
+    )
+    assert res == AdmissionReservation()
+    assert sched.reservation_of("r") is None
+
+
+def test_release_segments_returns_blocks_and_is_idempotent():
+    """释放返回释放块数，重复释放幂等（D265）。"""
+    sched, *_ = _make(block_bytes=64)
+    sched.reserve_segments("r", _segment_decisions(), 64)
+    assert sched.release_segments("r", "abort") == 4
+    assert sched.reservation_of("r") is None
+    assert sched.release_segments("r", "abort") == 0
+
+
+def test_on_segment_done_releases_each_segment_once():
+    """段完成按段释放预留，重复事件幂等（D266）。"""
+    sched, *_ = _make(block_bytes=64)
+    sched.reserve_segments("r", _segment_decisions(), 64)
+    event = SegmentDoneEvent(
+        request_id="r",
+        start_block=0,
+        block_count=2,
+        result="ok",
+        completed_blocks=frozenset({0, 1}),
+        transferred_bytes=128,
+        bitmap_version=3,
+        deadline_ms=900,
+        completed_ms=950,
+    )
+    sched.on_segment_done(event)
+    res = sched.reservation_of("r")
+    assert res is not None
+    assert [s.start_block for s in res.segments] == [4]
+    assert res.reserved_bytes == 2 * 64
+    assert res.deadline_ms == 1200
+    assert res.state == "held"
+    assert sched.segment_progress("r") == (frozenset({0, 1}), frozenset())
+
+    sched.on_segment_done(event)
+    res = sched.reservation_of("r")
+    assert res is not None and res.reserved_bytes == 2 * 64
+
+
+def test_on_segment_done_failed_blocks_go_to_recompute_and_keep_completed():
+    """失败块并入重算集合，已完成块保留，完成与失败不相交（D266）。"""
+    sched, *_ = _make(block_bytes=64)
+    sched.reserve_segments("r", _segment_decisions(), 64)
+    sched.on_segment_done(
+        SegmentDoneEvent(
+            request_id="r",
+            start_block=0,
+            block_count=2,
+            result="ok",
+            completed_blocks=frozenset({0, 1}),
+        )
+    )
+    sched.on_segment_done(
+        SegmentDoneEvent(
+            request_id="r",
+            start_block=4,
+            block_count=2,
+            result="partial",
+            completed_blocks=frozenset({4}),
+            failed_blocks=frozenset({5}),
+            reason="transfer_failed",
+        )
+    )
+    completed, failed = sched.segment_progress("r")
+    assert completed == frozenset({0, 1, 4})
+    assert failed == frozenset({5})
+    assert completed.isdisjoint(failed)
+    assert sched.recompute_blocks("r") == frozenset({5})
+    res = sched.reservation_of("r")
+    assert res is not None and res.state == "released"
+    assert res.reserved_bytes == 0
+
+
+def test_segment_done_from_block_maps_single_block_result():
+    """块级完成折算段事件：成功记完成块号，失败记失败块号与原因（D266）。"""
+    segment = {"start_block": 4, "block_count": 2, "bitmap_version": 7}
+    ok = SimpleNamespace(
+        request_id="r", block_seq=4, block_id="b4", nbytes=64, completed_ms=10
+    )
+    event = segment_done_from_block(ok, segment)
+    assert event.start_block == 4 and event.block_count == 2
+    assert event.completed_blocks == frozenset({4})
+    assert event.failed_blocks == frozenset()
+    assert event.transferred_bytes == 64
+    assert event.bitmap_version == 7
+    assert event.result == "ok"
+
+    bad = SimpleNamespace(
+        request_id="r", block_seq=5, block_id="b5", failed=True, completed_ms=20
+    )
+    event = segment_done_from_block(bad, segment)
+    assert event.result == "failed"
+    assert event.failed_blocks == frozenset({5})
+    assert event.reason == "transfer_failed"

@@ -45,12 +45,13 @@ FORM_KV_PRECISION_ENV = "KVFERRY_DECISION_FORM_KV_PRECISION"
 FORM_ALIGNMENT_PAD_ENV = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"
 
 # 部署清单口径校验（--verify-deploy）的缺省模型：真副本集群部署引擎模型，
-# 与 deploy/ 下六处落点的生成口径同源。
+# 与 deploy/ 下七处落点的生成口径同源。
 DEFAULT_DEPLOY_MODEL = "Qwen/Qwen3-1.7B"
 
-# --verify-deploy 的落点数：base 存储 spec、real 决策 FORM、real save-env
-# 七键、real 引擎 configmap、mock 副本 configmap、mock 决策 FORM。
-DEPLOY_VERIFY_TARGET_COUNT = 6
+# --verify-deploy 的落点数：local 存储 spec、remote 存储 spec、real 决策
+# FORM、real save-env 七键、real 引擎 configmap、mock 副本 configmap、
+# mock 决策 FORM。
+DEPLOY_VERIFY_TARGET_COUNT = 7
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -308,11 +309,11 @@ def _single_match(
 def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]:
     """比对仓库部署清单的口径数字与推算值，返回差异描述列表（空列表为一致）。
 
-    落点六处：base 存储清单内嵌 spec.json 四项、real 与 mock 两个 overlay 各
-    自决策 patch 的 FORM 四键（CHUNKED 是形态开关，不在口径校验范围）、real
-    overlay save-env ConfigMap 的七键、real overlay 引擎 ConfigMap 的
-    block_bytes、mock overlay 副本 ConfigMap 的 block_bytes。文件缺失或键匹配
-    异常都记差异，不静默跳过。
+    落点七处：local 与 remote 两份存储清单内嵌 spec.json 四项、real 与 mock
+    两个 overlay 各自决策 patch 的 FORM 四键（CHUNKED 是形态开关，不在口径
+    校验范围）、real overlay save-env ConfigMap 的七键、real overlay 引擎
+    ConfigMap 的 block_bytes、mock overlay 副本 ConfigMap 的 block_bytes。
+    文件缺失或键匹配异常都记差异，不静默跳过。
     """
     diffs: list[str] = []
     block_bytes = int(spec["block_bytes"])
@@ -320,9 +321,11 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
     precision = str(spec["precision"])
     alignment_pad = int(spec["alignment_pad"])
 
-    path = deploy_dir / "storage-daemonset.yaml"
-    text = _read_text(path, diffs)
-    if text is not None:
+    for rel in ("storage-local-daemonset.yaml", "storage-remote-daemonset.yaml"):
+        path = deploy_dir / rel
+        text = _read_text(path, diffs)
+        if text is None:
+            continue
         for key, expected in (
             ("block_bytes", block_bytes),
             ("bytes_per_token", bytes_per_token),

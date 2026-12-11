@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1560" height="840" viewBox="0 0 1560 840" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
-  <title id="title">最小块存储架构</title>
-  <desc id="desc">满块从引擎 HBM 进入同机存储节点，按需写入远端。决策服务通过事件与清单维护全局块索引，命中后块从同主机或远端读回 HBM。</desc>
+  <title id="title">块存储架构（本地与远端）</title>
+  <desc id="desc">满块由引擎写入同机本地存储。下沉时本地存储经远端入口按环取 rf 个目标，acks 达到 min_ack 才删本地块。本地未命中时经入口查环上首目标，未命中逐个回退，仍缺则回源重算。本地不建环，只配 remote_entry；环只在远端。决策服务维护全局块索引，SinkBlock 只发本地存储。</desc>
   <defs>
     <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4F46E5"/></marker>
     <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
@@ -19,6 +19,7 @@
       .indigo{stroke:#4F46E5;marker-end:url(#arrow-indigo);}
       .teal{stroke:#0D9488;marker-end:url(#arrow-teal);}
       .purple{stroke:#7C3AED;marker-end:url(#arrow-purple);}
+      .purple-dash{stroke:#7C3AED;stroke-dasharray:6 5;marker-end:url(#arrow-purple);}
     </style>
   </defs>
 
@@ -32,18 +33,18 @@
 
     <rect x="370" y="36" width="680" height="500" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.3"/>
     <rect x="386" y="50" width="4" height="15" rx="2" fill="#0D9488"/>
-    <text x="400" y="62" class="zone">② 同机存储节点</text>
-    <text x="400" y="80" class="zone-sub">每个引擎副本一个节点 · 同主机 DRAM 与 NVMe</text>
+    <text x="400" y="62" class="zone">② 本地存储 local · 与引擎同机</text>
+    <text x="400" y="80" class="zone-sub">一机一个 · 同主机 DRAM 与 NVMe · 不建环 · 只配 remote_entry</text>
 
     <rect x="1074" y="36" width="450" height="500" rx="13" fill="#F6F2FE" stroke="#DDD0F5" stroke-width="1.3"/>
     <rect x="1090" y="50" width="4" height="15" rx="2" fill="#7C3AED"/>
-    <text x="1104" y="62" class="zone">③ 远端块服务</text>
-    <text x="1104" y="80" class="zone-sub">独立存储主机 · 同键全集群一份</text>
+    <text x="1104" y="62" class="zone">③ 远端存储 remote · 独立主机</text>
+    <text x="1104" y="80" class="zone-sub">任意节点可作入口 · 环只在远端 · rf 台为放置目标</text>
 
     <rect x="36" y="560" width="1488" height="260" rx="13" fill="#F0F5FE" stroke="#BFDBFE" stroke-width="1.3"/>
     <rect x="52" y="574" width="4" height="15" rx="2" fill="#2563EB"/>
     <text x="66" y="586" class="zone">④ 决策与全局索引</text>
-    <text x="66" y="604" class="zone-sub">唯一权威账本 · 放置、查询与恢复</text>
+    <text x="66" y="604" class="zone-sub">唯一权威账本 · SinkBlock 只发本地存储</text>
   </g>
 
   <g id="engine">
@@ -93,23 +94,29 @@
   </g>
 
   <g id="remote">
-    <rect x="1098" y="112" width="190" height="112" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
-    <text x="1116" y="140" class="card-title">一致性哈希环</text>
-    <text x="1116" y="166" class="card-body">块哈希 → 所属节点</text>
-    <text x="1116" y="188" class="card-body">同键收敛到同一节点</text>
-    <text x="1116" y="210" class="card-body">无副本，失败不换节点重试</text>
+    <rect x="1098" y="112" width="402" height="112" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1116" y="140" class="card-title">远端入口（任一节点）</text>
+    <text x="1116" y="166" class="card-body">StoreBlock / FetchBlock 入口</text>
+    <text x="1116" y="188" class="card-body">按块哈希查环，取 rf 个不同目标</text>
+    <text x="1116" y="210" class="card-body">并发送 PutBlock，acks ≥ min_ack 回成功</text>
 
-    <rect x="1310" y="112" width="190" height="112" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
-    <text x="1328" y="140" class="card-title">远端 NVMe 节点</text>
-    <text x="1328" y="166" class="card-body">同键幂等写入</text>
-    <text x="1328" y="188" class="card-body">容量与同主机解耦</text>
-    <text x="1328" y="210" class="card-body">公共前缀集中存远端</text>
+    <rect x="1098" y="258" width="186" height="104" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1116" y="286" class="card-title">一致性哈希环</text>
+    <text x="1116" y="312" class="card-body">块哈希 → 首个目标</text>
+    <text x="1116" y="334" class="card-body">成员表变重建环</text>
+    <text x="1116" y="356" class="card-body">rf 台为放置目标</text>
+
+    <rect x="1310" y="258" width="190" height="104" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1328" y="286" class="card-title">远端成员 ×M</text>
+    <text x="1328" y="312" class="card-body">PutBlock / GetBlock</text>
+    <text x="1328" y="334" class="card-body">首目标未中逐个回退</text>
+    <text x="1328" y="356" class="card-body">缺副本不后台补齐</text>
   </g>
 
   <g id="decision">
     <rect x="394" y="620" width="210" height="96" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
     <text x="412" y="648" class="card-title">保留决策</text>
-    <text x="412" y="674" class="card-body">落同主机 / 落远端 / 丢弃</text>
+    <text x="412" y="674" class="card-body">保留本地 / 下沉远端 / 丢弃</text>
     <text x="412" y="696" class="card-body">比较取回与重算代价</text>
 
     <rect x="664" y="620" width="300" height="96" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
@@ -143,14 +150,19 @@
     <path class="main teal" d="M394 210 H322"/>
     <text x="358" y="202" class="label" text-anchor="middle">读回 HBM</text>
 
-    <path class="main purple" d="M1026 168 H1098"/>
-    <text x="1062" y="156" class="label" text-anchor="middle">下沉</text>
+    <path class="main purple" d="M1026 156 H1098"/>
+    <text x="1062" y="144" class="label" text-anchor="middle">下沉</text>
 
-    <path class="structure purple" d="M1288 168 H1310"/>
-    <text x="1299" y="156" class="label" text-anchor="middle">键</text>
+    <path class="purple-dash" d="M1026 196 H1098"/>
+    <text x="1062" y="218" class="label" text-anchor="middle">读未命中</text>
 
-    <path class="main purple" d="M1405 112 V106 H560 V112"/>
-    <text x="1340" y="98" class="label" text-anchor="middle">远端读回</text>
+    <path class="main purple" d="M1191 224 V258"/>
+    <text x="1201" y="246" class="label">查环</text>
+
+    <path class="structure purple" d="M1284 310 H1310"/>
+
+    <path class="purple-dash" d="M1450 224 V258"/>
+    <text x="1462" y="246" class="label">读回退</text>
   </g>
 
   <g id="control-paths">

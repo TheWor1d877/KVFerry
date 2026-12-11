@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
@@ -33,6 +36,112 @@ func (f *failingPeer) GetBlock(ctx context.Context, in *api.GetBlockRequest, opt
 	defer f.mu.Unlock()
 	f.getCalls++
 	return nil, errors.New("peer read failed")
+}
+
+func (f *failingPeer) StoreBlock(ctx context.Context, in *api.StoreBlockRequest, opts ...grpc.CallOption) (*api.StoreBlockResponse, error) {
+	return nil, errors.New("peer store failed")
+}
+
+func (f *failingPeer) FetchBlock(ctx context.Context, in *api.FetchBlockRequest, opts ...grpc.CallOption) (*api.FetchBlockResponse, error) {
+	return nil, errors.New("peer fetch failed")
+}
+
+// stubEntryPeer 是入口桩（D281）：StoreBlock 回 acks=1，FetchBlock 按内存表命中。
+type stubEntryPeer struct {
+	api.BlockStoreClient
+	data       map[string][]byte
+	err        error
+	storeCalls int
+	fetchCalls int
+}
+
+func (s *stubEntryPeer) StoreBlock(ctx context.Context, in *api.StoreBlockRequest, opts ...grpc.CallOption) (*api.StoreBlockResponse, error) {
+	s.storeCalls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.data == nil {
+		s.data = make(map[string][]byte)
+	}
+	s.data[in.GetBlockHash()] = in.GetBlockData()
+	return &api.StoreBlockResponse{Success: true, Acks: 1}, nil
+}
+
+func (s *stubEntryPeer) FetchBlock(ctx context.Context, in *api.FetchBlockRequest, opts ...grpc.CallOption) (*api.FetchBlockResponse, error) {
+	s.fetchCalls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if d, ok := s.data[in.GetBlockHash()]; ok {
+		return &api.FetchBlockResponse{BlockData: d, Hit: true}, nil
+	}
+	return &api.FetchBlockResponse{Hit: false}, nil
+}
+
+// TestEntryClientTriesEntriesInOrder 覆盖入口客户端按 remote_entry 顺序尝试（D281）：
+// 首个入口不可达跳过，第二个成功；本地角色入口客户端不建环。
+func TestEntryClientTriesEntriesInOrder(t *testing.T) {
+	peer := &stubEntryPeer{}
+	var attempts []string
+	cl := remote.New(remote.Options{
+		NodeID:   "node-1",
+		Entries:  []string{"entry-1", "entry-2"},
+		NodeSpec: testSpec(),
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			attempts = append(attempts, addr)
+			if addr == "entry-1" {
+				return nil, nil, errors.New("entry unreachable")
+			}
+			return peer, func() error { return nil }, nil
+		},
+	})
+	defer func() { _ = cl.Close() }()
+	if cl.HasRing() {
+		t.Fatal("entry client built a ring, want none")
+	}
+	data := bytes.Repeat([]byte{0x5}, testBlockBytes)
+	acks, err := cl.StoreEntry(context.Background(), "hash-entry", data)
+	if err != nil || acks != 1 {
+		t.Fatalf("entry store = acks %d, err %v; want 1, nil", acks, err)
+	}
+	got, hit := cl.FetchEntry(context.Background(), "hash-entry")
+	if !hit || !bytes.Equal(got, data) {
+		t.Fatalf("entry fetch = hit %v, want hit with data", hit)
+	}
+	// entry-2 的连接在 StoreEntry 时已缓存，FetchEntry 只重拨不可达的 entry-1。
+	want := []string{"entry-1", "entry-2", "entry-1"}
+	if len(attempts) != len(want) {
+		t.Fatalf("dial attempts = %v, want %v", attempts, want)
+	}
+	for i := range want {
+		if attempts[i] != want[i] {
+			t.Fatalf("dial attempts = %v, want %v", attempts, want)
+		}
+	}
+}
+
+// TestEntryClientAllUnreachable 覆盖入口全部不可达（D281）：下沉回失败，回源按未命中。
+func TestEntryClientAllUnreachable(t *testing.T) {
+	dials := 0
+	cl := remote.New(remote.Options{
+		NodeID:   "node-1",
+		Entries:  []string{"entry-1", "entry-2"},
+		NodeSpec: testSpec(),
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			dials++
+			return nil, nil, errors.New("entry unreachable")
+		},
+	})
+	defer func() { _ = cl.Close() }()
+	if _, err := cl.StoreEntry(context.Background(), "hash-down", make([]byte, testBlockBytes)); err == nil {
+		t.Fatal("entry store = success, want error")
+	}
+	if _, hit := cl.FetchEntry(context.Background(), "hash-down"); hit {
+		t.Fatal("entry fetch = hit, want miss")
+	}
+	if dials != 4 {
+		t.Fatalf("dial attempts = %d, want 4 (two entries per operation)", dials)
+	}
 }
 
 // LookupBlocks 是 BlockStoreClient 新增方法的最小桩（D57）：远端读路径不使用批量查询，
@@ -63,24 +172,24 @@ func (f *failingPeer) callCount() int {
 	return f.getCalls
 }
 
-// TestSinkPushesToPeerAndEmitsDemote 覆盖下沉推送成功与 demote 事件发布（D50、D47）：
-// bufconn 对端收到且读回字节一致，事件 Kind 为 demote、层位转远端。
-func TestSinkPushesToPeerAndEmitsDemote(t *testing.T) {
+// TestPlaceBlockPushesToPeerAndEmitsDemote 覆盖入口放置成功与 demote 事件发布
+// （D281、D47）：环上唯一目标收到且读回字节一致，事件 Kind 为 demote、层位转远端。
+func TestPlaceBlockPushesToPeerAndEmitsDemote(t *testing.T) {
 	nodeSpec := testSpec()
 	events := &eventSpy{}
 	peer := startTestNode(t, "remote-1", nodeSpec, 64*4096, nil)
 	cl := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    []string{"remote-1"},
+		Members:  []string{"remote-1"},
 		NodeSpec: nodeSpec,
 		Dial:     peer.dialOf(),
 		Emit:     events.record,
 	})
 	defer func() { _ = cl.Close() }()
 	data := bytes.Repeat([]byte{0x5A}, testBlockBytes)
-	out, err := cl.Sink(context.Background(), "hash-demote", data)
-	if err != nil || out != remote.SinkRemote {
-		t.Fatalf("sink = %v, %v; want SinkRemote", out, err)
+	acks, err := cl.PlaceBlock(context.Background(), "hash-demote", data)
+	if err != nil || acks != 1 {
+		t.Fatalf("place = acks %d, err %v; want 1, nil", acks, err)
 	}
 	resp, err := peer.Client.GetBlock(context.Background(), &api.GetBlockRequest{BlockHash: "hash-demote", Spec: kvSpecProto(nodeSpec)})
 	if err != nil {
@@ -98,102 +207,104 @@ func TestSinkPushesToPeerAndEmitsDemote(t *testing.T) {
 	}
 }
 
-// TestSinkFallsBackToLocalOnRemoteWriteFailure 覆盖远端写失败回退落同主机（D51）：
-// 块留同主机，不发 demote 也不发丢弃事件，写失败 warn 打点一条。
-func TestSinkFallsBackToLocalOnRemoteWriteFailure(t *testing.T) {
+// TestPlaceBlockFailsWhenAllTargetsFail 覆盖全部目标写失败（D281）：回 acks=0 与
+// 错误，日志 result=fallback，不发 demote 事件，块留本地。
+func TestPlaceBlockFailsWhenAllTargetsFail(t *testing.T) {
 	events := &eventSpy{}
 	logs := &logSpy{}
-	localCalls := 0
 	cl := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    []string{"remote-dead"},
+		Members:  []string{"remote-dead"},
 		NodeSpec: testSpec(),
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
 			return nil, nil, errors.New("peer unreachable")
 		},
 		Emit: events.record,
-		LocalPut: func(hash string, data []byte) error {
-			localCalls++
-			return nil
-		},
-		Log: telemetry.NewWithHook(logs.record),
+		Log:  telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = cl.Close() }()
-	out, err := cl.Sink(context.Background(), "hash-fallback", bytes.Repeat([]byte{0x9}, testBlockBytes))
-	if err != nil || out != remote.KeepLocal {
-		t.Fatalf("sink outcome = %v, %v; want KeepLocal", out, err)
+	acks, err := cl.PlaceBlock(context.Background(), "hash-fallback", bytes.Repeat([]byte{0x9}, testBlockBytes))
+	if err == nil || acks != 0 {
+		t.Fatalf("place = acks %d, err %v; want 0, error", acks, err)
 	}
-	if localCalls != 1 {
-		t.Fatalf("local put calls = %d, want 1 (block kept on local node)", localCalls)
-	}
-	failed := logs.byMsg("remote sink write failed")
+	failed := logs.byMsg("storage sink")
 	if len(failed) != 1 {
-		t.Fatalf("remote write failed logs = %d, want 1", len(failed))
+		t.Fatalf("storage sink logs = %d, want 1", len(failed))
 	}
-	if failed[0].f.BlockHash != "hash-fallback" || failed[0].f.Target != "remote-dead" || failed[0].f.Reason == "" {
-		t.Errorf("write failed log fields = %+v", failed[0].f)
+	if failed[0].f.BlockHash != "hash-fallback" || failed[0].f.Target != "remote-dead" || failed[0].f.Reason == "" || failed[0].f.Result != "fallback" {
+		t.Errorf("fallback log fields = %+v", failed[0].f)
 	}
 	if events.count(event.KindDemote) != 0 || events.count(event.KindEvict) != 0 {
 		t.Errorf("fallback must not emit events, got %+v", events.snapshot())
 	}
 }
 
-// TestSinkDiscardsWhenBothWritesFail 覆盖两侧写失败丢弃并事件计数加一（D51）：
-// 远端与同主机都写不进时按 evict 记丢弃事件一条。
-func TestSinkDiscardsWhenBothWritesFail(t *testing.T) {
+// TestPlaceBlockMinAckShortfall 覆盖 min_ack=2 且单目标失败（D281）：目标数 2、
+// 成功数 1 不足最少确认数，回失败且 acks=1，日志 result=fallback。
+func TestPlaceBlockMinAckShortfall(t *testing.T) {
+	nodeSpec := testSpec()
 	events := &eventSpy{}
-	peer := &failingPeer{}
+	logs := &logSpy{}
+	n1 := startTestNode(t, "ack-1", nodeSpec, 64*4096, nil)
+	n2 := startTestNode(t, "ack-2", nodeSpec, 64*4096, nil)
+	nodes := []string{"ack-1", "ack-2"}
+	base := dialNodes(n1, n2)
+	failing := &failingPeer{}
+	first := remote.NewRing(nodes, nil).Replicas("hash-ack", 2)[0]
 	cl := remote.New(remote.Options{
-		NodeID:   "node-1",
-		Nodes:    []string{"remote-1"},
-		NodeSpec: testSpec(),
+		NodeID:            "node-1",
+		Members:           nodes,
+		NodeSpec:          nodeSpec,
+		ReplicationFactor: 2,
+		MinAck:            2,
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
-			return peer, func() error { return nil }, nil
+			if addr == first {
+				return failing, func() error { return nil }, nil
+			}
+			return base(addr)
 		},
 		Emit: events.record,
-		LocalPut: func(hash string, data []byte) error {
-			return errors.New("local segment full")
-		},
+		Log:  telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = cl.Close() }()
-	out, err := cl.Sink(context.Background(), "hash-discard", make([]byte, testBlockBytes))
-	if out != remote.Discard || err == nil {
-		t.Fatalf("sink outcome = %v, %v; want Discard with error", out, err)
+	acks, err := cl.PlaceBlock(context.Background(), "hash-ack", bytes.Repeat([]byte{0x2}, testBlockBytes))
+	if err == nil || acks != 1 {
+		t.Fatalf("place = acks %d, err %v; want 1, error", acks, err)
 	}
-	if events.count(event.KindEvict) != 1 {
-		t.Fatalf("discard events = %d, want 1", events.count(event.KindEvict))
+	sunk := logs.byMsg("storage sink")
+	if len(sunk) != 1 || sunk[0].f.Result != "fallback" || sunk[0].f.Acks != 1 || sunk[0].f.MinAck != 2 {
+		t.Fatalf("shortfall log = %+v", sunk)
 	}
-	e := events.snapshot()[0]
-	if e.Reason != remote.ReasonSinkDiscard || e.Layer != "local" || e.BlockHash != "hash-discard" || e.NodeID != "node-1" {
-		t.Errorf("discard event = %+v", e)
+	if events.count(event.KindDemote) != 0 {
+		t.Fatalf("demote events = %d, want 0", events.count(event.KindDemote))
 	}
 }
 
-// TestGetRemoteMissOnFailureSingleCall 覆盖远端读失败按未命中返回（D51）：
-// 返回未命中，远端调用只发生一次，不换节点重试。
-func TestGetRemoteMissOnFailureSingleCall(t *testing.T) {
+// TestFetchRingMissOnFailureSingleCall 覆盖单成员环读失败（D281）：返回未命中，
+// 远端读只发生一次，不重复读同一节点。
+func TestFetchRingMissOnFailureSingleCall(t *testing.T) {
 	peer := &failingPeer{}
 	cl := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    []string{"remote-1"},
+		Members:  []string{"remote-1"},
 		NodeSpec: testSpec(),
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
 			return peer, func() error { return nil }, nil
 		},
 	})
 	defer func() { _ = cl.Close() }()
-	data, ok := cl.GetRemote(context.Background(), "hash-miss")
+	data, ok := cl.FetchRing(context.Background(), "hash-miss")
 	if ok || data != nil {
 		t.Errorf("remote read on failure = ok %v, want miss", ok)
 	}
 	if n := peer.callCount(); n != 1 {
-		t.Fatalf("remote get calls = %d, want 1 (no retry on same or other node)", n)
+		t.Fatalf("remote get calls = %d, want 1", n)
 	}
 }
 
-// TestRemoteLogHooksCaptureFourPoints 覆盖下沉、远端写失败、远端读失败、环重建四处
-// 打点各捕获一条，四条均带 duration_ms（D50、D51）。
-func TestRemoteLogHooksCaptureFourPoints(t *testing.T) {
+// TestRemoteLogHooks 覆盖入口写与入口读的打点（D281）：写日志带 acks、rf、min_ack、
+// result 与耗时，读日志带 first_target、fallback、result 与耗时；环重建每次构造一条。
+func TestRemoteLogHooks(t *testing.T) {
 	nodeSpec := testSpec()
 	logs := &logSpy{}
 	peer := startTestNode(t, "remote-1", nodeSpec, 64*4096, nil)
@@ -201,7 +312,7 @@ func TestRemoteLogHooksCaptureFourPoints(t *testing.T) {
 	baseDial := peer.dialOf()
 	ok := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    []string{"remote-1"},
+		Members:  []string{"remote-1"},
 		NodeSpec: nodeSpec,
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
 			cl, closeFn, err := baseDial(addr)
@@ -215,40 +326,38 @@ func TestRemoteLogHooksCaptureFourPoints(t *testing.T) {
 		Log: telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = ok.Close() }()
-	// 环重建：构造即打一条，node_count 记节点数（D50）。
 	rings := logs.byMsg("remote ring rebuilt")
-	if len(rings) != 1 {
-		t.Fatalf("ring logs after first client = %d, want 1", len(rings))
-	}
-	if rings[0].f.NodesCount != 1 || !strings.Contains(rings[0].line, `"node_count":1`) {
-		t.Errorf("ring log fields = %+v, line = %s", rings[0].f, rings[0].line)
-	}
-	// 下沉：info，块哈希、目标节点、耗时与结果（D50）。
-	if _, err := ok.Sink(context.Background(), "hash-log", bytes.Repeat([]byte{0x7}, testBlockBytes)); err != nil {
-		t.Fatalf("sink: %v", err)
-	}
-	sunk := logs.byMsg("block sink completed")
-	if len(sunk) != 1 {
-		t.Fatalf("sink logs = %d, want 1", len(sunk))
-	}
-	if sunk[0].level != "info" || sunk[0].f.Target != "remote-1" || sunk[0].f.Result != "sunk" || sunk[0].f.BlockHash != "hash-log" {
-		t.Errorf("sink log = %+v", sunk[0].f)
-	}
-	if sunk[0].f.DurationMs < 3 || !strings.Contains(sunk[0].line, `"duration_ms":`) {
-		t.Errorf("sink log duration = %d, line = %s", sunk[0].f.DurationMs, sunk[0].line)
-	}
-	if !strings.Contains(sunk[0].line, `"target":"remote-1"`) {
-		t.Errorf("sink log line missing target: %s", sunk[0].line)
+	if len(rings) != 1 || rings[0].f.NodesCount != 1 {
+		t.Fatalf("ring logs = %+v, want one with node_count 1", rings)
 	}
 
-	// 远端写失败与读失败：第二个客户端的传输不可达，节点数放大让环构建耗时进入毫秒刻度（D51）。
-	deadNodes := make([]string, 0, 500)
-	for i := 0; i < 500; i++ {
-		deadNodes = append(deadNodes, fmt.Sprintf("dead-%03d", i))
+	if _, err := ok.PlaceBlock(context.Background(), "hash-log", bytes.Repeat([]byte{0x7}, testBlockBytes)); err != nil {
+		t.Fatalf("place: %v", err)
 	}
+	sunk := logs.byMsg("storage sink")
+	if len(sunk) != 1 {
+		t.Fatalf("storage sink logs = %d, want 1", len(sunk))
+	}
+	if sunk[0].level != "info" || sunk[0].f.Target != "remote-1" || sunk[0].f.Result != "sunk" ||
+		sunk[0].f.Acks != 1 || sunk[0].f.MinAck != 1 || sunk[0].f.ReplicationFactor != 1 {
+		t.Errorf("storage sink log = %+v", sunk[0].f)
+	}
+	if sunk[0].f.DurationMs < 3 || !strings.Contains(sunk[0].line, `"duration_ms":`) ||
+		!strings.Contains(sunk[0].line, `"acks":1`) || !strings.Contains(sunk[0].line, `"min_ack":1`) {
+		t.Errorf("storage sink log line = %s", sunk[0].line)
+	}
+
+	if data, hit := ok.FetchRing(context.Background(), "hash-log"); !hit || !bytes.Equal(data, bytes.Repeat([]byte{0x7}, testBlockBytes)) {
+		t.Fatalf("fetch = hit %v", hit)
+	}
+	hits := logs.byMsg("storage fetch")
+	if len(hits) != 1 || hits[0].f.Result != "hit" || hits[0].f.FirstTarget != "remote-1" || hits[0].f.Fallback != 0 {
+		t.Errorf("storage fetch hit log = %+v", hits)
+	}
+
 	bad := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    deadNodes,
+		Members:  []string{"dead-1"},
 		NodeSpec: nodeSpec,
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
 			time.Sleep(3 * time.Millisecond)
@@ -257,59 +366,175 @@ func TestRemoteLogHooksCaptureFourPoints(t *testing.T) {
 		Log: telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = bad.Close() }()
-	if _, err := bad.Sink(context.Background(), "hash-fail", make([]byte, testBlockBytes)); err == nil {
-		t.Fatal("sink on dead peer = success, want error")
+	if _, err := bad.PlaceBlock(context.Background(), "hash-fail", make([]byte, testBlockBytes)); err == nil {
+		t.Fatal("place on dead peer = success, want error")
 	}
-	failed := logs.byMsg("remote sink write failed")
-	if len(failed) != 1 {
-		t.Fatalf("write failed logs = %d, want 1", len(failed))
+	failed := logs.byMsg("storage sink")
+	if len(failed) != 2 {
+		t.Fatalf("storage sink logs total = %d, want 2", len(failed))
 	}
-	if failed[0].level != "warn" || failed[0].f.Target == "" || failed[0].f.Reason == "" || failed[0].f.BlockHash != "hash-fail" {
-		t.Errorf("write failed log = %+v", failed[0].f)
+	if failed[1].level != "warn" || failed[1].f.Result != "fallback" || failed[1].f.DurationMs < 3 {
+		t.Errorf("fallback sink log = %+v", failed[1].f)
 	}
-	if failed[0].f.DurationMs < 3 || !strings.Contains(failed[0].line, `"duration_ms":`) {
-		t.Errorf("write failed log duration = %d, line = %s", failed[0].f.DurationMs, failed[0].line)
+	if _, hit := bad.FetchRing(context.Background(), "hash-fail"); hit {
+		t.Error("fetch on dead peer = hit, want miss")
 	}
-	if _, ok := bad.GetRemote(context.Background(), "hash-fail"); ok {
-		t.Error("remote read on dead peer = hit, want miss")
+	reads := logs.byMsg("storage fetch")
+	if len(reads) != 2 || reads[1].level != "warn" || reads[1].f.Result != "miss" || reads[1].f.FirstTarget != "dead-1" {
+		t.Errorf("miss fetch log = %+v", reads)
 	}
-	reads := logs.byMsg("remote read failed")
-	if len(reads) != 1 {
-		t.Fatalf("read failed logs = %d, want 1", len(reads))
+}
+
+// TestPlaceBlockWritesAllReplicasAndDemotesOnce 覆盖 RF=2 时两个目标都写入（D281）：
+// Replicas 选出的两个节点各存一份，第三个节点不存，demote 事件只发一次。
+func TestPlaceBlockWritesAllReplicasAndDemotesOnce(t *testing.T) {
+	nodeSpec := testSpec()
+	events := &eventSpy{}
+	n1 := startTestNode(t, "rf-1", nodeSpec, 64*4096, nil)
+	n2 := startTestNode(t, "rf-2", nodeSpec, 64*4096, nil)
+	n3 := startTestNode(t, "rf-3", nodeSpec, 64*4096, nil)
+	nodes := []string{"rf-1", "rf-2", "rf-3"}
+	cl := remote.New(remote.Options{
+		NodeID:            "node-1",
+		Members:           nodes,
+		NodeSpec:          nodeSpec,
+		Dial:              dialNodes(n1, n2, n3),
+		Emit:              events.record,
+		ReplicationFactor: 2,
+	})
+	defer func() { _ = cl.Close() }()
+	data := bytes.Repeat([]byte{0x3}, testBlockBytes)
+	acks, err := cl.PlaceBlock(context.Background(), "hash-rf2", data)
+	if err != nil || acks != 2 {
+		t.Fatalf("place = acks %d, err %v; want 2, nil", acks, err)
 	}
-	if reads[0].level != "warn" || reads[0].f.Target == "" || reads[0].f.Reason == "" {
-		t.Errorf("read failed log = %+v", reads[0].f)
+	targets := remote.NewRing(nodes, nil).Replicas("hash-rf2", 2)
+	if len(targets) != 2 {
+		t.Fatalf("replicas = %v, want 2", targets)
 	}
-	if reads[0].f.DurationMs < 3 || !strings.Contains(reads[0].line, `"duration_ms":`) {
-		t.Errorf("read failed log duration = %d, line = %s", reads[0].f.DurationMs, reads[0].line)
+	byID := map[string]*testNode{"rf-1": n1, "rf-2": n2, "rf-3": n3}
+	for _, target := range targets {
+		resp, err := byID[target].Client.GetBlock(context.Background(), &api.GetBlockRequest{BlockHash: "hash-rf2", Spec: kvSpecProto(nodeSpec)})
+		if err != nil {
+			t.Fatalf("replica %s get: %v", target, err)
+		}
+		if !bytes.Equal(resp.BlockData, data) {
+			t.Errorf("replica %s bytes differ", target)
+		}
 	}
-	// 环重建日志随第二个客户端再打一条：两次构建各一条，大环的构建耗时进入毫秒刻度（D50）。
-	rings = logs.byMsg("remote ring rebuilt")
-	if len(rings) != 2 {
-		t.Fatalf("ring logs total = %d, want 2 (one per client build)", len(rings))
+	if events.count(event.KindDemote) != 1 {
+		t.Fatalf("demote events = %d, want 1", events.count(event.KindDemote))
 	}
-	if rings[1].f.NodesCount != 500 || rings[1].f.DurationMs <= 0 || !strings.Contains(rings[1].line, `"duration_ms":`) {
-		t.Errorf("ring rebuild log = %+v, line = %s", rings[1].f, rings[1].line)
+}
+
+// TestPlaceBlockPartialReplicaKeepsGoingAndDemotesOnce 覆盖一个副本失败另一个成功
+// （D281）：成功数 1 达到 min_ack=1，回成功，日志 result=partial，demote 只发一次。
+func TestPlaceBlockPartialReplicaKeepsGoingAndDemotesOnce(t *testing.T) {
+	nodeSpec := testSpec()
+	events := &eventSpy{}
+	logs := &logSpy{}
+	n1 := startTestNode(t, "part-1", nodeSpec, 64*4096, nil)
+	n2 := startTestNode(t, "part-2", nodeSpec, 64*4096, nil)
+	nodes := []string{"part-1", "part-2"}
+	base := dialNodes(n1, n2)
+	failing := &failingPeer{}
+	first := remote.NewRing(nodes, nil).Replicas("hash-partial", 2)[0]
+	cl := remote.New(remote.Options{
+		NodeID:            "node-1",
+		Members:           nodes,
+		NodeSpec:          nodeSpec,
+		ReplicationFactor: 2,
+		MinAck:            1,
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			if addr == first {
+				return failing, func() error { return nil }, nil
+			}
+			return base(addr)
+		},
+		Emit: events.record,
+		Log:  telemetry.NewWithHook(logs.record),
+	})
+	defer func() { _ = cl.Close() }()
+	acks, err := cl.PlaceBlock(context.Background(), "hash-partial", bytes.Repeat([]byte{0x4}, testBlockBytes))
+	if err != nil || acks != 1 {
+		t.Fatalf("place = acks %d, err %v; want 1, nil", acks, err)
+	}
+	sunk := logs.byMsg("storage sink")
+	if len(sunk) != 1 || sunk[0].f.Result != "partial" || sunk[0].f.Target == first {
+		t.Fatalf("partial sink log = %+v", sunk)
+	}
+	if events.count(event.KindDemote) != 1 {
+		t.Fatalf("demote events = %d, want 1", events.count(event.KindDemote))
+	}
+}
+
+// TestFetchRingFallsBackToSecondReplica 覆盖首选副本不可达时按成员顺序读回退（D281）：
+// 第二个成员命中，首个成员只尝试一次。
+func TestFetchRingFallsBackToSecondReplica(t *testing.T) {
+	nodeSpec := testSpec()
+	n1 := startTestNode(t, "fb-1", nodeSpec, 64*4096, nil)
+	n2 := startTestNode(t, "fb-2", nodeSpec, 64*4096, nil)
+	n3 := startTestNode(t, "fb-3", nodeSpec, 64*4096, nil)
+	nodes := []string{"fb-1", "fb-2", "fb-3"}
+	base := dialNodes(n1, n2, n3)
+	data := bytes.Repeat([]byte{0x6}, testBlockBytes)
+	failing := &failingPeer{}
+	first := remote.NewRing(nodes, nil).Replicas("hash-fallback", 2)[0]
+	dial := func(addr string) (api.BlockStoreClient, func() error, error) {
+		if addr == first {
+			return failing, func() error { return nil }, nil
+		}
+		return base(addr)
+	}
+	seed := remote.New(remote.Options{NodeID: "node-1", Members: nodes, NodeSpec: nodeSpec, Dial: base, ReplicationFactor: 2})
+	defer func() { _ = seed.Close() }()
+	if acks, err := seed.PlaceBlock(context.Background(), "hash-fallback", data); err != nil || acks != 2 {
+		t.Fatalf("seed place = acks %d, err %v", acks, err)
+	}
+	cl := remote.New(remote.Options{NodeID: "node-1", Members: nodes, NodeSpec: nodeSpec, Dial: dial, ReplicationFactor: 2})
+	defer func() { _ = cl.Close() }()
+	got, ok := cl.FetchRing(context.Background(), "hash-fallback")
+	if !ok || !bytes.Equal(got, data) {
+		t.Fatalf("fallback read = ok %v, bytes equal %v", ok, bytes.Equal(got, data))
+	}
+	if n := failing.callCount(); n != 1 {
+		t.Fatalf("first replica get calls = %d, want 1", n)
 	}
 }
 
 // TestCrossNodeSinkAndReadOverBufconn 覆盖双进程加临时目录加注入传输模拟跨机：
-// 两个节点进程组件完成一次下沉与跨机读回，读回字节与写入一致（D50、D51）。
+// 本地角色经入口 StoreBlock 下沉，远端角色按环放置并通过 FetchBlock 回源，读回
+// 字节与写入一致（D281）。
 func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
 	nodeSpec := testSpec()
 	events := &eventSpy{}
-	// 远端存储机节点进程组件（D55），独立临时目录。
-	nodeB := startTestNode(t, "remote-b", nodeSpec, 64*4096, nil)
-	rc := remote.New(remote.Options{
+	// 远端存储机节点进程组件（D55）：入口环客户端自连本节点，建环成员只含自身。
+	var nodeB *testNode
+	ringCl := remote.New(remote.Options{
+		NodeID:            "remote-b",
+		Members:           []string{"remote-b"},
+		NodeSpec:          nodeSpec,
+		Emit:              events.record,
+		ReplicationFactor: 1,
+		MinAck:            1,
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			if nodeB == nil || addr != "remote-b" {
+				return nil, nil, fmt.Errorf("unknown remote node %s", addr)
+			}
+			return nodeB.Client, func() error { return nil }, nil
+		},
+	})
+	defer func() { _ = ringCl.Close() }()
+	nodeB = startTestNodeWithEntry(t, "remote-b", nodeSpec, 64*4096, ringCl)
+	// 引擎同机存储节点进程组件（D55）：本地角色只持有入口客户端。
+	entryCl := remote.New(remote.Options{
 		NodeID:   "node-a",
-		Nodes:    []string{"remote-b"},
+		Entries:  []string{"remote-b"},
 		NodeSpec: nodeSpec,
 		Dial:     nodeB.dialOf(),
-		Emit:     events.record,
 	})
-	defer func() { _ = rc.Close() }()
-	// 引擎同机存储节点进程组件（D55），服务端挂远端客户端（D50）。
-	nodeA := startTestNode(t, "node-a", nodeSpec, 64*4096, rc)
+	defer func() { _ = entryCl.Close() }()
+	nodeA := startTestNode(t, "node-a", nodeSpec, 64*4096, entryCl)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -325,12 +550,11 @@ func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("local put: %v", err)
 	}
-	// 决策侧触发器未实现，经 Sink 入口注入哈希与字节（D50）。
-	out, err := rc.Sink(ctx, "hash-cross", data)
-	if err != nil || out != remote.SinkRemote {
-		t.Fatalf("sink = %v, %v; want SinkRemote", out, err)
+	acks, err := entryCl.StoreEntry(ctx, "hash-cross", data)
+	if err != nil || acks != 1 {
+		t.Fatalf("entry store = acks %d, err %v; want 1, nil", acks, err)
 	}
-	got, ok := rc.GetRemote(ctx, "hash-cross")
+	got, ok := entryCl.FetchEntry(ctx, "hash-cross")
 	if !ok {
 		t.Fatal("cross-node read = miss, want hit")
 	}
@@ -344,11 +568,72 @@ func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
 	if !bytes.Equal(resp.BlockData, data) {
 		t.Error("peer stored bytes differ from written")
 	}
-	// 同主机段保留：回收按普通驱逐流程由装配方编排，同主机读回仍成功（D50、D51）。
+	// 同主机段保留：回收按普通驱逐流程由装配方编排，同主机读回仍成功。
 	if _, _, err := nodeA.Store.Get("hash-cross"); err != nil {
-		t.Errorf("local segment after sink = %v, want retained", err)
+		t.Errorf("local segment after store = %v, want retained", err)
 	}
 	if events.count(event.KindDemote) != 1 {
 		t.Errorf("demote events = %d, want 1", events.count(event.KindDemote))
+	}
+}
+
+// TestRemoteClientCarriesToken 覆盖节点互调鉴权（D283）：配置 Token 时入口与环内
+// 请求都带 Bearer metadata 并通过校验；未配置时入口按 Unauthenticated 拒绝，读回
+// 按未命中。
+func TestRemoteClientCarriesToken(t *testing.T) {
+	nodeSpec := testSpec()
+	var seen string
+	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		values := md.Get("authorization")
+		if len(values) == 0 || values[0] != "Bearer peer-token" {
+			return nil, status.Error(codes.Unauthenticated, "missing token")
+		}
+		seen = values[0]
+		return handler(ctx, req)
+	}
+	var peer *testNode
+	ringCl := remote.New(remote.Options{
+		NodeID:            "remote-1",
+		Members:           []string{"remote-1"},
+		NodeSpec:          nodeSpec,
+		ReplicationFactor: 1,
+		MinAck:            1,
+		Token:             "peer-token",
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			if peer == nil || addr != "remote-1" {
+				return nil, nil, fmt.Errorf("unknown remote node %s", addr)
+			}
+			return peer.Client, func() error { return nil }, nil
+		},
+	})
+	defer func() { _ = ringCl.Close() }()
+	peer = startTestNodeWithEntryInterceptor(t, "remote-1", nodeSpec, 64*4096, ringCl, interceptor)
+	cl := remote.New(remote.Options{
+		NodeID:   "node-1",
+		Entries:  []string{"remote-1"},
+		NodeSpec: nodeSpec,
+		Dial:     peer.dialOf(),
+		Token:    "peer-token",
+	})
+	defer func() { _ = cl.Close() }()
+	data := bytes.Repeat([]byte{0x33}, testBlockBytes)
+	acks, err := cl.StoreEntry(context.Background(), "hash-token", data)
+	if err != nil || acks != 1 {
+		t.Fatalf("entry store with token = acks %d, err %v; want 1, nil", acks, err)
+	}
+	if seen != "Bearer peer-token" {
+		t.Fatalf("peer saw authorization = %q, want Bearer peer-token", seen)
+	}
+
+	noToken := remote.New(remote.Options{
+		NodeID:   "node-1",
+		Entries:  []string{"remote-1"},
+		NodeSpec: nodeSpec,
+		Dial:     peer.dialOf(),
+	})
+	defer func() { _ = noToken.Close() }()
+	if _, ok := noToken.FetchEntry(context.Background(), "hash-token"); ok {
+		t.Fatal("FetchEntry without token = hit, want miss after Unauthenticated")
 	}
 }

@@ -69,16 +69,20 @@ check_node() { # check_node <节点名>
   fi
 }
 
+# STORAGE_APP_SELECTOR 两个存储工作负载的 app 标签集合选择器（M5）：数据面
+# 演练要覆盖本地与远端两种角色的存储 Pod。
+STORAGE_APP_SELECTOR='app in (kvferry-storage-local,kvferry-storage-remote)'
+
 # storage_pod_ips 输出全部存储 Pod 的 IP 列表（hostNetwork，空间分隔）。
 storage_pod_ips() {
-  kubectl get pods -n "$NAMESPACE" -l app=kvferry-storage \
+  kubectl get pods -n "$NAMESPACE" -l "$STORAGE_APP_SELECTOR" \
     -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' | grep . || true
 }
 
 # storage_pod_node_pairs 输出「节点名 存储 Pod IP」对（hostNetwork 下 Pod IP
 # 即所在节点容器 IP），cut_data_plane 按落点节点插 INPUT 链演练规则。
 storage_pod_node_pairs() {
-  kubectl get pods -n "$NAMESPACE" -l app=kvferry-storage \
+  kubectl get pods -n "$NAMESPACE" -l "$STORAGE_APP_SELECTOR" \
     -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.status.podIP}{"\n"}{end}' | grep . || true
 }
 
@@ -117,11 +121,26 @@ replica_app_label() {
   fi
 }
 
+# storage_app_label 存储组件 app 标签按节点角色取（M5）：节点标签
+# kvferry.io/storage=remote 取 kvferry-storage-remote，其余取
+# kvferry-storage-local。
+storage_app_label() { # storage_app_label <节点名>
+  local role
+  role="$(kubectl get node "$1" \
+    -o jsonpath='{.metadata.labels.kvferry\.io/storage}' 2>/dev/null)"
+  if [ "$role" = "remote" ]; then
+    echo "kvferry-storage-remote"
+  else
+    echo "kvferry-storage-local"
+  fi
+}
+
 # component_app_label 组件短名映射 Pod app 标签（M9 restart-loop）：storage、
-# replica、decision 三个短名，其余值判参数非法；replica 随部署形态取。
-component_app_label() { # component_app_label <组件短名>
+# replica、decision 三个短名，其余值判参数非法；replica 随部署形态取，
+# storage 随目标节点角色取。
+component_app_label() { # component_app_label <组件短名> <节点名>
   case "$1" in
-    storage) echo "kvferry-storage" ;;
+    storage) storage_app_label "$2" ;;
     replica) replica_app_label ;;
     decision) echo "kvferry-decision" ;;
     *) usage_exit 2 ;;
@@ -153,7 +172,7 @@ restart_loop() { # restart_loop <节点名> <组件短名> <次数> [间隔秒]
   local app i
   # 组件短名映射失败时 component_app_label 以退出码 2 结束，须在赋值语句上
   # 显式接住（命令替换子 shell 的退出不会被 local 声明吞掉）。
-  app="$(component_app_label "$component")" || exit 2
+  app="$(component_app_label "$component" "$node")" || exit 2
   case "$times" in
     ''|*[!0-9]*|0) usage_exit 2 ;;
   esac
@@ -275,7 +294,7 @@ main() {
       check_node "$node"
       append_action_line "$node" "$action"
       case "$action" in
-        kill-storage) delete_pods_on_node "$node" kvferry-storage ;;
+        kill-storage) delete_pods_on_node "$node" "$(storage_app_label "$node")" ;;
         kill-replica) delete_pods_on_node "$node" "$(replica_app_label)" ;;
         cut-data-plane) cut_data_plane "$node" "${2:-}" ;;
         resume-data-plane) resume_data_plane "$node" ;;

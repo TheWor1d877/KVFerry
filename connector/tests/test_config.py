@@ -2,10 +2,15 @@
 
 import pytest
 
+from kvferry_connector import config as config_module
 from kvferry_connector.config import (
     ConfigError,
     TransferConfig,
+    build_storage_channel,
     direct_config_from_extra,
+    storage_metadata,
+    storage_security_config_from_extra,
+    storage_security_from_extra,
     validate_config,
 )
 
@@ -39,6 +44,11 @@ def test_numeric_validation():
 
 def test_pinned_fallback_default_true():
     assert TransferConfig().pinned_fallback is True
+
+
+def test_non_contiguous_hit_default_true():
+    assert TransferConfig().non_contiguous_hit_enabled is True
+    validate_config(TransferConfig(non_contiguous_hit_enabled=False))
 
 
 def test_pinned_fallback_must_be_bool():
@@ -138,3 +148,95 @@ def test_direct_config_from_extra():
         direct_config_from_extra({"direct_read_enabled": "true"})
     with pytest.raises(ConfigError):
         direct_config_from_extra({"direct_hbm_pool_mib": "abc"})
+
+
+def test_storage_security_defaults():
+    """存储安全四键缺省空串（D283）。"""
+    cfg = TransferConfig()
+    assert cfg.storage_tls_ca_file == ""
+    assert cfg.storage_tls_cert_file == ""
+    assert cfg.storage_tls_key_file == ""
+    assert cfg.storage_token == ""
+    validate_config(cfg)
+
+
+def test_storage_tls_files_must_be_configured_together():
+    """存储 TLS 三项同配（D283）：部分配置拒绝，全配通过。"""
+    with pytest.raises(ConfigError):
+        validate_config(TransferConfig(storage_tls_ca_file="/tmp/ca.crt"))
+    with pytest.raises(ConfigError):
+        validate_config(
+            TransferConfig(
+                storage_tls_cert_file="/tmp/client.crt",
+                storage_tls_key_file="/tmp/client.key",
+            )
+        )
+    validate_config(
+        TransferConfig(
+            storage_tls_ca_file="/tmp/ca.crt",
+            storage_tls_cert_file="/tmp/client.crt",
+            storage_tls_key_file="/tmp/client.key",
+        )
+    )
+
+
+def test_storage_security_from_extra():
+    """四键从 kv_connector_extra_config 读取（D283）：只收已设置键，非字符串报错。"""
+    assert storage_security_from_extra({}) == {}
+    assert storage_security_from_extra(
+        {"storage_token": "token-a", "storage_tls_ca_file": "/tmp/ca.crt"}
+    ) == {"storage_token": "token-a", "storage_tls_ca_file": "/tmp/ca.crt"}
+    with pytest.raises(ConfigError):
+        storage_security_from_extra({"storage_token": 1})
+
+    cfg = storage_security_config_from_extra(
+        {
+            "storage_token": "token-a",
+            "storage_tls_ca_file": "/tmp/ca.crt",
+            "storage_tls_cert_file": "/tmp/client.crt",
+            "storage_tls_key_file": "/tmp/client.key",
+        }
+    )
+    assert cfg.storage_token == "token-a"
+    assert cfg.storage_tls_ca_file == "/tmp/ca.crt"
+
+
+def test_storage_metadata():
+    """token 非空时附 authorization Bearer 头（D283）。"""
+    assert storage_metadata(None) == ()
+    assert storage_metadata(TransferConfig()) == ()
+    assert storage_metadata(TransferConfig(storage_token="token-a")) == (
+        ("authorization", "Bearer token-a"),
+    )
+
+
+def test_build_storage_channel_dispatch(tmp_path, monkeypatch):
+    """四项全空走明文通道，配置 TLS 三项走 secure_channel（D283）。"""
+    calls = []
+
+    def fake_insecure(address, options=None):
+        calls.append(("insecure", address))
+        return object()
+
+    def fake_secure(address, credentials, options=None):
+        calls.append(("secure", address))
+        return object()
+
+    monkeypatch.setattr(config_module.grpc, "insecure_channel", fake_insecure)
+    monkeypatch.setattr(config_module.grpc, "secure_channel", fake_secure)
+
+    build_storage_channel("127.0.0.1:9100", TransferConfig(storage_token="token-a"))
+    assert calls[-1] == ("insecure", "127.0.0.1:9100")
+
+    ca = tmp_path / "ca.crt"
+    cert = tmp_path / "client.crt"
+    key = tmp_path / "client.key"
+    for path in (ca, cert, key):
+        path.write_bytes(b"dummy")
+    cfg = TransferConfig(
+        storage_tls_ca_file=str(ca),
+        storage_tls_cert_file=str(cert),
+        storage_tls_key_file=str(key),
+    )
+    build_storage_channel("127.0.0.1:9100", cfg)
+    assert calls[-1] == ("secure", "127.0.0.1:9100")

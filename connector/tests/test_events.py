@@ -341,3 +341,38 @@ def test_block_errors_match_scheduler_failed_set(hub):
         event = harness.dones[0]
         _, errors = harness.worker_report()
         assert errors == harness.vllm_ids(event.failed_block_ids)
+
+
+def test_non_contiguous_fallback_event_fields(caplog):
+    """回退事件（D272）：字段齐全，且不携带未发生的动作。"""
+    import logging
+    from types import SimpleNamespace
+
+    from kvferry_connector.assembly import plan_non_contiguous_assembly
+
+    segments = [SimpleNamespace(start_block=0, block_count=2, action="retrieve")]
+    with caplog.at_level(logging.WARNING):
+        plan = plan_non_contiguous_assembly(
+            segments,
+            (),
+            bitmap=b"\xff",
+            bitmap_blocks=8,
+            bitmap_version=7,
+            request_id="r1",
+        )
+    assert plan.fallback is not None
+    text = caplog.text
+    for field in (
+        "event=non_contiguous_fallback",
+        "request_id=r1",
+        "reason=assembly_missing_segment",
+        "bitmap_version=7",
+        "start_block=0",
+        "block_count=2",
+        "action=recompute",
+        "vllm_version=",
+        "ext_version=",
+        "enabled=true",
+        "result=fallback",
+    ):
+        assert field in text

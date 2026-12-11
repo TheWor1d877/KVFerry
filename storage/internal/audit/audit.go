@@ -169,7 +169,6 @@ func (a *Auditor) sample() (sampled, deregistered int) {
 					Reason:     segment.ReasonAuditHash,
 					Layer:      "local",
 				})
-				a.opts.Metrics.IncEvict(segment.ReasonAuditHash)
 			}
 			continue
 		}

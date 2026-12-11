@@ -24,8 +24,10 @@ spec:
             - ":9200"
             - "-nodes"
             - "kvferry-dev-control-plane,kvferry-dev-worker,kvferry-dev-worker2"
+            # sink_remote 下发地址（D76、D281）：只填本地存储地址（引擎节点
+            # :9100），远端存储由本地存储经 remote_entry 调入，不进本参数。
             - "-sink-addr"
-            - "10.0.0.11:9100"
+            - "172.19.0.2:9100"
             - "-admin-listen"
             - ":9201"
           env:
@@ -47,6 +49,14 @@ spec:
               value: fp16
             - name: KVFERRY_DECISION_FORM_ALIGNMENT_PAD
               value: "0"
+            # 管理端点鉴权（D286）：Secret 缺失时 env 为空，端点保持不校验，
+            # 仅供 kind 演练；正式部署创建 kvferry-decision-admin/token 后生效。
+            - name: KVFERRY_DECISION_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-admin
+                  key: token
+                  optional: true
           volumeMounts:
             - name: cost-tables
               mountPath: /var/lib/kvferry/tables

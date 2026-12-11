@@ -69,6 +69,119 @@ class RequestDoneEvent:
     transferred_bytes: int
 
 
+@dataclass(frozen=True)
+class ReservedSegment:
+    """准入预留的单段（D265）：段范围与按块字节折算的预留字节。"""
+
+    start_block: int
+    block_count: int
+    bytes: int = 0
+
+
+@dataclass(frozen=True)
+class AdmissionReservation:
+    """段级准入预留（D265）：只登记取回段，字节与期限随段汇总。
+
+    segments 为预留中的取回段；reserved_bytes 是剩余段的预留字节；deadline_ms
+    是剩余段的最早绝对期限，零表示无期限；state 取 held 或 released。
+    重复登记同一请求覆盖不叠加，释放幂等。
+    """
+
+    request_id: str = ""
+    segments: tuple[ReservedSegment, ...] = ()
+    reserved_bytes: int = 0
+    deadline_ms: int = 0
+    created_ms: int = 0
+    state: str = "released"
+
+    @property
+    def reserved_blocks(self) -> int:
+        """剩余段预留块数（D265）。"""
+        return sum(seg.block_count for seg in self.segments)
+
+
+@dataclass(frozen=True)
+class SegmentDoneEvent:
+    """段完成事件（D266）：段范围、结果与已完成/失败块号集合。
+
+    result 取 ok、partial、failed；completed_blocks 与 failed_blocks 是段内
+    块号集合，二者不相交；transferred_bytes 是段传输字节，deadline_ms 是段
+    绝对期限，completed_ms 是完成时刻；reason 记失败原因。重复事件幂等，
+    不重复释放预留。
+    """
+
+    request_id: str
+    start_block: int
+    block_count: int
+    result: str = "ok"
+    completed_blocks: frozenset[int] = frozenset()
+    failed_blocks: frozenset[int] = frozenset()
+    transferred_bytes: int = 0
+    bitmap_version: int = 0
+    deadline_ms: int = 0
+    completed_ms: int = 0
+    reason: str = ""
+
+
+def _segment_field(segment: object, name: str, default: object = None) -> object:
+    """取段字段（D264）：接受映射、带属性对象或二元组。"""
+    if isinstance(segment, dict):
+        return segment.get(name, default)
+    if hasattr(segment, name):
+        return getattr(segment, name)
+    if name == "start_block" and isinstance(segment, (tuple, list)) and len(segment) >= 1:
+        return segment[0]
+    if name == "block_count" and isinstance(segment, (tuple, list)) and len(segment) >= 2:
+        return segment[1]
+    return default
+
+
+def _is_retrieve_action(action: object) -> bool:
+    """段动作是否为取回（D264）：接受字符串或枚举值。"""
+    if isinstance(action, str):
+        return action.strip().lower() in ("retrieve", "segment_action_retrieve", "1")
+    try:
+        return int(action) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def segment_done_from_block(block_done: object, segment: object) -> SegmentDoneEvent:
+    """把块级完成事件折算成段内单块完成事件（D266）。
+
+    block_done 取块 id、请求 id、段内块号、成功与否与字节；segment 取段范围
+    与位图版本。成功记 completed_blocks，失败记 failed_blocks，二者不相交。
+    """
+    request_id = str(getattr(block_done, "request_id", _segment_field(block_done, "request_id", "")))
+    block_seq = int(
+        getattr(block_done, "block_seq", _segment_field(block_done, "block_seq", _segment_field(block_done, "block_number", 0)))
+    )
+    failed = bool(getattr(block_done, "failed", False))
+    if hasattr(block_done, "ok"):
+        failed = failed or not bool(getattr(block_done, "ok"))
+    state = getattr(block_done, "state", None)
+    if getattr(state, "value", None) == BlockState.FAILED.value:
+        failed = True
+    nbytes = int(
+        getattr(block_done, "transferred_bytes", getattr(block_done, "nbytes", 0))
+    )
+    start_block = int(_segment_field(segment, "start_block", 0))
+    block_count = int(_segment_field(segment, "block_count", 1))
+    return SegmentDoneEvent(
+        request_id=request_id,
+        start_block=start_block,
+        block_count=block_count,
+        result="failed" if failed else "ok",
+        completed_blocks=frozenset() if failed else frozenset({block_seq}),
+        failed_blocks=frozenset({block_seq}) if failed else frozenset(),
+        transferred_bytes=0 if failed else nbytes,
+        bitmap_version=int(_segment_field(segment, "bitmap_version", 0)),
+        deadline_ms=int(_segment_field(segment, "deadline_ms", 0)),
+        completed_ms=int(getattr(block_done, "completed_ms", 0)),
+        reason="transfer_failed" if failed else "",
+    )
+
+
 class _RequestTrack:
     """请求级状态与集合累计。锁只保护本请求的撤读与完成竞态。"""
 
@@ -177,6 +290,15 @@ class Scheduler:
         # 调度步末发送钩子（M3/R130）：发送回调只登记待发批次，tick 的所有
         # 出口在 finally 里调用一次，把同一 tick 内多请求的批次按层交错发出。
         self._flush_sends = flush_sends
+        # 段级准入预留与完成账（D265、D266）：只登记取回段，同请求覆盖不叠加；
+        # 完成/失败块号集合不相交，失败块并入重算集合。与既有在飞额度账并行，
+        # 不改变块级在飞计数口径。
+        self._segment_reservations: dict[str, AdmissionReservation] = {}
+        self._segment_deadlines: dict[str, dict[int, int]] = {}
+        self._segment_released: dict[str, set[int]] = {}
+        self._segment_completed: dict[str, set[int]] = {}
+        self._segment_failed: dict[str, set[int]] = {}
+        self._segment_recompute: dict[str, set[int]] = {}
 
     # ------------------------------------------------------------------ 入队
 
@@ -722,6 +844,8 @@ class Scheduler:
 
         for block_id in to_release:
             self._release_block_resources(block_id)
+        # 撤读释放该请求的段预留（D265）：已完成块保留，重复撤读幂等。
+        self.release_segments(request_id, reason)
 
         logger.warning(
             "transfer abort request_id=%s reason=%s completed=%d failed=%d "
@@ -834,6 +958,185 @@ class Scheduler:
             if track.state is RequestState.ENDED:
                 return True
             return self._all_terminal_locked(track)
+
+    # ------------------------------------------------------------------ 段账
+
+    def reserve_segments(
+        self, request_id: str, segments: Sequence[object], block_bytes: int
+    ) -> AdmissionReservation:
+        """登记取回段的准入预留（D265）：只收 retrieve 段，同请求覆盖不叠加。
+
+        预留字节按段块数乘单块字节；期限取剩余段的最早非零段期限；状态 held。
+        无取回段时不登记并返回零值。块级在飞额度与 pinned 槽仍由既有入队/出队
+        账承担，本账只做段级字节与期限的登记视图。
+        """
+        if block_bytes < 0:
+            raise ValueError(f"block_bytes must be non-negative, got {block_bytes}")
+        reserved: list[ReservedSegment] = []
+        deadlines: dict[int, int] = {}
+        for segment in segments:
+            if not _is_retrieve_action(_segment_field(segment, "action", "retrieve")):
+                continue
+            start_block = int(_segment_field(segment, "start_block", 0))
+            block_count = int(_segment_field(segment, "block_count", 0))
+            if block_count <= 0:
+                continue
+            reserved.append(
+                ReservedSegment(
+                    start_block=start_block,
+                    block_count=block_count,
+                    bytes=block_count * block_bytes,
+                )
+            )
+            deadlines[start_block] = int(
+                _segment_field(segment, "deadline_ms", 0)
+            )
+        with self._lock:
+            if not reserved:
+                self._segment_reservations.pop(request_id, None)
+                self._segment_deadlines.pop(request_id, None)
+                self._segment_released.pop(request_id, None)
+                self._segment_completed.pop(request_id, None)
+                self._segment_failed.pop(request_id, None)
+                self._segment_recompute.pop(request_id, None)
+                return AdmissionReservation()
+            now = self._clock()
+            nonzero = [value for value in deadlines.values() if value > 0]
+            reservation = AdmissionReservation(
+                request_id=request_id,
+                segments=tuple(reserved),
+                reserved_bytes=sum(seg.bytes for seg in reserved),
+                deadline_ms=min(nonzero) if nonzero else 0,
+                created_ms=now,
+                state="held",
+            )
+            self._segment_reservations[request_id] = reservation
+            self._segment_deadlines[request_id] = deadlines
+            self._segment_released[request_id] = set()
+            self._segment_completed[request_id] = set()
+            self._segment_failed[request_id] = set()
+            self._segment_recompute[request_id] = set()
+        logger.info(
+            "transfer admission reserve request_id=%s segments=%d blocks=%d "
+            "bytes=%d deadline_ms=%d result=%s",
+            request_id,
+            len(reserved),
+            reservation.reserved_blocks,
+            reservation.reserved_bytes,
+            reservation.deadline_ms,
+            "held",
+        )
+        return reservation
+
+    def release_segments(self, request_id: str, reason: str) -> int:
+        """释放请求的全部段预留（D265）：返回释放块数，重复释放幂等。
+
+        已取回块与完成集合保留，不因释放预留回滚。
+        """
+        with self._lock:
+            reservation = self._segment_reservations.pop(request_id, None)
+            self._segment_deadlines.pop(request_id, None)
+            self._segment_released.pop(request_id, None)
+        if reservation is None:
+            return 0
+        logger.info(
+            "transfer admission release request_id=%s reason=%s blocks=%d "
+            "bytes=%d result=%s",
+            request_id,
+            reason,
+            reservation.reserved_blocks,
+            reservation.reserved_bytes,
+            "released",
+        )
+        return reservation.reserved_blocks
+
+    def reservation_of(self, request_id: str) -> AdmissionReservation | None:
+        """读取请求的段预留（D265）：未登记返回 None。"""
+        with self._lock:
+            return self._segment_reservations.get(request_id)
+
+    def on_segment_done(self, event: SegmentDoneEvent) -> None:
+        """段完成入口（D266）：释放该段预留，累计完成/失败/重算块号。
+
+        重复事件按段起始块号幂等，不重复释放；completed 与 failed 集合不相交，
+        失败块并入重算集合；已取回块保留在完成集合。结果与对账字段按 D270 记日志。
+        """
+        if event.block_count <= 0:
+            return
+        with self._lock:
+            reservation = self._segment_reservations.get(event.request_id)
+            if reservation is None:
+                return
+            if not any(
+                seg.start_block == event.start_block for seg in reservation.segments
+            ):
+                return
+            released = self._segment_released.setdefault(event.request_id, set())
+            if event.start_block in released:
+                return
+            released.add(event.start_block)
+            completed = self._segment_completed.setdefault(event.request_id, set())
+            failed = self._segment_failed.setdefault(event.request_id, set())
+            recompute = self._segment_recompute.setdefault(event.request_id, set())
+            for block_no in event.completed_blocks:
+                if block_no not in failed:
+                    completed.add(block_no)
+            for block_no in event.failed_blocks:
+                if block_no not in completed:
+                    failed.add(block_no)
+                    recompute.add(block_no)
+            remaining = tuple(
+                seg
+                for seg in reservation.segments
+                if seg.start_block not in released
+            )
+            deadline_map = self._segment_deadlines.setdefault(
+                event.request_id, {}
+            )
+            deadlines = [
+                deadline
+                for start, deadline in deadline_map.items()
+                if start not in released and deadline > 0
+            ]
+            self._segment_reservations[event.request_id] = AdmissionReservation(
+                request_id=event.request_id,
+                segments=remaining,
+                reserved_bytes=sum(seg.bytes for seg in remaining),
+                deadline_ms=min(deadlines) if deadlines else 0,
+                created_ms=reservation.created_ms,
+                state="held" if remaining else "released",
+            )
+            state = self._segment_reservations[event.request_id].state
+        logger.info(
+            "transfer segment done request_id=%s start_block=%d block_count=%d "
+            "result=%s completed=%d failed=%d bytes=%d bitmap_version=%d "
+            "deadline_ms=%d completed_ms=%d reason=%s state=%s",
+            event.request_id,
+            event.start_block,
+            event.block_count,
+            event.result,
+            len(event.completed_blocks),
+            len(event.failed_blocks),
+            event.transferred_bytes,
+            event.bitmap_version,
+            event.deadline_ms,
+            event.completed_ms,
+            event.reason or "none",
+            state,
+        )
+
+    def segment_progress(self, request_id: str) -> tuple[frozenset[int], frozenset[int]]:
+        """读取请求的段完成与失败块号（D266）：两个集合不相交。"""
+        with self._lock:
+            return (
+                frozenset(self._segment_completed.get(request_id, set())),
+                frozenset(self._segment_failed.get(request_id, set())),
+            )
+
+    def recompute_blocks(self, request_id: str) -> frozenset[int]:
+        """读取请求因段失败并入重算的块号（D266）。"""
+        with self._lock:
+            return frozenset(self._segment_recompute.get(request_id, set()))
 
     @property
     def layer_aggregator(self) -> LayerAggregator:

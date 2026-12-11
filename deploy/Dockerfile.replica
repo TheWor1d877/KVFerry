@@ -5,4 +5,6 @@
 ARG BASE_IMAGE=vllm/vllm-openai:v0.34.0
 FROM ${BASE_IMAGE}
 COPY connector/ /build/kvferry-connector/
-RUN pip install --no-cache-dir /build/kvferry-connector/ && rm -rf /build
+COPY kvferry_vllm_ext/ /build/kvferry-vllm-ext/
+RUN pip install --no-cache-dir /build/kvferry-connector/ /build/kvferry-vllm-ext/ \
+    && rm -rf /build

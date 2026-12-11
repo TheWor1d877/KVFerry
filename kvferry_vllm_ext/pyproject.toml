@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kvferry-vllm-ext"
+version = "0.1.0"
+description = "KVFerry non-contiguous hit extension for vLLM"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+kvferry_vllm_ext = "kvferry_vllm_ext:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["kvferry_vllm_ext*"]

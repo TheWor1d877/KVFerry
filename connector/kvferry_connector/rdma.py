@@ -34,7 +34,11 @@ import grpc
 
 from . import storage_pb2
 from .buffer import PinnedPool, Slot, _load_cudart
-from .config import TransferConfig
+from .config import (
+    TransferConfig,
+    build_storage_channel,
+    storage_metadata,
+)
 from .frame import crc32c
 from .path import select_path
 from .transfer import TransferEngine
@@ -642,8 +646,10 @@ class StagingReceiptClient:
         timeout_ms: int = 500,
         complete_call: Callable[..., Any] | None = None,
         abort_call: Callable[..., Any] | None = None,
+        metadata: Sequence[tuple[str, str]] | None = None,
     ) -> None:
         self._timeout = timeout_ms / 1000.0
+        self._metadata = tuple(metadata or ())
         self._channel = channel
         if complete_call is None or abort_call is None:
             if channel is None:
@@ -662,9 +668,20 @@ class StagingReceiptClient:
         self._abort_call = abort_call
 
     @classmethod
-    def with_addr(cls, addr: str, *, timeout_ms: int = 500) -> StagingReceiptClient:
-        """按存储节点地址建回执客户端，channel 生命周期由本类持有。"""
-        return cls(grpc.insecure_channel(addr), timeout_ms=timeout_ms)
+    def with_addr(
+        cls,
+        addr: str,
+        *,
+        timeout_ms: int = 500,
+        cfg: TransferConfig | None = None,
+    ) -> StagingReceiptClient:
+        """按存储节点地址建回执客户端，channel 生命周期由本类持有；cfg 非空时
+        按存储安全三项建 mTLS 通道并附 token metadata（D283）。"""
+        return cls(
+            build_storage_channel(addr, cfg),
+            timeout_ms=timeout_ms,
+            metadata=storage_metadata(cfg),
+        )
 
     def complete_read(self, request_id: str, block_ids: list[str], status: str) -> bool:
         """发读完成回执：存储节点据此释放该请求全部块的暂存 pin（D184）。"""
@@ -672,7 +689,12 @@ class StagingReceiptClient:
             request_id=request_id, block_ids=block_ids, status=status
         )
         try:
-            self._complete_call(request, timeout=self._timeout)
+            if self._metadata:
+                self._complete_call(
+                    request, timeout=self._timeout, metadata=self._metadata
+                )
+            else:
+                self._complete_call(request, timeout=self._timeout)
         except (grpc.RpcError, TimeoutError) as exc:
             logger.warning(
                 "rdma complete read failed request_id=%s blocks=%d reason=%s "
@@ -690,7 +712,12 @@ class StagingReceiptClient:
             request_id=request_id, block_ids=block_ids
         )
         try:
-            self._abort_call(request, timeout=self._timeout)
+            if self._metadata:
+                self._abort_call(
+                    request, timeout=self._timeout, metadata=self._metadata
+                )
+            else:
+                self._abort_call(request, timeout=self._timeout)
         except (grpc.RpcError, TimeoutError) as exc:
             logger.warning(
                 "rdma abort read failed request_id=%s blocks=%d reason=%s "
@@ -839,7 +866,7 @@ class RdmaTransferEngine(TransferEngine):
             receipt
             if receipt is not None
             else StagingReceiptClient.with_addr(
-                self._storage_addr, timeout_ms=ack_timeout_ms
+                self._storage_addr, timeout_ms=ack_timeout_ms, cfg=cfg
             )
         )
         logger.info(

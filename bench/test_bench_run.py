@@ -87,11 +87,25 @@ def _install_fake_loadgen() -> types.ModuleType:
     def fake_check_gateway(endpoint):
         return endpoint
 
+    def fake_base_group_of(group):
+        # 与真实 base_group_of 同口径：切 -cold/-warm 态后缀得基组名。
+        try:
+            base, _ = sys.modules["config"].parse_group_config(group)
+            return base
+        except ValueError:
+            return group
+
+    def fake_decision_actions_by_request(decision_path):
+        # verdict 的 fake 场景：轮目录无决策行，格级断言走"无行不判"分支。
+        return {}
+
     fake.load_registry = fake_load_registry
     fake.reset_engine = fake_reset_engine
     fake.warmup_round = fake_warmup_round
     fake.run_round = fake_run_round
     fake.check_gateway = fake_check_gateway
+    fake.base_group_of = fake_base_group_of
+    fake._decision_actions_by_request = fake_decision_actions_by_request
     return fake
 
 

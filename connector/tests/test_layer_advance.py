@@ -25,6 +25,7 @@ from kvferry_connector.buffer import PinnedPool
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.decision import DecisionClient
 from kvferry_connector.hooks import HookAggregator, HookReporter
+from kvferry_connector.lookup import LookupResult
 from kvferry_connector.scheduler import (
     AbortEvent,
     RequestDoneEvent,
@@ -127,7 +128,7 @@ def _real_blocks(block_ids: list[int]) -> KVCacheBlocks:
 
 
 class FakeLookup:
-    """命中查询假实现：决策路径不直查存储节点。"""
+    """命中查询假实现：先扫描存储建位图，再按决策响应块定取回集。"""
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
@@ -135,7 +136,7 @@ class FakeLookup:
     def lookup(self, block_hashes):
         hashes = list(block_hashes)
         self.calls.append(hashes)
-        return []
+        return [LookupResult(block_hash=h, found=True) for h in hashes]
 
 
 class _DummyFetch:

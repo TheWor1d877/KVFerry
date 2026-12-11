@@ -234,3 +234,28 @@ def test_round_meta_roundtrip_keeps_tables(bench):
     assert meta["metrics"]["n_completed"] == 6
     assert (run_dir / "decision.jsonl").is_file()
     assert meta["validity"]["valid"] is True
+
+def test_iter_valid_round_metas_keeps_valid_and_order(bench, monkeypatch):
+    # 组内有效轮枚举（D10 组内对账口径）：无效轮与 quarantine 不计，序号升序。
+    config, record = bench.config, bench.record
+    monkeypatch.setenv("KVFERRY_BENCH_RECHECK_STAGE", "prod")
+    for rep, valid in ((1, True), (2, False), (3, True)):
+        run_dir = config.round_dir(TIER, GROUP, CELL, MODE, rep, "prod")
+        record.init_round_tables(run_dir)
+        record.write_run_meta(
+            run_dir,
+            {
+                "group": GROUP,
+                "cell": CELL,
+                "mode": MODE,
+                "rep": rep,
+                "metrics": {"n_completed": 6, "ttft_p50_ms": 10.0 * rep},
+                "validity": {"valid": valid},
+            },
+        )
+    metas = record.iter_valid_round_metas(TIER, GROUP, CELL, MODE)
+    assert [meta["rep"] for _, meta in metas] == [1, 3]
+    assert [meta["metrics"]["ttft_p50_ms"] for _, meta in metas] == [10.0, 30.0]
+    assert all((round_dir / "run_meta.json").is_file() for round_dir, _ in metas)
+    # 冷热互不串：warm 态枚举为空。
+    assert record.iter_valid_round_metas(TIER, GROUP, CELL, "warm") == []

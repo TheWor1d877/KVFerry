@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,9 +14,13 @@ import (
 	"time"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
+	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
+	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
+	"github.com/TheWor1d877/KVFerry/storage/internal/server"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
@@ -50,21 +56,21 @@ func (f *fakeSegments) dropped() []string {
 	return append([]string(nil), f.drops...)
 }
 
-// fakeRemote 记录下沉调用并按脚本回结果（D50、D51）。
+// fakeRemote 记录下沉调用并按脚本回确认数与错误（D281）。
 type fakeRemote struct {
-	mu      sync.Mutex
-	hashes  []string
-	datas   [][]byte
-	outcome remote.Outcome
-	err     error
+	mu     sync.Mutex
+	hashes []string
+	datas  [][]byte
+	acks   int
+	err    error
 }
 
-func (f *fakeRemote) sink(_ context.Context, blockHash string, data []byte) (remote.Outcome, error) {
+func (f *fakeRemote) sink(_ context.Context, blockHash string, data []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hashes = append(f.hashes, blockHash)
 	f.datas = append(f.datas, data)
-	return f.outcome, f.err
+	return f.acks, f.err
 }
 
 func (f *fakeRemote) calls() int {
@@ -86,7 +92,7 @@ func newTestSinkRunner(segs *fakeSegments, rem *fakeRemote) *sinkRunner {
 // 指定块哈希读同主机块字节按环推远端，下沉成功后同主机段按普通驱逐流程回收（D50）。
 func TestSinkSpecifiedBlockSinksAndDrops(t *testing.T) {
 	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
-	rem := &fakeRemote{outcome: remote.SinkRemote}
+	rem := &fakeRemote{acks: 1}
 	s := newTestSinkRunner(segs, rem)
 
 	s.Sink("b1")
@@ -99,19 +105,18 @@ func TestSinkSpecifiedBlockSinksAndDrops(t *testing.T) {
 	}
 }
 
-// TestSinkKeepsSegmentOnFallback 覆盖远端写失败回退落同主机（D51）：回退落同主机与
-// 双方写失败两种结果都不回收同主机段（D50）。
+// TestSinkKeepsSegmentOnFallback 覆盖入口回失败时保留同主机段（D281）：入口不可达
+// 与确认数不足最少确认数两类失败都不回收段。
 func TestSinkKeepsSegmentOnFallback(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		outcome remote.Outcome
-		err     error
+		name string
+		err  error
 	}{
-		{"fallback keep local", remote.KeepLocal, nil},
-		{"discard on double failure", remote.Discard, context.DeadlineExceeded},
+		{"entry unreachable", context.DeadlineExceeded},
+		{"acks below min_ack", context.Canceled},
 	} {
 		segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
-		rem := &fakeRemote{outcome: tc.outcome, err: tc.err}
+		rem := &fakeRemote{err: tc.err}
 		s := newTestSinkRunner(segs, rem)
 
 		s.Sink("b1")
@@ -129,7 +134,7 @@ func TestSinkKeepsSegmentOnFallback(t *testing.T) {
 // 不读远端不回收段。
 func TestSinkSkipsUnregisteredBlock(t *testing.T) {
 	segs := newFakeSegments(nil)
-	rem := &fakeRemote{outcome: remote.SinkRemote}
+	rem := &fakeRemote{acks: 1}
 	s := newTestSinkRunner(segs, rem)
 
 	s.Sink("missing")
@@ -159,6 +164,21 @@ func TestSinkInactiveWithoutRemoteClient(t *testing.T) {
 	}
 }
 
+// TestStorageSinkOnlyLocalRole 覆盖下沉接线按角色分流（D281）：远端角色不接下沉，
+// 本地角色接入口 StoreBlock，本地角色缺入口也不接线。
+func TestStorageSinkOnlyLocalRole(t *testing.T) {
+	client := &remote.Client{}
+	if storageSink(config.RoleRemote, client) != nil {
+		t.Error("remote role must not wire sink")
+	}
+	if storageSink(config.RoleLocal, client) == nil {
+		t.Error("local role with entry client must wire sink")
+	}
+	if storageSink(config.RoleLocal, nil) != nil {
+		t.Error("local role without entry client must leave sink nil")
+	}
+}
+
 // TestPinChangeAppliesPinOnly 覆盖 pin 变更仅走 pin 语义本身（R25）：pin 变更写进
 // pin 表并落盘，不再触发下沉（D76 触发源替换后的行为）。
 func TestPinChangeAppliesPinOnly(t *testing.T) {
@@ -168,7 +188,7 @@ func TestPinChangeAppliesPinOnly(t *testing.T) {
 		DefaultTTL: time.Minute,
 	})
 	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
-	rem := &fakeRemote{outcome: remote.SinkRemote}
+	rem := &fakeRemote{acks: 1}
 	s := newTestSinkRunner(segs, rem)
 	consumer := newPinConsumer("node-1", pins, telemetry.New())
 
@@ -306,5 +326,352 @@ func TestAdminResetFailureReturns500(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/reset", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("reset after close status = %d, want 500", rec.Code)
+	}
+}
+
+// TestAdminBlocksListAndDelete 覆盖块列表与单块释放端点（D276、D277）：列表按
+// 前缀返回两条，删除一条后列表少一、统计登记块数减一。
+func TestAdminBlocksListAndDelete(t *testing.T) {
+	s := openAdminStore(t)
+	data := make([]byte, 64)
+	for _, h := range []string{"aa01", "aa02"} {
+		if _, _, err := s.Put(h, data); err != nil {
+			t.Fatalf("put %s: %v", h, err)
+		}
+	}
+	handler := adminMux(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks?prefix=aa", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "\"count\":2") || !strings.Contains(body, "\"block_hash\":\"aa01\"") {
+		t.Fatalf("list body = %q, want two blocks", body)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/aa01", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"deleted\":true") {
+		t.Fatalf("delete status = %d body = %q, want deleted true", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/aa01", nil))
+	if !strings.Contains(rec.Body.String(), "\"deleted\":false") {
+		t.Errorf("repeat delete body = %q, want deleted false", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks?prefix=aa", nil))
+	if !strings.Contains(rec.Body.String(), "\"count\":1") {
+		t.Errorf("list after delete = %q, want count 1", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if !strings.Contains(rec.Body.String(), "\"registered_blocks\":1") || !strings.Contains(rec.Body.String(), "\"used_segments\":1") {
+		t.Errorf("stats after delete = %q, want registered_blocks 1 used_segments 1", rec.Body.String())
+	}
+}
+
+// TestBlockTTLSweepInterval 覆盖 TTL 扫描周期（D278）：关闭取 0，1s 取下限 1s，
+// 600s 取上限 60s。
+func TestBlockTTLSweepInterval(t *testing.T) {
+	for _, tc := range []struct {
+		ttl  time.Duration
+		want time.Duration
+	}{
+		{0, 0},
+		{time.Second, time.Second},
+		{600 * time.Second, 60 * time.Second},
+	} {
+		if got := blockTTLSweepInterval(tc.ttl); got != tc.want {
+			t.Errorf("blockTTLSweepInterval(%s) = %s, want %s", tc.ttl, got, tc.want)
+		}
+	}
+}
+
+// TestAdminStatsCounters 覆盖统计端点的进程内计数（D279）：写入、命中、校验与
+// 显式释放后 counters 与 evict_by_reason 按口径呈现。
+func TestAdminStatsCounters(t *testing.T) {
+	s := openAdminStore(t)
+	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+		t.Fatalf("put again: %v", err)
+	}
+	if _, _, err := s.Get("aa01"); err != nil {
+		t.Fatalf("get hit: %v", err)
+	}
+	if _, _, err := s.Get("bb01"); err == nil {
+		t.Fatal("get miss should fail")
+	}
+	s.VerifyBlock("aa01")
+	s.DropBlock("aa01", segment.ReasonExplicitRelease)
+	s.VerifyBlock("aa01")
+
+	handler := adminMux(s, "node-1", adminQuietLogger())
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	body := rec.Body.String()
+	for _, field := range []string{
+		`"counters"`, `"put"`, `"saved":1`, `"existing":1`,
+		`"hit":1`, `"miss":1`, `"verify"`, `"ok":1`, `"fail":1`,
+		`"ttl_released":0`, `"evict_by_reason":{"explicit_release":1}`,
+	} {
+		if !strings.Contains(body, field) {
+			t.Errorf("stats body = %q, missing %s", body, field)
+		}
+	}
+}
+
+// TestCountersMatchAdminAndMetrics 覆盖三个读数的同源一致性（D279）：
+// 同一写入、命中、释放与校验序列后，Snapshot、/admin/stats 与 Prometheus 抓取一致。
+func TestCountersMatchAdminAndMetrics(t *testing.T) {
+	dir := t.TempDir()
+	metrics := telemetry.NewStorageMetrics("node-1")
+	store, err := segment.Open(filepath.Join(dir, "data"), "node-1", adminTestSpec(), 256*16, segment.Options{
+		Log:     adminQuietLogger(),
+		Metrics: metrics,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	srv := server.New(server.Deps{
+		NodeID:          "node-1",
+		Store:           store,
+		Cache:           cache.New(0),
+		NodeSpec:        adminTestSpec(),
+		MaxMessageBytes: 1024,
+		Metrics:         metrics,
+		Log:             adminQuietLogger(),
+	})
+	specMsg := &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := srv.PutBlock(ctx, &api.PutBlockRequest{BlockHash: "aa01", Spec: specMsg, BlockData: make([]byte, 64)}); err != nil {
+			t.Fatalf("put %d: %v", i, err)
+		}
+	}
+	if _, err := srv.GetBlock(ctx, &api.GetBlockRequest{BlockHash: "aa01", Spec: specMsg}); err != nil {
+		t.Fatalf("get hit: %v", err)
+	}
+	if _, err := srv.GetBlock(ctx, &api.GetBlockRequest{BlockHash: "bb01", Spec: specMsg}); err == nil {
+		t.Fatal("get miss should fail")
+	}
+	store.VerifyBlock("aa01")
+	store.DropBlock("aa01", segment.ReasonExplicitRelease)
+	store.VerifyBlock("aa01")
+
+	snap := store.Snapshot()
+	if snap.PutSaved != 1 || snap.PutExisting != 1 || snap.Hits != 1 || snap.Misses != 1 ||
+		snap.VerifyOK != 1 || snap.VerifyFail != 1 || snap.EvictByReason[segment.ReasonExplicitRelease] != 1 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+
+	rec := httptest.NewRecorder()
+	adminMux(store, "node-1", adminQuietLogger()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if body := rec.Body.String(); !strings.Contains(body, `"evict_by_reason":{"explicit_release":1}`) {
+		t.Errorf("stats body = %q, missing explicit_release", body)
+	}
+
+	mrec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(mrec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body, err := io.ReadAll(mrec.Body)
+	if err != nil {
+		t.Fatalf("read metrics: %v", err)
+	}
+	for _, line := range []string{
+		`kferry_storage_put_total{module="storage",result="saved"} 2`,
+		`kferry_storage_get_total{module="storage",result="hit_nvme"} 1`,
+		`kferry_storage_get_total{module="storage",result="failed"} 1`,
+		`kferry_storage_evict_total{module="storage",reason="explicit_release"} 1`,
+		`kferry_storage_verify_total{module="storage",result="ok"} 1`,
+		`kferry_storage_verify_total{module="storage",result="fail"} 1`,
+	} {
+		if !strings.Contains(string(body), line) {
+			t.Errorf("metrics missing line %q in:\n%s", line, body)
+		}
+	}
+}
+
+// TestAdminStatsReportsCapacity 覆盖统计端点字段口径（D276）：容量字节、段总数、
+// 占用段数、登记块数与高水位齐全。
+func TestAdminStatsReportsCapacity(t *testing.T) {
+	s := openAdminStore(t)
+	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	handler := adminMux(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stats status = %d, want 200", rec.Code)
+	}
+	for _, field := range []string{
+		"\"capacity_bytes\"", "\"used_segments\"", "\"total_segments\"",
+		"\"registered_blocks\"", "\"high_water\"",
+	} {
+		if !strings.Contains(rec.Body.String(), field) {
+			t.Errorf("stats body = %q, missing %s", rec.Body.String(), field)
+		}
+	}
+}
+
+// TestAdminStatsMigrationGroup 覆盖统计端点的迁移分组（D282）：注入的统计快照按
+// pushed/retained/failed/skipped 输出，未注入时输出零值。
+func TestAdminStatsMigrationGroup(t *testing.T) {
+	s := openAdminStore(t)
+	tracker := &migrationTracker{}
+	tracker.set(remote.MigrationStats{Pushed: 2, Retained: 1, Failed: 3, Skipped: 4})
+	handler := adminMuxWithMigration(s, "node-1", adminQuietLogger(), tracker.snapshot)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stats status = %d, want 200", rec.Code)
+	}
+	want := `"migration":{"pushed":2,"retained":1,"failed":3,"skipped":4}`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("stats body = %q, missing %s", rec.Body.String(), want)
+	}
+
+	rec = httptest.NewRecorder()
+	adminMux(s, "node-1", adminQuietLogger()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if !strings.Contains(rec.Body.String(), `"migration":{"pushed":0,"retained":0,"failed":0,"skipped":0}`) {
+		t.Errorf("stats body without provider = %q, want zero migration group", rec.Body.String())
+	}
+}
+
+// TestAdminAuthMiddleware 覆盖管理面 token 校验（D283）：auth_required 时无 token
+// 返回 401，带白名单 token 通过。
+func TestAdminAuthMiddleware(t *testing.T) {
+	s := openAdminStore(t)
+	handler := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
+		authRequired: true,
+		verifier:     server.NewTokenVerifier(map[string]string{"token-a": "tenant-a"}),
+	})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("stats without token = %d, want 401", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/stats", nil)
+	req.Header.Set("Authorization", "Bearer token-a")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("stats with token = %d, want 200", rec.Code)
+	}
+}
+
+// TestAdminStatsTenantsGroup 覆盖 /admin/stats 的租户配额行（D285）：账本用量与
+// 配置上限合并，按租户升序输出。
+func TestAdminStatsTenantsGroup(t *testing.T) {
+	s := openAdminStore(t)
+	table := quota.New()
+	if _, err := table.Reserve("tenant-b", "hash-b", 20, 100); err != nil {
+		t.Fatalf("reserve tenant-b: %v", err)
+	}
+	if _, err := table.Reserve("tenant-a", "hash-a", 10, 50); err != nil {
+		t.Fatalf("reserve tenant-a: %v", err)
+	}
+	handler := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
+		tenants: quotaTenantProvider(table, map[string]int64{"tenant-a": 50, "tenant-b": 100, "tenant-c": 0}),
+	})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stats status = %d, want 200", rec.Code)
+	}
+	var got adminStats
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	want := []adminTenantUsage{
+		{Tenant: "tenant-a", UsedBytes: 10, LimitBytes: 50},
+		{Tenant: "tenant-b", UsedBytes: 20, LimitBytes: 100},
+		{Tenant: "tenant-c", UsedBytes: 0, LimitBytes: 0},
+	}
+	if len(got.Tenants) != len(want) {
+		t.Fatalf("tenants = %+v, want %+v", got.Tenants, want)
+	}
+	for i := range want {
+		if got.Tenants[i] != want[i] {
+			t.Errorf("tenants[%d] = %+v, want %+v", i, got.Tenants[i], want[i])
+		}
+	}
+}
+
+// TestAdminVerifyStatuses 覆盖逐块校验端点（D276）：已写块返回 ok，删除后返回 missing。
+func TestAdminVerifyStatuses(t *testing.T) {
+	s := openAdminStore(t)
+	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	handler := adminMux(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"status\":\"ok\"") {
+		t.Fatalf("verify body = %q, want ok", rec.Body.String())
+	}
+
+	if _, ok := s.DropBlock("aa01", segment.ReasonExplicitRelease); !ok {
+		t.Fatal("drop aa01 = false, want true")
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
+	if !strings.Contains(rec.Body.String(), "\"status\":\"missing\"") {
+		t.Errorf("verify after delete = %q, want missing", rec.Body.String())
+	}
+}
+
+// TestAdminRejectsBadMethodAndParams 覆盖管理面路由约束（D276）：未知路径 404，
+// 方法不符 405 并带 Allow，参数错误 400。
+func TestAdminRejectsBadMethodAndParams(t *testing.T) {
+	s := openAdminStore(t)
+	handler := adminMux(s, "node-1", adminQuietLogger())
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/unknown", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("unknown path status = %d, want 404", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/blocks", nil))
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+		t.Errorf("wrong method status = %d Allow = %q, want 405 with GET", rec.Code, rec.Header().Get("Allow"))
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks?limit=abc", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bad limit status = %d, want 400", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/verify", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("missing block_hash status = %d, want 400", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("empty hash status = %d, want 400", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/reset", nil))
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
+		t.Errorf("reset via mux status = %d Allow = %q, want 405 with POST", rec.Code, rec.Header().Get("Allow"))
 	}
 }

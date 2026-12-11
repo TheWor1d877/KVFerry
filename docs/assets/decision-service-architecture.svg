@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1560" height="860" viewBox="0 0 1560 860" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
   <title id="title">决策服务与取回组件架构</title>
-  <desc id="desc">决策服务与形态索引同进程，位于请求路径。取回组件以 KVConnector 挂在引擎副本的调度进程与 worker 进程两侧。取回组件在命中查询里向决策服务发起决策查询，决策服务回动作、块列表与绝对期限；取回完成后经上报接口回填完成时刻与 TTFT。三个决策时机分别是请求到达查表、HBM 逐出保留、会话再活跃升温，各触发一次决策，只管相邻一跳。</desc>
+  <desc id="desc">决策服务与形态索引同进程，位于请求路径。取回组件以 KVConnector 挂在引擎副本的调度进程与 worker 进程两侧。取回组件在命中查询里向决策服务发起决策查询，决策服务回动作、块列表与绝对期限；取回完成后经上报接口回填完成时刻与 TTFT。三个决策时机分别是请求到达查表、HBM 逐出保留、会话再活跃升温，各触发一次决策，只管相邻一跳。存储分本地与远端：本地与引擎同机、不建环，下沉经远端入口按环放置 rf 台；读经入口查首目标，未命中逐个回退。</desc>
   <defs>
     <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4F46E5"/></marker>
     <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
@@ -41,7 +41,7 @@
     <rect x="1208" y="36" width="316" height="460" rx="13" fill="#F6F2FE" stroke="#DDD0F5" stroke-width="1.3"/>
     <rect x="1224" y="50" width="4" height="15" rx="2" fill="#7C3AED"/>
     <text x="1238" y="62" class="zone">④ 存储与传输</text>
-    <text x="1238" y="80" class="zone-sub">块字节 · 期限队列 · 近层与远层</text>
+    <text x="1238" y="80" class="zone-sub">块字节 · 期限队列 · 本地与远端</text>
 
     <rect x="36" y="556" width="1488" height="260" rx="13" fill="#FDF2F8" stroke="#FBCFE8" stroke-width="1.3"/>
     <rect x="52" y="570" width="4" height="15" rx="2" fill="#DB2777"/>
@@ -119,15 +119,16 @@
     <text x="1250" y="210" class="card-body">升温搬运共用通路</text>
 
     <rect x="1232" y="250" width="268" height="108" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
-    <text x="1250" y="278" class="card-title">存储节点</text>
+    <text x="1250" y="278" class="card-title">本地存储 · 与引擎同机</text>
     <text x="1250" y="304" class="card-body">同主机 NVMe 近层</text>
     <text x="1250" y="326" class="card-body">同主机 DRAM 读缓存与写缓冲</text>
-    <text x="1250" y="348" class="card-body">下沉远层按保留决策</text>
+    <text x="1250" y="348" class="card-body">下沉经远端入口按环放置</text>
 
-    <rect x="1232" y="388" width="268" height="84" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
-    <text x="1250" y="416" class="card-title">远端块服务</text>
-    <text x="1250" y="442" class="card-body">远层块集中存放</text>
-    <text x="1250" y="464" class="card-body">升温的来源</text>
+    <rect x="1232" y="382" width="268" height="104" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="1250" y="410" class="card-title">远端存储（入口 + 环）</text>
+    <text x="1250" y="436" class="card-body">任意节点可作入口</text>
+    <text x="1250" y="458" class="card-body">环上取 rf 台，acks ≥ min_ack</text>
+    <text x="1250" y="480" class="card-body">读按首目标，未命中逐个回退</text>
   </g>
 
   <g id="timings">
@@ -142,13 +143,13 @@
     <text x="570" y="642" class="card-title">② HBM 逐出 · 保留</text>
     <text x="570" y="674" class="card-body">触发：KV 从 HBM 逐出，save 回调交块</text>
     <text x="570" y="702" class="card-body">输入：再活跃间隔分布、近层占用</text>
-    <text x="570" y="730" class="card-body">输出：留近层 / 沉远层 / 丢弃</text>
-    <text x="570" y="758" class="card-body">分布不足沉远层；低置信档走保守动作</text>
+    <text x="570" y="730" class="card-body">输出：留本地 / 沉远端 / 丢弃</text>
+    <text x="570" y="758" class="card-body">分布不足沉远端；低置信档走保守动作</text>
 
     <rect x="1040" y="612" width="460" height="180" rx="10" fill="#FFFFFF" stroke="#DB2777" stroke-width="1.2"/>
     <text x="1060" y="642" class="card-title">③ 会话再活跃 · 升温</text>
     <text x="1060" y="674" class="card-body">触发：会话请求到达，判断嵌在决策响应</text>
-    <text x="1060" y="702" class="card-body">动作：远端块搬进同主机 NVMe 近层</text>
+    <text x="1060" y="702" class="card-body">动作：远端存储块经入口搬进本地存储</text>
     <text x="1060" y="730" class="card-body">闸门：收益大于搬运耗时一半才搬</text>
     <text x="1060" y="758" class="card-body">落空中止，记误判与浪费字节</text>
   </g>

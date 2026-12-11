@@ -124,8 +124,9 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 		TraceID:    traceID,
 		NodeID:     s.deps.NodeID,
 		Result:     lookupResult(hit, miss),
-		Hit:        hit,
-		Miss:       miss,
+		Count:      int64(len(hashes)),
+		Found:      hit,
+		Missing:    miss,
 		DurationMs: time.Since(start).Milliseconds(),
 	}
 	if s.deps.Staging {
@@ -136,8 +137,8 @@ func (s *Server) LookupBlocks(ctx context.Context, req *api.LookupBlocksRequest)
 			fields.Reason = "staging_deferred"
 		}
 	}
-	// 一次查询只打一条：只记命中、未命中与暂存水位，块哈希列表与块内容不进日志（D57）。
-	s.log.Info("lookupblocks returned", fields)
+	// 一次查询只打一条：记总块数、命中、未命中与暂存水位，块哈希列表与块内容不进日志（D279）。
+	s.log.Info("lookup batch", fields)
 
 	// 直读命中打点（D246）：本次查询存在加 pin 的直读命中段才打，blocks 记本次
 	// 加 pin 的命中段数。

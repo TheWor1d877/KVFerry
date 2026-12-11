@@ -92,7 +92,13 @@ def apply_results(
 class GrpcLookupClient(LookupClient):
     """基于 gRPC channel 的批量查询客户端。"""
 
-    def __init__(self, channel: grpc.Channel, timeout_ms: int = 500) -> None:
+    def __init__(
+        self,
+        channel: grpc.Channel,
+        timeout_ms: int = 500,
+        metadata: Sequence[tuple[str, str]] | None = None,
+    ) -> None:
+        self._metadata = tuple(metadata or ())
         self._stub = channel.unary_unary(
             "/kvferry.storage.v1.BlockStore/LookupBlocks",
             request_serializer=storage_pb2.LookupBlocksRequest.SerializeToString,
@@ -102,7 +108,10 @@ class GrpcLookupClient(LookupClient):
 
     def _grpc_call(self, block_hashes: list[str], timeout: float) -> list[LookupResult]:
         request = storage_pb2.LookupBlocksRequest(block_hashes=block_hashes)
-        response = self._stub(request, timeout=timeout)
+        if self._metadata:
+            response = self._stub(request, timeout=timeout, metadata=self._metadata)
+        else:
+            response = self._stub(request, timeout=timeout)
         return [
             LookupResult(
                 block_hash=entry.block_hash,

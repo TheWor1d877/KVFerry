@@ -6,9 +6,13 @@
 # 输出即 save-env-configmap.yaml），改口径时重新生成两侧并跑
 #   python3 scripts/gen_model_spec.py --verify-deploy
 # 校验仓库清单口径一致，改容器启动参数时同步改本文件。
-# kv-transfer-config.json 是 vLLM --kv-transfer-config 的内容，source_node 写
-# 占位符，Pod 内 initContainer 按向下 API 的 Pod 名替换（D220）；写块通路七键
-# 不经该文件，由 KVFERRY_* 环境变量注入（D221）。
+# kv-transfer-config.json 是 vLLM --kv-transfer-config 的内容，source_node 与
+# storage_addr 写占位符，Pod 内 initContainer 按向下 API 的 Pod 名与节点地址
+# 替换（D220）；写块通路七键不经该文件，由 KVFERRY_* 环境变量注入（D221）。
+# 存储安全四项（D283）由 kvferry-engine-storage-auth Secret 提供：Secret 可选，
+# 挂载到 /etc/kvferry/storage-auth，键为 token、ca.crt、client.crt、client.key；
+# 部署时把 token 写进 storage_token，把文件路径写进 storage_tls_* 三项。
+# 四项全空时走明文通道且不带 token，storage_daemonset 保持明文缺省。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -26,9 +30,13 @@ data:
       "kv_role": "kv_consumer",
       "kv_load_failure_policy": "recompute",
       "kv_connector_extra_config": {
-        "storage_addr": "10.0.0.11:9100",
+        "storage_addr": "__STORAGE_ADDR__",
         "decision_addr": "kvferry-decision.kvferry.svc.cluster.local:9200",
         "source_node": "__SOURCE_NODE__",
-        "recv_buffer_mib": 2048
+        "recv_buffer_mib": 2048,
+        "storage_token": "",
+        "storage_tls_ca_file": "",
+        "storage_tls_cert_file": "",
+        "storage_tls_key_file": ""
       }
     }

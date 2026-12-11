@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -367,6 +368,13 @@ func TestResyncEventTriggersFullRereportFlow(t *testing.T) {
 	if _, ok := ix.Lookup("node-1", "hash-a"); !ok {
 		t.Fatal("event during resync must not update registration")
 	}
+	// 重报期间新登记事件同样不进索引，等全量重报清位（D47）。
+	if got := send(index.KindRegister, 7, "hash-stale", false); got != 7 {
+		t.Fatalf("ack 7 = %d, want 7", got)
+	}
+	if _, ok := ix.Lookup("node-1", "hash-stale"); ok {
+		t.Fatal("register during resync must not enter the index")
+	}
 
 	// 下一次心跳响应携带全量重报请求（D47）。
 	resp, err := client.Heartbeat(ctx, &api.HeartbeatRequest{NodeId: "node-1", ShardIndex: 0, ShardTotal: 1})
@@ -392,6 +400,10 @@ func TestResyncEventTriggersFullRereportFlow(t *testing.T) {
 	}
 	if ap.Resync("node-1") {
 		t.Fatal("resync must be cleared after full rereport completed")
+	}
+	// 集合与重报清单一致，resync 期间的新登记与旧登记都不留（D47、D280）。
+	if got, want := ix.Hashes("node-1"), []string{"hash-a", "hash-b"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("hashes = %v, want %v after full rereport", got, want)
 	}
 
 	// 命中查询恢复，登记以重报清单为准（D51）。

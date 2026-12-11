@@ -234,6 +234,56 @@ func (FetchFailureKind) EnumDescriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{3}
 }
 
+// D262、D263、D264：段动作两值，取回或重算。
+type SegmentAction int32
+
+const (
+	SegmentAction_SEGMENT_ACTION_UNSPECIFIED SegmentAction = 0
+	SegmentAction_SEGMENT_ACTION_RETRIEVE    SegmentAction = 1 // 取回
+	SegmentAction_SEGMENT_ACTION_RECOMPUTE   SegmentAction = 2 // 重算
+)
+
+// Enum value maps for SegmentAction.
+var (
+	SegmentAction_name = map[int32]string{
+		0: "SEGMENT_ACTION_UNSPECIFIED",
+		1: "SEGMENT_ACTION_RETRIEVE",
+		2: "SEGMENT_ACTION_RECOMPUTE",
+	}
+	SegmentAction_value = map[string]int32{
+		"SEGMENT_ACTION_UNSPECIFIED": 0,
+		"SEGMENT_ACTION_RETRIEVE":    1,
+		"SEGMENT_ACTION_RECOMPUTE":   2,
+	}
+)
+
+func (x SegmentAction) Enum() *SegmentAction {
+	p := new(SegmentAction)
+	*p = x
+	return p
+}
+
+func (x SegmentAction) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SegmentAction) Descriptor() protoreflect.EnumDescriptor {
+	return file_decision_proto_enumTypes[4].Descriptor()
+}
+
+func (SegmentAction) Type() protoreflect.EnumType {
+	return &file_decision_proto_enumTypes[4]
+}
+
+func (x SegmentAction) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SegmentAction.Descriptor instead.
+func (SegmentAction) EnumDescriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{4}
+}
+
 // D129：保留动作三值（D76）：留近层跳过驱逐、沉远层触发下沉、丢弃放行驱逐。
 type RetentionAction int32
 
@@ -271,11 +321,11 @@ func (x RetentionAction) String() string {
 }
 
 func (RetentionAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_decision_proto_enumTypes[4].Descriptor()
+	return file_decision_proto_enumTypes[5].Descriptor()
 }
 
 func (RetentionAction) Type() protoreflect.EnumType {
-	return &file_decision_proto_enumTypes[4]
+	return &file_decision_proto_enumTypes[5]
 }
 
 func (x RetentionAction) Number() protoreflect.EnumNumber {
@@ -284,7 +334,7 @@ func (x RetentionAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RetentionAction.Descriptor instead.
 func (RetentionAction) EnumDescriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{4}
+	return file_decision_proto_rawDescGZIP(), []int{5}
 }
 
 // D129：保留决策置信档三值（D78）：低档走保守动作块沉远层且不升温，高档限
@@ -325,11 +375,11 @@ func (x RetentionConfidence) String() string {
 }
 
 func (RetentionConfidence) Descriptor() protoreflect.EnumDescriptor {
-	return file_decision_proto_enumTypes[5].Descriptor()
+	return file_decision_proto_enumTypes[6].Descriptor()
 }
 
 func (RetentionConfidence) Type() protoreflect.EnumType {
-	return &file_decision_proto_enumTypes[5]
+	return &file_decision_proto_enumTypes[6]
 }
 
 func (x RetentionConfidence) Number() protoreflect.EnumNumber {
@@ -338,7 +388,7 @@ func (x RetentionConfidence) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RetentionConfidence.Descriptor instead.
 func (RetentionConfidence) EnumDescriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{5}
+	return file_decision_proto_rawDescGZIP(), []int{6}
 }
 
 // D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
@@ -517,6 +567,144 @@ func (x *LayerBlocks) GetBlocks() []*BlockEntry {
 	return nil
 }
 
+// D264：段范围，块号为前缀内绝对块号，block_count 为正整数。
+type SegmentRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StartBlock    int64                  `protobuf:"varint,1,opt,name=start_block,json=startBlock,proto3" json:"start_block,omitempty"` // D264：段起始块号
+	BlockCount    int64                  `protobuf:"varint,2,opt,name=block_count,json=blockCount,proto3" json:"block_count,omitempty"` // D264：段内连续块数
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SegmentRange) Reset() {
+	*x = SegmentRange{}
+	mi := &file_decision_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SegmentRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SegmentRange) ProtoMessage() {}
+
+func (x *SegmentRange) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SegmentRange.ProtoReflect.Descriptor instead.
+func (*SegmentRange) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *SegmentRange) GetStartBlock() int64 {
+	if x != nil {
+		return x.StartBlock
+	}
+	return 0
+}
+
+func (x *SegmentRange) GetBlockCount() int64 {
+	if x != nil {
+		return x.BlockCount
+	}
+	return 0
+}
+
+// D264：单段决策，段动作、绝对期限、来源层与位图版本。
+type SegmentDecision struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StartBlock    int64                  `protobuf:"varint,1,opt,name=start_block,json=startBlock,proto3" json:"start_block,omitempty"`              // D264：段起始块号
+	BlockCount    int64                  `protobuf:"varint,2,opt,name=block_count,json=blockCount,proto3" json:"block_count,omitempty"`              // D264：段块数
+	Action        SegmentAction          `protobuf:"varint,3,opt,name=action,proto3,enum=kvferry.decision.v1.SegmentAction" json:"action,omitempty"` // D264：取回或重算
+	DeadlineMs    int64                  `protobuf:"varint,4,opt,name=deadline_ms,json=deadlineMs,proto3" json:"deadline_ms,omitempty"`              // D264：绝对单调毫秒，重算段为 0
+	Layer         string                 `protobuf:"bytes,5,opt,name=layer,proto3" json:"layer,omitempty"`                                           // D264：来源层，local 或 remote
+	BitmapVersion uint64                 `protobuf:"varint,6,opt,name=bitmap_version,json=bitmapVersion,proto3" json:"bitmap_version,omitempty"`     // D264：回显请求版本
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SegmentDecision) Reset() {
+	*x = SegmentDecision{}
+	mi := &file_decision_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SegmentDecision) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SegmentDecision) ProtoMessage() {}
+
+func (x *SegmentDecision) ProtoReflect() protoreflect.Message {
+	mi := &file_decision_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SegmentDecision.ProtoReflect.Descriptor instead.
+func (*SegmentDecision) Descriptor() ([]byte, []int) {
+	return file_decision_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *SegmentDecision) GetStartBlock() int64 {
+	if x != nil {
+		return x.StartBlock
+	}
+	return 0
+}
+
+func (x *SegmentDecision) GetBlockCount() int64 {
+	if x != nil {
+		return x.BlockCount
+	}
+	return 0
+}
+
+func (x *SegmentDecision) GetAction() SegmentAction {
+	if x != nil {
+		return x.Action
+	}
+	return SegmentAction_SEGMENT_ACTION_UNSPECIFIED
+}
+
+func (x *SegmentDecision) GetDeadlineMs() int64 {
+	if x != nil {
+		return x.DeadlineMs
+	}
+	return 0
+}
+
+func (x *SegmentDecision) GetLayer() string {
+	if x != nil {
+		return x.Layer
+	}
+	return ""
+}
+
+func (x *SegmentDecision) GetBitmapVersion() uint64 {
+	if x != nil {
+		return x.BitmapVersion
+	}
+	return 0
+}
+
 // D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
 // 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
 // 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
@@ -525,7 +713,8 @@ func (x *LayerBlocks) GetBlocks() []*BlockEntry {
 // 0 表示 prefill 未推进（D110）。副本标识用于档位读数取槽（D117），空标识按满额缺省
 // （D116）。在途取回的窗口聚合搬运速率随请求携带（D88 快照随查询携带、D100 窗口实测
 // 口径）：速率窗口记录全部请求的聚合搬运速率，0 表示无数据或无在途传输，决策侧按
-// 表行稳态带宽换算成在途占用比例进取回账（D173）。
+// 表行稳态带宽换算成在途占用比例进取回账（D173）。命中位图与段范围随请求携带
+// （D262、D263）：位图第 i 位对应前缀块 i，字节内低位在前；段范围按起始块号升序。
 type DecisionQueryRequest struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	TraceId            string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
@@ -543,13 +732,17 @@ type DecisionQueryRequest struct {
 	LastLayerNo        int64                  `protobuf:"varint,13,opt,name=last_layer_no,json=lastLayerNo,proto3" json:"last_layer_no,omitempty"`                                    // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
 	LastStepP50Ms      float64                `protobuf:"fixed64,14,opt,name=last_step_p50_ms,json=lastStepP50Ms,proto3" json:"last_step_p50_ms,omitempty"`                           // D136：近期 decode 步时间 p50，毫秒小数，0 表示无 p50 样本
 	InflightBytesPerMs int64                  `protobuf:"varint,15,opt,name=inflight_bytes_per_ms,json=inflightBytesPerMs,proto3" json:"inflight_bytes_per_ms,omitempty"`             // 在途取回的窗口聚合搬运速率，字节/毫秒；0 表示无数据或无在途传输
+	HitBitmap          []byte                 `protobuf:"bytes,16,opt,name=hit_bitmap,json=hitBitmap,proto3" json:"hit_bitmap,omitempty"`                                             // D262：命中位图，第 i 位对应前缀块 i，长度 ceil(bitmap_blocks/8)
+	BitmapBlocks       int64                  `protobuf:"varint,17,opt,name=bitmap_blocks,json=bitmapBlocks,proto3" json:"bitmap_blocks,omitempty"`                                   // D262：本次扫描的前缀块数，非负
+	BitmapVersion      uint64                 `protobuf:"varint,18,opt,name=bitmap_version,json=bitmapVersion,proto3" json:"bitmap_version,omitempty"`                                // D262：位图版本，成功扫描递增，失败为 0
+	Segments           []*SegmentRange        `protobuf:"bytes,19,rep,name=segments,proto3" json:"segments,omitempty"`                                                                // D263：驻留段范围，按起始块号升序、段间不重叠
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
 
 func (x *DecisionQueryRequest) Reset() {
 	*x = DecisionQueryRequest{}
-	mi := &file_decision_proto_msgTypes[3]
+	mi := &file_decision_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -561,7 +754,7 @@ func (x *DecisionQueryRequest) String() string {
 func (*DecisionQueryRequest) ProtoMessage() {}
 
 func (x *DecisionQueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[3]
+	mi := &file_decision_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -574,7 +767,7 @@ func (x *DecisionQueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecisionQueryRequest.ProtoReflect.Descriptor instead.
 func (*DecisionQueryRequest) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{3}
+	return file_decision_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *DecisionQueryRequest) GetTraceId() string {
@@ -682,6 +875,34 @@ func (x *DecisionQueryRequest) GetInflightBytesPerMs() int64 {
 	return 0
 }
 
+func (x *DecisionQueryRequest) GetHitBitmap() []byte {
+	if x != nil {
+		return x.HitBitmap
+	}
+	return nil
+}
+
+func (x *DecisionQueryRequest) GetBitmapBlocks() int64 {
+	if x != nil {
+		return x.BitmapBlocks
+	}
+	return 0
+}
+
+func (x *DecisionQueryRequest) GetBitmapVersion() uint64 {
+	if x != nil {
+		return x.BitmapVersion
+	}
+	return 0
+}
+
+func (x *DecisionQueryRequest) GetSegments() []*SegmentRange {
+	if x != nil {
+		return x.Segments
+	}
+	return nil
+}
+
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
 // 每块块期限由 BlockEntry 承载（D68、R54），原因仅在重算时取块期限不足或算术判重算，
 // 取回与不可取回为空。
@@ -694,13 +915,14 @@ type DecisionQueryResponse struct {
 	HitDepth      int64                  `protobuf:"varint,5,opt,name=hit_depth,json=hitDepth,proto3" json:"hit_depth,omitempty"`              // D67：命中块数，登记哈希与请求前缀链的交集块数，进账口径（D89 未登记哈希不进账）
 	RetrieveSec   float64                `protobuf:"fixed64,6,opt,name=retrieve_sec,json=retrieveSec,proto3" json:"retrieve_sec,omitempty"`    // D84：本次仲裁的取回估计耗时，随响应携带供决策记录
 	RecomputeSec  float64                `protobuf:"fixed64,7,opt,name=recompute_sec,json=recomputeSec,proto3" json:"recompute_sec,omitempty"` // D84：本次仲裁的重算估计耗时，随响应携带供决策记录
+	Segments      []*SegmentDecision     `protobuf:"bytes,8,rep,name=segments,proto3" json:"segments,omitempty"`                               // D264：段级动作、期限、来源层与版本，缺失段不出现
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DecisionQueryResponse) Reset() {
 	*x = DecisionQueryResponse{}
-	mi := &file_decision_proto_msgTypes[4]
+	mi := &file_decision_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -712,7 +934,7 @@ func (x *DecisionQueryResponse) String() string {
 func (*DecisionQueryResponse) ProtoMessage() {}
 
 func (x *DecisionQueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[4]
+	mi := &file_decision_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -725,7 +947,7 @@ func (x *DecisionQueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecisionQueryResponse.ProtoReflect.Descriptor instead.
 func (*DecisionQueryResponse) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{4}
+	return file_decision_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *DecisionQueryResponse) GetAction() DecisionAction {
@@ -777,6 +999,13 @@ func (x *DecisionQueryResponse) GetRecomputeSec() float64 {
 	return 0
 }
 
+func (x *DecisionQueryResponse) GetSegments() []*SegmentDecision {
+	if x != nil {
+		return x.Segments
+	}
+	return nil
+}
+
 // D85、D107、R54、D128：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回
 // 产出标记，时刻取单调时钟毫秒，产出标记真值表示完成块集合非空（D107）。取回
 // 结果成败随报文携带（D85），失败时 completed_ms 为终态时刻；未携带按旧口径
@@ -795,7 +1024,7 @@ type ReportCompletionRequest struct {
 
 func (x *ReportCompletionRequest) Reset() {
 	*x = ReportCompletionRequest{}
-	mi := &file_decision_proto_msgTypes[5]
+	mi := &file_decision_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -807,7 +1036,7 @@ func (x *ReportCompletionRequest) String() string {
 func (*ReportCompletionRequest) ProtoMessage() {}
 
 func (x *ReportCompletionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[5]
+	mi := &file_decision_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -820,7 +1049,7 @@ func (x *ReportCompletionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCompletionRequest.ProtoReflect.Descriptor instead.
 func (*ReportCompletionRequest) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{5}
+	return file_decision_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ReportCompletionRequest) GetRequestId() string {
@@ -875,7 +1104,7 @@ type ReportCompletionResponse struct {
 
 func (x *ReportCompletionResponse) Reset() {
 	*x = ReportCompletionResponse{}
-	mi := &file_decision_proto_msgTypes[6]
+	mi := &file_decision_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -887,7 +1116,7 @@ func (x *ReportCompletionResponse) String() string {
 func (*ReportCompletionResponse) ProtoMessage() {}
 
 func (x *ReportCompletionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[6]
+	mi := &file_decision_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -900,7 +1129,7 @@ func (x *ReportCompletionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCompletionResponse.ProtoReflect.Descriptor instead.
 func (*ReportCompletionResponse) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{6}
+	return file_decision_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ReportCompletionResponse) GetAccepted() bool {
@@ -924,7 +1153,7 @@ type ReportGearRequest struct {
 
 func (x *ReportGearRequest) Reset() {
 	*x = ReportGearRequest{}
-	mi := &file_decision_proto_msgTypes[7]
+	mi := &file_decision_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -936,7 +1165,7 @@ func (x *ReportGearRequest) String() string {
 func (*ReportGearRequest) ProtoMessage() {}
 
 func (x *ReportGearRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[7]
+	mi := &file_decision_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -949,7 +1178,7 @@ func (x *ReportGearRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportGearRequest.ProtoReflect.Descriptor instead.
 func (*ReportGearRequest) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{7}
+	return file_decision_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ReportGearRequest) GetReplicaId() string {
@@ -997,7 +1226,7 @@ type ReportGearResponse struct {
 
 func (x *ReportGearResponse) Reset() {
 	*x = ReportGearResponse{}
-	mi := &file_decision_proto_msgTypes[8]
+	mi := &file_decision_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1009,7 +1238,7 @@ func (x *ReportGearResponse) String() string {
 func (*ReportGearResponse) ProtoMessage() {}
 
 func (x *ReportGearResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[8]
+	mi := &file_decision_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1022,7 +1251,7 @@ func (x *ReportGearResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportGearResponse.ProtoReflect.Descriptor instead.
 func (*ReportGearResponse) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{8}
+	return file_decision_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ReportGearResponse) GetAccepted() bool {
@@ -1045,7 +1274,7 @@ type ReportProbeDriftRequest struct {
 
 func (x *ReportProbeDriftRequest) Reset() {
 	*x = ReportProbeDriftRequest{}
-	mi := &file_decision_proto_msgTypes[9]
+	mi := &file_decision_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1057,7 +1286,7 @@ func (x *ReportProbeDriftRequest) String() string {
 func (*ReportProbeDriftRequest) ProtoMessage() {}
 
 func (x *ReportProbeDriftRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[9]
+	mi := &file_decision_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1070,7 +1299,7 @@ func (x *ReportProbeDriftRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportProbeDriftRequest.ProtoReflect.Descriptor instead.
 func (*ReportProbeDriftRequest) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{9}
+	return file_decision_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ReportProbeDriftRequest) GetProbePath() string {
@@ -1111,7 +1340,7 @@ type ReportProbeDriftResponse struct {
 
 func (x *ReportProbeDriftResponse) Reset() {
 	*x = ReportProbeDriftResponse{}
-	mi := &file_decision_proto_msgTypes[10]
+	mi := &file_decision_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1123,7 +1352,7 @@ func (x *ReportProbeDriftResponse) String() string {
 func (*ReportProbeDriftResponse) ProtoMessage() {}
 
 func (x *ReportProbeDriftResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[10]
+	mi := &file_decision_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1136,7 +1365,7 @@ func (x *ReportProbeDriftResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportProbeDriftResponse.ProtoReflect.Descriptor instead.
 func (*ReportProbeDriftResponse) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{10}
+	return file_decision_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ReportProbeDriftResponse) GetAccepted() bool {
@@ -1161,7 +1390,7 @@ type RetentionQueryRequest struct {
 
 func (x *RetentionQueryRequest) Reset() {
 	*x = RetentionQueryRequest{}
-	mi := &file_decision_proto_msgTypes[11]
+	mi := &file_decision_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1173,7 +1402,7 @@ func (x *RetentionQueryRequest) String() string {
 func (*RetentionQueryRequest) ProtoMessage() {}
 
 func (x *RetentionQueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[11]
+	mi := &file_decision_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1186,7 +1415,7 @@ func (x *RetentionQueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetentionQueryRequest.ProtoReflect.Descriptor instead.
 func (*RetentionQueryRequest) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{11}
+	return file_decision_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RetentionQueryRequest) GetTraceId() string {
@@ -1231,7 +1460,7 @@ type RetentionDirective struct {
 
 func (x *RetentionDirective) Reset() {
 	*x = RetentionDirective{}
-	mi := &file_decision_proto_msgTypes[12]
+	mi := &file_decision_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1243,7 +1472,7 @@ func (x *RetentionDirective) String() string {
 func (*RetentionDirective) ProtoMessage() {}
 
 func (x *RetentionDirective) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[12]
+	mi := &file_decision_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1256,7 +1485,7 @@ func (x *RetentionDirective) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetentionDirective.ProtoReflect.Descriptor instead.
 func (*RetentionDirective) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{12}
+	return file_decision_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RetentionDirective) GetBlockHash() string {
@@ -1298,7 +1527,7 @@ type RetentionQueryResponse struct {
 
 func (x *RetentionQueryResponse) Reset() {
 	*x = RetentionQueryResponse{}
-	mi := &file_decision_proto_msgTypes[13]
+	mi := &file_decision_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1310,7 +1539,7 @@ func (x *RetentionQueryResponse) String() string {
 func (*RetentionQueryResponse) ProtoMessage() {}
 
 func (x *RetentionQueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_decision_proto_msgTypes[13]
+	mi := &file_decision_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1323,7 +1552,7 @@ func (x *RetentionQueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetentionQueryResponse.ProtoReflect.Descriptor instead.
 func (*RetentionQueryResponse) Descriptor() ([]byte, []int) {
-	return file_decision_proto_rawDescGZIP(), []int{13}
+	return file_decision_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *RetentionQueryResponse) GetDirectives() []*RetentionDirective {
@@ -1352,7 +1581,22 @@ const file_decision_proto_rawDesc = "" +
 	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
-	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"\xe4\x04\n" +
+	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"P\n" +
+	"\fSegmentRange\x12\x1f\n" +
+	"\vstart_block\x18\x01 \x01(\x03R\n" +
+	"startBlock\x12\x1f\n" +
+	"\vblock_count\x18\x02 \x01(\x03R\n" +
+	"blockCount\"\xed\x01\n" +
+	"\x0fSegmentDecision\x12\x1f\n" +
+	"\vstart_block\x18\x01 \x01(\x03R\n" +
+	"startBlock\x12\x1f\n" +
+	"\vblock_count\x18\x02 \x01(\x03R\n" +
+	"blockCount\x12:\n" +
+	"\x06action\x18\x03 \x01(\x0e2\".kvferry.decision.v1.SegmentActionR\x06action\x12\x1f\n" +
+	"\vdeadline_ms\x18\x04 \x01(\x03R\n" +
+	"deadlineMs\x12\x14\n" +
+	"\x05layer\x18\x05 \x01(\tR\x05layer\x12%\n" +
+	"\x0ebitmap_version\x18\x06 \x01(\x04R\rbitmapVersion\"\x8e\x06\n" +
 	"\x14DecisionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
@@ -1372,7 +1616,12 @@ const file_decision_proto_rawDesc = "" +
 	"must_fetch\x18\f \x01(\bR\tmustFetch\x12\"\n" +
 	"\rlast_layer_no\x18\r \x01(\x03R\vlastLayerNo\x12'\n" +
 	"\x10last_step_p50_ms\x18\x0e \x01(\x01R\rlastStepP50Ms\x121\n" +
-	"\x15inflight_bytes_per_ms\x18\x0f \x01(\x03R\x12inflightBytesPerMs\"\xd6\x02\n" +
+	"\x15inflight_bytes_per_ms\x18\x0f \x01(\x03R\x12inflightBytesPerMs\x12\x1d\n" +
+	"\n" +
+	"hit_bitmap\x18\x10 \x01(\fR\thitBitmap\x12#\n" +
+	"\rbitmap_blocks\x18\x11 \x01(\x03R\fbitmapBlocks\x12%\n" +
+	"\x0ebitmap_version\x18\x12 \x01(\x04R\rbitmapVersion\x12=\n" +
+	"\bsegments\x18\x13 \x03(\v2!.kvferry.decision.v1.SegmentRangeR\bsegments\"\x98\x03\n" +
 	"\x15DecisionQueryResponse\x12;\n" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +
@@ -1380,7 +1629,8 @@ const file_decision_proto_rawDesc = "" +
 	"\x06warmup\x18\x04 \x03(\v2&.kvferry.decision.v1.WarmupInstructionR\x06warmup\x12\x1b\n" +
 	"\thit_depth\x18\x05 \x01(\x03R\bhitDepth\x12!\n" +
 	"\fretrieve_sec\x18\x06 \x01(\x01R\vretrieveSec\x12#\n" +
-	"\rrecompute_sec\x18\a \x01(\x01R\frecomputeSec\"\xa9\x02\n" +
+	"\rrecompute_sec\x18\a \x01(\x01R\frecomputeSec\x12@\n" +
+	"\bsegments\x18\b \x03(\v2$.kvferry.decision.v1.SegmentDecisionR\bsegments\"\xa9\x02\n" +
 	"\x17ReportCompletionRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +
@@ -1446,7 +1696,11 @@ const file_decision_proto_rawDesc = "" +
 	"\"FETCH_FAILURE_KIND_DEADLINE_MISSED\x10\x01\x12%\n" +
 	"!FETCH_FAILURE_KIND_BINDING_FAILED\x10\x02\x12+\n" +
 	"'FETCH_FAILURE_KIND_WORKER_REPORT_FAILED\x10\x03\x12\x1c\n" +
-	"\x18FETCH_FAILURE_KIND_OTHER\x10\x04*\x91\x01\n" +
+	"\x18FETCH_FAILURE_KIND_OTHER\x10\x04*j\n" +
+	"\rSegmentAction\x12\x1e\n" +
+	"\x1aSEGMENT_ACTION_UNSPECIFIED\x10\x00\x12\x1b\n" +
+	"\x17SEGMENT_ACTION_RETRIEVE\x10\x01\x12\x1c\n" +
+	"\x18SEGMENT_ACTION_RECOMPUTE\x10\x02*\x91\x01\n" +
 	"\x0fRetentionAction\x12 \n" +
 	"\x1cRETENTION_ACTION_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bRETENTION_ACTION_KEEP_LOCAL\x10\x01\x12 \n" +
@@ -1477,59 +1731,65 @@ func file_decision_proto_rawDescGZIP() []byte {
 	return file_decision_proto_rawDescData
 }
 
-var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_decision_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_decision_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_decision_proto_goTypes = []any{
 	(DecisionAction)(0),              // 0: kvferry.decision.v1.DecisionAction
 	(ForceAction)(0),                 // 1: kvferry.decision.v1.ForceAction
 	(FetchStatus)(0),                 // 2: kvferry.decision.v1.FetchStatus
 	(FetchFailureKind)(0),            // 3: kvferry.decision.v1.FetchFailureKind
-	(RetentionAction)(0),             // 4: kvferry.decision.v1.RetentionAction
-	(RetentionConfidence)(0),         // 5: kvferry.decision.v1.RetentionConfidence
-	(*WarmupInstruction)(nil),        // 6: kvferry.decision.v1.WarmupInstruction
-	(*BlockEntry)(nil),               // 7: kvferry.decision.v1.BlockEntry
-	(*LayerBlocks)(nil),              // 8: kvferry.decision.v1.LayerBlocks
-	(*DecisionQueryRequest)(nil),     // 9: kvferry.decision.v1.DecisionQueryRequest
-	(*DecisionQueryResponse)(nil),    // 10: kvferry.decision.v1.DecisionQueryResponse
-	(*ReportCompletionRequest)(nil),  // 11: kvferry.decision.v1.ReportCompletionRequest
-	(*ReportCompletionResponse)(nil), // 12: kvferry.decision.v1.ReportCompletionResponse
-	(*ReportGearRequest)(nil),        // 13: kvferry.decision.v1.ReportGearRequest
-	(*ReportGearResponse)(nil),       // 14: kvferry.decision.v1.ReportGearResponse
-	(*ReportProbeDriftRequest)(nil),  // 15: kvferry.decision.v1.ReportProbeDriftRequest
-	(*ReportProbeDriftResponse)(nil), // 16: kvferry.decision.v1.ReportProbeDriftResponse
-	(*RetentionQueryRequest)(nil),    // 17: kvferry.decision.v1.RetentionQueryRequest
-	(*RetentionDirective)(nil),       // 18: kvferry.decision.v1.RetentionDirective
-	(*RetentionQueryResponse)(nil),   // 19: kvferry.decision.v1.RetentionQueryResponse
-	(api.BlockLayer)(0),              // 20: kvferry.storage.v1.BlockLayer
+	(SegmentAction)(0),               // 4: kvferry.decision.v1.SegmentAction
+	(RetentionAction)(0),             // 5: kvferry.decision.v1.RetentionAction
+	(RetentionConfidence)(0),         // 6: kvferry.decision.v1.RetentionConfidence
+	(*WarmupInstruction)(nil),        // 7: kvferry.decision.v1.WarmupInstruction
+	(*BlockEntry)(nil),               // 8: kvferry.decision.v1.BlockEntry
+	(*LayerBlocks)(nil),              // 9: kvferry.decision.v1.LayerBlocks
+	(*SegmentRange)(nil),             // 10: kvferry.decision.v1.SegmentRange
+	(*SegmentDecision)(nil),          // 11: kvferry.decision.v1.SegmentDecision
+	(*DecisionQueryRequest)(nil),     // 12: kvferry.decision.v1.DecisionQueryRequest
+	(*DecisionQueryResponse)(nil),    // 13: kvferry.decision.v1.DecisionQueryResponse
+	(*ReportCompletionRequest)(nil),  // 14: kvferry.decision.v1.ReportCompletionRequest
+	(*ReportCompletionResponse)(nil), // 15: kvferry.decision.v1.ReportCompletionResponse
+	(*ReportGearRequest)(nil),        // 16: kvferry.decision.v1.ReportGearRequest
+	(*ReportGearResponse)(nil),       // 17: kvferry.decision.v1.ReportGearResponse
+	(*ReportProbeDriftRequest)(nil),  // 18: kvferry.decision.v1.ReportProbeDriftRequest
+	(*ReportProbeDriftResponse)(nil), // 19: kvferry.decision.v1.ReportProbeDriftResponse
+	(*RetentionQueryRequest)(nil),    // 20: kvferry.decision.v1.RetentionQueryRequest
+	(*RetentionDirective)(nil),       // 21: kvferry.decision.v1.RetentionDirective
+	(*RetentionQueryResponse)(nil),   // 22: kvferry.decision.v1.RetentionQueryResponse
+	(api.BlockLayer)(0),              // 23: kvferry.storage.v1.BlockLayer
 }
 var file_decision_proto_depIdxs = []int32{
-	20, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
-	7,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
-	1,  // 2: kvferry.decision.v1.DecisionQueryRequest.force_action:type_name -> kvferry.decision.v1.ForceAction
-	0,  // 3: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
-	8,  // 4: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
-	6,  // 5: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
-	2,  // 6: kvferry.decision.v1.ReportCompletionRequest.fetch_status:type_name -> kvferry.decision.v1.FetchStatus
-	3,  // 7: kvferry.decision.v1.ReportCompletionRequest.fetch_failure_kind:type_name -> kvferry.decision.v1.FetchFailureKind
-	4,  // 8: kvferry.decision.v1.RetentionDirective.action:type_name -> kvferry.decision.v1.RetentionAction
-	5,  // 9: kvferry.decision.v1.RetentionDirective.confidence:type_name -> kvferry.decision.v1.RetentionConfidence
-	20, // 10: kvferry.decision.v1.RetentionDirective.layer:type_name -> kvferry.storage.v1.BlockLayer
-	18, // 11: kvferry.decision.v1.RetentionQueryResponse.directives:type_name -> kvferry.decision.v1.RetentionDirective
-	9,  // 12: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
-	11, // 13: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
-	13, // 14: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
-	15, // 15: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:input_type -> kvferry.decision.v1.ReportProbeDriftRequest
-	17, // 16: kvferry.decision.v1.DecisionQuery.QueryRetention:input_type -> kvferry.decision.v1.RetentionQueryRequest
-	10, // 17: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
-	12, // 18: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
-	14, // 19: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
-	16, // 20: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:output_type -> kvferry.decision.v1.ReportProbeDriftResponse
-	19, // 21: kvferry.decision.v1.DecisionQuery.QueryRetention:output_type -> kvferry.decision.v1.RetentionQueryResponse
-	17, // [17:22] is the sub-list for method output_type
-	12, // [12:17] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	23, // 0: kvferry.decision.v1.LayerBlocks.layer:type_name -> kvferry.storage.v1.BlockLayer
+	8,  // 1: kvferry.decision.v1.LayerBlocks.blocks:type_name -> kvferry.decision.v1.BlockEntry
+	4,  // 2: kvferry.decision.v1.SegmentDecision.action:type_name -> kvferry.decision.v1.SegmentAction
+	1,  // 3: kvferry.decision.v1.DecisionQueryRequest.force_action:type_name -> kvferry.decision.v1.ForceAction
+	10, // 4: kvferry.decision.v1.DecisionQueryRequest.segments:type_name -> kvferry.decision.v1.SegmentRange
+	0,  // 5: kvferry.decision.v1.DecisionQueryResponse.action:type_name -> kvferry.decision.v1.DecisionAction
+	9,  // 6: kvferry.decision.v1.DecisionQueryResponse.layer_blocks:type_name -> kvferry.decision.v1.LayerBlocks
+	7,  // 7: kvferry.decision.v1.DecisionQueryResponse.warmup:type_name -> kvferry.decision.v1.WarmupInstruction
+	11, // 8: kvferry.decision.v1.DecisionQueryResponse.segments:type_name -> kvferry.decision.v1.SegmentDecision
+	2,  // 9: kvferry.decision.v1.ReportCompletionRequest.fetch_status:type_name -> kvferry.decision.v1.FetchStatus
+	3,  // 10: kvferry.decision.v1.ReportCompletionRequest.fetch_failure_kind:type_name -> kvferry.decision.v1.FetchFailureKind
+	5,  // 11: kvferry.decision.v1.RetentionDirective.action:type_name -> kvferry.decision.v1.RetentionAction
+	6,  // 12: kvferry.decision.v1.RetentionDirective.confidence:type_name -> kvferry.decision.v1.RetentionConfidence
+	23, // 13: kvferry.decision.v1.RetentionDirective.layer:type_name -> kvferry.storage.v1.BlockLayer
+	21, // 14: kvferry.decision.v1.RetentionQueryResponse.directives:type_name -> kvferry.decision.v1.RetentionDirective
+	12, // 15: kvferry.decision.v1.DecisionQuery.QueryDecision:input_type -> kvferry.decision.v1.DecisionQueryRequest
+	14, // 16: kvferry.decision.v1.DecisionQuery.ReportCompletion:input_type -> kvferry.decision.v1.ReportCompletionRequest
+	16, // 17: kvferry.decision.v1.DecisionQuery.ReportGear:input_type -> kvferry.decision.v1.ReportGearRequest
+	18, // 18: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:input_type -> kvferry.decision.v1.ReportProbeDriftRequest
+	20, // 19: kvferry.decision.v1.DecisionQuery.QueryRetention:input_type -> kvferry.decision.v1.RetentionQueryRequest
+	13, // 20: kvferry.decision.v1.DecisionQuery.QueryDecision:output_type -> kvferry.decision.v1.DecisionQueryResponse
+	15, // 21: kvferry.decision.v1.DecisionQuery.ReportCompletion:output_type -> kvferry.decision.v1.ReportCompletionResponse
+	17, // 22: kvferry.decision.v1.DecisionQuery.ReportGear:output_type -> kvferry.decision.v1.ReportGearResponse
+	19, // 23: kvferry.decision.v1.DecisionQuery.ReportProbeDrift:output_type -> kvferry.decision.v1.ReportProbeDriftResponse
+	22, // 24: kvferry.decision.v1.DecisionQuery.QueryRetention:output_type -> kvferry.decision.v1.RetentionQueryResponse
+	20, // [20:25] is the sub-list for method output_type
+	15, // [15:20] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_decision_proto_init() }
@@ -1542,8 +1802,8 @@ func file_decision_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_decision_proto_rawDesc), len(file_decision_proto_rawDesc)),
-			NumEnums:      6,
-			NumMessages:   14,
+			NumEnums:      7,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -52,7 +52,8 @@ kubectl apply -f "$RENDERED"
 
 echo "==> 等待工作负载就绪（单资源超时 ${WAIT_TIMEOUT_S}s）"
 for resource in \
-  daemonset/kvferry-storage \
+  daemonset/kvferry-storage-local \
+  daemonset/kvferry-storage-remote \
   deployment/kvferry-decision \
   deployment/kvferry-gateway \
   statefulset/kvferry-replica-mock \

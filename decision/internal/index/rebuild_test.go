@@ -3,6 +3,7 @@ package index
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -170,6 +171,43 @@ func TestRebuildWindowLookupMiss(t *testing.T) {
 	}
 	if err := rb.Shard("node-1", 0, 1, map[string]Record{"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
 		t.Fatalf("shard: %v", err)
+	}
+	if _, ok := q.Hit("hash-a", baseSpec()); !ok {
+		t.Error("hit after window closed, want hit")
+	}
+}
+
+// TestRebuildWindowSetConsistency 覆盖部分分片未收齐时索引不对外、收齐关窗后
+// 节点集合与重报清单一致、旧登记被清掉（D49、D280）。
+func TestRebuildWindowSetConsistency(t *testing.T) {
+	ix := New()
+	ix.Insert("node-1", "hash-old", Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 1, Length: 64})
+	rb := StartRebuild(ix, []string{"node-1"})
+	q := NewQuerier(ix, BuildForm(baseFormConfig()), rb.Open, nil)
+
+	// 部分分片未收齐：已到片的哈希不进索引，命中查询未命中，旧登记暂留。
+	if err := rb.Shard("node-1", 0, 2, map[string]Record{"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
+		t.Fatalf("shard 0: %v", err)
+	}
+	if _, ok := ix.Lookup("node-1", "hash-a"); ok {
+		t.Fatal("hash-a must not be registered before every shard arrives")
+	}
+	if _, ok := q.Hit("hash-a", baseSpec()); ok {
+		t.Fatal("hit on partial shard, want miss")
+	}
+
+	// 收齐关窗：集合等于重报清单，旧登记与未重报哈希清掉。
+	if err := rb.Shard("node-1", 1, 2, map[string]Record{"hash-b": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, Length: 64}}); err != nil {
+		t.Fatalf("shard 1: %v", err)
+	}
+	if rb.Open() {
+		t.Fatal("window must close after the only node completes")
+	}
+	if got, want := ix.Hashes("node-1"), []string{"hash-a", "hash-b"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("hashes = %v, want %v", got, want)
+	}
+	if _, ok := ix.Lookup("node-1", "hash-old"); ok {
+		t.Error("hash-old must be cleared by full rereport")
 	}
 	if _, ok := q.Hit("hash-a", baseSpec()); !ok {
 		t.Error("hit after window closed, want hit")

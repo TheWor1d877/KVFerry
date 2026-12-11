@@ -61,6 +61,29 @@ message LayerBlocks {
   repeated BlockEntry blocks = 2;
 }
 
+// D264：段范围，块号为前缀内绝对块号，block_count 为正整数。
+message SegmentRange {
+  int64 start_block = 1; // D264：段起始块号
+  int64 block_count = 2; // D264：段内连续块数
+}
+
+// D262、D263、D264：段动作两值，取回或重算。
+enum SegmentAction {
+  SEGMENT_ACTION_UNSPECIFIED = 0;
+  SEGMENT_ACTION_RETRIEVE = 1;  // 取回
+  SEGMENT_ACTION_RECOMPUTE = 2; // 重算
+}
+
+// D264：单段决策，段动作、绝对期限、来源层与位图版本。
+message SegmentDecision {
+  int64 start_block = 1;       // D264：段起始块号
+  int64 block_count = 2;       // D264：段块数
+  SegmentAction action = 3;    // D264：取回或重算
+  int64 deadline_ms = 4;       // D264：绝对单调毫秒，重算段为 0
+  string layer = 5;            // D264：来源层，local 或 remote
+  uint64 bitmap_version = 6;   // D264：回显请求版本
+}
+
 // D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
 // 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
 // 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
@@ -69,7 +92,8 @@ message LayerBlocks {
 // 0 表示 prefill 未推进（D110）。副本标识用于档位读数取槽（D117），空标识按满额缺省
 // （D116）。在途取回的窗口聚合搬运速率随请求携带（D88 快照随查询携带、D100 窗口实测
 // 口径）：速率窗口记录全部请求的聚合搬运速率，0 表示无数据或无在途传输，决策侧按
-// 表行稳态带宽换算成在途占用比例进取回账（D173）。
+// 表行稳态带宽换算成在途占用比例进取回账（D173）。命中位图与段范围随请求携带
+// （D262、D263）：位图第 i 位对应前缀块 i，字节内低位在前；段范围按起始块号升序。
 message DecisionQueryRequest {
   string trace_id = 1;
   string request_id = 2;
@@ -86,6 +110,10 @@ message DecisionQueryRequest {
   int64 last_layer_no = 13;          // D110：最近通过的计算层号读数，层号从 0 起计数，0 表示 prefill 未推进
   double last_step_p50_ms = 14;      // D136：近期 decode 步时间 p50，毫秒小数，0 表示无 p50 样本
   int64 inflight_bytes_per_ms = 15;  // 在途取回的窗口聚合搬运速率，字节/毫秒；0 表示无数据或无在途传输
+  bytes hit_bitmap = 16;             // D262：命中位图，第 i 位对应前缀块 i，长度 ceil(bitmap_blocks/8)
+  int64 bitmap_blocks = 17;          // D262：本次扫描的前缀块数，非负
+  uint64 bitmap_version = 18;        // D262：位图版本，成功扫描递增，失败为 0
+  repeated SegmentRange segments = 19; // D263：驻留段范围，按起始块号升序、段间不重叠
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
@@ -99,6 +127,7 @@ message DecisionQueryResponse {
   int64 hit_depth = 5;                   // D67：命中块数，登记哈希与请求前缀链的交集块数，进账口径（D89 未登记哈希不进账）
   double retrieve_sec = 6;               // D84：本次仲裁的取回估计耗时，随响应携带供决策记录
   double recompute_sec = 7;              // D84：本次仲裁的重算估计耗时，随响应携带供决策记录
+  repeated SegmentDecision segments = 8; // D264：段级动作、期限、来源层与版本，缺失段不出现
 }
 
 // D85、D107、R54、D128：回填报文，携带请求 id、实际取回完成时刻、TTFT 与取回

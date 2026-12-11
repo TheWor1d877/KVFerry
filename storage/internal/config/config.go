@@ -2,13 +2,21 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+)
+
+// 存储角色取值（D281）：local 为引擎同机入口节点，remote 为远端存储成员。
+const (
+	RoleLocal  = "local"
+	RoleRemote = "remote"
 )
 
 // DefaultEventBufferCapacity 是事件环形缓冲容量的缺省值（D171）：与
@@ -44,25 +52,38 @@ const (
 
 // Config 是存储节点运行配置，字段口径见 D42。
 type Config struct {
-	NodeID              string
-	DecisionEndpoint    string
-	DataDir             string
-	CapacityBytes       int64
-	EngineEndpoint      string
-	Listen              string
-	ReadCacheBytes      int64
-	NVMEWatermarkPct    int
-	HeartbeatIntervalS  int
-	DownAfterS          int
-	SaveRateRatio       float64
-	PinQuotaBytes       int64
-	PinTTLS             int64
+	NodeID             string
+	DecisionEndpoint   string
+	DataDir            string
+	CapacityBytes      int64
+	EngineEndpoint     string
+	Listen             string
+	ReadCacheBytes     int64
+	NVMEWatermarkPct   int
+	HeartbeatIntervalS int
+	DownAfterS         int
+	SaveRateRatio      float64
+	PinQuotaBytes      int64
+	PinTTLS            int64
+	// BlockTTLS 是块写入后的存活时长（D278），秒；0 关闭 TTL 释放，负数拒绝。
+	BlockTTLS           int64
 	ManifestShardBlocks int
-	RemoteNodes         []string
-	RPCMaxMessageMB     int
-	AuditIntervalS      int
-	AuditSamplePct      int
-	AuditMaxMbps        int
+	// Role 是存储角色（D281），取 local 或 remote。
+	Role string
+	// RemoteEntry 是本地角色下沉与回源使用的入口地址列表（D281），1 到 2 项。
+	RemoteEntry []string
+	// Members 是远端角色建环的成员地址列表（D281、D282），含本机地址。
+	Members []string
+	// ReplicationFactor 是远端副本数（D281），缺省 1。
+	ReplicationFactor int
+	// MinAck 是入口写判定成功所需的最少确认副本数（D281），缺省 1。
+	MinAck int
+	// RemoteToken 是节点互调携带的 Bearer token（D283），空串不附 metadata。
+	RemoteToken     string
+	RPCMaxMessageMB int
+	AuditIntervalS  int
+	AuditSamplePct  int
+	AuditMaxMbps    int
 	// EventBufferCapacity 是事件环形缓冲容量（D171），条数口径；取值按正式跑
 	// 最大单轮事件量乘安全系数，缺省 DefaultEventBufferCapacity。
 	EventBufferCapacity int
@@ -108,6 +129,23 @@ type Config struct {
 	// T1TablePath 是 T1 产物表文件路径（D253），键 t1_table_path；空表示未配置，
 	// 写入限速关闭。
 	T1TablePath string
+	// TLSCertFile、TLSKeyFile、TLSCAFile 是服务端 mTLS 证书、私钥与 CA（D283），
+	// 三项同配或全空；部分配置在 Load 阶段报错。
+	TLSCertFile string
+	TLSKeyFile  string
+	TLSCAFile   string
+	// TLSClientCertFile、TLSClientKeyFile 是远端客户端独立证书与私钥（D283），
+	// 两项同配或全空；全空时回退到服务端证书，需其含 ClientAuth EKU。
+	TLSClientCertFile string
+	TLSClientKeyFile  string
+	// AuthRequired 为 true 时 gRPC 与管理面校验 Bearer token（D283），缺省 false。
+	AuthRequired bool
+	// AuthTokens 是静态 token 到租户的映射（D283），内联键与文件合并后的结果。
+	AuthTokens map[string]string
+	// AuthTokensFile 是 token 映射文件路径（D283），可选。
+	AuthTokensFile string
+	// TenantQuotas 是租户到驻留字节上限的映射（D284），非负数。
+	TenantQuotas map[string]int64
 }
 
 type fileConfig struct {
@@ -124,13 +162,25 @@ type fileConfig struct {
 	SaveRateRatio       *float64 `yaml:"save_rate_ratio"`
 	PinQuotaBytes       *int64   `yaml:"pin_quota_bytes"`
 	PinTTLS             *int64   `yaml:"pin_ttl_s"`
+	BlockTTLS           *int64   `yaml:"block_ttl_s"`
 	ManifestShardBlocks *int     `yaml:"manifest_shard_blocks"`
-	RemoteNodes         []string `yaml:"remote_nodes"`
-	RPCMaxMessageMB     *int     `yaml:"rpc_max_message_mb"`
-	AuditIntervalS      *int     `yaml:"audit_interval_s"`
-	AuditSamplePct      *int     `yaml:"audit_sample_pct"`
-	AuditMaxMbps        *int     `yaml:"audit_max_mbps"`
-	EventBufferCapacity *int     `yaml:"event_buffer_capacity"`
+	// 存储角色（D281），取 local 或 remote。
+	Role string `yaml:"role"`
+	// 本地角色的入口地址列表（D281），1 到 2 项。
+	RemoteEntry []string `yaml:"remote_entry"`
+	// 远端角色的环成员（D281、D282），含本机地址。
+	Members []string `yaml:"members"`
+	// 空值表示未配置，缺省值由 defaults 补 1；远端副本数（D281）。
+	ReplicationFactor *int `yaml:"replication_factor"`
+	// 空值表示未配置，缺省值由 defaults 补 1；入口写最少确认数（D281）。
+	MinAck *int `yaml:"min_ack"`
+	// 空串表示未配置；节点互调 token（D283）。
+	RemoteToken         string `yaml:"remote_token"`
+	RPCMaxMessageMB     *int   `yaml:"rpc_max_message_mb"`
+	AuditIntervalS      *int   `yaml:"audit_interval_s"`
+	AuditSamplePct      *int   `yaml:"audit_sample_pct"`
+	AuditMaxMbps        *int   `yaml:"audit_max_mbps"`
+	EventBufferCapacity *int   `yaml:"event_buffer_capacity"`
 	// 空串表示未配置，缺省值由 defaults 补 tcp；与其余字符串键的用法一致。
 	TransferPath string `yaml:"transfer_path"`
 	// 空串表示未配置，缺省值由 defaults 补 :9101；数据通道监听与 gRPC 分开。
@@ -161,6 +211,21 @@ type fileConfig struct {
 	PinGracePeriod string `yaml:"pin_grace_period"`
 	// 空串表示未配置，限速关闭；T1 产物表文件路径（D253）。
 	T1TablePath string `yaml:"t1_table_path"`
+	// 三项同配或全空；服务端 mTLS 证书、私钥与 CA（D283）。
+	TLSCertFile string `yaml:"tls_cert_file"`
+	TLSKeyFile  string `yaml:"tls_key_file"`
+	TLSCAFile   string `yaml:"tls_ca_file"`
+	// 两项同配或全空；全空回退服务端证书做客户端证书（D283）。
+	TLSClientCertFile string `yaml:"tls_client_cert_file"`
+	TLSClientKeyFile  string `yaml:"tls_client_key_file"`
+	// 未配置取 false；开启后缺 token 或 token 不在白名单一律 Unauthenticated（D283）。
+	AuthRequired *bool `yaml:"auth_required"`
+	// 静态 token 到租户的映射，空映射合法但 auth_required 为 true 时拒绝装载（D283）。
+	AuthTokens map[string]string `yaml:"auth_tokens"`
+	// 可选；YAML 映射文件，与内联 auth_tokens 合并，重复 token 报错（D283）。
+	AuthTokensFile string `yaml:"auth_tokens_file"`
+	// 租户到驻留字节上限的映射，非负数；负数按键名报错（D284）。
+	TenantQuotas map[string]int64 `yaml:"tenant_quotas"`
 }
 
 func defaults() Config {
@@ -176,8 +241,13 @@ func defaults() Config {
 		SaveRateRatio:       0,
 		PinQuotaBytes:       0,
 		PinTTLS:             86400,
+		BlockTTLS:           0,
 		ManifestShardBlocks: 4096,
-		RemoteNodes:         []string{},
+		Role:                "",
+		RemoteEntry:         []string{},
+		Members:             []string{},
+		ReplicationFactor:   1,
+		MinAck:              1,
 		RPCMaxMessageMB:     10,
 		AuditIntervalS:      3600,
 		AuditSamplePct:      1,
@@ -204,6 +274,8 @@ func defaults() Config {
 		ProbeIntervalS:        DefaultProbeIntervalS,
 		ProbeFailThreshold:    DefaultProbeFailThreshold,
 		ProbeSuccessThreshold: DefaultProbeSuccessThreshold,
+		AuthTokens:            map[string]string{},
+		TenantQuotas:          map[string]int64{},
 	}
 }
 
@@ -217,6 +289,14 @@ func Load(path string) (Config, error) {
 	var fc fileConfig
 	if err := yaml.Unmarshal(raw, &fc); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	// 键出现集合用于区分「未配置」与「显式配置空值/缺省值」：本地角色禁止出现的
+	// members、replication_factor、min_ack 即便写成本身缺省值也按违规拒绝（D281）。
+	var presentKeys map[string]any
+	_ = yaml.Unmarshal(raw, &presentKeys)
+	present := func(key string) bool {
+		_, ok := presentKeys[key]
+		return ok
 	}
 
 	cfg := defaults()
@@ -260,11 +340,27 @@ func Load(path string) (Config, error) {
 	if fc.PinTTLS != nil {
 		cfg.PinTTLS = *fc.PinTTLS
 	}
+	if fc.BlockTTLS != nil {
+		cfg.BlockTTLS = *fc.BlockTTLS
+	}
 	if fc.ManifestShardBlocks != nil {
 		cfg.ManifestShardBlocks = *fc.ManifestShardBlocks
 	}
-	if len(fc.RemoteNodes) > 0 {
-		cfg.RemoteNodes = append([]string(nil), fc.RemoteNodes...)
+	cfg.Role = fc.Role
+	if len(fc.RemoteEntry) > 0 {
+		cfg.RemoteEntry = append([]string(nil), fc.RemoteEntry...)
+	}
+	if len(fc.Members) > 0 {
+		cfg.Members = append([]string(nil), fc.Members...)
+	}
+	if fc.ReplicationFactor != nil {
+		cfg.ReplicationFactor = *fc.ReplicationFactor
+	}
+	if fc.MinAck != nil {
+		cfg.MinAck = *fc.MinAck
+	}
+	if fc.RemoteToken != "" {
+		cfg.RemoteToken = fc.RemoteToken
 	}
 	if fc.RPCMaxMessageMB != nil {
 		cfg.RPCMaxMessageMB = *fc.RPCMaxMessageMB
@@ -330,6 +426,51 @@ func Load(path string) (Config, error) {
 	if fc.T1TablePath != "" {
 		cfg.T1TablePath = fc.T1TablePath
 	}
+	cfg.TLSCertFile = fc.TLSCertFile
+	cfg.TLSKeyFile = fc.TLSKeyFile
+	cfg.TLSCAFile = fc.TLSCAFile
+	cfg.TLSClientCertFile = fc.TLSClientCertFile
+	cfg.TLSClientKeyFile = fc.TLSClientKeyFile
+	if fc.AuthRequired != nil {
+		cfg.AuthRequired = *fc.AuthRequired
+	}
+	for token, tenant := range fc.AuthTokens {
+		if token == "" {
+			return Config{}, fmt.Errorf("auth_tokens token must not be empty")
+		}
+		if tenant == "" {
+			return Config{}, fmt.Errorf("auth_tokens[%q] tenant must not be empty", token)
+		}
+		cfg.AuthTokens[token] = tenant
+	}
+	cfg.AuthTokensFile = fc.AuthTokensFile
+	if cfg.AuthTokensFile != "" {
+		fileTokens, err := loadTokenFile(cfg.AuthTokensFile)
+		if err != nil {
+			// 部署清单把可选 Secret 挂到固定路径（D283）：Secret 缺失时
+			// auth_required=false 按空白名单继续启动，开启校验时仍报错。
+			if errors.Is(err, os.ErrNotExist) && !cfg.AuthRequired {
+				fileTokens = map[string]string{}
+			} else {
+				return Config{}, err
+			}
+		}
+		for token, tenant := range fileTokens {
+			if _, exists := cfg.AuthTokens[token]; exists {
+				return Config{}, fmt.Errorf("auth token configured both inline and in %s", cfg.AuthTokensFile)
+			}
+			cfg.AuthTokens[token] = tenant
+		}
+	}
+	for tenant, limit := range fc.TenantQuotas {
+		if tenant == "" {
+			return Config{}, fmt.Errorf("tenant_quotas tenant must not be empty")
+		}
+		if limit < 0 {
+			return Config{}, fmt.Errorf("tenant_quotas[%q] must be non-negative, got %d", tenant, limit)
+		}
+		cfg.TenantQuotas[tenant] = limit
+	}
 
 	var missing []string
 	if cfg.NodeID == "" {
@@ -351,6 +492,11 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("missing required config keys: %s", strings.Join(missing, ", "))
 	}
 
+	// 角色与角色专属键一次校验：违规项全部收集后合并报错，避免逐条试错（D281）。
+	if err := validateRole(cfg, present); err != nil {
+		return Config{}, err
+	}
+
 	if cfg.SaveRateRatio < 0 || cfg.SaveRateRatio > 1 {
 		return Config{}, fmt.Errorf("save_rate_ratio must be in [0, 1], got %v", cfg.SaveRateRatio)
 	}
@@ -359,6 +505,11 @@ func Load(path string) (Config, error) {
 	// 不静默兜底。
 	if cfg.PinGracePeriod <= 0 {
 		return Config{}, fmt.Errorf("pin_grace_period must be positive, got %s", cfg.PinGracePeriod)
+	}
+
+	// 块存活期取非负整数秒（D278）：0 表示关闭 TTL 释放，负值无意义，拒绝而不是按 0 处理。
+	if cfg.BlockTTLS < 0 {
+		return Config{}, fmt.Errorf("block_ttl_s must be non-negative, got %d", cfg.BlockTTLS)
 	}
 
 	// 取值只允许 tcp 或 rdma，不做大小写归一，避免配置里的笔误被悄悄接受（D60）。
@@ -417,7 +568,137 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("probe_success_threshold must be positive, got %d", cfg.ProbeSuccessThreshold)
 	}
 
+	// TLS 三项同配或全空（D283）：部分配置无法建立 mTLS，报错列出缺项。
+	tlsSet := 0
+	var tlsMissing []string
+	if cfg.TLSCertFile != "" {
+		tlsSet++
+	} else {
+		tlsMissing = append(tlsMissing, "tls_cert_file")
+	}
+	if cfg.TLSKeyFile != "" {
+		tlsSet++
+	} else {
+		tlsMissing = append(tlsMissing, "tls_key_file")
+	}
+	if cfg.TLSCAFile != "" {
+		tlsSet++
+	} else {
+		tlsMissing = append(tlsMissing, "tls_ca_file")
+	}
+	if tlsSet > 0 && tlsSet < 3 {
+		return Config{}, fmt.Errorf("tls_cert_file, tls_key_file and tls_ca_file must be configured together; missing: %s", strings.Join(tlsMissing, ", "))
+	}
+
+	// 客户端证书两项同配或全空（D283）：单配无法建立 mTLS，且独立客户端证书
+	// 必须与 tls_ca_file 同配用于校验服务端。
+	if (cfg.TLSClientCertFile == "") != (cfg.TLSClientKeyFile == "") {
+		return Config{}, fmt.Errorf("tls_client_cert_file and tls_client_key_file must be configured together")
+	}
+	if cfg.TLSClientCertFile != "" && cfg.TLSCAFile == "" {
+		return Config{}, fmt.Errorf("tls_client_cert_file requires tls_ca_file")
+	}
+
+	// auth_required 为 true 时白名单不能为空（D283）：空白名单会把全部请求
+	// 判为未认证，按启动错误处理。
+	if cfg.AuthRequired && len(cfg.AuthTokens) == 0 {
+		return Config{}, fmt.Errorf("auth_required requires at least one entry in auth_tokens or auth_tokens_file")
+	}
+
 	return cfg, nil
+}
+
+// validateRole 校验存储角色与角色专属键（D281）：违规项全部收集后合并返回。
+// 本地角色用 remote_entry 指向入口，禁止 members 与副本相关键；远端角色用
+// members 建环，禁止 remote_entry，副本数与最少确认数须落在成员数量范围内。
+func validateRole(cfg Config, present func(string) bool) error {
+	var violations []string
+	switch cfg.Role {
+	case RoleLocal:
+		if present("members") {
+			violations = append(violations, "members is not allowed for local role")
+		}
+		if present("replication_factor") {
+			violations = append(violations, "replication_factor is not allowed for local role")
+		}
+		if present("min_ack") {
+			violations = append(violations, "min_ack is not allowed for local role")
+		}
+		if len(cfg.RemoteEntry) < 1 || len(cfg.RemoteEntry) > 2 {
+			violations = append(violations, fmt.Sprintf("remote_entry must list 1 to 2 entries for local role, got %d", len(cfg.RemoteEntry)))
+		}
+	case RoleRemote:
+		if present("remote_entry") {
+			violations = append(violations, "remote_entry is not allowed for remote role")
+		}
+		if len(cfg.Members) == 0 {
+			violations = append(violations, "members must not be empty for remote role")
+		}
+		seen := make(map[string]struct{}, len(cfg.Members))
+		hasSelf := false
+		for _, member := range cfg.Members {
+			if _, ok := seen[member]; ok {
+				violations = append(violations, fmt.Sprintf("members contains duplicate entry %q", member))
+			}
+			seen[member] = struct{}{}
+			if memberIsSelf(cfg, member) {
+				hasSelf = true
+			}
+		}
+		if len(cfg.Members) > 0 && !hasSelf {
+			violations = append(violations, "members must contain this node's host:port")
+		}
+		if cfg.ReplicationFactor < 1 || cfg.ReplicationFactor > len(cfg.Members) {
+			violations = append(violations, fmt.Sprintf("replication_factor must be in [1, %d], got %d", len(cfg.Members), cfg.ReplicationFactor))
+		}
+		if cfg.MinAck < 1 || cfg.MinAck > cfg.ReplicationFactor {
+			violations = append(violations, fmt.Sprintf("min_ack must be in [1, %d], got %d", cfg.ReplicationFactor, cfg.MinAck))
+		}
+	default:
+		violations = append(violations, fmt.Sprintf("role must be %q or %q, got %q", RoleLocal, RoleRemote, cfg.Role))
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("invalid role config: %s", strings.Join(violations, "; "))
+	}
+	return nil
+}
+
+// memberIsSelf 按现有地址口径判断成员是否指向本机（D281）：成员可直接写
+// node_id，也可写 host:port，host 与 node_id 或 listen 地址的 host 对齐。
+func memberIsSelf(cfg Config, member string) bool {
+	if member == cfg.NodeID || member == cfg.Listen {
+		return true
+	}
+	host, _, err := net.SplitHostPort(member)
+	if err != nil {
+		return false
+	}
+	if host == cfg.NodeID {
+		return true
+	}
+	listenHost, _, err := net.SplitHostPort(cfg.Listen)
+	return err == nil && listenHost != "" && host == listenHost
+}
+
+// loadTokenFile 读取 token 到租户的 YAML 映射文件（D283），空键或空租户报错。
+func loadTokenFile(path string) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read auth_tokens_file: %w", err)
+	}
+	tokens := map[string]string{}
+	if err := yaml.Unmarshal(raw, &tokens); err != nil {
+		return nil, fmt.Errorf("parse auth_tokens_file: %w", err)
+	}
+	for token, tenant := range tokens {
+		if token == "" {
+			return nil, fmt.Errorf("auth_tokens_file %s has an empty token", path)
+		}
+		if tenant == "" {
+			return nil, fmt.Errorf("auth_tokens_file %s token %q has an empty tenant", path, token)
+		}
+	}
+	return tokens, nil
 }
 
 // LoadT1WriteBandwidth 读 T1 产物表文件取写方向 p25 带宽（D253、D39）：t1_write
