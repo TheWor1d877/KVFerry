@@ -17,7 +17,8 @@ import (
 // FromState 与 ToState 记状态迁移前后值，Retry 记重试次数（D51）。
 // Session、RequestID、Action、Confidence、WastedBytes 是决策链路请求级字段（D68、D78、D86）：
 // session 标识会话，request_id 标识请求，action 记决策动作，confidence 记置信档，
-// wasted_bytes 记升温浪费字节。
+// wasted_bytes 记升温浪费字节。Policy 记会话策略三值标签（D295），决策查询打点
+// 随请求携带输出 unspecified、pin 或 release。
 // ReplicaID、GearBlocks、FullBlocks、GearChanged、GearTsMs 是档位记录五字段（D106），
 // 档位上报打点全字段设置；决策查询返回打点按当次算账读数设置 GearBlocks 与
 // FullBlocks（D116），GearChanged 与 GearTsMs 取零值。档位块数大于零时随行输出。
@@ -31,6 +32,7 @@ type Fields struct {
 	RequestID    string
 	Action       string
 	Confidence   string
+	Policy       string
 	ShardIndex   int64
 	Entries      int64
 	Nodes        int64
@@ -137,6 +139,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Confidence != "" {
 		attrs = append(attrs, slog.String("confidence", f.Confidence))
+	}
+	if f.Policy != "" {
+		attrs = append(attrs, slog.String("session_policy", f.Policy))
 	}
 	// shard_index、entries、shards 与 duration_ms 无条件输出：0 是首片序号、空片
 	// 条目数、重建开始已收分片数与瞬时查询耗时的合法值（D49）。

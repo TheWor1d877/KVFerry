@@ -779,6 +779,43 @@ func TestForceActionInvalidRejected(t *testing.T) {
 	}
 }
 
+// TestSessionPolicyInvalidRejected 覆盖 session_policy 未知值按 InvalidArgument 拒绝（D295）。
+func TestSessionPolicyInvalidRejected(t *testing.T) {
+	client, _ := startDecision(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		PrefixHashes:  []string{"hash-a"},
+		SessionPolicy: api.SessionPolicy(99),
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Errorf("code = %v, want InvalidArgument", status.Code(err))
+	}
+}
+
+// TestReleaseRequestAllowsEmptyPrefix 覆盖 release 信号查询放行空前缀（D296）：
+// 会话结束声明不参与仲裁，动作直接输出重算且不带块列表。
+func TestReleaseRequestAllowsEmptyPrefix(t *testing.T) {
+	client, _ := startDecision(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
+		Session:       "sess-release",
+		SessionPolicy: api.SessionPolicy_SESSION_POLICY_RELEASE,
+	})
+	if err != nil {
+		t.Fatalf("release query: %v", err)
+	}
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Errorf("action = %v, want recompute for release signal (D296)", resp.GetAction())
+	}
+	if len(resp.GetLayerBlocks()) != 0 {
+		t.Errorf("layer_blocks = %+v, want empty for release signal", resp.GetLayerBlocks())
+	}
+}
+
 // TestPromiseMissedOnBypassRecompute 覆盖旁路注入重算触发违约（D126）：must_fetch
 // 请求 force 重算即违约，事件字段齐全（事件类型、会话与请求 id、承诺类型、违约
 // 原因、重算代价折算、表版本与档位槽读数）；非 must_fetch 不触发。
