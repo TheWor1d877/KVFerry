@@ -385,7 +385,9 @@ class PyverbsProbe:
     def gid_index(self) -> int:
         return self._gid_index
 
-    def measure_block_times(self, path: str, block_mib: float, reps: int) -> list[float]:
+    def measure_block_times(
+        self, path: str, block_mib: float, reps: int
+    ) -> list[float]:
         """单档多次 READ 计时，返回不含预热的耗时列表，单位秒（D238）。"""
         if path == "rdma-pinned":
             return self._measure(block_mib, reps, host_buffer=True)
