@@ -23,6 +23,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
+	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
@@ -155,6 +156,70 @@ func getReq(hash string, s spec.KVCacheSpec) *api.GetBlockRequest {
 	return &api.GetBlockRequest{
 		BlockHash: hash,
 		Spec:      &api.KVSpec{BlockBytes: s.BlockBytes, KvPrecision: s.KVPrecision, BytesPerToken: s.BytesPerToken, AlignmentPad: s.AlignmentPad},
+	}
+}
+
+// TestPutBlockQuotaExceeded 覆盖租户配额拒收（D284）：租户从 context 取得，
+// 超过上限返回 ResourceExhausted，块不落盘且账本不增加。
+func TestPutBlockQuotaExceeded(t *testing.T) {
+	dir := t.TempDir()
+	store, err := segment.Open(dir, "node-1", baseSpec(), 256*4, segment.Options{Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	table := quota.New()
+	srv := New(Deps{
+		NodeID:          "node-1",
+		Store:           store,
+		Cache:           cache.New(0),
+		NodeSpec:        baseSpec(),
+		MaxMessageBytes: 1 << 20,
+		Ready:           func() bool { return true },
+		Log:             telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+		Quota:           table,
+		TenantQuotas:    map[string]int64{"tenant-a": 32},
+	})
+	ctx := context.WithValue(context.Background(), tenantContextKey{}, "tenant-a")
+	_, err = srv.PutBlock(ctx, putReq("hash-a", make([]byte, 64), baseSpec()))
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("PutBlock over quota error = %v, want ResourceExhausted", err)
+	}
+	if store.HasBlock("hash-a") {
+		t.Error("block stored despite quota rejection")
+	}
+	if got := table.Used("tenant-a"); got != 0 {
+		t.Errorf("quota used = %d, want 0", got)
+	}
+}
+
+// TestPutBlockQuotaZeroUnlimited 覆盖上限为 0 时按不限制处理（D284）：块正常落盘，
+// 账本照常记字节。
+func TestPutBlockQuotaZeroUnlimited(t *testing.T) {
+	dir := t.TempDir()
+	store, err := segment.Open(dir, "node-1", baseSpec(), 256*4, segment.Options{Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	table := quota.New()
+	srv := New(Deps{
+		NodeID:          "node-1",
+		Store:           store,
+		Cache:           cache.New(0),
+		NodeSpec:        baseSpec(),
+		MaxMessageBytes: 1 << 20,
+		Ready:           func() bool { return true },
+		Log:             telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {}),
+		Quota:           table,
+		TenantQuotas:    map[string]int64{"tenant-a": 0},
+	})
+	ctx := context.WithValue(context.Background(), tenantContextKey{}, "tenant-a")
+	if _, err := srv.PutBlock(ctx, putReq("hash-zero", make([]byte, 64), baseSpec())); err != nil {
+		t.Fatalf("PutBlock with zero limit: %v", err)
+	}
+	if !store.HasBlock("hash-zero") {
+		t.Fatal("block not stored with zero limit")
 	}
 }
 
@@ -442,12 +507,14 @@ func TestPinQuotaExceededKeepsPutSuccess(t *testing.T) {
 
 // fakePeer 是远端节点传输桩（D50）：PutBlock 同键覆盖进内存表，GetBlock 读回，计数调用次数。
 type fakePeer struct {
-	mu       sync.Mutex
-	putErr   error
-	getErr   error
-	data     map[string][]byte
-	putCalls int
-	getCalls int
+	mu         sync.Mutex
+	putErr     error
+	getErr     error
+	fetchErr   error
+	data       map[string][]byte
+	putCalls   int
+	getCalls   int
+	fetchCalls int
 }
 
 func (f *fakePeer) PutBlock(ctx context.Context, in *api.PutBlockRequest, opts ...grpc.CallOption) (*api.PutBlockResponse, error) {
@@ -478,6 +545,34 @@ func (f *fakePeer) GetBlock(ctx context.Context, in *api.GetBlockRequest, opts .
 	return nil, status.Error(codes.NotFound, "block not found")
 }
 
+// StoreBlock 与 FetchBlock 是入口桩（D281）：写按同键覆盖进内存表并回 acks=1，
+// 读按内存表命中返回。
+func (f *fakePeer) StoreBlock(ctx context.Context, in *api.StoreBlockRequest, opts ...grpc.CallOption) (*api.StoreBlockResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.putErr != nil {
+		return &api.StoreBlockResponse{Success: false}, nil
+	}
+	if f.data == nil {
+		f.data = make(map[string][]byte)
+	}
+	f.data[in.GetBlockHash()] = in.GetBlockData()
+	return &api.StoreBlockResponse{Success: true, Acks: 1}, nil
+}
+
+func (f *fakePeer) FetchBlock(ctx context.Context, in *api.FetchBlockRequest, opts ...grpc.CallOption) (*api.FetchBlockResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fetchCalls++
+	if f.fetchErr != nil {
+		return nil, f.fetchErr
+	}
+	if d, ok := f.data[in.GetBlockHash()]; ok {
+		return &api.FetchBlockResponse{BlockData: d, Hit: true}, nil
+	}
+	return &api.FetchBlockResponse{Hit: false}, nil
+}
+
 // CompleteRead 与 AbortRead 是 RDMA 暂存回收端点的桩（D184）：远端传输桩不参与
 // 暂存回收，只满足 BlockStoreClient 接口。
 func (f *fakePeer) CompleteRead(ctx context.Context, in *api.CompleteReadRequest, opts ...grpc.CallOption) (*api.CompleteReadResponse, error) {
@@ -488,8 +583,19 @@ func (f *fakePeer) AbortRead(ctx context.Context, in *api.AbortReadRequest, opts
 	return &api.AbortReadResponse{}, nil
 }
 
-// startServerWithRemote 起 Deps.Remote 注入的服务端（D50）。
+// startServerWithRemote 起 Deps.Remote 注入的服务端（D281）：本地角色读未命中经入口回源。
 func startServerWithRemote(t *testing.T, nodeSpec spec.KVCacheSpec, rc *remote.Client, ready bool, cacheBytes int64) *env {
+	t.Helper()
+	return startServerWithClients(t, nodeSpec, rc, nil, ready, cacheBytes)
+}
+
+// startServerWithEntry 起 Deps.Entry 注入的服务端（D281）：远端角色处理入口写读。
+func startServerWithEntry(t *testing.T, nodeSpec spec.KVCacheSpec, entry *remote.Client, ready bool, cacheBytes int64) *env {
+	t.Helper()
+	return startServerWithClients(t, nodeSpec, nil, entry, ready, cacheBytes)
+}
+
+func startServerWithClients(t *testing.T, nodeSpec spec.KVCacheSpec, rc, entry *remote.Client, ready bool, cacheBytes int64) *env {
 	t.Helper()
 	dir := t.TempDir()
 	events := &eventCapture{}
@@ -510,6 +616,7 @@ func startServerWithRemote(t *testing.T, nodeSpec spec.KVCacheSpec, rc *remote.C
 		Ready:           func() bool { return ready },
 		Emit:            events.record,
 		Remote:          rc,
+		Entry:           entry,
 		Log:             srvLog,
 	}))
 	go func() { _ = gsrv.Serve(lis) }()
@@ -544,7 +651,7 @@ func TestGetBlockRemoteHit(t *testing.T) {
 	peer := &fakePeer{data: map[string][]byte{"hash-remote": bytes.Repeat([]byte{0xCD}, 64)}}
 	rc := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    []string{"remote-1"},
+		Entries:  []string{"remote-1"},
 		NodeSpec: nodeSpec,
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
 			if addr != "remote-1" {
@@ -572,10 +679,10 @@ func TestGetBlockRemoteHit(t *testing.T) {
 // 不重试其他节点（D51）。
 func TestGetBlockRemoteFailureReturnsNotFound(t *testing.T) {
 	nodeSpec := baseSpec()
-	peer := &fakePeer{getErr: errors.New("peer read failed")}
+	peer := &fakePeer{fetchErr: errors.New("peer read failed")}
 	rc := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    []string{"remote-1"},
+		Entries:  []string{"remote-1"},
 		NodeSpec: nodeSpec,
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
 			return peer, func() error { return nil }, nil
@@ -587,13 +694,13 @@ func TestGetBlockRemoteFailureReturnsNotFound(t *testing.T) {
 	if status.Code(err) != codes.NotFound {
 		t.Errorf("remote read failure = %v, want NotFound", err)
 	}
-	if peer.getCalls != 1 {
-		t.Errorf("remote get calls = %d, want 1 (no retry)", peer.getCalls)
+	if peer.fetchCalls != 1 {
+		t.Errorf("remote fetch calls = %d, want 1 (no retry)", peer.fetchCalls)
 	}
 
 	dead := remote.New(remote.Options{
 		NodeID:   "node-1",
-		Nodes:    []string{"remote-dead"},
+		Entries:  []string{"remote-dead"},
 		NodeSpec: nodeSpec,
 		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
 			return nil, nil, errors.New("dial refused")
@@ -604,6 +711,160 @@ func TestGetBlockRemoteFailureReturnsNotFound(t *testing.T) {
 	_, err = e2.Client.GetBlock(context.Background(), getReq("hash-y", nodeSpec))
 	if status.Code(err) != codes.NotFound {
 		t.Errorf("unreachable remote = %v, want NotFound", err)
+	}
+}
+
+// TestStoreBlockPlacementTargets 覆盖入口写的放置目标数（D281）：RF=1 时环上只
+// 取一个目标，写成功回 acks=1。
+func TestStoreBlockPlacementTargets(t *testing.T) {
+	nodeSpec := baseSpec()
+	n1 := &fakePeer{}
+	n2 := &fakePeer{}
+	members := []string{"remote-1", "remote-2"}
+	entry := remote.New(remote.Options{
+		NodeID:            "remote-1",
+		Members:           members,
+		NodeSpec:          nodeSpec,
+		ReplicationFactor: 1,
+		MinAck:            1,
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			peers := map[string]*fakePeer{"remote-1": n1, "remote-2": n2}
+			peer, ok := peers[addr]
+			if !ok {
+				return nil, nil, fmt.Errorf("unknown remote node %s", addr)
+			}
+			return peer, func() error { return nil }, nil
+		},
+	})
+	defer func() { _ = entry.Close() }()
+	e := startServerWithEntry(t, nodeSpec, entry, true, 0)
+	data := bytes.Repeat([]byte{0x41}, 64)
+	resp, err := e.Client.StoreBlock(context.Background(), &api.StoreBlockRequest{
+		NodeId:    "node-a",
+		BlockHash: "hash-placement",
+		Spec:      getReq("", nodeSpec).Spec,
+		BlockData: data,
+	})
+	if err != nil || !resp.GetSuccess() || resp.GetAcks() != 1 {
+		t.Fatalf("store = %+v, %v; want success acks=1", resp, err)
+	}
+	targets := remote.NewRing(members, nil).Replicas("hash-placement", 1)
+	peers := map[string]*fakePeer{"remote-1": n1, "remote-2": n2}
+	for name, peer := range peers {
+		want := 0
+		if name == targets[0] {
+			want = 1
+		}
+		if peer.putCalls != want {
+			t.Errorf("peer %s put calls = %d, want %d", name, peer.putCalls, want)
+		}
+	}
+}
+
+// TestStoreBlockMinAckShortfall 覆盖 min_ack=2 且单目标失败（D281）：响应 success=false，
+// acks 记实际成功数 1，本地保留块。
+func TestStoreBlockMinAckShortfall(t *testing.T) {
+	nodeSpec := baseSpec()
+	okPeer := &fakePeer{}
+	members := []string{"ack-1", "ack-2"}
+	entry := remote.New(remote.Options{
+		NodeID:            "ack-1",
+		Members:           members,
+		NodeSpec:          nodeSpec,
+		ReplicationFactor: 2,
+		MinAck:            2,
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			if addr != "ack-1" {
+				return nil, nil, errors.New("dial refused")
+			}
+			return okPeer, func() error { return nil }, nil
+		},
+	})
+	defer func() { _ = entry.Close() }()
+	e := startServerWithEntry(t, nodeSpec, entry, true, 0)
+	resp, err := e.Client.StoreBlock(context.Background(), &api.StoreBlockRequest{
+		NodeId:    "node-a",
+		BlockHash: "hash-shortfall",
+		Spec:      getReq("", nodeSpec).Spec,
+		BlockData: bytes.Repeat([]byte{0x42}, 64),
+	})
+	if err != nil {
+		t.Fatalf("store returned transport error: %v", err)
+	}
+	if resp.GetSuccess() || resp.GetAcks() != 1 {
+		t.Fatalf("store = %+v, want success=false acks=1", resp)
+	}
+}
+
+// TestFetchBlockFallbackHit 覆盖入口读回退命中（D281）：第一目标未命中，向其余
+// 成员逐个查，第二个命中即返回。
+func TestFetchBlockFallbackHit(t *testing.T) {
+	nodeSpec := baseSpec()
+	members := []string{"fb-1", "fb-2"}
+	data := bytes.Repeat([]byte{0x43}, 64)
+	first := remote.NewRing(members, nil).Replicas("hash-fetch", 2)[0]
+	second := members[0]
+	if second == first {
+		second = members[1]
+	}
+	peers := map[string]*fakePeer{first: {}, second: {data: map[string][]byte{"hash-fetch": data}}}
+	entry := remote.New(remote.Options{
+		NodeID:   "fb-1",
+		Members:  members,
+		NodeSpec: nodeSpec,
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			peer, ok := peers[addr]
+			if !ok {
+				return nil, nil, fmt.Errorf("unknown remote node %s", addr)
+			}
+			return peer, func() error { return nil }, nil
+		},
+	})
+	defer func() { _ = entry.Close() }()
+	e := startServerWithEntry(t, nodeSpec, entry, true, 0)
+	resp, err := e.Client.FetchBlock(context.Background(), &api.FetchBlockRequest{NodeId: "node-a", BlockHash: "hash-fetch"})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if !resp.GetHit() || !bytes.Equal(resp.GetBlockData(), data) {
+		t.Fatalf("fetch = hit %v, want hit with data", resp.GetHit())
+	}
+	if peers[first].getCalls != 1 || peers[second].getCalls != 1 {
+		t.Errorf("get calls first/second = %d/%d, want 1/1", peers[first].getCalls, peers[second].getCalls)
+	}
+}
+
+// TestFetchBlockAllMiss 覆盖入口读全未命中（D281）：第一目标与其余成员都未命中，
+// 回 hit=false。
+func TestFetchBlockAllMiss(t *testing.T) {
+	nodeSpec := baseSpec()
+	members := []string{"miss-1", "miss-2", "miss-3"}
+	peers := map[string]*fakePeer{"miss-1": {}, "miss-2": {}, "miss-3": {}}
+	entry := remote.New(remote.Options{
+		NodeID:   "miss-1",
+		Members:  members,
+		NodeSpec: nodeSpec,
+		Dial: func(addr string) (api.BlockStoreClient, func() error, error) {
+			peer, ok := peers[addr]
+			if !ok {
+				return nil, nil, fmt.Errorf("unknown remote node %s", addr)
+			}
+			return peer, func() error { return nil }, nil
+		},
+	})
+	defer func() { _ = entry.Close() }()
+	e := startServerWithEntry(t, nodeSpec, entry, true, 0)
+	resp, err := e.Client.FetchBlock(context.Background(), &api.FetchBlockRequest{NodeId: "node-a", BlockHash: "hash-none"})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if resp.GetHit() {
+		t.Fatal("fetch = hit, want miss")
+	}
+	for name, peer := range peers {
+		if peer.getCalls != 1 {
+			t.Errorf("peer %s get calls = %d, want 1", name, peer.getCalls)
+		}
 	}
 }
 
@@ -751,7 +1012,10 @@ func writeStorageConfig(t *testing.T, extra string) string {
 		"decision_endpoint: localhost:9200\n" +
 		"data_dir: /tmp/kvferry-config-test-data\n" +
 		"engine_endpoint: localhost:8000\n" +
-		"capacity_bytes: 1073741824\n"
+		"capacity_bytes: 1073741824\n" +
+		"role: local\n" +
+		"remote_entry:\n" +
+		"  - \"127.0.0.1:9100\"\n"
 	if err := os.WriteFile(path, []byte(base+extra), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}

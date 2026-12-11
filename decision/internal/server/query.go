@@ -398,6 +398,26 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if req.GetLastAvgStepMs() < 0 || req.GetLastDecodeBatch() < 0 || req.GetLastPrefillTokens() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "hook aggregates must not be negative")
 	}
+	// 命中位图与段范围字段校验（D262、D264）：位图长度取 ceil(bitmap_blocks/8)，
+	// 块数、段起始与段块数非负且段不越过前缀长度。位图为空且块数为 0 表示未携带。
+	if req.GetBitmapBlocks() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "bitmap_blocks must not be negative")
+	}
+	wantBitmapBytes := int((req.GetBitmapBlocks() + 7) / 8)
+	if len(req.GetHitBitmap()) != wantBitmapBytes {
+		return nil, status.Error(codes.InvalidArgument, "hit_bitmap length does not match bitmap_blocks")
+	}
+	for _, seg := range req.GetSegments() {
+		if seg.GetStartBlock() < 0 || seg.GetBlockCount() < 0 {
+			return nil, status.Error(codes.InvalidArgument, "segment fields must not be negative")
+		}
+		if seg.GetBlockCount() == 0 {
+			return nil, status.Error(codes.InvalidArgument, "segment block_count must be positive")
+		}
+		if seg.GetStartBlock()+seg.GetBlockCount() > int64(len(req.GetPrefixHashes())) {
+			return nil, status.Error(codes.InvalidArgument, "segment exceeds prefix length")
+		}
+	}
 	// force_action 枚举值校验（D125）：只接受未指定与旁路两值，未知值非法拒绝。
 	switch req.GetForceAction() {
 	case api.ForceAction_FORCE_ACTION_UNSPECIFIED, api.ForceAction_FORCE_ACTION_RETRIEVE, api.ForceAction_FORCE_ACTION_RECOMPUTE:
@@ -477,7 +497,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			DurationMs: dur,
 			Result:     "timeout",
 		})
-		return &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}, nil
+		return recomputeResponse(req), nil
 	}
 	// 仲裁结果先经退回状态机仲裁（D74）：三类触发判据随本次决策推进一次，退回
 	// 窗口内覆盖为重算再返回；开销判据以本次裁决自测耗时（D75 自测口径）与请求
@@ -486,6 +506,9 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if s.fb != nil {
 		s.fb.Evaluate(elapsedMs, req.GetLastCallbackMs())
 		resp = s.fb.Override(resp)
+		if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+			forceRecomputeSegments(resp)
+		}
 	}
 	// 决策记录行（D84、D93）：仲裁后写完整一行，实际取回完成时刻与 TTFT 留空等
 	// 回填（D85）；动作来源随决策写入（D125），must_fetch 标记随决策写入（D126）；
@@ -1253,6 +1276,60 @@ func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 		resp.LayerBlocks = append(resp.LayerBlocks, lb)
 	}
 	return resp
+}
+
+// recomputeResponse 构造整批重算响应（D264）：携带段范围时按驻留位图过滤，
+// 缺失段不出现在响应中，其余段动作置重算、期限为零、版本回显。位图为空或未
+// 携带段范围时保持既有整请求重算响应。
+func recomputeResponse(req *api.DecisionQueryRequest) *api.DecisionQueryResponse {
+	resp := &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}
+	if len(req.GetHitBitmap()) == 0 || len(req.GetSegments()) == 0 {
+		return resp
+	}
+	for _, seg := range req.GetSegments() {
+		if !segmentBitResident(req, seg) {
+			continue
+		}
+		resp.Segments = append(resp.Segments, &api.SegmentDecision{
+			StartBlock:    seg.GetStartBlock(),
+			BlockCount:    seg.GetBlockCount(),
+			Action:        api.SegmentAction_SEGMENT_ACTION_RECOMPUTE,
+			BitmapVersion: req.GetBitmapVersion(),
+		})
+	}
+	return resp
+}
+
+// forceRecomputeSegments 把退回覆盖后的段动作统一改为重算（D74、D264）：
+// 时限或退回覆盖对整批判重算，段期限随动作清零，版本与来源层保留。
+func forceRecomputeSegments(resp *api.DecisionQueryResponse) {
+	for _, seg := range resp.GetSegments() {
+		seg.Action = api.SegmentAction_SEGMENT_ACTION_RECOMPUTE
+		seg.DeadlineMs = 0
+	}
+}
+
+// segmentBitResident 判断请求段是否全部落在位图驻留范围内（D262）：位图为空
+// 不移除段，由调用方保持既有连续口径；越出 bitmap_blocks 或任一位置位为 0
+// 按缺失段处理。
+func segmentBitResident(req *api.DecisionQueryRequest, seg *api.SegmentRange) bool {
+	if seg.GetBlockCount() <= 0 {
+		return false
+	}
+	for i := int64(0); i < seg.GetBlockCount(); i++ {
+		blockNo := seg.GetStartBlock() + i
+		if blockNo < 0 || blockNo >= req.GetBitmapBlocks() {
+			return false
+		}
+		byteIndex := blockNo / 8
+		if byteIndex >= int64(len(req.GetHitBitmap())) {
+			return false
+		}
+		if req.GetHitBitmap()[byteIndex]&(1<<uint(blockNo%8)) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // actionFromArbitration 把仲裁动作转成决策动作枚举（D68）。

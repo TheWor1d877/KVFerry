@@ -343,3 +343,23 @@ def test_deadline_retract_recomputes_and_matches_prefill(monkeypatch):
         assert out2[0].outputs[0].text == out1[0].outputs[0].text
     finally:
         engine.close()
+
+
+def test_non_contiguous_hit_segments_keep_retrieved_on_partial_failure():
+    """非连续命中段装配回归（D267）：缺段按段回退，已取回段保留，重算段由
+    本地 prefill 填充；不依赖 GPU，随本文件端到端开关一起执行。"""
+    from kvferry_connector.assembly import plan_non_contiguous_assembly
+
+    segments = [
+        {"start_block": 0, "block_count": 2, "action": "retrieve"},
+        {"start_block": 2, "block_count": 2, "action": "retrieve"},
+        {"start_block": 4, "block_count": 2, "action": "recompute"},
+    ]
+    plan = plan_non_contiguous_assembly(
+        segments, {0, 1, 2}, bitmap=bytes([0b00001111]), bitmap_blocks=6
+    )
+    assert plan.fallback is not None
+    assert plan.fallback.scope == "segment"
+    assert [f.start_block for f in plan.fallback.failed] == [2]
+    assert [s.start_block for s in plan.fallback.retained] == [0]
+    assert [s.action for s in plan.segments] == ["retrieve", "retrieve", "recompute"]

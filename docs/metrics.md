@@ -37,10 +37,12 @@ RDMA 行与 MR 注册记录随版本目录表文件落盘（D180、D181）：rdm
 |--------------------------------|---------|---------|-----------------------------------------|
 | `kferry_storage_get_total`     | counter | result  | 读回请求计数，result 取值见下表         |
 | `kferry_storage_put_total`     | counter | result  | 写入计数，result 区分完成与拒收         |
-| `kferry_storage_evict_total`   | counter | reason  | 驱逐计数，reason 记水位、pin 配额、抽读 |
+| `kferry_storage_evict_total`   | counter | reason  | 驱逐计数，reason 记水位、pin 配额、抽读、显式释放与 TTL |
+| `kferry_storage_verify_total`  | counter | result  | 逐块校验计数，result 取 ok、fail（D279） |
 | `kferry_storage_used_segments` | gauge   | node_id | 占用段数，容量水位按段总数换算          |
 | `kferry_storage_event_lag`     | gauge   | node_id | 事件缓冲中未确认的 seq 数               |
 | `kferry_storage_probe_total`   | counter | result  | 盘路径探测计数，result 取 ok、failed    |
+| `kferry_storage_quota_rejected_total` | counter | tenant | 按租户的配额拒收计数（D285） |
 
 读回计数 result 取值与含义：
 
@@ -51,13 +53,13 @@ RDMA 行与 MR 注册记录随版本目录表文件落盘（D180、D181）：rdm
 | `hit_remote`      | 远端命中     |
 | `failed`          | 读回失败，reason 为块不存在或段复用的计数即未命中 |
 
-写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch，下沉回收不计入（D157）。盘路径探测计数按每次探测结论递增，result 取 ok 与 failed（D190），翻转与恢复的打点见 docs/logging.md 存储节点节。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。
+写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch、explicit_release、ttl_expired，下沉回收不计入（D157、D279）。逐块校验计数在管理端与对账的逐块校验路径递增，result 取 ok 与 fail（D279）。盘路径探测计数按每次探测结论递增，result 取 ok 与 failed（D190），翻转与恢复的打点见 docs/logging.md 存储节点节。配额拒收计数在租户配额上限拒收请求时按 tenant 标签递增（D285）。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。
 
 RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占读缓存比例上限）与回执、撤读、rkey 超期三源任一到达即释放的观测走存储节点日志的 staging_bytes 与 staging_pct 字段（docs/logging.md 存储节点节暂存释放、暂存超期释放行）。接入 Prometheus 时在本节按通用约定补暂存驻留字节 gauge。
 
 ## 决策服务
 
-决策服务经 `-admin-listen` 的 HTTP 管理端点暴露 /metrics（D161）：Prometheus 文本格式，与 /healthz 同端口同 ServeMux 同开关，`-admin-listen` 为空时指标与健康端点都不暴露。指标基建（D160）挂 decision/internal/telemetry：指标名统一 `kferry_decision_` 前缀，全部指标默认带 module=decision 标签，业务侧构造即登记。指标族与标签：
+决策服务经 `-admin-listen` 的 HTTP 管理端点暴露 /metrics（D161）：Prometheus 文本格式，与 /healthz 同端口同 ServeMux 同开关，`-admin-listen` 为空时指标与健康端点都不暴露；配置 admin token 后抓取需带 Bearer（D286）。指标基建（D160）挂 decision/internal/telemetry：指标名统一 `kferry_decision_` 前缀，全部指标默认带 module=decision 标签，业务侧构造即登记。指标族与标签：
 
 | 指标名                                   | 类型      | 标签   | 含义                                                |
 |------------------------------------------|-----------|--------|-----------------------------------------------------|

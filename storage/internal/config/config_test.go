@@ -18,12 +18,29 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
-const fullRequired = `
+const baseRequired = `
 node_id: node-1
 decision_endpoint: "localhost:9200"
 data_dir: /tmp/kvferry-data
 capacity_bytes: 1073741824
 engine_endpoint: "localhost:9300"
+`
+
+// fullRequired 是合法本地角色配置：用入口地址下沉与回源，不建环（D281）。
+const fullRequired = baseRequired + `
+role: local
+remote_entry:
+  - "127.0.0.1:9100"
+`
+
+// remoteRequired 是合法远端角色配置：members 含本机，副本数与最少确认数在范围内。
+const remoteRequired = baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-2:9100"
+replication_factor: 2
+min_ack: 1
 `
 
 func TestDefaults(t *testing.T) {
@@ -60,11 +77,28 @@ func TestDefaults(t *testing.T) {
 	if cfg.PinTTLS != 86400 {
 		t.Errorf("pin_ttl_s = %d, want 86400", cfg.PinTTLS)
 	}
+	// block_ttl_s 未配置取 0，TTL 释放关闭（D278）。
+	if cfg.BlockTTLS != 0 {
+		t.Errorf("block_ttl_s = %d, want 0 (disabled)", cfg.BlockTTLS)
+	}
 	if cfg.ManifestShardBlocks != 4096 {
 		t.Errorf("manifest_shard_blocks = %d, want 4096", cfg.ManifestShardBlocks)
 	}
-	if len(cfg.RemoteNodes) != 0 {
-		t.Errorf("remote_nodes = %v, want empty", cfg.RemoteNodes)
+	if cfg.Role != RoleLocal {
+		t.Errorf("role = %q, want %q", cfg.Role, RoleLocal)
+	}
+	if len(cfg.RemoteEntry) != 1 || cfg.RemoteEntry[0] != "127.0.0.1:9100" {
+		t.Errorf("remote_entry = %v, want one entry", cfg.RemoteEntry)
+	}
+	if len(cfg.Members) != 0 {
+		t.Errorf("members = %v, want empty", cfg.Members)
+	}
+	// replication_factor 与 min_ack 未配置取 1（D281）。
+	if cfg.ReplicationFactor != 1 {
+		t.Errorf("replication_factor = %d, want 1", cfg.ReplicationFactor)
+	}
+	if cfg.MinAck != 1 {
+		t.Errorf("min_ack = %d, want 1", cfg.MinAck)
 	}
 	if cfg.RPCMaxMessageMB != 10 {
 		t.Errorf("rpc_max_message_mb = %d, want 10", cfg.RPCMaxMessageMB)
@@ -116,6 +150,165 @@ func TestDefaults(t *testing.T) {
 	}
 	if DefaultEventBufferCapacity != event.DefaultCapacity {
 		t.Errorf("DefaultEventBufferCapacity = %d, want %d to match event.DefaultCapacity (D171)", DefaultEventBufferCapacity, event.DefaultCapacity)
+	}
+}
+
+// TestBlockTTLSExplicitAndInvalid 覆盖 block_ttl_s（D278）：显式正值生效，
+// 负值在 Load 阶段按键名报错。
+func TestBlockTTLSExplicitAndInvalid(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullRequired+"\nblock_ttl_s: 120\n"))
+	if err != nil {
+		t.Fatalf("load explicit: %v", err)
+	}
+	if cfg.BlockTTLS != 120 {
+		t.Errorf("block_ttl_s = %d, want 120", cfg.BlockTTLS)
+	}
+
+	_, err = Load(writeConfig(t, fullRequired+"\nblock_ttl_s: -1\n"))
+	if err == nil {
+		t.Fatal("negative block_ttl_s must be rejected")
+	}
+	if !strings.Contains(err.Error(), "block_ttl_s") {
+		t.Errorf("error %q should name block_ttl_s", err)
+	}
+}
+
+// TestRoleRemoteValid 覆盖合法远端角色（D281）：成员、副本数与最少确认数生效。
+func TestRoleRemoteValid(t *testing.T) {
+	cfg, err := Load(writeConfig(t, remoteRequired))
+	if err != nil {
+		t.Fatalf("load remote: %v", err)
+	}
+	if cfg.Role != RoleRemote {
+		t.Errorf("role = %q, want %q", cfg.Role, RoleRemote)
+	}
+	if len(cfg.Members) != 2 {
+		t.Errorf("members = %v, want 2", cfg.Members)
+	}
+	if cfg.ReplicationFactor != 2 || cfg.MinAck != 1 {
+		t.Errorf("replication_factor/min_ack = %d/%d, want 2/1", cfg.ReplicationFactor, cfg.MinAck)
+	}
+}
+
+// TestRoleViolations 覆盖角色配置的全部违规类别（D281）：每类均拒绝，且本地与远端
+// 的多项违并在一次错误里全部列出。
+func TestRoleViolations(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		wants   []string
+	}{
+		{
+			name:    "missing role",
+			content: baseRequired,
+			wants:   []string{"role must be"},
+		},
+		{
+			name:    "unknown role",
+			content: baseRequired + "\nrole: bogus\n",
+			wants:   []string{"role must be"},
+		},
+		{
+			name:    "local with members",
+			content: fullRequired + "\nmembers:\n  - \"node-1:9100\"\n",
+			wants:   []string{"members is not allowed"},
+		},
+		{
+			name:    "local with replication_factor",
+			content: fullRequired + "\nreplication_factor: 1\n",
+			wants:   []string{"replication_factor is not allowed"},
+		},
+		{
+			name:    "local with min_ack",
+			content: fullRequired + "\nmin_ack: 1\n",
+			wants:   []string{"min_ack is not allowed"},
+		},
+		{
+			name: "local lists all violations",
+			content: baseRequired + `
+role: local
+remote_entry: []
+members: []
+replication_factor: 1
+min_ack: 1
+`,
+			wants: []string{
+				"members is not allowed",
+				"replication_factor is not allowed",
+				"min_ack is not allowed",
+				"remote_entry must list 1 to 2",
+			},
+		},
+		{
+			name:    "local with too many entries",
+			content: baseRequired + "\nrole: local\nremote_entry: [\"a:9100\", \"b:9100\", \"c:9100\"]\n",
+			wants:   []string{"remote_entry must list 1 to 2"},
+		},
+		{
+			name:    "remote with remote_entry",
+			content: remoteRequired + "\nremote_entry: [\"a:9100\"]\n",
+			wants:   []string{"remote_entry is not allowed"},
+		},
+		{
+			name:    "remote with empty members",
+			content: baseRequired + "\nrole: remote\nmembers: []\n",
+			wants:   []string{"members must not be empty"},
+		},
+		{
+			name: "remote with duplicate member",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-1:9100"
+`,
+			wants: []string{"duplicate entry"},
+		},
+		{
+			name: "remote without self",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-9:9100"
+  - "node-8:9100"
+`,
+			wants: []string{"must contain this node"},
+		},
+		{
+			name: "remote replication_factor out of range",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-2:9100"
+replication_factor: 3
+`,
+			wants: []string{"replication_factor must be in [1, 2]"},
+		},
+		{
+			name: "remote min_ack out of range",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-2:9100"
+replication_factor: 2
+min_ack: 3
+`,
+			wants: []string{"min_ack must be in [1, 2]"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.content))
+			if err == nil {
+				t.Fatalf("config should be rejected")
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q should contain %q", err.Error(), want)
+				}
+			}
+		})
 	}
 }
 
@@ -403,5 +596,185 @@ func TestSaveRateMbps(t *testing.T) {
 	}
 	if got := SaveRateMbps(0.65, 0); got != 0 {
 		t.Errorf("SaveRateMbps with closed ratio = %d, want 0", got)
+	}
+}
+
+func TestSecurityDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullRequired))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AuthRequired {
+		t.Error("auth_required default = true, want false")
+	}
+	if len(cfg.AuthTokens) != 0 {
+		t.Errorf("auth_tokens default = %v, want empty", cfg.AuthTokens)
+	}
+	if len(cfg.TenantQuotas) != 0 {
+		t.Errorf("tenant_quotas default = %v, want empty", cfg.TenantQuotas)
+	}
+	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" || cfg.TLSCAFile != "" {
+		t.Errorf("tls defaults = %q %q %q, want empty", cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSCAFile)
+	}
+}
+
+func TestTLSFilesMustBeConfiguredTogether(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		missing []string
+	}{
+		{"cert only", "tls_cert_file: /tmp/server.crt\n", []string{"tls_key_file", "tls_ca_file"}},
+		{"cert and key", "tls_cert_file: /tmp/server.crt\ntls_key_file: /tmp/server.key\n", []string{"tls_ca_file"}},
+		{"key only", "tls_key_file: /tmp/server.key\n", []string{"tls_cert_file", "tls_ca_file"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, fullRequired+tc.extra))
+			if err == nil {
+				t.Fatal("partial tls config accepted, want error")
+			}
+			for _, key := range tc.missing {
+				if !strings.Contains(err.Error(), key) {
+					t.Errorf("error %q does not name missing key %s", err, key)
+				}
+			}
+		})
+	}
+}
+
+// TestTLSClientFiles 覆盖独立客户端证书配置（D283）：两项同配或全空，单配
+// 报错；独立客户端证书要求 tls_ca_file；成对配置正常装载。
+func TestTLSClientFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{"cert only", "tls_client_cert_file: /tmp/client.crt\n", "tls_client_key_file"},
+		{"key only", "tls_client_key_file: /tmp/client.key\n", "tls_client_cert_file"},
+		{"missing ca", "tls_client_cert_file: /tmp/client.crt\ntls_client_key_file: /tmp/client.key\n", "tls_ca_file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, fullRequired+tc.extra))
+			if err == nil {
+				t.Fatal("partial client tls config accepted, want error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name %s", err, tc.want)
+			}
+		})
+	}
+
+	cfg, err := Load(writeConfig(t, fullRequired+`
+tls_cert_file: /tmp/server.crt
+tls_key_file: /tmp/server.key
+tls_ca_file: /tmp/ca.crt
+tls_client_cert_file: /tmp/client.crt
+tls_client_key_file: /tmp/client.key
+`))
+	if err != nil {
+		t.Fatalf("load with client certificate: %v", err)
+	}
+	if cfg.TLSClientCertFile != "/tmp/client.crt" || cfg.TLSClientKeyFile != "/tmp/client.key" {
+		t.Errorf("client tls = %q %q, want configured paths", cfg.TLSClientCertFile, cfg.TLSClientKeyFile)
+	}
+}
+
+func TestAuthTokensInlineAndFile(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "tokens.yaml")
+	if err := os.WriteFile(tokenFile, []byte("file-token: tenant-b\n"), 0o644); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	cfg, err := Load(writeConfig(t, fullRequired+`
+auth_required: true
+auth_tokens:
+  inline-token: tenant-a
+auth_tokens_file: `+tokenFile+"\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !cfg.AuthRequired {
+		t.Error("auth_required = false, want true")
+	}
+	want := map[string]string{"inline-token": "tenant-a", "file-token": "tenant-b"}
+	if len(cfg.AuthTokens) != len(want) {
+		t.Fatalf("auth_tokens = %v, want %v", cfg.AuthTokens, want)
+	}
+	for token, tenant := range want {
+		if cfg.AuthTokens[token] != tenant {
+			t.Errorf("auth_tokens[%q] = %q, want %q", token, cfg.AuthTokens[token], tenant)
+		}
+	}
+}
+
+func TestAuthTokensDuplicateAcrossInlineAndFile(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "tokens.yaml")
+	if err := os.WriteFile(tokenFile, []byte("dup-token: tenant-b\n"), 0o644); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	_, err := Load(writeConfig(t, fullRequired+`
+auth_tokens:
+  dup-token: tenant-a
+auth_tokens_file: `+tokenFile+"\n"))
+	if err == nil {
+		t.Fatal("duplicate token accepted, want error")
+	}
+	if !strings.Contains(err.Error(), "inline") {
+		t.Errorf("error %q does not mention inline conflict", err)
+	}
+}
+
+func TestAuthTokenEmptyValuesRejected(t *testing.T) {
+	if _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  \"\": tenant-a\n")); err == nil {
+		t.Error("empty token accepted, want error")
+	}
+	if _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  token-a: \"\"\n")); err == nil {
+		t.Error("empty tenant accepted, want error")
+	}
+}
+
+func TestAuthRequiredRequiresWhitelist(t *testing.T) {
+	_, err := Load(writeConfig(t, fullRequired+"auth_required: true\n"))
+	if err == nil {
+		t.Fatal("auth_required without tokens accepted, want error")
+	}
+	if !strings.Contains(err.Error(), "auth_required") {
+		t.Errorf("error %q does not mention auth_required", err)
+	}
+}
+
+func TestAuthTokensMissingFileTolerance(t *testing.T) {
+	// 可选 Secret 缺失时挂载为空目录（D283）：不校验时按空白名单启动。
+	cfg, err := Load(writeConfig(t, fullRequired+"auth_tokens_file: /nonexistent/tokens.yaml\n"))
+	if err != nil {
+		t.Fatalf("missing token file without auth_required: %v", err)
+	}
+	if len(cfg.AuthTokens) != 0 {
+		t.Errorf("auth_tokens = %v, want empty", cfg.AuthTokens)
+	}
+	// 开启校验后空白名单必须报错，缺文件同样报错。
+	if _, err := Load(writeConfig(t, fullRequired+"auth_required: true\nauth_tokens_file: /nonexistent/tokens.yaml\n")); err == nil {
+		t.Fatal("missing token file with auth_required accepted, want error")
+	}
+}
+
+func TestTenantQuotas(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: 1048576\n  tenant-b: 0\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TenantQuotas["tenant-a"] != 1048576 {
+		t.Errorf("tenant_quotas[tenant-a] = %d, want 1048576", cfg.TenantQuotas["tenant-a"])
+	}
+	if _, ok := cfg.TenantQuotas["tenant-b"]; !ok {
+		t.Error("tenant_quotas[tenant-b] missing")
+	}
+	if _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: -1\n")); err == nil {
+		t.Error("negative tenant quota accepted, want error")
+	}
+	if _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  \"\": 1\n")); err == nil {
+		t.Error("empty tenant quota key accepted, want error")
 	}
 }

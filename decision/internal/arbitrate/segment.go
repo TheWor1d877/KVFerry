@@ -1,0 +1,132 @@
+package arbitrate
+
+// SegmentRange 是请求携带的段范围（D264）：块号为前缀内绝对块号，block_count
+// 为正整数。
+type SegmentRange struct {
+	StartBlock int
+	BlockCount int
+}
+
+// SegmentDecision 是一段的裁决输出（D264）：动作、绝对期限、来源层与位图版本。
+// 重算段期限为零；缺失段不出现在输出中。
+type SegmentDecision struct {
+	StartBlock    int
+	BlockCount    int
+	Action        Action
+	DeadlineMs    int64
+	Layer         Path
+	BitmapVersion uint64
+}
+
+// SegmentInput 是段级裁决的输入（D264）：Blocks 与 Bitmap 同源，Blocks 的下标
+// 即前缀内绝对块号相对 StartBlock 的偏移；位图为空表示不做驻留过滤，按块候选
+// 连续口径裁决。Snapshot 与算术口径字段沿用整段裁决。
+type SegmentInput struct {
+	Blocks             []HitBlock
+	Snapshot           Snapshot
+	FormChunked        bool
+	BytesPerToken      int64
+	ReplicaID          string
+	InflightBytesPerMs int64
+	Bitmap             []byte
+	BitmapBlocks       int
+	BitmapVersion      uint64
+	StartBlock         int
+	Segments           []SegmentRange
+}
+
+// DecideSegments 逐段比较取回与重算耗时（D264）：段内全部块须在位图内置位且
+// 有候选副本，否则该段按缺失段处理，不出现在输出中；重算段期限为零；取回段
+// 期限复用传输账期限算式。形态不支持分块取回时输出空，由调用方整批按重算处理。
+func (a *Arbiter) DecideSegments(in SegmentInput) []SegmentDecision {
+	if !in.FormChunked || len(in.Segments) == 0 {
+		return nil
+	}
+	decisions := make([]SegmentDecision, 0, len(in.Segments))
+	for _, seg := range in.Segments {
+		if seg.BlockCount <= 0 {
+			continue
+		}
+		offset := seg.StartBlock - in.StartBlock
+		if offset < 0 || offset+seg.BlockCount > len(in.Blocks) {
+			continue
+		}
+		blocks := in.Blocks[offset : offset+seg.BlockCount]
+		if !segmentResident(blocks, seg, in) {
+			continue
+		}
+		sub := Input{
+			Blocks:             blocks,
+			Snapshot:           in.Snapshot,
+			FormChunked:        in.FormChunked,
+			BytesPerToken:      in.BytesPerToken,
+			ReplicaID:          in.ReplicaID,
+			InflightBytesPerMs: in.InflightBytesPerMs,
+		}
+		for _, b := range blocks {
+			sub.PrefixHashes = append(sub.PrefixHashes, b.Hash)
+		}
+		sub.Snapshot.InflightRatio = a.inflightRatio(sub, sub.Snapshot.InflightRatio)
+		retrieve, groups, _, ok := a.retrieveCost(sub, gearRatio(a.gearOf(sub.ReplicaID)))
+		recompute := a.recomputeCost(sub)
+		decision := SegmentDecision{
+			StartBlock:    seg.StartBlock,
+			BlockCount:    seg.BlockCount,
+			Action:        ActionRetrieve,
+			BitmapVersion: in.BitmapVersion,
+		}
+		if ok && len(groups) > 0 {
+			decision.Layer = groups[0].Layer
+		}
+		if !ok || (recompute > 0 && retrieve >= recompute) {
+			decision.Action = ActionRecompute
+			decisions = append(decisions, decision)
+			continue
+		}
+		decision.DeadlineMs = segment_deadline(
+			a.nowMs(),
+			sub.Snapshot.QueueLength,
+			sub.Snapshot.AvgDecodeStepSec,
+			retrieve,
+		)
+		decisions = append(decisions, decision)
+	}
+	return decisions
+}
+
+// segmentResident 判断段内块是否全部驻留且有候选副本（D262、D264）：位图为空
+// 表示不做过滤；位图长度不足或位未置位按缺失处理。缺候选副本的块同样缺失。
+func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool {
+	for i, b := range blocks {
+		blockNo := seg.StartBlock + i
+		if blockNo >= in.BitmapBlocks && len(in.Bitmap) > 0 {
+			return false
+		}
+		if len(in.Bitmap) > 0 && !bitSet(in.Bitmap, blockNo) {
+			return false
+		}
+		if b.Hash == "" || len(b.Replicas) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// bitSet 读位图第 i 位，字节内低位在前（D262）。
+func bitSet(bitmap []byte, i int) bool {
+	if i < 0 {
+		return false
+	}
+	byteIndex := i / 8
+	if byteIndex >= len(bitmap) {
+		return false
+	}
+	return bitmap[byteIndex]&(1<<uint(i%8)) != 0
+}
+
+// segment_deadline 复用传输账期限算式（D264、D71）：等待队列长度乘近期平均
+// decode 步时间乘保守系数，加取回传输估计乘保守系数；传输项为正时加 1200
+// 毫秒尾部宽限，等待项不放大。
+func segment_deadline(nowMs int64, queueLength int, avgStepSec, transmitSec float64) int64 {
+	return computeDeadlineMs(nowMs, queueLength, avgStepSec, transmitSec)
+}

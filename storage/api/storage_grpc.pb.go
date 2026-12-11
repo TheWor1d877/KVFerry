@@ -25,6 +25,8 @@ const (
 	BlockStore_CompleteRead_FullMethodName = "/kvferry.storage.v1.BlockStore/CompleteRead"
 	BlockStore_AbortRead_FullMethodName    = "/kvferry.storage.v1.BlockStore/AbortRead"
 	BlockStore_SinkBlock_FullMethodName    = "/kvferry.storage.v1.BlockStore/SinkBlock"
+	BlockStore_StoreBlock_FullMethodName   = "/kvferry.storage.v1.BlockStore/StoreBlock"
+	BlockStore_FetchBlock_FullMethodName   = "/kvferry.storage.v1.BlockStore/FetchBlock"
 )
 
 // BlockStoreClient is the client API for BlockStore service.
@@ -43,6 +45,10 @@ type BlockStoreClient interface {
 	AbortRead(ctx context.Context, in *AbortReadRequest, opts ...grpc.CallOption) (*AbortReadResponse, error)
 	// D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
 	SinkBlock(ctx context.Context, in *SinkBlockRequest, opts ...grpc.CallOption) (*SinkBlockResponse, error)
+	// D281：入口下沉写，按环放置副本并按 min_ack 判定成功。
+	StoreBlock(ctx context.Context, in *StoreBlockRequest, opts ...grpc.CallOption) (*StoreBlockResponse, error)
+	// D281：入口读，先查环第一目标，未命中向其余成员回退。
+	FetchBlock(ctx context.Context, in *FetchBlockRequest, opts ...grpc.CallOption) (*FetchBlockResponse, error)
 }
 
 type blockStoreClient struct {
@@ -113,6 +119,26 @@ func (c *blockStoreClient) SinkBlock(ctx context.Context, in *SinkBlockRequest, 
 	return out, nil
 }
 
+func (c *blockStoreClient) StoreBlock(ctx context.Context, in *StoreBlockRequest, opts ...grpc.CallOption) (*StoreBlockResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StoreBlockResponse)
+	err := c.cc.Invoke(ctx, BlockStore_StoreBlock_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockStoreClient) FetchBlock(ctx context.Context, in *FetchBlockRequest, opts ...grpc.CallOption) (*FetchBlockResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FetchBlockResponse)
+	err := c.cc.Invoke(ctx, BlockStore_FetchBlock_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BlockStoreServer is the server API for BlockStore service.
 // All implementations must embed UnimplementedBlockStoreServer
 // for forward compatibility.
@@ -129,6 +155,10 @@ type BlockStoreServer interface {
 	AbortRead(context.Context, *AbortReadRequest) (*AbortReadResponse, error)
 	// D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
 	SinkBlock(context.Context, *SinkBlockRequest) (*SinkBlockResponse, error)
+	// D281：入口下沉写，按环放置副本并按 min_ack 判定成功。
+	StoreBlock(context.Context, *StoreBlockRequest) (*StoreBlockResponse, error)
+	// D281：入口读，先查环第一目标，未命中向其余成员回退。
+	FetchBlock(context.Context, *FetchBlockRequest) (*FetchBlockResponse, error)
 	mustEmbedUnimplementedBlockStoreServer()
 }
 
@@ -156,6 +186,12 @@ func (UnimplementedBlockStoreServer) AbortRead(context.Context, *AbortReadReques
 }
 func (UnimplementedBlockStoreServer) SinkBlock(context.Context, *SinkBlockRequest) (*SinkBlockResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SinkBlock not implemented")
+}
+func (UnimplementedBlockStoreServer) StoreBlock(context.Context, *StoreBlockRequest) (*StoreBlockResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StoreBlock not implemented")
+}
+func (UnimplementedBlockStoreServer) FetchBlock(context.Context, *FetchBlockRequest) (*FetchBlockResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FetchBlock not implemented")
 }
 func (UnimplementedBlockStoreServer) mustEmbedUnimplementedBlockStoreServer() {}
 func (UnimplementedBlockStoreServer) testEmbeddedByValue()                    {}
@@ -286,6 +322,42 @@ func _BlockStore_SinkBlock_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockStore_StoreBlock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StoreBlockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockStoreServer).StoreBlock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockStore_StoreBlock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockStoreServer).StoreBlock(ctx, req.(*StoreBlockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockStore_FetchBlock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FetchBlockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockStoreServer).FetchBlock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockStore_FetchBlock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockStoreServer).FetchBlock(ctx, req.(*FetchBlockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // BlockStore_ServiceDesc is the grpc.ServiceDesc for BlockStore service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -316,6 +388,14 @@ var BlockStore_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SinkBlock",
 			Handler:    _BlockStore_SinkBlock_Handler,
+		},
+		{
+			MethodName: "StoreBlock",
+			Handler:    _BlockStore_StoreBlock_Handler,
+		},
+		{
+			MethodName: "FetchBlock",
+			Handler:    _BlockStore_FetchBlock_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

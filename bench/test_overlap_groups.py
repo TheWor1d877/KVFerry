@@ -367,7 +367,8 @@ def _write_round_metas(bench, tmp_path):
 
 
 def test_summary_columns_extend(bench):
-    # 既有列在前，四个重叠执行列追加在尾部（沿用既有报告格式，D102）。
+    # 既有列在前，四个重叠执行列随其后（沿用既有报告格式，D102）；后续
+    # 新列一律追加尾部（p99、重算 token、固定窗口与对照族区间三列）。
     columns = bench.config.SUMMARY_COLUMNS
     assert columns[:11] == (
         "tier",
@@ -382,7 +383,15 @@ def test_summary_columns_extend(bench):
         "cached_tokens",
         "fetch_bytes",
     )
-    assert columns[-4:] == _NEW_COLUMNS
+    assert columns[12:16] == _NEW_COLUMNS
+    assert columns[-6:] == (
+        "ttft_p99_ms",
+        "recompute_tokens",
+        "goodput_window_completed",
+        "ttft_p50_median_ms",
+        "ttft_p50_p25_ms",
+        "ttft_p50_p75_ms",
+    )
 
 
 def test_aggregate_includes_overlap_columns(bench, tmp_path, monkeypatch):

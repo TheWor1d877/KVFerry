@@ -57,8 +57,24 @@ type Fields struct {
 	// Hit 与 Miss 记批量查询命中与未命中块数。
 	Hit  int64
 	Miss int64
-	// Count 记事件缓冲覆盖条数（D47）。
+	// Count 记事件缓冲覆盖条数（D47）或批量查询总块数（D279）。
 	Count int64
+	// Members 与 OldMembers 记环成员快照，ReplicationFactor 记远端副本数（D282）。
+	Members           string
+	OldMembers        string
+	ReplicationFactor int
+	// Role、EntryCount 记存储角色与本地角色入口数（D281），启动打点输出。
+	Role       string
+	EntryCount int
+	// Acks、MinAck 记入口写已确认副本数与最少确认数（D281）。
+	Acks   int
+	MinAck int
+	// FirstTarget 与 Fallback 记入口读的第一目标与回退尝试次数（D281）。
+	FirstTarget string
+	Fallback    int
+	// Found 与 Missing 记批量查询命中与未命中块数（D279）。
+	Found   int64
+	Missing int64
 	// Blocks 记批级聚合的块数，数据面批次打点使用。
 	Blocks int64
 	// StagingBytes 与 StagingPct 记 RDMA 暂存水位（D182）。
@@ -68,6 +84,10 @@ type Fields struct {
 	Config string
 	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
 	Version string
+	// Tenant 记租户，Limit 与 Used 记配额上限与当前驻留字节（D284）。
+	Tenant string
+	Limit  int64
+	Used   int64
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希与时间戳，经短哈希得到，
@@ -205,6 +225,46 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Count != 0 {
 		attrs = append(attrs, slog.Int64("count", f.Count))
+	}
+	if f.Members != "" {
+		attrs = append(attrs, slog.String("members", f.Members))
+	}
+	if f.OldMembers != "" {
+		attrs = append(attrs, slog.String("old_members", f.OldMembers))
+	}
+	if f.ReplicationFactor != 0 {
+		attrs = append(attrs, slog.Int("replication_factor", f.ReplicationFactor))
+	}
+	if f.Role != "" {
+		attrs = append(attrs, slog.String("role", f.Role))
+	}
+	if f.EntryCount != 0 {
+		attrs = append(attrs, slog.Int("entry_count", f.EntryCount))
+	}
+	if f.Acks != 0 {
+		attrs = append(attrs, slog.Int("acks", f.Acks))
+	}
+	if f.MinAck != 0 {
+		attrs = append(attrs, slog.Int("min_ack", f.MinAck))
+	}
+	if f.FirstTarget != "" {
+		attrs = append(attrs, slog.String("first_target", f.FirstTarget))
+	}
+	if f.Fallback != 0 {
+		attrs = append(attrs, slog.Int("fallback", f.Fallback))
+	}
+	if f.Found != 0 {
+		attrs = append(attrs, slog.Int64("found", f.Found))
+	}
+	if f.Missing != 0 {
+		attrs = append(attrs, slog.Int64("missing", f.Missing))
+	}
+	if f.Tenant != "" {
+		attrs = append(attrs,
+			slog.String("tenant", f.Tenant),
+			slog.Int64("limit", f.Limit),
+			slog.Int64("used", f.Used),
+		)
 	}
 	if f.Blocks != 0 {
 		attrs = append(attrs, slog.Int64("blocks", f.Blocks))

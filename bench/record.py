@@ -144,6 +144,35 @@ def find_previous_round(
     return None
 
 
+def iter_valid_round_metas(
+    tier: str, group: str, cell_id: str, mode: str
+) -> list[tuple[Path, dict[str, Any]]]:
+    """同格同态全部有效轮（D10 组内对账口径）：目录名取 `<mode>-<序号>` 形态，
+    quarantine/ 与无效轮不计，按序号升序返回轮目录与 run_meta。"""
+    base = config.cell_dir(tier, group, cell_id)
+    if not base.is_dir():
+        return []
+    metas: list[tuple[int, tuple[Path, dict[str, Any]]]] = []
+    prefix = f"{mode}-"
+    for path in base.iterdir():
+        if not path.is_dir() or path.name == "quarantine":
+            continue
+        suffix = path.name[len(prefix):] if path.name.startswith(prefix) else ""
+        if not suffix.isdigit():
+            continue
+        meta_path = path / "run_meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = read_run_meta(meta_path)
+        except (OSError, json.JSONDecodeError):
+            continue
+        validity = meta.get("validity") or {}
+        if validity.get("valid") is True:
+            metas.append((int(suffix), (path, meta)))
+    return [item for _, item in sorted(metas)]
+
+
 def move_to_quarantine(run_dir: Path, tier: str, group: str, cell_id: str) -> Path:
     target_root = config.quarantine_dir(tier, group, cell_id)
     target_root.mkdir(parents=True, exist_ok=True)

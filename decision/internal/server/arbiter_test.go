@@ -526,3 +526,74 @@ func TestArbiterServiceKnownAnswerProbeRecompute(t *testing.T) {
 		t.Errorf("retrieve %v not above recompute %v", resp.GetRetrieveSec(), resp.GetRecomputeSec())
 	}
 }
+
+// TestArbiterServiceSegmentsLocateResidentOnly 覆盖段模式定位与版本回显（D264）：
+// 段按前缀内绝对块号定位，含位图缺失块的段不出现在响应，驻留段输出取回动作、
+// 来源层与绝对期限，位图版本原样透传。
+func TestArbiterServiceSegmentsLocateResidentOnly(t *testing.T) {
+	ix := index.New()
+	for _, hash := range []string{"h0", "h1", "h2", "h3"} {
+		ix.Insert("node-1", hash, index.Record{
+			Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64,
+		})
+	}
+	s := newArbiterServiceWith(t, ix)
+	req := &api.DecisionQueryRequest{
+		PrefixHashes:  []string{"h0", "h1", "h2", "h3"},
+		HitBitmap:     []byte{0x0d}, // 块 0、2、3 驻留
+		BitmapBlocks:  4,
+		BitmapVersion: 9,
+		Segments: []*api.SegmentRange{
+			{StartBlock: 0, BlockCount: 2},
+			{StartBlock: 2, BlockCount: 2},
+		},
+	}
+	resp := s.Decide(context.Background(), req)
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v, want retrieve", resp.GetAction())
+	}
+	if len(resp.GetSegments()) != 1 {
+		t.Fatalf("segments = %+v, want only resident segment 2+2", resp.GetSegments())
+	}
+	seg := resp.GetSegments()[0]
+	if seg.GetStartBlock() != 2 || seg.GetBlockCount() != 2 {
+		t.Errorf("segment = %d+%d, want 2+2", seg.GetStartBlock(), seg.GetBlockCount())
+	}
+	if seg.GetAction() != api.SegmentAction_SEGMENT_ACTION_RETRIEVE {
+		t.Errorf("action = %v, want retrieve", seg.GetAction())
+	}
+	if seg.GetBitmapVersion() != 9 {
+		t.Errorf("bitmap_version = %d, want 9", seg.GetBitmapVersion())
+	}
+	if seg.GetLayer() != "local" {
+		t.Errorf("layer = %q, want local", seg.GetLayer())
+	}
+	if seg.GetDeadlineMs() <= 0 {
+		t.Errorf("deadline = %d, want positive absolute ms", seg.GetDeadlineMs())
+	}
+	if resp.GetHitDepth() != 3 {
+		t.Errorf("hit_depth = %d, want 3", resp.GetHitDepth())
+	}
+}
+
+// TestArbiterServiceEmptyBitmapKeepsContinuous 覆盖位图为空时保持既有连续前缀
+// 行为（D264）：段字段不触发段模式，响应仍按块列表输出。
+func TestArbiterServiceEmptyBitmapKeepsContinuous(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	resp := s.Decide(context.Background(), &api.DecisionQueryRequest{
+		PrefixHashes: []string{"h0", "h1"},
+		Segments:     []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+	})
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v, want retrieve", resp.GetAction())
+	}
+	if len(resp.GetSegments()) != 0 {
+		t.Errorf("segments = %+v, want empty continuous response", resp.GetSegments())
+	}
+	if len(resp.GetLayerBlocks()) == 0 {
+		t.Errorf("layer_blocks empty, want continuous block list")
+	}
+}

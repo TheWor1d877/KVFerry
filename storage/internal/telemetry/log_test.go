@@ -91,6 +91,42 @@ func TestBlockBytesNeverLogged(t *testing.T) {
 	}
 }
 
+func TestSensitiveFieldsAbsentAndIdentifiersVerbatim(t *testing.T) {
+	c, lg := newCapture()
+	lg.Info("block hit", Fields{
+		TraceID:    "trace-1",
+		NodeID:     "node-abc",
+		BlockHash:  "deadbeef",
+		SegmentSeq: 4,
+		Bytes:      64,
+		Result:     "hit",
+		Layer:      "local",
+		DurationMs: 2,
+	})
+	lg.Error("block verify failed", Fields{
+		NodeID:    "node-abc",
+		BlockHash: "deadbeef",
+		Result:    "crc_mismatch",
+		Reason:    "crc",
+	})
+	if len(c.lines) != 2 {
+		t.Fatalf("captured %d lines, want 2", len(c.lines))
+	}
+	for _, line := range c.lines {
+		s := string(line)
+		for _, banned := range []string{"mem_addr", "rkey", "SECRET"} {
+			if strings.Contains(s, banned) {
+				t.Errorf("log line %q must not contain %q", s, banned)
+			}
+		}
+		for _, key := range []string{`"node_id":"node-abc"`, `"block_hash":"deadbeef"`} {
+			if !strings.Contains(s, key) {
+				t.Errorf("log line %q should contain %q", s, key)
+			}
+		}
+	}
+}
+
 func TestTraceIDCarriedAndOptional(t *testing.T) {
 	c, lg := newCapture()
 	lg.Info("putblock saved", Fields{TraceID: "abc123def4567890", NodeID: "node-1", Result: "saved"})

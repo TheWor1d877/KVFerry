@@ -165,7 +165,7 @@ _S_SPEC = gen.compute_spec(28, 8, 128, "fp16", 64, 0)
 
 
 def test_spec_file_json_matches_cli_config_fields():
-    # 四字段与 docs/CLI-CONFIG.md spec-file 节一致：block_bytes、kv_precision、
+    # 四字段与 docs/OPERATIONS.md spec-file 节一致：block_bytes、kv_precision、
     # bytes_per_token、alignment_pad。
     payload = json.loads(gen.spec_file_json(_S_SPEC))
     assert payload == {
@@ -287,18 +287,20 @@ def _write_deploy_tree(base: Path, block_bytes: int) -> Path:
     deploy_dir = base / "deploy"
     (deploy_dir / "overlays" / "real").mkdir(parents=True)
     (deploy_dir / "overlays" / "mock").mkdir(parents=True)
-    storage = deploy_dir / "storage-daemonset.yaml"
-    storage.write_text(
-        "data:\n"
-        "  spec.json: |\n"
-        "    {\n"
-        f'      "block_bytes": {block_bytes},\n'
-        '      "kv_precision": "fp16",\n'
-        '      "bytes_per_token": 114688,\n'
-        '      "alignment_pad": 0\n'
-        "    }\n",
-        encoding="utf-8",
-    )
+    # 存储 local 与 remote 两份清单各持一份内嵌 spec.json（M5 角色拆分）。
+    for name in ("storage-local-daemonset.yaml", "storage-remote-daemonset.yaml"):
+        storage = deploy_dir / name
+        storage.write_text(
+            "data:\n"
+            "  spec.json: |\n"
+            "    {\n"
+            f'      "block_bytes": {block_bytes},\n'
+            '      "kv_precision": "fp16",\n'
+            '      "bytes_per_token": 114688,\n'
+            '      "alignment_pad": 0\n'
+            "    }\n",
+            encoding="utf-8",
+        )
     patch = deploy_dir / "overlays" / "real" / "decision-patch.yaml"
     patch.write_text(
         "spec:\n"
@@ -379,9 +381,9 @@ def test_verify_deploy_values_detects_drift(tmp_path):
 
 
 def test_verify_deploy_values_missing_files(tmp_path):
-    # 六处落点文件缺失逐个记差异，不静默跳过。
+    # 七处落点文件缺失逐个记差异，不静默跳过。
     diffs = gen.verify_deploy_values(_S_SPEC, tmp_path / "empty")
-    assert len(diffs) == 6
+    assert len(diffs) == 7
     assert all("文件缺失" in diff for diff in diffs)
 
 
@@ -403,7 +405,7 @@ def test_cli_verify_deploy_pass_and_fail(tmp_path, capsys):
         )
         == 0
     )
-    assert "6 处落点比对通过" in capsys.readouterr().out
+    assert "7 处落点比对通过" in capsys.readouterr().out
     bad_dir = _write_deploy_tree(tmp_path / "bad", 1048576)
     assert (
         gen.main(

@@ -212,6 +212,32 @@ func (c *LRU) Unpin(hash string) {
 	}
 }
 
+// Remove 从读缓存移除一个块（D293）：显式释放与下沉回收后，同一哈希不再命中
+// 旧数据。引用计数大于零时跳过，内核可能仍在读块页，交给后续淘汰收敛。
+func (c *LRU) Remove(hash string) {
+	if c.capBytes <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.entries[hash]
+	if !ok {
+		return
+	}
+	e := el.Value.(*entry)
+	if e.refs > 0 {
+		return
+	}
+	c.unregisterLocked(e)
+	c.ll.Remove(el)
+	delete(c.entries, hash)
+	if _, staged := c.staging[e.hash]; staged {
+		delete(c.staging, e.hash)
+		c.stagedBytes -= int64(len(e.data))
+	}
+	c.curBytes -= int64(len(e.data))
+}
+
 // RefCount 返回块的当前引用计数，用于测试与诊断；块不在缓存时返回 0。
 func (c *LRU) RefCount(hash string) int {
 	if c.capBytes <= 0 {

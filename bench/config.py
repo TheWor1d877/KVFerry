@@ -168,6 +168,9 @@ HIT_RECOVERY_CONSECUTIVE_WINDOWS = 2
 LOW_LOAD_SCALE = 0.5
 HIGH_LOAD_SCALE = 1.5
 MEASURE_WINDOW_S = 300
+# 固定窗口完成请求数的窗口时长（D259）：自轮内首个请求到达起算，窗口内
+# 收到末个 token 的请求计入，超时与改路后仍失败的请求不计。
+GOODPUT_WINDOW_S = 300
 SAT_SAMPLE_INTERVAL_S = 1
 HIGH_LOAD_MIN_BACKLOG_S = 30
 HIGH_LOAD_MIN_BUSY_RATIO = 0.95
@@ -225,6 +228,8 @@ GROUPS = (
     "serial",
     "layered",
     "no-layered",
+    "nc-on",
+    "nc-off",
 )
 
 GROUP_SPEC: dict[str, dict[str, Any]] = {
@@ -311,6 +316,26 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "offload": None,
         "layered_prefill": "off",
     },
+    # 非连续命中开关两组（D275）：组配置与 kvferry 组一致，共用同一批轨迹
+    # 与格子；开关承载在组配置（GROUP_SPEC 的 non_contiguous_hit），bench 按
+    # 组装配注入 kv_connector_extra_config.non_contiguous_hit_enabled 与
+    # 引擎环境变量 KVFERRY_NON_CONTIGUOUS_HIT_ENABLED（双键同值，D268）。
+    "nc-on": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "non_contiguous_hit": "on",
+    },
+    "nc-off": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "non_contiguous_hit": "off",
+    },
 }
 
 # force_action 旁路动作枚举值（D125）：与 decision/api/decision.proto 的
@@ -340,9 +365,13 @@ GROUP_DEPENDENCIES = {
     # 层间流水与主干两组依赖与 kvferry 一致（D113）。
     "layered": ("kvferry-storage", "decision-service", "fetch-engine"),
     "no-layered": ("kvferry-storage", "decision-service", "fetch-engine"),
+    # 非连续命中开关两组依赖与 kvferry 一致（D275）。
+    "nc-on": ("kvferry-storage", "decision-service", "fetch-engine"),
+    "nc-off": ("kvferry-storage", "decision-service", "fetch-engine"),
 }
 
-# 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列。
+# 挂分层存储的组：两组与 kvferry 同配置同依赖（D102），一并入列；非连续
+# 命中开关两组与 kvferry 同存储（D275）。
 STORAGE_GROUPS = (
     "fetch-all",
     "recompute-all",
@@ -352,6 +381,8 @@ STORAGE_GROUPS = (
     "serial",
     "layered",
     "no-layered",
+    "nc-on",
+    "nc-off",
 )
 
 # 族定义（D231）：族 ID 到组态集与格集的映射，组态取组态名（D232）、格取格
@@ -401,6 +432,27 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "cells": ("p50-lenmid-low", "p50-lenmid-high"),
     },
+    # 非连续命中开关族（D275）：两臂组配置与 kvferry 一致，差异只在开关双键
+    # 同值下发；格取 p50 高压与 p80 低压两格，覆盖两类中间缺失形态（R158）。
+    "noncontig": {
+        "configs": (
+            "nc-on-cold",
+            "nc-on-warm",
+            "nc-off-cold",
+            "nc-off-warm",
+        ),
+        "cells": ("p50-lenmid-high", "p80-lenmid-low"),
+    },
+}
+
+# 族级 reps（D261）：对照族每格每态跑 5 轮，三基组对称取同轮数；其余族保持
+# DEFAULT_REPS。族编排未显式传 --reps 时按此表取值。
+FAMILY_REPS: dict[str, int] = {
+    "baseline": DEFAULT_REPS,
+    "compare": 5,
+    "overlap": DEFAULT_REPS,
+    "layered": DEFAULT_REPS,
+    "noncontig": DEFAULT_REPS,
 }
 
 SUMMARY_COLUMNS = (
@@ -424,6 +476,35 @@ SUMMARY_COLUMNS = (
     "overlap_ratio_pageable",
     "ttft_p50_pinned_ms",
     "ttft_p50_pageable_ms",
+    # 新列一律追加尾部（既有列位置被列序断言锁定）。TTFT P99 进主报口径
+    # （4.3 TTFT 节）。
+    "ttft_p99_ms",
+    # 重算 token 数（4.3）：决策动作非取回的请求的输入 token 总和，从
+    # decision.jsonl 与负载台 n_input 关联求和；无决策记录的组态留空。
+    "recompute_tokens",
+    # 固定窗口完成请求数（D259）：自轮内首个请求到达起算 GOODPUT_WINDOW_S
+    # 秒，窗口内收到末个 token 的请求计入；与轨迹回放口径完成数分开报。
+    "goodput_window_completed",
+    # 对照族区间三列（D261）：轮级 TTFT P50 序列的中位数与 P25、P75，样本
+    # 是各轮的 P50；非对照族行留空。
+    "ttft_p50_median_ms",
+    "ttft_p50_p25_ms",
+    "ttft_p50_p75_ms",
+)
+
+# 对照族基组集合（D261）：summary 行的 group 解析出基组名后按此集合判定
+# 区间三列是否填值。
+COMPARE_BASE_GROUPS = ("sticky-static", "connector", "kvferry")
+
+# 带决策记录的组态（D258）：决策服务经真实仲裁写决策记录的基组；调试臂
+# fetch-all 与 recompute-all 走 force 旁路（D125），动作分布是设计使然，不判。
+DECISION_ARBITER_GROUPS = (
+    "sticky-static",
+    "kvferry",
+    "overlap",
+    "serial",
+    "layered",
+    "no-layered",
 )
 
 
@@ -905,6 +986,26 @@ def group_layered_prefill(group: str) -> bool | None:
     raise ValueError(f"组 {group} 的 layered_prefill 取 on/off，got {value!r}")
 
 
+def group_non_contiguous_hit(group: str) -> bool:
+    """非连续命中开关读数（D275）：nc-on 组开、nc-off 组关，开关承载在
+    bench 组配置（GROUP_SPEC 的 non_contiguous_hit），经引擎装配双键同值
+    下发（D268）：kv_connector_extra_config.non_contiguous_hit_enabled 与
+    引擎环境变量 KVFERRY_NON_CONTIGUOUS_HIT_ENABLED。挂 connector 的其余组
+    一律显式关（装扩展包后 connector 缺省会静默翻转主干口径），未挂
+    connector 的组无开关语义。"""
+    spec = GROUP_SPEC.get(group)
+    if spec is None:
+        return False
+    if "non_contiguous_hit" not in spec:
+        return False
+    value = str(spec["non_contiguous_hit"])
+    if value == "on":
+        return True
+    if value == "off":
+        return False
+    raise ValueError(f"组 {group} 的 non_contiguous_hit 取 on/off，got {value!r}")
+
+
 def group_launch_params(group: str) -> dict[str, Any]:
     spec = GROUP_SPEC[group]
     params: dict[str, Any] = {"route": "sticky"}
@@ -966,8 +1067,70 @@ def bench_code_version() -> str:
     return "unknown"
 
 
-def machine_info() -> dict[str, str]:
-    info = {"gpu_name": "unknown", "driver_version": "unknown"}
+# 传输路径三声明键（D260）：生效值随决策服务装配期定档由部署下发，bench
+# 只记操作者环境的声明值，不回读决策进程；缺省镜像 decision 侧
+# KVFERRY_DECISION_TRANSFER_PATH / KVFERRY_DECISION_RDMA_TOPOLOGY /
+# KVFERRY_DECISION_DIRECT_MODE 的缺省（tcp / pinned / disabled）。
+DECISION_TRANSFER_PATH_DEFAULT = "tcp"
+DECISION_RDMA_TOPOLOGY_DEFAULT = "pinned"
+DECISION_DIRECT_MODE_DEFAULT = "disabled"
+
+
+def _vllm_engine_version() -> str:
+    """引擎版本（D260）：取 vllm 包的安装版本，不可得记 unknown。"""
+    try:
+        from importlib.metadata import version
+
+        return version("vllm")
+    except Exception:  # noqa: BLE001 - 包缺失或元数据损坏都按 unknown 降级
+        return "unknown"
+
+
+def _nic_model() -> str:
+    """网卡型号（D260）：取 lspci 输出的第一条网络控制器描述行，lspci
+    不可得或无网络控制器记 unknown。"""
+    try:
+        result = subprocess.run(
+            ["lspci"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                lowered = line.lower()
+                if "ethernet controller" in lowered or "network controller" in lowered or "infiniband" in lowered:
+                    return line.split(":", 2)[-1].strip() if ":" in line else line.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def machine_info(tier: str | None = None) -> dict[str, str]:
+    """机器口径（D260）：GPU 型号、驱动版本、网卡型号、传输路径三声明键
+    生效值、引擎版本、量化精度。字段保证无空值，采集不到记 unknown；量化
+    精度按模型档取 KV_SPEC_BY_TIER 的 precision，档位不可得记 unknown。"""
+    info = {
+        "gpu_name": "unknown",
+        "driver_version": "unknown",
+        "nic_model": _nic_model(),
+        "transfer_path": os.environ.get(
+            "KVFERRY_DECISION_TRANSFER_PATH", DECISION_TRANSFER_PATH_DEFAULT
+        ),
+        "rdma_topology": os.environ.get(
+            "KVFERRY_DECISION_RDMA_TOPOLOGY", DECISION_RDMA_TOPOLOGY_DEFAULT
+        ),
+        "direct_mode": os.environ.get(
+            "KVFERRY_DECISION_DIRECT_MODE", DECISION_DIRECT_MODE_DEFAULT
+        ),
+        "engine_version": _vllm_engine_version(),
+        "kv_precision": "unknown",
+    }
+    if tier is not None:
+        try:
+            info["kv_precision"] = kv_spec_for_tier(tier).precision
+        except (KeyError, ValueError):
+            info["kv_precision"] = "unknown"
     try:
         result = subprocess.run(
             [

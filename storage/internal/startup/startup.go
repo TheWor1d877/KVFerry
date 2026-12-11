@@ -69,6 +69,12 @@ type Options struct {
 	WatermarkPct int
 	// Metrics 为 Prometheus 指标集合（D153），透传给段层。
 	Metrics *telemetry.StorageMetrics
+	// BlockTTL 是块存活时长（D278），透传给段层；0 关闭 TTL 释放。
+	BlockTTL time.Duration
+	// Now 是时钟注入点（D278），透传给段层；nil 时由段层取 time.Now。
+	Now func() time.Time
+	// OnDrop 在块真正消失后回调（D284），透传给段层，供装配方释放租户配额。
+	OnDrop func(hash string)
 }
 
 // Open 装配段层并完成启动口径校验编排（D44、D55）：数据大文件不存在时按节点口径
@@ -87,6 +93,9 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		Pins:         opts.Pins,
 		WatermarkPct: opts.WatermarkPct,
 		Metrics:      opts.Metrics,
+		BlockTTL:     opts.BlockTTL,
+		Now:          opts.Now,
+		OnDrop:       opts.OnDrop,
 	})
 	if err == nil {
 		verdict := VerdictMatch
@@ -122,6 +131,9 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		Pins:         opts.Pins,
 		WatermarkPct: opts.WatermarkPct,
 		Metrics:      opts.Metrics,
+		BlockTTL:     opts.BlockTTL,
+		Now:          opts.Now,
+		OnDrop:       opts.OnDrop,
 	})
 	if err != nil {
 		return nil, VerdictRebuild, err

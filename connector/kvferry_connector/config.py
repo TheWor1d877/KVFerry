@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+import grpc
 
 # transfer_path 的合法取值；rdma 在第一版是空实现。
 VALID_PATHS = ("tcp", "rdma")
@@ -144,6 +146,14 @@ class TransferConfig:
     # 必须为正整数。
     direct_read_enabled: bool = True
     direct_hbm_pool_mib: int | None = None
+    # 非连续命中开关（D268）：缺省 true；false 时回连续前缀与整块交付。
+    non_contiguous_hit_enabled: bool = True
+    # 存储节点 mTLS 三项与静态 token（D283）：文件路径缺省空串，三项同配或
+    # 全空；token 非空时每个存储 gRPC 调用附 authorization: Bearer <token>。
+    storage_tls_ca_file: str = ""
+    storage_tls_cert_file: str = ""
+    storage_tls_key_file: str = ""
+    storage_token: str = ""
 
 
 # GDS 直连两键的 kv_connector_extra_config 解析表（D244、D245）：键名与
@@ -177,6 +187,134 @@ def direct_config_from_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
             except (TypeError, ValueError):
                 raise ConfigError(f"{key} must be an integer, got {raw!r}") from None
     return values
+
+
+NON_CONTIGUOUS_HIT_ENV = "KVFERRY_NON_CONTIGUOUS_HIT_ENABLED"
+
+# 存储节点安全四键（D283）：transfer_path 之外的独立配置，不参与运输引擎
+# 装配；键值从 kv_connector_extra_config 读取，缺省空串。
+STORAGE_SECURITY_CFG_KEYS: tuple[str, ...] = (
+    "storage_tls_ca_file",
+    "storage_tls_cert_file",
+    "storage_tls_key_file",
+    "storage_token",
+)
+
+# 存储 gRPC 单条消息上限，与存储服务端 rpc_max_message_mb 缺省口径一致。
+STORAGE_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+
+
+def storage_security_from_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
+    """从 kv_connector_extra_config 解析存储安全四键（D283）。
+
+    只返回已设置的键；取值必须是字符串，非字符串抛 ConfigError。文件路径
+    同配校验在 validate_config 统一执行。
+    """
+    values: dict[str, Any] = {}
+    for key in STORAGE_SECURITY_CFG_KEYS:
+        if key not in extra:
+            continue
+        raw = extra[key]
+        if not isinstance(raw, str):
+            raise ConfigError(f"{key} must be a string, got {raw!r}")
+        values[key] = raw
+    return values
+
+
+def storage_security_config_from_extra(
+    extra: Mapping[str, Any],
+) -> TransferConfig:
+    """构造只带存储安全四键的 TransferConfig，供各存储通道装配复用（D283）。"""
+    cfg = TransferConfig(**storage_security_from_extra(extra))
+    validate_config(cfg)
+    return cfg
+
+
+def _storage_attr(cfg: TransferConfig | Mapping[str, Any] | None, key: str) -> str:
+    if cfg is None:
+        return ""
+    if isinstance(cfg, Mapping):
+        value = cfg.get(key, "")
+    else:
+        value = getattr(cfg, key, "")
+    return str(value or "")
+
+
+def storage_metadata(
+    cfg: TransferConfig | Mapping[str, Any] | None,
+) -> Sequence[tuple[str, str]]:
+    """返回存储调用的 gRPC metadata（D283）：token 非空时附 Bearer 头。"""
+    token = _storage_attr(cfg, "storage_token")
+    if not token:
+        return ()
+    return (("authorization", f"Bearer {token}"),)
+
+
+def build_storage_channel(
+    address: str, cfg: TransferConfig | Mapping[str, Any] | None
+) -> grpc.Channel:
+    """按存储安全配置建立通道（D283）：三项全空走明文，否则用 CA 与客户端
+    证书做 mTLS。
+    """
+    options = [
+        ("grpc.max_send_message_length", STORAGE_MAX_MESSAGE_BYTES),
+        ("grpc.max_receive_message_length", STORAGE_MAX_MESSAGE_BYTES),
+    ]
+    ca_file = _storage_attr(cfg, "storage_tls_ca_file")
+    cert_file = _storage_attr(cfg, "storage_tls_cert_file")
+    key_file = _storage_attr(cfg, "storage_tls_key_file")
+    if not (ca_file or cert_file or key_file):
+        return grpc.insecure_channel(address, options=options)
+    with open(ca_file, "rb") as fh:
+        root_certificates = fh.read()
+    with open(cert_file, "rb") as fh:
+        certificate_chain = fh.read()
+    with open(key_file, "rb") as fh:
+        private_key = fh.read()
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=root_certificates,
+        private_key=private_key,
+        certificate_chain=certificate_chain,
+    )
+    return grpc.secure_channel(address, credentials, options=options)
+
+
+def non_contiguous_hit_from_extra(
+    extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+) -> bool:
+    """解析非连续命中开关（D268）：env 优先，缺省 true，非布尔拒绝启动。
+
+    env 只接受 true/false（大小写不敏感）；extra_config 值必须是布尔。
+    非法取值抛 ConfigError，与既有配置早失败口径一致。
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(NON_CONTIGUOUS_HIT_ENV)
+    if raw is not None and raw != "":
+        text = raw.strip().lower()
+        if text not in ("true", "false"):
+            raise ConfigError(
+                f"{NON_CONTIGUOUS_HIT_ENV} must be true or false, got {raw!r}"
+            )
+        return text == "true"
+    value = extra.get("non_contiguous_hit_enabled", True)
+    if not isinstance(value, bool):
+        raise ConfigError(
+            f"non_contiguous_hit_enabled must be a bool, got {value!r}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class NonContiguousHitConfig:
+    """非连续命中开关（D268）。"""
+
+    enabled: bool = True
+
+    @classmethod
+    def from_extra(
+        cls, extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+    ) -> "NonContiguousHitConfig":
+        return cls(enabled=non_contiguous_hit_from_extra(extra, environ))
 
 
 def validate_config(cfg: TransferConfig) -> None:
@@ -274,4 +412,16 @@ def validate_config(cfg: TransferConfig) -> None:
     if cfg.direct_hbm_pool_mib is not None and cfg.direct_hbm_pool_mib <= 0:
         raise ConfigError(
             f"direct_hbm_pool_mib must be positive or None, got {cfg.direct_hbm_pool_mib}"
+        )
+    # 存储安全三项校验（D283）：CA、证书、私钥同配或全空，部分配置拒绝启动。
+    storage_tls_files = (
+        cfg.storage_tls_ca_file,
+        cfg.storage_tls_cert_file,
+        cfg.storage_tls_key_file,
+    )
+    configured = [bool(path) for path in storage_tls_files]
+    if any(configured) and not all(configured):
+        raise ConfigError(
+            "storage_tls_ca_file, storage_tls_cert_file and "
+            "storage_tls_key_file must be configured together"
         )

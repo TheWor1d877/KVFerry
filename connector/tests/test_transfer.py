@@ -35,7 +35,8 @@ from kvferry_connector.frame import (
     encode,
 )
 from kvferry_connector.scheduler import AbortEvent, RequestDoneEvent
-from kvferry_connector.transfer import TransferEngine
+from kvferry_connector.state import BlockState
+from kvferry_connector.transfer import TransferEngine, _RequestAssemblyPlan
 
 DATA = b"block-bytes"
 MAX_BLOCK_BYTES = 1 << 20
@@ -708,3 +709,222 @@ def test_layer_ready_ledger_via_existing_subscription(tmp_path, monkeypatch):
             "layer_no": 0,
         }
     ]
+
+
+class _SegmentScheduler:
+    """记录段登记、入队与段完成事件的假调度器（D264、D265、D266）。"""
+
+    def __init__(self) -> None:
+        self.reservations: list[tuple[str, tuple, int]] = []
+        self.enqueued: list[tuple[str, list, str]] = []
+        self.segment_events: list = []
+
+    def reserve_segments(self, request_id, segments, block_bytes):
+        self.reservations.append((request_id, tuple(segments), block_bytes))
+        return SimpleNamespace(state="held")
+
+    def enqueue(self, request_id, blocks, node):
+        self.enqueued.append((request_id, list(blocks), node))
+
+    def tick(self) -> None:
+        pass
+
+    def on_segment_done(self, event) -> None:
+        self.segment_events.append(event)
+
+
+def test_register_segments_fetches_only_retrieve_and_emits_segment_done(caplog):
+    """段登记只取回取回段，重算段不进传输；段内块齐后发段完成事件（D266）。"""
+    caplog.set_level(logging.INFO, logger="kvferry_connector.transfer")
+    looked_up: list[str] = []
+
+    def lookup(hashes):
+        looked_up.extend(hashes)
+        return [
+            SimpleNamespace(
+                found=True,
+                block_bytes=BLOCK_BYTES,
+                segment_offset=0,
+                segment_path="",
+                source_crc=None,
+            )
+            for _ in hashes
+        ]
+
+    engine = _make_engine(num_layers=1)
+    engine._lookup = SimpleNamespace(lookup=lookup)
+    sched = _SegmentScheduler()
+    engine._scheduler = sched
+    hashes = [f"h{i}" for i in range(8)]
+    binding = SimpleNamespace(
+        request_id="r",
+        start_block=0,
+        matched_blocks=8,
+        block_hashes=hashes,
+        block_deadlines=[1000] * 8,
+        block_nodes=["nodeA"] * 8,
+        source_node="nodeA",
+        deadline_ms=1000,
+        segments=[
+            {"start_block": 0, "block_count": 2, "action": "retrieve", "deadline_ms": 900},
+            {"start_block": 2, "block_count": 2, "action": "recompute"},
+            {"start_block": 4, "block_count": 2, "action": "retrieve", "deadline_ms": 1200},
+        ],
+    )
+    engine.register(binding)
+    assert looked_up == ["h0", "h1", "h4", "h5"]
+    sent = [block_id for _, blocks, _ in sched.enqueued for block_id, _, _ in blocks]
+    assert sent == ["h0", "h1", "h4", "h5"]
+    assert sched.reservations[0][1] == (binding.segments[0], binding.segments[2])
+
+    engine._note_segment_block("h0", True, BLOCK_BYTES)
+    engine._note_segment_block("h1", True, BLOCK_BYTES)
+    assert len(sched.segment_events) == 1
+    first = sched.segment_events[0]
+    assert first.start_block == 0
+    assert first.completed_blocks == frozenset({0, 1})
+    assert first.result == "ok"
+    assert first.transferred_bytes == 2 * BLOCK_BYTES
+
+    engine._note_segment_block("h4", True, BLOCK_BYTES)
+    engine._note_segment_block("h5", False)
+    second = sched.segment_events[1]
+    assert second.start_block == 4
+    assert second.completed_blocks == frozenset({4})
+    assert second.failed_blocks == frozenset({5})
+    assert second.result == "partial"
+    assert second.reason == "transfer_failed"
+    segment_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "kvferry transfer segment" in record.getMessage()
+    ]
+    assert len(segment_logs) == 2
+    assert "start_block=0" in segment_logs[0]
+    assert "action=retrieve" in segment_logs[0]
+    assert "result=ok" in segment_logs[0]
+    assert "start_block=4" in segment_logs[1]
+    assert "failed=1" in segment_logs[1]
+    assert "result=partial" in segment_logs[1]
+
+
+def test_register_segments_pairs_scheduler_reservation_and_release():
+    """段模式在主路径走通：只预留取回段，段完成经 on_segment_done 释放（D265、D266）。"""
+    engine = _make_engine(num_layers=1)
+    engine._lookup = SimpleNamespace(
+        lookup=lambda hashes: [
+            SimpleNamespace(
+                found=True,
+                block_bytes=0,
+                segment_offset=0,
+                segment_path="",
+                source_crc=None,
+            )
+            for _ in hashes
+        ]
+    )
+    hashes = [f"s{i}" for i in range(6)]
+    now = int(time.monotonic() * 1000)
+    binding = SimpleNamespace(
+        request_id="r",
+        start_block=0,
+        matched_blocks=4,
+        block_hashes=hashes,
+        block_deadlines=[now + 1000] * 6,
+        block_nodes=["nodeA"] * 6,
+        source_node="nodeA",
+        deadline_ms=now + 1000,
+        segments=[
+            {
+                "start_block": 0,
+                "block_count": 2,
+                "action": "retrieve",
+                "deadline_ms": now + 900,
+            },
+            {"start_block": 2, "block_count": 2, "action": "recompute"},
+            {
+                "start_block": 4,
+                "block_count": 2,
+                "action": "retrieve",
+                "deadline_ms": now + 1200,
+            },
+        ],
+    )
+
+    engine.scheduler._send_request = lambda batch: None  # 发送由段完成手动驱动
+    engine.register(binding)
+
+    reservation = engine.scheduler.reservation_of("r")
+    assert reservation is not None
+    assert [(seg.start_block, seg.block_count) for seg in reservation.segments] == [
+        (0, 2),
+        (4, 2),
+    ]
+    assert reservation.deadline_ms == now + 900
+
+    for block_id in ("s0", "s1", "s4", "s5"):
+        engine._note_segment_block(block_id, True, BLOCK_BYTES)
+
+    released = engine.scheduler.reservation_of("r")
+    assert released is not None
+    assert released.segments == ()
+    assert released.reserved_bytes == 0
+    assert released.state == "released"
+
+
+class _RecordingAssembly:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict]] = []
+
+    def complete_assembly(self, request_id: str, block_id: str, **kwargs) -> bool:
+        self.calls.append((request_id, block_id, kwargs))
+        return True
+
+
+def test_assembly_receipt_passes_segments_once_all_blocks_terminal():
+    """真实完成路径接段装配（D267）：全部取回块终态后按段核账，未齐时走单块。"""
+    engine = _make_engine(num_layers=1)
+    recorder = _RecordingAssembly()
+    engine._assembly = recorder
+    engine._table.register("r", "h0", 0, "nodeA")
+    engine._table.register("r", "h1", 1, "nodeA")
+    engine._request_plans["r"] = _RequestAssemblyPlan(
+        segments=(
+            {
+                "start_block": 0,
+                "block_count": 2,
+                "action": "retrieve",
+                "deadline_ms": 900,
+                "bitmap_version": 4,
+            },
+        ),
+        bitmap=b"\x03",
+        bitmap_blocks=2,
+        bitmap_version=4,
+    )
+    engine._request_seqs["r"] = {0: "h0", 1: "h1"}
+
+    engine._table.transition("r", "h0", BlockState.INFLIGHT)
+    engine._table.transition("r", "h0", BlockState.RECEIVED)
+    assert engine.complete_assembly_receipt("r", "h0") is True
+    # 还有取回块在途：先按单块既有口径推进，不带段参数。
+    assert recorder.calls[-1][2] == {}
+
+    engine._table.transition("r", "h1", BlockState.INFLIGHT)
+    engine._table.transition("r", "h1", BlockState.RECEIVED)
+    assert engine.complete_assembly_receipt("r", "h1") is True
+    kwargs = recorder.calls[-1][2]
+    assert kwargs["assembled_blocks"] == {0, 1}
+    assert kwargs["block_number"] == 1
+    assert kwargs["bitmap"] == b"\x03"
+    assert kwargs["bitmap_blocks"] == 2
+    assert kwargs["bitmap_version"] == 4
+    assert kwargs["segments"][0]["start_block"] == 0
+
+
+def test_assembly_receipt_without_segment_plan_keeps_native_call():
+    engine = _make_engine(num_layers=1)
+    recorder = _RecordingAssembly()
+    engine._assembly = recorder
+    assert engine.complete_assembly_receipt("r", "h0") is True
+    assert recorder.calls == [("r", "h0", {})]

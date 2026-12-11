@@ -1,4 +1,6 @@
-# 存储节点 DaemonSet：一机一个节点（D55）。
+# 本地存储 DaemonSet（D281）：只跑在引擎所在节点（kvferry.io/storage=local），
+# 一机一个节点（D55）。本地角色不建环、不参与迁移，只配远端入口地址
+# remote_entry（一到两项），下沉与未命中读都经入口完成。
 # 存储节点身份按节点唯一（D210）：config.yaml 模板的 node_id 键写占位符，
 # initContainer 经 downward API（fieldRef spec.nodeName）读调度节点名替换
 # 占位符，渲染产物进 emptyDir，主容器从 emptyDir 读入配置（D42 五项必填）。
@@ -14,7 +16,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: kvferry-storage-config
+  name: kvferry-storage-local
   namespace: kvferry
 data:
   spec.json: |
@@ -25,9 +27,15 @@ data:
       "alignment_pad": 0
     }
   config.yaml: |
+    # 本地角色（D281）：固定 role: local，禁止出现 members、replication_factor、
+    # min_ack；remote_entry 列远端入口地址，一到两项。
     # 五项必填（D42）：node_id、decision_endpoint、data_dir、capacity_bytes、engine_endpoint。
     # node_id 为占位符，Pod 渲染时由 initContainer 替换为调度节点名（D210）；
     # decision_endpoint 指向决策服务 Service。
+    role: local
+    remote_entry:
+      - "172.19.0.3:9100"
+      - "172.19.0.4:9100"
     node_id: __NODE_ID__
     decision_endpoint: kvferry-decision.kvferry.svc.cluster.local:9200
     data_dir: /var/lib/kvferry
@@ -39,23 +47,44 @@ data:
     probe_interval_s: 30
     probe_fail_threshold: 3
     probe_success_threshold: 3
+    # 安全配置（D283、D285）：auth_required 开启后 gRPC 与管理面校验
+    # authorization: Bearer <token>，token 到租户的映射从 auth_tokens_file 读入；
+    # 白名单为空时启动报错。auth_required 缺省 false，不校验 token 也不计配额。
+    auth_required: false
+    auth_tokens_file: /etc/kvferry-auth/tokens.yaml
+    # 节点互调 token（D283）：auth_required=true 时本地到远端入口的调用携带该 token，
+    # 须同时写进 tokens.yaml 的白名单。
+    remote_token: ""
+    # 租户驻留字节上限，键为租户名，值为非负整数；未列出的租户不计配额。
+    tenant_quotas: {}
+    # mTLS 三项（D283）：证书、私钥、CA 同配或全空；全空保持明文。
+    # 配置后挂载 kvferry-storage-tls Secret 的 tls.crt、tls.key、ca.crt：
+    #   tls_cert_file: /etc/kvferry-tls/tls.crt
+    #   tls_key_file: /etc/kvferry-tls/tls.key
+    #   tls_ca_file: /etc/kvferry-tls/ca.crt
+    tls_cert_file: ""
+    tls_key_file: ""
+    tls_ca_file: ""
 ---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: kvferry-storage
+  name: kvferry-storage-local
   namespace: kvferry
   labels:
-    app: kvferry-storage
+    app: kvferry-storage-local
 spec:
   selector:
     matchLabels:
-      app: kvferry-storage
+      app: kvferry-storage-local
   template:
     metadata:
       labels:
-        app: kvferry-storage
+        app: kvferry-storage-local
     spec:
+      # 只落在引擎所在节点：标签由 scripts/cluster.sh 或部署方按引擎节点打。
+      nodeSelector:
+        kvferry.io/storage: local
       # 一机一个节点：DaemonSet 每节点一个 Pod（D55）；节点不与决策服务同机约束。
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -63,7 +92,7 @@ spec:
         # 配置渲染（D210）：以调度节点名替换 node_id 占位符，spec.json 原样
         # 复制；渲染以 root 执行，产物 0644 供主容器用户读。
         - name: render-config
-          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.4.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.5.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -84,16 +113,21 @@ spec:
       containers:
         - name: kvferry-storage
           # 版本标签与仓库 git tag 逐字一致（CLAUDE.md 版本规范）。
-          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.4.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-storage:v0.5.0
           imagePullPolicy: IfNotPresent
           args:
             - "--config"
             - "/etc/kvferry/config.yaml"
             - "--spec-file"
             - "/etc/kvferry/spec.json"
+            - "--admin-listen"
+            - ":9102"
           ports:
             - containerPort: 9100
               name: grpc
+            - containerPort: 9102
+              name: admin
+              hostPort: 9102
           volumeMounts:
             - name: config-out
               mountPath: /etc/kvferry
@@ -101,6 +135,16 @@ spec:
             - name: data-dir
               # 数据大文件、段清单快照与 pin 清单都落此目录（D43、D49、R34）。
               mountPath: /var/lib/kvferry
+            # 可选安全 Secret（D283）：缺失时挂载为空目录，不阻塞启动；
+            # auth_required=false 时缺 tokens.yaml 按空白名单处理。
+            # 挂载点不能放在只读的 /etc/kvferry 之下：runc 无法在只读挂载里建子目录
+            # （D283）。auth 与 tls 用 /etc 下的兄弟路径。
+            - name: auth-tokens
+              mountPath: /etc/kvferry-auth
+              readOnly: true
+            - name: tls
+              mountPath: /etc/kvferry-tls
+              readOnly: true
           resources:
             requests:
               memory: "256Mi"
@@ -111,7 +155,7 @@ spec:
       volumes:
         - name: config-src
           configMap:
-            name: kvferry-storage-config
+            name: kvferry-storage-local
         - name: config-out
           emptyDir: {}
         - name: data-dir
@@ -121,6 +165,17 @@ spec:
           hostPath:
             path: /var/lib/kvferry
             type: DirectoryOrCreate
+        # 可选 Secret（D283）：由部署方创建，键 tokens.yaml；缺失时 optional
+        # 让挂载为空目录，Pod 仍能启动。
+        - name: auth-tokens
+          secret:
+            secretName: kvferry-storage-auth
+            optional: true
+        # 可选 Secret（D283）：键 tls.crt、tls.key、ca.crt；缺失时同上。
+        - name: tls
+          secret:
+            secretName: kvferry-storage-tls
+            optional: true
       tolerations:
         # 存储节点与引擎副本同机，容忍控制面污点以便全机覆盖。
         - key: node-role.kubernetes.io/control-plane

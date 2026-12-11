@@ -34,7 +34,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
@@ -60,9 +60,14 @@ from .buffer import AttachedPinnedRegion, SharedPinnedAllocator
 from .config import (
     DIRECT_CFG_KEYS,
     ConfigError,
+    NonContiguousHitConfig,
     TransferConfig,
     direct_config_from_extra,
     merge_save_env,
+    non_contiguous_hit_from_extra,
+    storage_metadata,
+    storage_security_config_from_extra,
+    storage_security_from_extra,
     validate_config,
 )
 from .conn import StepStatsHub
@@ -81,6 +86,18 @@ from .direct import (
     load_gate_rows,
     performance_gate,
 )
+from .hit_bitmap import (
+    BitmapVersionCounter,
+    HitBitmap,
+    ResidentSegment,
+    all_miss_bitmap,
+    build_resident_segments,
+    contiguous_prefix_bitmap,
+    missing_segments,
+    resident_block_numbers,
+    scan_hit_bitmap,
+    sum_resident_tokens,
+)
 from .hooks import (
     HookAggregator,
     HookReporter,
@@ -98,7 +115,8 @@ from .metrics import (
     OverlapMetrics,
 )
 from .path import RdmaUnavailable, select_path
-from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader, build_channel
+from .config import build_storage_channel
+from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader
 from .rdma import RdmaError
 from .report import (
     FETCH_FAILURE_KIND_BINDING_FAILED,
@@ -147,10 +165,10 @@ _ADMISSION_OCCUPANCY_RATIO_CAP = 0.9
 # 避免把期限推到分钟级。
 _MAX_DEADLINE_BUDGET_MS = 30_000
 
-# 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
+# 策略随请求携带在 kv_transfer_params 的 kvferry_policy 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
 # 消费 must_fetch 承诺语义：随决策查询携带（D126），其余值与缺省按非承诺。
-POLICY_KEY = "n"
+POLICY_KEY = "kvferry_policy"
 POLICY_MUST_FETCH = "must_fetch"
 
 # stats 装配开关键（10.1 引擎内接线）：布尔，缺省 true，与 hook_report_enabled
@@ -228,6 +246,7 @@ _TRANSFER_CFG_KEYS: dict[str, type] = {
     "rdma_ack_timeout_ms": int,
     "direct_read_enabled": bool,
     "direct_hbm_pool_mib": int,
+    "non_contiguous_hit_enabled": bool,
 }
 
 # 写块通路配置键（D143）：与回路口径、运输引擎键分开解析；非法值装配期报
@@ -326,6 +345,11 @@ def _build_transfer_config(
         else:
             values[key] = convert(raw)
     values.update(direct_config_from_extra(extra))
+    # 存储安全四项（D283）：token 与 TLS 文件路径随传输配置携带，供直连与
+    # RDMA 回执通道共用。
+    values.update(storage_security_from_extra(extra))
+    # 非连续命中开关（D268）：env 优先于 extra_config，缺省 true。
+    values["non_contiguous_hit_enabled"] = non_contiguous_hit_from_extra(extra)
     if "recv_buffer_mib" not in extra:
         derived_mib = _derive_recv_buffer_mib(extra, kv_cache_config)
         if derived_mib is not None:
@@ -376,7 +400,7 @@ def _assemble_direct_channel(
         reader, pool = assembled
         from .rdma import StagingReceiptClient
 
-        receipt = StagingReceiptClient.with_addr(storage_addr)
+        receipt = StagingReceiptClient.with_addr(storage_addr, cfg=cfg)
         return DirectChannel(mode=mode, reader=reader, pool=pool, receipt=receipt)
     except Exception as exc:
         logger.warning(
@@ -550,6 +574,22 @@ class BindingPhase(StrEnum):
     FAILED = "failed"
 
 
+@dataclass(frozen=True)
+class BindingSegment:
+    """绑定上的段裁决（D263、D264）：transfer 按字段名读取。
+
+    start_block 为前缀内绝对块号，action 取 retrieve 或 recompute；期限为
+    绝对单调毫秒，bitmap_version 与绑定位图同源（R151）。
+    """
+
+    start_block: int
+    block_count: int
+    action: str = "retrieve"
+    deadline_ms: int = 0
+    bitmap_version: int = 0
+    layer: str = ""
+
+
 @dataclass
 class Binding:
     """一次命中登记（scheduler 侧状态，留在 connector 实例内）。
@@ -579,6 +619,131 @@ class Binding:
     phase: BindingPhase = BindingPhase.PENDING
     mappings: list[BlockMapping] = field(default_factory=list)
     done_event: RequestDoneEvent | None = None
+    # 非连续命中位图与版本（D262、D263）：位图覆盖 start_block 到前缀末尾，
+    # bitmap_version 与 bitmap.version 同源；直构登记未带位图时按连续前缀
+    # 回退（_resident_blocks_of）。
+    bitmap: HitBitmap = field(
+        default_factory=lambda: HitBitmap(words=b"", n_blocks=0, version=0)
+    )
+    bitmap_version: int = 0
+    # 段裁决（D264）：transfer 只登记 retrieve 段；开关关闭时为空，回连续前缀。
+    segments: tuple[object, ...] = ()
+
+
+def _resident_blocks_of(binding: Binding) -> tuple[int, ...]:
+    """绑定的驻留块绝对块号（升序）；无位图时按连续前缀回退。"""
+    bitmap = getattr(binding, "bitmap", None)
+    if isinstance(bitmap, HitBitmap) and bitmap.n_blocks > 0:
+        return tuple(
+            block
+            for block in resident_block_numbers(bitmap)
+            if block >= binding.start_block
+        )
+    return tuple(range(binding.start_block, binding.start_block + binding.matched_blocks))
+
+
+def _limit_resident_tail(bitmap: HitBitmap, limit: int) -> HitBitmap:
+    """只保留块号最低的 limit 个驻留块，其余位清零（留尾与截断同口径）。"""
+    resident = resident_block_numbers(bitmap)
+    if len(resident) <= max(0, limit):
+        return bitmap
+    words = bytearray(bitmap.words)
+    for block in resident[max(0, limit) :]:
+        words[block // 8] &= ~(1 << (block % 8)) & 0xFF
+    return HitBitmap(words=bytes(words), n_blocks=bitmap.n_blocks, version=bitmap.version)
+
+
+def _shift_bitmap(bitmap: HitBitmap, start_block: int) -> HitBitmap:
+    """把 start_block 之前的位清零，版本与块数不变（本地前缀推进裁剪）。"""
+    if start_block <= 0:
+        return bitmap
+    words = bytearray(bitmap.words)
+    for block in range(min(start_block, bitmap.n_blocks)):
+        words[block // 8] &= ~(1 << (block % 8)) & 0xFF
+    return HitBitmap(words=bytes(words), n_blocks=bitmap.n_blocks, version=bitmap.version)
+
+
+def _segment_dict(segment: ResidentSegment) -> dict[str, object]:
+    return {
+        "start_block": segment.start_block,
+        "block_count": segment.block_count,
+        "action": segment.action,
+        "deadline_ms": segment.deadline_ms,
+    }
+
+
+def _prefix_view(
+    bitmap: HitBitmap, start_block: int
+) -> tuple[bytes, int, tuple[tuple[int, int], ...]]:
+    """把绝对块号位图切成决策查询的前缀视图（D262、D264）。
+
+    决策查询只收剩余前缀，位图与段范围按前缀内偏移（起点 0）发送：位图右移
+    start_block 位并截到前缀块数，段起始块号同减。返回 (位图字节, 块数, 段范围)。
+    """
+    prefix_blocks = max(0, bitmap.n_blocks - max(0, start_block))
+    words = bytearray((prefix_blocks + 7) // 8)
+    for block in resident_block_numbers(bitmap):
+        index = block - start_block
+        if 0 <= index < prefix_blocks:
+            words[index // 8] |= 1 << (index % 8)
+    segments: list[tuple[int, int]] = []
+    for segment in build_resident_segments(bitmap, start_block):
+        segments.append(
+            (segment.start_block - start_block, segment.block_count)
+        )
+    return bytes(words), prefix_blocks, tuple(segments)
+
+
+def _clear_outside(bitmap: HitBitmap, keep: set[int]) -> HitBitmap:
+    """清掉 keep 之外的驻留位，块数与版本不变（重算段退位）。"""
+    words = bytearray(bitmap.words)
+    for block in resident_block_numbers(bitmap):
+        if block not in keep:
+            words[block // 8] &= ~(1 << (block % 8)) & 0xFF
+    return HitBitmap(words=bytes(words), n_blocks=bitmap.n_blocks, version=bitmap.version)
+
+
+def _resident_binding_segments(
+    bitmap: HitBitmap, start_block: int, deadline_ms: int
+) -> tuple[BindingSegment, ...]:
+    """驻留段按 retrieve 登记，统一期限（无段决策时的回退口径）。"""
+    return tuple(
+        BindingSegment(
+            start_block=segment.start_block,
+            block_count=segment.block_count,
+            action="retrieve",
+            deadline_ms=deadline_ms,
+            bitmap_version=bitmap.version,
+        )
+        for segment in build_resident_segments(bitmap, start_block)
+    )
+
+
+def _clip_binding_segments(
+    segments: tuple[BindingSegment, ...], bitmap: HitBitmap
+) -> tuple[BindingSegment, ...]:
+    """把取回段裁到位图驻留块：留尾截断后段与 external_tokens 保持一致。"""
+    resident = set(resident_block_numbers(bitmap))
+    clipped: list[BindingSegment] = []
+    for segment in segments:
+        if segment.action != "retrieve":
+            clipped.append(segment)
+            continue
+        kept = sum(
+            1
+            for block in range(
+                segment.start_block, segment.start_block + segment.block_count
+            )
+            if block in resident
+        )
+        if kept <= 0:
+            continue
+        clipped.append(
+            segment
+            if kept == segment.block_count
+            else replace(segment, block_count=kept)
+        )
+    return tuple(clipped)
 
 
 @dataclass(frozen=True)
@@ -606,6 +771,12 @@ class LoadPlan:
     # （在途或失败），worker 据此判定块状态并从共享区取数据。空表示调度侧
     # 未走共享区形态（降级或单进程快照），worker 按既有接收视图路径装配。
     block_offsets: tuple[int, ...] = ()
+    # 非连续命中位图（D262、D273）：绝对块号位图、块数与版本随计划下发，worker
+    # 侧补丁据此按缺失段重写 prefill 输入。空位图表示该请求未走非连续命中，
+    # worker 维持原生连续前缀路径。
+    bitmap: bytes = b""
+    bitmap_blocks: int = 0
+    bitmap_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -1499,14 +1670,16 @@ class SchedulerRegistrar:
         self._source_node = source_node
 
     def __call__(self, binding: Binding) -> None:
-        end = binding.start_block + binding.matched_blocks
+        # 只登记驻留块（D263）：缺失段由本地重算，不发传输；位图缺省时按
+        # 连续前缀回退，与既有占位路径同口径。
+        resident = _resident_blocks_of(binding)
         deadlines = binding.block_deadlines
         nodes = binding.block_nodes
         source_node = self._source_node or binding.source_node
         if not nodes:
             # 未配置决策地址的占位路径：单来源节点一条指令（D56）。
             blocks = []
-            for offset, seq in enumerate(range(binding.start_block, end)):
+            for offset, seq in enumerate(resident):
                 deadline = (
                     deadlines[offset]
                     if offset < len(deadlines)
@@ -1520,7 +1693,7 @@ class SchedulerRegistrar:
         # 决策输出逐块带来源节点（D68）：按节点拆成多条指令，request_id 与各块
         # 期限取同值，组内块序保持前缀深度顺序（D56、D71、D68）。
         groups: dict[str, list] = {}
-        for offset, seq in enumerate(range(binding.start_block, end)):
+        for offset, seq in enumerate(resident):
             node = nodes[offset] or source_node
             deadline = (
                 deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
@@ -1715,8 +1888,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._uploader: SaveUploader | None = None
         if self._save_ready and role == KVConnectorRole.WORKER:
             # put 客户端注入口供测试替身使用；生产装配按 storage_addr 建通道。
+            storage_cfg = storage_security_config_from_extra(extra)
             self._put_client = put_client or GrpcPutBlockClient(
-                build_channel(save_storage_addr), timeout_ms=self._save_cfg.timeout_ms
+                build_storage_channel(save_storage_addr, storage_cfg),
+                timeout_ms=self._save_cfg.timeout_ms,
+                metadata=storage_metadata(storage_cfg),
             )
             self._uploader = self._build_uploader(self._save_cfg)
         # 保存计划登记（D141）：scheduler 角色在 request_finished 登记，
@@ -1728,6 +1904,12 @@ class KVFerryConnector(KVConnectorBase_V1):
         # scheduler 侧状态：一次命中登记的生命周期，全部留在本实例内。
         self._bindings: dict[str, Binding] = {}
         self._bindings_lock = threading.Lock()
+        # 位图版本计数（D262）：成功扫描递增，失败扫描不推进。开关解析由
+        # 后续里程碑接入，当前按缺省开启运行。
+        self._bitmap_counter = BitmapVersionCounter()
+        self._non_contiguous_hit_enabled = NonContiguousHitConfig.from_extra(
+            extra
+        ).enabled
         # 已回填的请求 id：每请求一次回填调用（计划条目，D85）。
         self._completion_reported: set[str] = set()
         # no_block 查询追踪：每请求首次查询升 warning，有界集合防内存泄漏。
@@ -1928,8 +2110,11 @@ class KVFerryConnector(KVConnectorBase_V1):
             )
             return _MissLookup()
         timeout_ms = int(extra.get("lookup_timeout_ms", 500))
+        storage_cfg = storage_security_config_from_extra(extra)
         return GrpcLookupClient(
-            grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
+            build_storage_channel(str(address), storage_cfg),
+            timeout_ms=timeout_ms,
+            metadata=storage_metadata(storage_cfg),
         )
 
     @staticmethod
@@ -2222,7 +2407,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _must_fetch_of(request: Any) -> bool:
-        """must_fetch 策略解析（D126）：kv_transfer_params 的 n 键取 must_fetch。
+        """must_fetch 策略解析（D126）：kv_transfer_params 的 kvferry_policy 键取 must_fetch。
 
         pin 与 release 不构成承诺，键缺省与未知取值同样按非承诺处理；策略
         三值语义不变（2 架构），connector 只把承诺标记透传给决策查询。
@@ -2244,14 +2429,34 @@ class KVFerryConnector(KVConnectorBase_V1):
         start_block: int,
         block_size: int,
         num_computed_tokens: int,
-    ) -> tuple[int, tuple[int, ...], tuple[str, ...], int] | None:
-        """未配置决策地址的既有路径：直查存储节点，命中多少取多少（占位）。"""
-        results = self._lookup.lookup(hashes)
-        matched = 0
-        for result in results[start_block:]:
-            if not result.found:
-                break
-            matched += 1
+    ) -> (
+        tuple[int, tuple[int, ...], tuple[str, ...], int, HitBitmap, tuple[object, ...]]
+        | None
+    ):
+        """未配置决策地址的既有路径：直查存储节点，按位图登记驻留块（占位）。
+
+        扫描越过缺失块直到前缀末尾（D262），位图覆盖 [start_block, 末尾)；
+        查询失败、超时或异常产出全零位图且版本为 0，计数器不推进。
+        """
+        try:
+            results = list(self._lookup.lookup(hashes))
+        except Exception as exc:  # 查询失败按全未命中处理（D262）。
+            self._log_bitmap_scan(
+                request_id,
+                len(hashes),
+                all_miss_bitmap(len(hashes)),
+                "failed",
+                start_block=start_block,
+                reason=str(exc),
+            )
+            return None
+        if len(results) < len(hashes):
+            # 结果短于前缀：缺的块按未命中处理，不截断位图覆盖。
+            results.extend(
+                LookupResult(block_hash="", found=False)
+                for _ in range(len(hashes) - len(results))
+            )
+        bitmap = scan_hit_bitmap(results, start_block, self._bitmap_counter.next())
 
         num_tokens = getattr(request, "num_tokens", None)
         if isinstance(num_tokens, int) and num_tokens > 0:
@@ -2259,15 +2464,32 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 外部命中留尾（D139）：与决策路径同口径，按 remaining-1 截断，
             # 尾块交本地 prefill；全量命中会把请求顶进 vLLM 调度的
             # num_new_tokens>0 断言。
-            matched = min(matched, max(0, (remaining - 1) // block_size))
+            bitmap = _limit_resident_tail(
+                bitmap, max(0, (remaining - 1) // block_size)
+            )
+        matched = len(
+            tuple(
+                block
+                for block in resident_block_numbers(bitmap)
+                if block >= start_block
+            )
+        )
+        self._log_bitmap_scan(
+            request_id,
+            len(hashes),
+            bitmap,
+            "hit" if matched > 0 else "miss",
+            start_block=start_block,
+        )
 
         if matched <= 0:
             logger.info(
                 "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
-                "external_tokens=0 prefix_depth=%d result=miss",
+                "external_tokens=0 prefix_depth=%d bitmap_version=%d result=miss",
                 request_id,
                 len(hashes),
                 start_block,
+                bitmap.version,
             )
             return None
 
@@ -2276,16 +2498,52 @@ class KVFerryConnector(KVConnectorBase_V1):
         if decided <= 0:
             logger.info(
                 "kvferry upstream lookup request_id=%s blocks=%d matched=%d "
-                "external_tokens=0 prefix_depth=%d result=decision_zero",
+                "external_tokens=0 prefix_depth=%d bitmap_version=%d "
+                "result=decision_zero",
                 request_id,
                 len(hashes),
                 matched,
                 start_block,
+                bitmap.version,
             )
             return None
+        if decided < matched:
+            bitmap = _limit_resident_tail(bitmap, decided)
 
         deadline_ms = int(self._deadline_provider(self._clock()))
-        return decided, (), (), deadline_ms
+        return (
+            decided,
+            (),
+            (),
+            deadline_ms,
+            bitmap,
+            _resident_binding_segments(bitmap, start_block, deadline_ms),
+        )
+
+    @staticmethod
+    def _log_bitmap_scan(
+        request_id: str,
+        blocks: int,
+        bitmap: HitBitmap,
+        result: str,
+        *,
+        start_block: int = 0,
+        reason: str = "",
+    ) -> None:
+        """命中扫描收尾日志（D270）：块数、命中块数、缺失块数与位图版本。"""
+        hit_blocks = len(resident_block_numbers(bitmap))
+        logger.info(
+            "kvferry upstream scan request_id=%s blocks=%d hit_blocks=%d "
+            "miss_blocks=%d bitmap_version=%d start_block=%d result=%s%s",
+            request_id,
+            blocks,
+            hit_blocks,
+            max(0, blocks - hit_blocks),
+            bitmap.version,
+            start_block,
+            result,
+            f" reason={reason}" if reason else "",
+        )
 
     def _decision_plan(
         self,
@@ -2297,11 +2555,15 @@ class KVFerryConnector(KVConnectorBase_V1):
         num_computed_tokens: int,
         *,
         must_fetch: bool = False,
-    ) -> tuple[int, tuple[int, ...], tuple[str, ...], int] | None:
-        """决策查询路径：HBM 已命中前缀不进决策查询（D67），剩余前缀发查询。
+    ) -> (
+        tuple[int, tuple[int, ...], tuple[str, ...], int, HitBitmap, tuple[object, ...]]
+        | None
+    ):
+        """决策查询路径：先扫描存储建位图，再让决策按段裁决（D262、D264）。
 
-        动作是取回时块列表给出取回块序、逐块期限与来源节点（D68、D56）；动作是
-        重算或不可取回、以及超时降级时返回 None，请求走正常 prefill。
+        lookup 可用时先对剩余前缀扫一遍，位图与驻留段随查询发出；决策返回的
+        recompute 驻留段从位图清掉，retrieve 段保留。lookup 不可用或扫描失败
+        时保持“响应后建位图”的回退，空位图不作为已扫描结果发送。
         must_fetch 是请求策略的承诺标记（D126），随查询携带进决策记录（D84）。
         force_action 是组级旁路动作（D125）：强制对照组随每次查询携带，决策
         跳过仲裁直接输出指定动作并标 bypass；0 即不旁路走真实仲裁（kvferry 组）。
@@ -2310,25 +2572,100 @@ class KVFerryConnector(KVConnectorBase_V1):
         if not prefix:
             return None
         self._dump_lookup_hashes(request_id, prefix)
-        outcome = self._decision.query(
-            prefix_hashes=prefix,
-            queue_length=int(self._queue_length()),
-            request_id=request_id,
-            session=self._session_of(request),
-            trace_id=self._trace_id_of(request, request_id),
-            # 钩子聚合读数随查询携带（D88、D110、D136）：零值表示无数据（D88），
-            # 层号零值表示 prefill 未推进（D110），步时间 p50 零值表示无样本（D136）。
-            last_avg_step_ms=self._hooks.avg_step_ms(),
-            last_step_p50_ms=self._hooks.p50_step_ms(),
-            last_decode_batch=self._hooks.decode_batch(),
-            last_prefill_tokens=self._hooks.prefill_tokens(),
-            force_action=self._force_action,
-            must_fetch=must_fetch,
-            last_layer_no=self._hooks.last_layer_no(),
-            # 在途取回的窗口聚合速率随查询携带（D88 快照随查询携带、D100 窗口
-            # 实测口径）：零值表示无数据，决策侧保持现状口径。
-            inflight_bytes_per_ms=self._inflight_bytes_per_ms(),
-        )
+
+        scanned: HitBitmap | None = None
+        if self._lookup is not None:
+            try:
+                results = list(self._lookup.lookup(hashes))
+            except Exception as exc:  # 扫描失败退回响应后建位图。
+                self._log_bitmap_scan(
+                    request_id,
+                    len(hashes),
+                    all_miss_bitmap(len(hashes)),
+                    "failed",
+                    start_block=start_block,
+                    reason=str(exc),
+                )
+            else:
+                if len(results) < len(hashes):
+                    results.extend(
+                        LookupResult(block_hash="", found=False)
+                        for _ in range(len(hashes) - len(results))
+                    )
+                scanned = scan_hit_bitmap(
+                    results, start_block, self._bitmap_counter.next()
+                )
+                num_tokens = getattr(request, "num_tokens", None)
+                if isinstance(num_tokens, int) and num_tokens > 0:
+                    remaining = max(0, num_tokens - num_computed_tokens)
+                    scanned = _limit_resident_tail(
+                        scanned, max(0, (remaining - 1) // block_size)
+                    )
+                if not any(
+                    block >= start_block
+                    for block in resident_block_numbers(scanned)
+                ):
+                    self._log_bitmap_scan(
+                        request_id,
+                        len(hashes),
+                        scanned,
+                        "miss",
+                        start_block=start_block,
+                    )
+                    logger.info(
+                        "kvferry upstream lookup request_id=%s blocks=%d "
+                        "matched=0 external_tokens=0 prefix_depth=%d "
+                        "bitmap_version=%d result=miss",
+                        request_id,
+                        len(hashes),
+                        start_block,
+                        scanned.version,
+                    )
+                    return None
+
+        request_bitmap: bytes = b""
+        request_blocks = 0
+        request_segments: tuple[tuple[int, int], ...] = ()
+        if scanned is not None:
+            request_bitmap, request_blocks, request_segments = _prefix_view(
+                scanned, start_block
+            )
+        try:
+            outcome = self._decision.query(
+                prefix_hashes=prefix,
+                queue_length=int(self._queue_length()),
+                request_id=request_id,
+                session=self._session_of(request),
+                trace_id=self._trace_id_of(request, request_id),
+                # 钩子聚合读数随查询携带（D88、D110、D136）：零值表示无数据（D88），
+                # 层号零值表示 prefill 未推进（D110），步时间 p50 零值表示无样本（D136）。
+                last_avg_step_ms=self._hooks.avg_step_ms(),
+                last_step_p50_ms=self._hooks.p50_step_ms(),
+                last_decode_batch=self._hooks.decode_batch(),
+                last_prefill_tokens=self._hooks.prefill_tokens(),
+                force_action=self._force_action,
+                must_fetch=must_fetch,
+                last_layer_no=self._hooks.last_layer_no(),
+                # 在途取回的窗口聚合速率随查询携带（D88 快照随查询携带、D100 窗口
+                # 实测口径）：零值表示无数据，决策侧保持现状口径。
+                inflight_bytes_per_ms=self._inflight_bytes_per_ms(),
+                # 命中位图与驻留段随查询发出（D262、D263、D264）：扫描可用时
+                # 按前缀视图发送，不可用时保持空值，不伪造已扫描结果。
+                hit_bitmap=request_bitmap,
+                bitmap_blocks=request_blocks,
+                bitmap_version=scanned.version if scanned is not None else 0,
+                segments=request_segments,
+            )
+        except Exception as exc:  # 查询异常按全未命中处理（D262）。
+            self._log_bitmap_scan(
+                request_id,
+                len(hashes),
+                all_miss_bitmap(len(hashes)),
+                "failed",
+                start_block=start_block,
+                reason=str(exc),
+            )
+            return None
         if outcome.action != ACTION_RETRIEVE:
             logger.info(
                 "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
@@ -2340,49 +2677,166 @@ class KVFerryConnector(KVConnectorBase_V1):
                 outcome.reason or "none",
             )
             return None
-        blocks = outcome.blocks
-        num_tokens = getattr(request, "num_tokens", None)
-        if isinstance(num_tokens, int) and num_tokens > 0:
-            remaining = max(0, num_tokens - num_computed_tokens)
-            # 外部命中留尾：vLLM 调度要求本地至少有 1 个新 token 可算
-            # （scheduler 的 num_new_tokens>0 断言），全量命中会把请求顶进
-            # 零计算断言；命中块数按 remaining-1 截断，尾块交给本地 prefill。
-            blocks = blocks[: max(0, (remaining - 1) // block_size)]
-        if not blocks:
+
+        # 决策响应块列表可能带空洞（决策侧逐块查索引、遇缺失 continue）：
+        # 按块哈希在前缀内的绝对块号定位，缺失位置保持 0（D262）。响应块
+        # 哈希不在前缀内或与绝对块号不符时仍按 hash_mismatch 处理。
+        position_of = {
+            block_hash: index for index, block_hash in enumerate(prefix)
+        }
+        positions: list[int] = []
+        deadline_of: dict[int, int] = {}
+        node_of: dict[int, str] = {}
+        for block in outcome.blocks:
+            position = position_of.get(block.block_hash)
+            if position is None:
+                logger.warning(
+                    "kvferry upstream decision request_id=%s blocks=%d "
+                    "prefix_depth=%d result=decision_hash_mismatch",
+                    request_id,
+                    len(outcome.blocks),
+                    start_block,
+                )
+                return None
+            absolute = start_block + position
+            positions.append(absolute)
+            deadline_of[absolute] = block.deadline_ms
+            node_of[absolute] = block.node_id
+
+        # 段动作换回绝对块号：请求按前缀内偏移发送，响应同口径返回（D264）。
+        decision_segments = tuple(
+            BindingSegment(
+                start_block=segment.start_block + start_block,
+                block_count=segment.block_count,
+                action=segment.action,
+                deadline_ms=segment.deadline_ms,
+                bitmap_version=segment.bitmap_version,
+                layer=segment.layer,
+            )
+            for segment in outcome.segments
+        )
+        uniform_ms = int(self._deadline_provider(self._clock()))
+        if scanned is not None:
+            bitmap = scanned
+            if decision_segments:
+                # 重算段是驻留但不取回：从位图清位，external_tokens 与映射不计。
+                keep = {
+                    block
+                    for segment in decision_segments
+                    if segment.action == ACTION_RETRIEVE
+                    for block in range(
+                        segment.start_block,
+                        segment.start_block + segment.block_count,
+                    )
+                }
+                bitmap = _clear_outside(bitmap, keep)
+            elif positions:
+                # 无段决策时决策的块列表仍是取回白名单：扫描结果与响应块取交集，
+                # 缺失位置保持未命中（D262）。段期限随后统一。
+                bitmap = _clear_outside(bitmap, set(positions))
+        else:
+            # 回退：按决策响应块或取回段重建位图，空位图不作为扫描结果；段是
+            # 权威时只信段，避免块列表与段范围互相扩大驻留集。
+            words = bytearray((len(hashes) + 7) // 8)
+            if not decision_segments:
+                for absolute in positions:
+                    words[absolute // 8] |= 1 << (absolute % 8)
+            for segment in decision_segments:
+                if segment.action != ACTION_RETRIEVE:
+                    continue
+                for block in range(
+                    segment.start_block, segment.start_block + segment.block_count
+                ):
+                    if 0 <= block < len(hashes):
+                        words[block // 8] |= 1 << (block % 8)
+            bitmap = HitBitmap(
+                words=bytes(words),
+                n_blocks=len(hashes),
+                version=self._bitmap_counter.next(),
+            )
+            num_tokens = getattr(request, "num_tokens", None)
+            if isinstance(num_tokens, int) and num_tokens > 0:
+                remaining = max(0, num_tokens - num_computed_tokens)
+                # 外部命中留尾：vLLM 调度要求本地至少有 1 个新 token 可算
+                # （scheduler 的 num_new_tokens>0 断言），全量命中会把请求顶进
+                # 零计算断言；驻留块按 remaining-1 截断，尾块交给本地 prefill。
+                bitmap = _limit_resident_tail(
+                    bitmap, max(0, (remaining - 1) // block_size)
+                )
+        resident = tuple(
+            block
+            for block in resident_block_numbers(bitmap)
+            if block >= start_block
+        )
+        if not resident:
             logger.info(
                 "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
-                "external_tokens=0 prefix_depth=%d result=decision_zero",
+                "external_tokens=0 prefix_depth=%d bitmap_version=%d "
+                "result=decision_zero",
                 request_id,
                 len(hashes),
                 start_block,
+                bitmap.version,
             )
             return None
-        if tuple(b.block_hash for b in blocks) != tuple(prefix[: len(blocks)]):
-            # 块顺序即前缀深度顺序（D68）：对不上按重算，不装配错块。
-            logger.warning(
-                "kvferry upstream decision request_id=%s blocks=%d "
-                "prefix_depth=%d result=decision_hash_mismatch",
-                request_id,
-                len(blocks),
-                start_block,
+        segment_deadline_of: dict[int, int] = {}
+        for segment in decision_segments:
+            if segment.action != ACTION_RETRIEVE:
+                continue
+            for block in range(
+                segment.start_block, segment.start_block + segment.block_count
+            ):
+                segment_deadline_of[block] = segment.deadline_ms
+        if decision_segments:
+            deadlines = tuple(
+                segment_deadline_of.get(block)
+                or deadline_of.get(block)
+                or uniform_ms
+                for block in resident
             )
-            return None
-        deadlines = tuple(b.deadline_ms for b in blocks)
-        nodes = tuple(b.node_id for b in blocks)
+        else:
+            deadlines = tuple(
+                deadline_of.get(block) or uniform_ms for block in resident
+            )
+        nodes = tuple(node_of.get(block, self._source_node) for block in resident)
+        count = len(resident)
+        self._log_bitmap_scan(
+            request_id, len(hashes), bitmap, "hit", start_block=start_block
+        )
+        if decision_segments:
+            # 版本以绑定为准（R151）：响应回显的版本与本地位图取同一值。
+            binding_segments: tuple[object, ...] = tuple(
+                BindingSegment(
+                    start_block=segment.start_block,
+                    block_count=segment.block_count,
+                    action=segment.action,
+                    deadline_ms=segment.deadline_ms,
+                    bitmap_version=bitmap.version,
+                    layer=segment.layer,
+                )
+                for segment in decision_segments
+            )
+        else:
+            # 没有段决策时，驻留段按 retrieve 加统一期限。
+            binding_segments = _resident_binding_segments(
+                bitmap, start_block, uniform_ms
+            )
+        # 留尾截断后取回段与位图对齐，binding.segments 与 external_tokens 同源。
+        binding_segments = _clip_binding_segments(binding_segments, bitmap)
         # 准入排队校验（D100 速率窗口、D215 队列口径）：决策按表行稳态带宽
         # 估的取回成本不含并发积压，批量请求同时放行时后到请求排在已有块流
         # 之后，期限到点仍收不齐。用调度器积压块数、其他请求的已放行未登记
         # 预留与本请求块字节折算排空时间，超过期限即改走重算，避免层间等待
         # 被超期取回拖住。强制动作与承诺取回不受此限（D125、D126）。
         if self._force_action == 0 and not must_fetch:
-            overrun = self._admission_overrun(len(blocks), deadlines)
+            overrun = self._admission_overrun(count, deadlines)
             if overrun is not None:
                 queue_blocks, est_ms, remaining_ms, rate_bytes_per_ms = overrun
                 get_ledger().record(
                     "admission",
                     request_id=request_id,
                     result="reject",
-                    blocks=len(blocks),
+                    blocks=count,
                     queue_blocks=queue_blocks,
                     rate_bytes_per_ms=rate_bytes_per_ms,
                     est_ms=est_ms,
@@ -2395,7 +2849,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                     "prefix_depth=%d queue_blocks=%d est_ms=%d remaining_ms=%d "
                     "rate_bytes_per_ms=%d result=queue_overrun",
                     request_id,
-                    len(blocks),
+                    count,
                     start_block,
                     queue_blocks,
                     est_ms,
@@ -2410,12 +2864,12 @@ class KVFerryConnector(KVConnectorBase_V1):
                 est_ms,
                 remaining_ms,
                 rate_bytes_per_ms,
-            ) = self._admission_reading(len(blocks), deadlines)
+            ) = self._admission_reading(count, deadlines)
             get_ledger().record(
                 "admission",
                 request_id=request_id,
                 result="admit",
-                blocks=len(blocks),
+                blocks=count,
                 queue_blocks=queue_blocks,
                 rate_bytes_per_ms=rate_bytes_per_ms,
                 est_ms=est_ms,
@@ -2426,8 +2880,15 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 放行即预留：加上本请求块数，覆盖到请求完成、失败或撤读（D212）。
         # 传输登记只刷新块数与期限，不释放；否则预留只在 PENDING 的几毫秒内
         # 存在，后续请求的准入核算读不到任何在途请求（P15）。
-        self._note_admission_grant(request_id, len(blocks), min(deadlines))
-        return len(blocks), deadlines, nodes, min(deadlines)
+        self._note_admission_grant(request_id, count, min(deadlines))
+        return (
+            count,
+            deadlines,
+            nodes,
+            min(deadlines),
+            bitmap,
+            binding_segments,
+        )
 
     def _admission_overrun(
         self, blocks: int, deadlines: tuple[int, ...]
@@ -2769,8 +3230,14 @@ class KVFerryConnector(KVConnectorBase_V1):
                             binding.phase is not BindingPhase.PENDING
                         ):
                             return 0, False
-                        drop = cur_start_block - binding.start_block
-                        if drop >= binding.matched_blocks:
+                        old_resident = _resident_blocks_of(binding)
+                        shifted = _shift_bitmap(binding.bitmap, cur_start_block)
+                        resident = tuple(
+                            block
+                            for block in resident_block_numbers(shifted)
+                            if block >= cur_start_block
+                        )
+                        if not resident:
                             logger.warning(
                                 "kvferry upstream lookup request_id=%s "
                                 "start_block=%d matched_blocks=%d "
@@ -2781,15 +3248,29 @@ class KVFerryConnector(KVConnectorBase_V1):
                                 cur_start_block,
                             )
                             return 0, False
+                        keep = [
+                            index
+                            for index, block in enumerate(old_resident)
+                            if block >= cur_start_block
+                        ]
                         binding.start_block = cur_start_block
-                        binding.matched_blocks -= drop
+                        binding.bitmap = shifted
+                        binding.matched_blocks = len(resident)
                         binding.external_tokens = (
                             binding.matched_blocks * binding.block_size
                         )
                         if binding.block_deadlines:
-                            binding.block_deadlines = binding.block_deadlines[drop:]
+                            binding.block_deadlines = tuple(
+                                binding.block_deadlines[index]
+                                for index in keep
+                                if index < len(binding.block_deadlines)
+                            )
                         if binding.block_nodes:
-                            binding.block_nodes = binding.block_nodes[drop:]
+                            binding.block_nodes = tuple(
+                                binding.block_nodes[index]
+                                for index in keep
+                                if index < len(binding.block_nodes)
+                            )
 
                     logger.warning(
                         "kvferry upstream lookup request_id=%s start_block=%d "
@@ -2892,8 +3373,20 @@ class KVFerryConnector(KVConnectorBase_V1):
             if self._decision is not None:
                 self._note_decision_settled(request_id)
             return 0, False
-        matched, deadlines, nodes, deadline_ms = plan
-        external_tokens = matched * block_size
+        matched, deadlines, nodes, deadline_ms, bitmap, plan_segments = plan
+        if not self._non_contiguous_hit_enabled:
+            # 开关关闭（D268）：截到连续前缀，外部命中回到引擎原生语义。
+            bitmap = contiguous_prefix_bitmap(bitmap, start_block)
+            prefix_blocks = len(resident_block_numbers(bitmap))
+            matched = prefix_blocks
+            if len(deadlines) > prefix_blocks:
+                deadlines = deadlines[:prefix_blocks]
+            if len(nodes) > prefix_blocks:
+                nodes = nodes[:prefix_blocks]
+            plan_segments = ()
+        # external_tokens 改为驻留段 token 总数（D263）：重复查询按该值幂等回放。
+        segments = build_resident_segments(bitmap, start_block)
+        external_tokens = sum_resident_tokens(segments, block_size)
         binding = Binding(
             request_id=request_id,
             block_hashes=hashes,
@@ -2907,6 +3400,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             block_nodes=nodes,
             num_computed_tokens=num_computed_tokens,
             external_tokens=external_tokens,
+            bitmap=bitmap,
+            bitmap_version=bitmap.version,
+            segments=plan_segments,
         )
         with self._bindings_lock:
             # 并发重入以首个查询为准，保持幂等。
@@ -2914,14 +3410,53 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         logger.info(
             "kvferry upstream lookup request_id=%s blocks=%d matched=%d "
-            "external_tokens=%d prefix_depth=%d deadline_ms=%d result=hit",
+            "external_tokens=%d prefix_depth=%d deadline_ms=%d "
+            "hit_blocks=%d miss_blocks=%d bitmap_version=%d result=hit",
             request_id,
             len(hashes),
             matched,
             external_tokens,
             start_block,
             deadline_ms,
+            matched,
+            max(0, len(hashes) - matched),
+            bitmap.version,
         )
+        # 段动作登记（D270/D272）：决策返回的段动作、期限、来源层与版本。
+        for segment in plan_segments:
+            logger.info(
+                "kvferry upstream decision_segment request_id=%s start_block=%d "
+                "block_count=%d action=%s deadline_ms=%d layer=%s "
+                "bitmap_version=%d result=%s",
+                request_id,
+                segment.start_block,
+                segment.block_count,
+                segment.action,
+                segment.deadline_ms,
+                segment.layer or "unspecified",
+                segment.bitmap_version,
+                "ok" if segment.action == ACTION_RETRIEVE else "miss",
+            )
+        # 段记账（D270/D272）：驻留段按 retrieve 记，缺失段按 recompute 记，
+        # 段间升序不重叠，字段与扫描收尾同源。
+        for segment in segments:
+            logger.info(
+                "kvferry upstream segment request_id=%s start_block=%d "
+                "block_count=%d action=retrieve bitmap_version=%d result=ok",
+                request_id,
+                segment.start_block,
+                segment.block_count,
+                bitmap.version,
+            )
+        for segment in missing_segments(bitmap, start_block):
+            logger.info(
+                "kvferry upstream segment request_id=%s start_block=%d "
+                "block_count=%d action=recompute bitmap_version=%d result=miss",
+                request_id,
+                segment.start_block,
+                segment.block_count,
+                bitmap.version,
+            )
         # D112 等待出口的放行口径：层间流水形态下命中以同步口径放行
         # （load_async=False），请求立即 prefill，等待回调在该层 attention
         # 执行前等本层块装配齐（11.1「prefill 计算第 i 层时第 i+1 层的 KV
@@ -2931,15 +3466,47 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 形态（整请求交付走 finished_recving 门禁，无层号字段）。
         return external_tokens, not self._layered_prefill
 
+    def get_non_contiguous_hit(self, request_id: str) -> dict | None:
+        """读取请求绑定的命中位图与段列表（D273），供扩展包按鸭子类型使用。
+
+        绑定不存在返回 None；位图、位图版本、起始块号、块大小与驻留/缺失
+        段一次读出，三处读点取同一版本（R151）。开关关闭时预留返回 None 的
+        分支，开关解析由后续里程碑接入。
+        """
+        if not self._non_contiguous_hit_enabled:
+            return None
+        with self._bindings_lock:
+            binding = self._bindings.get(request_id)
+            if binding is None:
+                return None
+            bitmap = binding.bitmap
+            start_block = binding.start_block
+            resident = build_resident_segments(bitmap, start_block)
+            missing = missing_segments(bitmap, start_block)
+            return {
+                "request_id": request_id,
+                "bitmap": bitmap.words,
+                "bitmap_blocks": bitmap.n_blocks,
+                "bitmap_version": binding.bitmap_version,
+                "start_block": start_block,
+                "block_size": binding.block_size,
+                "resident_segments": tuple(
+                    _segment_dict(segment) for segment in resident
+                ),
+                "missing_segments": tuple(
+                    _segment_dict(segment) for segment in missing
+                ),
+            }
+
     def update_state_after_alloc(
         self, request: Any, blocks: Any, num_external_tokens: int
     ):
-        """把 vLLM 分配的块槽位映射到外部命中块；此处才真正登记传输。
+        """把 vLLM 分配的块槽位映射到驻留块；此处才真正登记传输。
 
         blocks 是该请求的全部分配块（scheduler.py 传 get_blocks(request_id)），
-        外部命中块从 start_block 起，与其块序一一对应。上游回退
-        （num_external_tokens=0）时清理候选登记，不产孤儿传输。长度或块序
-        不符时不做尾部猜测，不映射并按失败处理。
+        块槽位按绝对块序排布；只映射位图为 1 的驻留块，缺失段由本地 prefill
+        填充（D263）。上游回退（num_external_tokens=0）时清理候选登记，不产
+        孤儿传输。驻留块数、长度或块序不符时不做尾部猜测，不映射并按失败处理。
         """
         request_id = self._request_id(request)
         with self._bindings_lock:
@@ -3069,9 +3636,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             request_id=binding.request_id,
             completed_block_ids=frozenset(),
             failed_block_ids=frozenset(
-                binding.block_hashes[
-                    binding.start_block : binding.start_block + binding.matched_blocks
-                ]
+                binding.block_hashes[block]
+                for block in _resident_blocks_of(binding)
+                if 0 <= block < len(binding.block_hashes)
             ),
             prefix_depth=0,
             transferred_bytes=0,
@@ -3086,10 +3653,11 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _map_blocks(
         binding: Binding, blocks: Any, count: int
     ) -> tuple[list[BlockMapping], str | None]:
-        """把命中块映射到 vLLM 块槽位；块序与长度不符时返回失败原因。
+        """把驻留块映射到 vLLM 块槽位；块序与长度不符时返回失败原因。
 
-        上游给的是该请求的全部块槽位，命中块从 binding.start_block 起与其
-        块序一一对应；不满足时按失败处理，不做尾部对齐猜测。
+        上游给的是该请求的全部块槽位，块槽位按绝对块序排布；只映射驻留段
+        的块（D263），缺失段由本地 prefill 填充。驻留块数、块号范围或块序
+        与绑定不符时按失败处理，不做尾部对齐猜测。
         """
         try:
             groups = blocks.get_block_ids()
@@ -3098,17 +3666,20 @@ class KVFerryConnector(KVConnectorBase_V1):
         if len(groups) != 1:
             return [], "multi_group"
         group = list(groups[0])
-        start = binding.start_block
-        if start + count > len(group):
+        resident = _resident_blocks_of(binding)
+        if count != len(resident):
             return [], "block_seq_mismatch"
-        mappings = [
-            BlockMapping(
-                block_hash=binding.block_hashes[start + index],
-                vllm_block_id=int(group[start + index]),
-                block_seq=start + index,
+        mappings: list[BlockMapping] = []
+        for block in resident:
+            if block < 0 or block >= len(group) or block >= len(binding.block_hashes):
+                return [], "block_seq_mismatch"
+            mappings.append(
+                BlockMapping(
+                    block_hash=binding.block_hashes[block],
+                    vllm_block_id=int(group[block]),
+                    block_seq=block,
+                )
             )
-            for index in range(count)
-        ]
         return mappings, None
 
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
@@ -3138,32 +3709,37 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
 
     def _plan_of(self, binding: Binding) -> LoadPlan:
+        resident = _resident_blocks_of(binding)
+        deadline_by_block = {
+            block: (
+                binding.block_deadlines[index]
+                if index < len(binding.block_deadlines)
+                else binding.deadline_ms
+            )
+            for index, block in enumerate(resident)
+        }
         mapped = bool(binding.mappings)
-        start = binding.start_block
         if mapped:
             hashes = tuple(m.block_hash for m in binding.mappings)
             ids = tuple(m.vllm_block_id for m in binding.mappings)
-            # D68 逐块期限按映射块序回填：binding 侧序号从命中起点起对齐，
+            # D68 逐块期限按驻留块序回填：binding 侧期限与驻留块列表同序，
             # 越界块按指令级统一期限（D56）兜底。
-            offsets = (m.block_seq - start for m in binding.mappings)
             deadlines = tuple(
-                binding.block_deadlines[offset]
-                if 0 <= offset < len(binding.block_deadlines)
-                else binding.deadline_ms
-                for offset in offsets
+                deadline_by_block.get(m.block_seq, binding.deadline_ms)
+                for m in binding.mappings
             )
         else:
             hashes = tuple(
-                binding.block_hashes[
-                    binding.start_block : binding.start_block + binding.matched_blocks
-                ]
+                binding.block_hashes[block]
+                for block in resident
+                if 0 <= block < len(binding.block_hashes)
             )
             ids = ()
             deadlines = tuple(
                 binding.block_deadlines[index]
                 if index < len(binding.block_deadlines)
                 else binding.deadline_ms
-                for index in range(binding.matched_blocks)
+                for index in range(len(hashes))
             )
         failed: tuple[str, ...] = ()
         if binding.phase is BindingPhase.FAILED:
@@ -3173,6 +3749,16 @@ class KVFerryConnector(KVConnectorBase_V1):
             event = binding.done_event
             failed = tuple(event.failed_block_ids) if event else ()
         offsets = self._block_offsets_of(hashes)
+        bitmap = getattr(binding, "bitmap", None)
+        bitmap_words = b""
+        bitmap_blocks = 0
+        if (
+            self._non_contiguous_hit_enabled
+            and bitmap is not None
+            and getattr(bitmap, "n_blocks", 0) > 0
+        ):
+            bitmap_words = bytes(bitmap.words)
+            bitmap_blocks = int(bitmap.n_blocks)
         return LoadPlan(
             request_id=binding.request_id,
             block_hashes=hashes,
@@ -3184,6 +3770,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             num_layers=self._num_layers if self._layered_prefill else 0,
             block_deadlines=deadlines,
             block_offsets=offsets,
+            bitmap=bitmap_words,
+            bitmap_blocks=bitmap_blocks,
+            bitmap_version=int(getattr(binding, "bitmap_version", 0) or 0),
         )
 
     def _block_offsets_of(self, hashes: tuple[str, ...]) -> tuple[int, ...]:
