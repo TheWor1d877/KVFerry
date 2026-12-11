@@ -1,6 +1,7 @@
 package costtable
 
 import (
+	"math"
 	"sort"
 
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
@@ -25,14 +26,16 @@ func (t *Tables) FetchPath(path arbitrate.Path) (bandwidthBytesPerSec, fixedOver
 }
 
 // FetchMinBlock 返回 T1 路径行的最小档字节数与 p25 直测耗时（秒）（D27）。
-// 块字节低于最小档时，取回耗时按该直测值线性折算，固定开销已含在直测值里，
-// 不再另加（D27）。最小档未标定返回 false。
+// 块字节不大于最小档时，取回耗时按该直测值线性折算，固定开销已含在直测值里，
+// 不再另加（D27）；最小档就是真实工作点，等号也走直测值而不落到带宽外推。
+// 最小档未标定返回 false。
 func (t *Tables) FetchMinBlock(path arbitrate.Path) (minBlockBytes int64, minBlockSec float64, ok bool) {
 	fit, has := t.t1[string(path)]
 	if !has || fit.MinBlockMib <= 0 || fit.MinBlockSP25 <= 0 {
 		return 0, 0, false
 	}
-	return int64(fit.MinBlockMib) << 20, fit.MinBlockSP25, true
+	// 最小档按字节存的是小数 MiB（工作点锚点不保证整 MiB），这里按字节还原
+	return int64(math.Round(fit.MinBlockMib * float64(1<<20))), fit.MinBlockSP25, true
 }
 
 // TokenTime 返回 T2 混批口径的 p25 每 token 时间（秒）（D27、R16）：

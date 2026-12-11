@@ -153,6 +153,27 @@ func WithGearSource(g GearSource) Option {
 	return func(a *Arbiter) { a.gears = g }
 }
 
+// WithDeadlineParams 注入期限算式口径（D71）：带宽下界与上下限随机器与部署形态
+// 变，装配期按标定与实测结论注入；未注入时用 DefaultDeadlineParams 一组缺省。
+func WithDeadlineParams(p DeadlineParams) Option {
+	return func(a *Arbiter) {
+		def := DefaultDeadlineParams()
+		if p.FetchFloorBytesPerSec > 0 {
+			def.FetchFloorBytesPerSec = p.FetchFloorBytesPerSec
+		}
+		if p.FloorMs > 0 {
+			def.FloorMs = p.FloorMs
+		}
+		if p.CapMs > 0 {
+			def.CapMs = p.CapMs
+		}
+		if p.FixedTailMs > 0 {
+			def.FixedTailMs = p.FixedTailMs
+		}
+		a.deadline = def
+	}
+}
+
 // Snapshot 是取回算术引用的运行时快照读数：排队延迟与在途占用比例进耗时公式，
 // decode 批、prefill 段量与拟发在飞块数是 T3 查表坐标；等待队列长度与近期平均
 // decode 步时间进块期限算式（D71）。
@@ -222,12 +243,18 @@ type Arbiter struct {
 	gears    GearSource   // 档位读数源（D117），未注入时按满额缺省（D116）
 	lastGear atomic.Value // 最近一次算账用的 GearReading，供打点对账（D116）
 	hyst     *hysteresis
-	nowMs    func() int64 // 决策时刻读数，单调毫秒（R54）；测试注入固定值，缺省读进程内单调时钟
+	deadline DeadlineParams // 期限算式口径（D71），装配期注入，缺省 DefaultDeadlineParams
+	nowMs    func() int64   // 决策时刻读数，单调毫秒（R54）；测试注入固定值，缺省读进程内单调时钟
 }
 
 // New 建立算术器：tables 为代价表装载后的表值入口（D27），依赖经 Option 注入。
 func New(tables Tables, opts ...Option) *Arbiter {
-	a := &Arbiter{tables: tables, hyst: newHysteresis(), nowMs: monotonicMs}
+	a := &Arbiter{
+		tables:   tables,
+		hyst:     newHysteresis(),
+		deadline: DefaultDeadlineParams(),
+		nowMs:    monotonicMs,
+	}
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -251,7 +278,8 @@ func (a *Arbiter) Decide(in Input) Decision {
 	a.lastGear.Store(gear)
 	in.Snapshot.InflightRatio = a.inflightRatio(in, in.Snapshot.InflightRatio)
 	retrieve, groups, usable, ok := a.retrieveCost(in, gearRatio(gear))
-	recompute := a.recomputeCost(truncateBlocks(in, usable))
+	truncated := truncateBlocks(in, usable)
+	recompute := a.recomputeCost(truncated)
 	if !ok {
 		// 全部块缺行：该前缀退回重算，缺行事件由调用方记（D92）；
 		// 取回耗时无表值依据，本结果不进迟滞比较也不写迟滞表（R62）；
@@ -277,8 +305,9 @@ func (a *Arbiter) Decide(in Input) Decision {
 	if action == ActionRetrieve {
 		d.Layers = groups
 		// 期限只随取回指令下发（D71、D56）；同请求拆多条指令共用本值（D56）。
-		// 期限取传输账（retrieve 同源）兜取回通道故障，重算时间不进期限（D71）。
-		d.DeadlineMs = computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, retrieve)
+		// 期限取传输账（retrieve 同源）兜取回通道故障，块字节和进尾部项，
+		// 重算时间不进期限（D71）。
+		d.DeadlineMs = a.computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, retrieve, blocksBytes(truncated.Blocks))
 	} else {
 		d.Reason = ReasonArithmetic
 	}
@@ -304,12 +333,14 @@ func (a *Arbiter) EnumerateRetrieve(in Input) (Decision, bool) {
 	if !ok {
 		return Decision{Action: ActionNotRetrievable}, false
 	}
-	recompute := a.recomputeCost(truncateBlocks(in, usable))
+	truncated := truncateBlocks(in, usable)
+	recompute := a.recomputeCost(truncated)
 	return Decision{
 		Action: ActionRetrieve,
 		Layers: groups,
-		// 期限取传输账（totalSec 同源）兜取回通道故障，重算时间不进期限（D71）。
-		DeadlineMs:   computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, totalSec),
+		// 期限取传输账（totalSec 同源）兜取回通道故障，块字节和进尾部项，
+		// 重算时间不进期限（D71）。
+		DeadlineMs:   a.computeDeadlineMs(a.nowMs(), in.Snapshot.QueueLength, in.Snapshot.AvgDecodeStepSec, totalSec, blocksBytes(truncated.Blocks)),
 		RetrieveSec:  totalSec,
 		RecomputeSec: recompute,
 		GearBlocks:   gear.GearBlocks,
@@ -441,10 +472,11 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 			if eff <= 0 {
 				continue // 折扣与占用把有效带宽压到零时该候选不可用
 			}
-			// 低于最小档的块按最小档 p25 直测耗时线性折算，直测值已含固定
-			// 开销，不再另加（D27）。
+			// 不大于最小档的块按最小档 p25 直测耗时线性折算，直测值已含固定
+			// 开销，不再另加（D27）；最小档就是真实工作点，等号走直测值，
+			// 不落到用大档拟合外推出来的带宽项。
 			if minBytes, minSec, ok := a.tables.FetchMinBlock(r.Layer); ok &&
-				b.Bytes > 0 && b.Bytes < minBytes {
+				b.Bytes > 0 && b.Bytes <= minBytes {
 				directSec := minSec * float64(b.Bytes) / float64(minBytes)
 				cost := directSec / eff
 				if !found || cost < bestCost {

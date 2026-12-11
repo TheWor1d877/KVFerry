@@ -19,9 +19,9 @@
 | 写块事件回放与决策查询并发在组首 rep 窗口内   | 查询开销超 overhead 阈值进 fallback 态，整轮退回重算，取回闭环冒烟全 recompute，retrieve 与 transfer 读数全零 | 组内自热以回放完成后的窗口为观察口径，统计带时间戳过滤（4.4 决策复核节） |
 | reset_engine 复用登记命令重启引擎             | recheck 编排 rep 在外层、组在内层，rep 2 起登记命令是上一组装配，kvferry 与 fetch-all 跑成 recompute-all 装配（决策行标 bypass、reason 空），三遍组对照失效 | reset_engine 按当组调 build_vllm_command 重建命令，不复用登记命令 |
 | engine 与 decision 日志跨轮追加或多轮同文件   | 按文件 grep 计数把历史轮算进本轮，闭环证据误判         | 统计前按时间戳窗口过滤，先按时段分桶再计数；作废哨兵等自动装置按启动时刻记日志字节基线，只读增量 |
-| /tmp 下装置目录被系统清理                     | 二进制、storage 与 gateway 配置、副本登记全失，复跑直接失败；2026-12-04 装置脚本（run_bench.sh、哨兵）与 /tmp 下的实验归档连带丢失 | 装置重建按装置口径：go build 三二进制，spec 与配置按引擎口径重写，副本登记从上轮 run_meta 取 kv_pool_gib、replicas、base_port；装置脚本与实验归档不落 /tmp，归档落数据根 archive/ 并登记用途 |
-| 哨兵把编排正常停引擎的停机竞态报错判为致命    | layered_check 每轮收尾正常停引擎时 APIServer output_handler 打 EngineDeadError 栈（引擎被 SIGTERM 前一毫秒仍在正常 put block），哨兵按 Traceback 关键词判致命误杀编排，整轮作废重跑（2026-12-04 误杀轮） | 引擎日志致命判据只认 EngineCore 进程行并排除停机噪音（async_llm.py、EngineDeadError、[shutdown]）；bench console 的 Traceback 仍判致命；杀 bench 后补清 vLLM 与决策孤儿（按 ss/ps 查 pid） |
-| 手动拉起验证进程后只 kill 后台包装 shell      | 预检带 env 验证决策无拒载，kill $! 杀的是后台包装进程，decision 孙进程残留占 :9200，bench 起跑按地雷秒退（2026-12-04） | 验证用进程经 setsid 直接起拿真 pid 再 kill；清理后 ss 核对目标端口已释放才继续；后台起装置脚本用绝对路径与显式 cwd，不依赖当前 shell 环境 |
+| /tmp 下装置目录被系统清理                     | 二进制、storage 与 gateway 配置、副本登记全失，复跑直接失败；装置脚本（run_bench.sh、哨兵）与 /tmp 下的实验归档连带丢失 | 装置重建按装置口径：go build 三二进制，spec 与配置按引擎口径重写，副本登记从上轮 run_meta 取 kv_pool_gib、replicas、base_port；装置脚本与实验归档不落 /tmp，归档落数据根 archive/ 并登记用途 |
+| 哨兵把编排正常停引擎的停机竞态报错判为致命    | layered_check 每轮收尾正常停引擎时 APIServer output_handler 打 EngineDeadError 栈（引擎被 SIGTERM 前一毫秒仍在正常 put block），哨兵按 Traceback 关键词判致命误杀编排，整轮作废重跑（误杀轮） | 引擎日志致命判据只认 EngineCore 进程行并排除停机噪音（async_llm.py、EngineDeadError、[shutdown]）；bench console 的 Traceback 仍判致命；杀 bench 后补清 vLLM 与决策孤儿（按 ss/ps 查 pid） |
+| 手动拉起验证进程后只 kill 后台包装 shell      | 预检带 env 验证决策无拒载，kill $! 杀的是后台包装进程，decision 孙进程残留占 :9200，bench 起跑按地雷秒退 | 验证用进程经 setsid 直接起拿真 pid 再 kill；清理后 ss 核对目标端口已释放才继续；后台起装置脚本用绝对路径与显式 cwd，不依赖当前 shell 环境 |
 | 新增 bench 组只改 config 三处，漏改 loadgen 的 KVFERRY_CONNECTOR_GROUPS 分组元组 | 引擎裸跑：无 KVFerryConnector、无 lookup、无决策查询，轮照常完成且判定可能通过，对照静默失效，数字全作废 | 加组同步四处：config 的 GROUPS、GROUP_SPEC、GROUP_DEPENDENCIES 加 loadgen 的 KVFERRY_CONNECTOR_GROUPS；单测走 _group_transfer_config 分组路径断言装配非 None（直调 _kvferry_connector_transfer 绕过分组判断测不出）；识别特征：轮内引擎日志无 lookup 行、decision.jsonl 空表 |
 | 新对照编排入口给轮加「判定必须有效」断言 | 起跑第一轮即终止：低压档压力判定（队列非空占比阈值）在 S 档是常态不过，M0 起全部轮落 quarantine，误判装置故障 | 轮判定沿 recheck 口径：quarantine 轮照样进对照，组间完成数一致与轨迹指纹一致兜底；新编排动笔前先核对既有编排对轮 valid 的处理 |
 | 外部终止 bench 驱动进程（kill、工具中断），finally 不执行 | 按轮启动的决策服务残留占 :9200，下次起跑显式报端口占用即停；vLLM 同理残留占显存 | 外部终止后重跑前按 pid 清理决策服务与 vLLM 残留（ss/ps 查 pid，禁 pkill -f）；正常结束的残留清理见坑「recheck 结束后 vLLM 残留」 |
@@ -33,7 +33,7 @@
 | 上轮编排残留引擎不清直接跑下轮 | 残留引擎占显存与 :8000 端口，下轮拉起可能 OOM 或请求打到旧引擎，现象与代码缺陷混淆不可归因 | 冒烟起跑前 `pgrep -af 'vllm serve|EngineCore'` 查残留，按 pid kill 后 `nvidia-smi` 确认归零再跑 |
 | 自建表版本只改数据文件的带宽值 | D30 拒载：文件内 version、manifest 条目 version、manifest 顶层 version 仍是旧号，决策起不来，bench 在决策健康检查处反复秒退 | 复制表目录后四处同步：各 json 文件内 version、manifest 每个 files 条目的 version 与 sha256、manifest 顶层 version；起跑前手动带 env 拉一次决策确认无「拒绝加载」 |
 | 探针吞吐把引擎构造算进取回时长 | 共享区 512MB 建立与 cudaHostRegister 是一次性 475ms 级开销，算进取回时长后读数差 5 倍，引出「传输衰减」假象，归因空转十几轮 | 计时起点放引擎构造完成之后；对照实验两侧计时口径必须逐语句一致 |
-| 作废哨兵进度信号被周期日志掩盖 | 2026-12-04 第五跑：2 个请求停在 deferred 24 分钟，gear threshold 每秒刷引擎日志，哨兵按日志增长判 progress=yes，滞留判据不触发 | 进度只认产物（runs/*.jsonl、bench console）与 vLLM token 计数增量，engine 日志增长不计入；另按 num_requests_waiting_by_reason{reason="deferred"} 持续时长单独判滞留 |
+| 作废哨兵进度信号被周期日志掩盖 | 第五跑：2 个请求停在 deferred 24 分钟，gear threshold 每秒刷引擎日志，哨兵按日志增长判 progress=yes，滞留判据不触发 | 进度只认产物（runs/*.jsonl、bench console）与 vLLM token 计数增量，engine 日志增长不计入；另按 num_requests_waiting_by_reason{reason="deferred"} 持续时长单独判滞留 |
 | 存活轮询用 `pgrep -f` 模式匹配目标进程 | 模式串出现在轮询脚本自身命令行里，永不判定目标退出，等待脚本静默空转到超时（同坑 17 的 pkill 场景，后果不同） | 检测存活用精确 pid（记录 pid 后 kill -0），或模式串用 `[x]` 字符类 |
 | 决策进程 env 沿用操作者 shell，FORM 精度与对齐键缺失 | 登记记录 spec 与决策 form.Spec 不匹配，决策索引命中全空、恒判重算且 reason 空，现象与「表带宽口径错」难区分 | 起决策（常驻或经 bench 沿用环境）带全 FORM 五键：BLOCK_BYTES、BYTES_PER_TOKEN、CHUNKED、KV_PRECISION、ALIGNMENT_PAD；恒判重算时先核对决策 spec 四项与 storage 登记的 spec 逐项相等 |
 | 起跑前不归档上一跑的轮目录产物（smoke/runs/S/） | bench 撞「轮目录已有产物，拒绝覆盖」保护异常退出（bench/loadgen.py ensure_round_dir_available），本轮未起跑 | 起跑前归档或清理上一跑的轮目录产物，确认轮目录无同名产物再开跑 |

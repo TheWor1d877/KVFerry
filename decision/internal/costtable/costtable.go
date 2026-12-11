@@ -71,12 +71,13 @@ type Provenance struct {
 }
 
 // PathFit 是 T1 一条路径行的拟合参数与最小档直测值，median 与 p25 各一套（D27）。
+// MinBlockMib 是最小档字节折算的 MiB，工作点锚点可能不是整 MiB，按小数记。
 type PathFit struct {
 	BandwidthGiBSMedian float64 `json:"bandwidth_gib_s_median"`
 	BandwidthGiBSP25    float64 `json:"bandwidth_gib_s_p25"`
 	FixedCostSMedian    float64 `json:"fixed_cost_s_median"`
 	FixedCostSP25       float64 `json:"fixed_cost_s_p25"`
-	MinBlockMib         int     `json:"min_block_mib"`
+	MinBlockMib         float64 `json:"min_block_mib"`
 	MinBlockSMedian     float64 `json:"min_block_s_median"`
 	MinBlockSP25        float64 `json:"min_block_s_p25"`
 }
@@ -296,7 +297,13 @@ func checkGridUniform(rows map[int]map[int]float64, what string) error {
 	return nil
 }
 
-// parsePathFits 解析 T1 的路径行集合（D27）。
+// minBlockImpliedBWRatio 是最小档直测与带宽拟合的自洽容差（D27）：按拟合 p25
+// 带宽折算的最小档时间最多只能比实测快一倍，即实测隐含带宽不超过拟合带宽的
+// 两倍。实测明显快于拟合说明两处不是同一条链路（典型是探针没走真实接收侧的
+// 校验与拷贝），这种表会把块耗时估成微秒级，取回账估小两个数量级，装载期拒绝。
+const minBlockImpliedBWRatio = 2.0
+
+// parsePathFits 解析 T1 的路径行集合（D27），逐行校验最小档与带宽自洽。
 func parsePathFits(raw any) (map[string]PathFit, error) {
 	rows, ok := raw.(map[string]any)
 	if !ok {
@@ -308,9 +315,34 @@ func parsePathFits(raw any) (map[string]PathFit, error) {
 		if err := decodeInto(body, &fit); err != nil {
 			return nil, fmt.Errorf("路径 %s 拟合参数无效: %w", path, err)
 		}
+		if err := checkPathFit(path, fit); err != nil {
+			return nil, err
+		}
 		fits[path] = fit
 	}
 	return fits, nil
+}
+
+// checkPathFit 校验一行最小档直测与带宽拟合同源自洽（D27）：取值为正，且最小档
+// 实测隐含带宽不超过拟合 p25 带宽的容差倍数；calibrate 侧写表用同一判据。
+func checkPathFit(path string, fit PathFit) error {
+	if fit.MinBlockMib <= 0 || fit.BandwidthGiBSP25 <= 0 {
+		return fmt.Errorf("路径 %s 最小档字节或带宽非正，拒绝加载（D27）", path)
+	}
+	if fit.MinBlockSP25 <= 0 || fit.MinBlockSMedian <= 0 {
+		return fmt.Errorf("路径 %s 最小档实测耗时非正，拒绝加载（D27）", path)
+	}
+	minBlockBytes := fit.MinBlockMib * float64(1<<20)
+	implied := minBlockBytes / fit.MinBlockSP25
+	limit := fit.BandwidthGiBSP25 * float64(giB) * minBlockImpliedBWRatio
+	if implied > limit {
+		return fmt.Errorf(
+			"路径 %s 最小档实测与带宽拟合不自洽：%.3g MiB 实测 %.6fs 隐含 %.3f GiB/s，超过拟合 p25 带宽 %.3f GiB/s 的 %.0f 倍，两处不是同一条链路，拒绝加载（D27）",
+			path, fit.MinBlockMib, fit.MinBlockSP25, implied/float64(giB),
+			fit.BandwidthGiBSP25, minBlockImpliedBWRatio,
+		)
+	}
+	return nil
 }
 
 // decodeTable 取 payload 下指定键的对象字段（D26 顶层结构）。

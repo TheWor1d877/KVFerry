@@ -341,14 +341,14 @@ def test_install_patches_scheduler_and_worker_idempotently():
     assert model_runner.prepare_prefill_inputs is prefill_hook
     assert model_runner.prepare_pos_seq_lens is pos_hook
     assert GPUModelRunner.__dict__["prepare_inputs"] is prepare_inputs_hook
-    # allocate_slots already allocates external resident and missing tokens in
-    # one call, so it must stay unpatched.
+    # allocate_slots 接管块表补齐（准入时按请求全长对齐），必须被包装一次。
     assert KVCacheManager.__dict__["allocate_slots"] is allocate_hook
     assert getattr(scheduler_hook, "_kvferry_patched", False) is True
     assert getattr(prefill_hook, "_kvferry_patched", False) is True
     assert getattr(pos_hook, "_kvferry_patched", False) is True
     assert getattr(prepare_inputs_hook, "_kvferry_patched", False) is True
-    assert getattr(allocate_hook, "_kvferry_patched", False) is False
+    assert getattr(allocate_hook, "_kvferry_patched", False) is True
+    assert "KVCacheManager.allocate_slots" in " ".join(ts.WIRED)
 
 
 def test_allocate_slots_allocates_external_and_missing_in_one_call():
@@ -402,6 +402,8 @@ def test_allocate_slots_allocates_external_and_missing_in_one_call():
     )
 
     # 3 resident (external) blocks tokens + 5 missing tokens = 8 total.
+    # 无洞命中（request 不带 _kvferry_hit）时包装器原样透传，原生一次调用同时
+    # 分配外部命中块与缺失块。
     KVCacheManager.allocate_slots(
         manager,
         request,
@@ -1189,3 +1191,332 @@ def test_worker_without_metadata_or_provider_is_noop():
         assert ts._resolve_worker_hits(view) == {}
     finally:
         ts._clear_current_batch()
+
+
+# --- 块表按请求全长对齐 ---------------------------------------------------
+
+
+class FakeKvBlock:
+    def __init__(self, block_id):
+        self.block_id = block_id
+        self.block_hash = None
+        self.ref_cnt = 1
+
+
+class FakeBlockPool:
+    def __init__(self, free_blocks=64):
+        self.free_blocks = free_blocks
+        self.next_id = 1000
+        self.allocated = []
+
+    def get_num_free_blocks(self):
+        return self.free_blocks
+
+    def get_new_blocks(self, num_blocks):
+        if num_blocks > self.free_blocks:
+            raise ValueError("no free blocks")
+        blocks = []
+        for _ in range(num_blocks):
+            blocks.append(FakeKvBlock(self.next_id))
+            self.allocated.append(self.next_id)
+            self.next_id += 1
+        self.free_blocks -= num_blocks
+        return blocks
+
+
+class FakeSingleTypeManager:
+    _record_new_block_ids = True
+
+    def __init__(self, block_size=4):
+        self.block_size = block_size
+        self.req_to_blocks = {}
+        self.num_cached_block = {}
+        self.new_block_ids = []
+
+
+class FakeCoordinator:
+    def __init__(self, single):
+        self.single_type_managers = [single]
+        self.cache_calls = []
+
+    def cache_blocks(self, request, num_tokens):
+        self.cache_calls.append((request.request_id, int(num_tokens)))
+
+
+class FakeKVCacheManager:
+    retained_hit_group_ids = ()
+    num_kv_cache_groups = 1
+
+    def __init__(self, block_size=4, max_model_len=4096, free_blocks=64):
+        self.max_model_len = max_model_len
+        self.single = FakeSingleTypeManager(block_size)
+        self.coordinator = FakeCoordinator(self.single)
+        self.block_pool = FakeBlockPool(free_blocks)
+        self.kv_cache_config = SimpleNamespace(
+            kv_cache_groups=(SimpleNamespace(kv_cache_spec=SimpleNamespace()),)
+        )
+        self.native_calls = []
+        self.native_cached_seen = []
+
+    def create_kv_cache_blocks(self, blocks):
+        return SimpleNamespace(blocks=blocks)
+
+    def cache_blocks(self, request, num_computed_tokens):
+        self.coordinator.cache_blocks(request, num_computed_tokens)
+
+
+def _fake_native_allocate(manager, request, num_new_tokens, **kwargs):
+    """原生 allocate_slots：按 ext + new 的 token 数从块池连续追加新块。"""
+
+    single = manager.coordinator.single_type_managers[0]
+    manager.native_calls.append((request.request_id, num_new_tokens, dict(kwargs)))
+    manager.native_cached_seen.append(single.num_cached_block.get(request.request_id))
+    blocks = single.req_to_blocks.setdefault(request.request_id, [])
+    external = int(kwargs.get("num_external_computed_tokens", 0) or 0)
+    total = (
+        int(getattr(request, "num_computed_tokens", 0) or 0)
+        + external
+        + int(num_new_tokens)
+    )
+    need = -(-total // single.block_size) - len(blocks)
+    new = manager.block_pool.get_new_blocks(need) if need > 0 else []
+    blocks.extend(new)
+    if single._record_new_block_ids:
+        single.new_block_ids.extend(block.block_id for block in new)
+    return manager.create_kv_cache_blocks((new,))
+
+
+def _attach(tokens, hit, request_id="req"):
+    request = FakeRequest(tokens, request_id=request_id)
+    ts.attach_hit(request, hit)
+    return request
+
+
+def _table_ids(manager, request_id="req"):
+    single = manager.coordinator.single_type_managers[0]
+    return [int(block.block_id) for block in single.req_to_blocks.get(request_id, [])]
+
+
+def _absolute_kv(table, hit, tokens):
+    """模拟 worker：驻留块按 group[绝对块号] 装入，重算写入 position//block 槽。"""
+
+    block_size = hit.block_size
+
+    def slot(position):
+        index = position // block_size
+        assert 0 <= index < len(table), f"position {position} 落到表外槽位 {index}"
+        return index
+
+    data = {}
+    for segment in hit.resident_segments:
+        for block in range(
+            segment.start_block, segment.start_block + segment.block_count
+        ):
+            slot(block * block_size)
+            data[block] = list(tokens[block * block_size : (block + 1) * block_size])
+    for position in ts.missing_positions(hit, len(tokens)):
+        data.setdefault(slot(position), [None] * block_size)[position % block_size] = (
+            tokens[position]
+        )
+    for position in range(hit.bitmap_blocks * block_size, len(tokens)):
+        data.setdefault(slot(position), [None] * block_size)[position % block_size] = (
+            tokens[position]
+        )
+    return data
+
+
+def test_table_pads_head_hole_101(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    hit = _hit(n_blocks=3, block_size=4, resident_blocks=(0, 2))
+    tokens = list(range(12))
+    request = _attach(tokens, hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    result = ts._allocate_slots_wrapper(
+        manager, request, num_new_tokens=4, num_external_computed_tokens=8
+    )
+
+    table = _table_ids(manager)
+    assert len(table) == 3
+    assert len(set(table)) == 3
+    # 首次下发整表：增量覆盖全部槽位。
+    assert [int(block.block_id) for block in result.blocks[0]] == table
+    kv = _absolute_kv(table, hit, tokens)
+    assert kv[0] == [0, 1, 2, 3]
+    assert kv[1] == [4, 5, 6, 7]
+    assert kv[2] == [8, 9, 10, 11]
+    assert request._kvferry_full_table is True
+
+
+def test_table_pads_middle_holes_1101(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    hit = _hit(n_blocks=4, block_size=4, resident_blocks=(0, 1, 3))
+    tokens = list(range(16))
+    request = _attach(tokens, hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    ts._allocate_slots_wrapper(
+        manager, request, num_new_tokens=4, num_external_computed_tokens=12
+    )
+
+    table = _table_ids(manager)
+    assert len(table) == 4
+    kv = _absolute_kv(table, hit, tokens)
+    for block in range(4):
+        assert kv[block] == tokens[block * 4 : (block + 1) * 4]
+
+
+def test_table_tail_hole_keeps_prefix_cache_before_hole(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    hit = _hit(n_blocks=3, block_size=4, resident_blocks=(0, 1))
+    tokens = list(range(12))
+    request = _attach(tokens, hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    ts._allocate_slots_wrapper(
+        manager, request, num_new_tokens=4, num_external_computed_tokens=8
+    )
+
+    single = manager.single
+    # 原生本轮看到的已缓存块数是全长，cache_blocks 因而不写任何洞位或空块。
+    assert manager.native_cached_seen == [3]
+    assert manager.coordinator.cache_calls == []
+    # 收尾后记账恢复到首个洞之前的连续前缀块数。
+    assert single.num_cached_block["req"] == 2
+    assert request._kvferry_cached_prefix_blocks == 2
+
+    assert ts.finalize_prefill(request) is True
+    assert manager.coordinator.cache_calls == [("req", 12)]
+    assert request._kvferry_cached_prefix_blocks is None
+    assert request._kvferry_full_table is False
+
+
+def test_table_single_block_without_hole_stays_native(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    hit = _hit(n_blocks=1, block_size=4, resident_blocks=(0,))
+    request = _attach(list(range(4)), hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    result = ts._allocate_slots_wrapper(
+        manager, request, num_new_tokens=4, num_external_computed_tokens=0
+    )
+
+    # 无洞：不接管，原样透传原生结果。
+    assert len(manager.native_calls) == 1
+    assert request._kvferry_full_table is False
+    assert _table_ids(manager) == [manager.block_pool.allocated[0]]
+    assert [int(block.block_id) for block in result.blocks[0]] == [
+        manager.block_pool.allocated[0]
+    ]
+
+
+def test_table_partial_tail_block_length(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    # 10 token / 块 4：L = 3，位图只覆盖前两个整块。
+    hit = _hit(n_blocks=2, block_size=4, resident_blocks=(0,))
+    tokens = list(range(10))
+    request = _attach(tokens, hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    ts._allocate_slots_wrapper(
+        manager, request, num_new_tokens=6, num_external_computed_tokens=4
+    )
+
+    table = _table_ids(manager)
+    assert len(table) == 3
+    kv = _absolute_kv(table, hit, tokens)
+    assert kv[0] == [0, 1, 2, 3]
+    assert kv[1] == [4, 5, 6, 7]
+    assert kv[2][:2] == [8, 9]
+
+
+def test_table_repeat_call_returns_empty_increment(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    hit = _hit(n_blocks=3, block_size=4, resident_blocks=(0, 2))
+    request = _attach(list(range(12)), hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    first = ts._allocate_slots_wrapper(
+        manager, request, num_new_tokens=4, num_external_computed_tokens=8
+    )
+    table = _table_ids(manager)
+    free_before = manager.block_pool.get_num_free_blocks()
+
+    # chunk 每步重复调用与异步加载复入：不再进原生，返回空增量。
+    second = ts._allocate_slots_wrapper(manager, request, num_new_tokens=4)
+
+    assert [int(block.block_id) for block in first.blocks[0]] == table
+    assert second.blocks == ((),)
+    assert len(manager.native_calls) == 1
+    assert _table_ids(manager) == table
+    assert manager.block_pool.get_num_free_blocks() == free_before
+
+
+def test_table_insufficient_capacity_returns_none(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4, free_blocks=1)
+    hit = _hit(n_blocks=3, block_size=4, resident_blocks=(0, 2))
+    request = _attach(list(range(12)), hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    assert (
+        ts._allocate_slots_wrapper(
+            manager, request, num_new_tokens=4, num_external_computed_tokens=8
+        )
+        is None
+    )
+    assert manager.native_calls == []
+    assert _table_ids(manager) == []
+
+
+def test_table_preempted_request_returns_to_native(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    hit = _hit(n_blocks=3, block_size=4, resident_blocks=(0, 2))
+    request = _attach(list(range(12)), hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    ts._allocate_slots_wrapper(
+        manager, request, num_new_tokens=4, num_external_computed_tokens=8
+    )
+    table_before = _table_ids(manager)
+
+    # 抢占：块被释放、记账回退到 0，描述符的重绕分支把命中拆掉。
+    manager.single.req_to_blocks.pop("req")
+    manager.single.num_cached_block.pop("req", None)
+    request._kvferry_hit = None
+    request._kvferry_hit_handled = True
+    ts.clear_table_state(request)
+    request.num_computed_tokens = 0
+    assert ts.request_hit(request) is None
+    assert request._kvferry_full_table is False
+
+    result = ts._allocate_slots_wrapper(manager, request, num_new_tokens=12)
+
+    assert len(manager.native_calls) == 2
+    assert _table_ids(manager) != table_before
+    assert result is not None
+
+
+def test_table_structure_failure_falls_back(monkeypatch):
+    manager = FakeKVCacheManager(block_size=4)
+    # 请求 8 token（L = 2），位图声明 8 个块：块表无法覆盖，按回退处理。
+    hit = _hit(n_blocks=8, block_size=4, resident_blocks=(0, 2, 3, 7))
+    request = _attach(list(range(8)), hit)
+    monkeypatch.setattr(ts, "_original_allocate_slots", _fake_native_allocate)
+
+    assert (
+        ts._allocate_slots_wrapper(
+            manager, request, num_new_tokens=4, num_external_computed_tokens=4
+        )
+        is None
+    )
+    # 不挂 hit：整段重算，记账回到 0，缓存记账从头开始。
+    assert ts.request_hit(request) is None
+    assert request._kvferry_base_computed == 0
+    assert request._kvferry_hit_handled is True
+    assert request._kvferry_table_fallback is True
+    assert manager.single.num_cached_block["req"] == 0
+
+    # 回退请求不再采纳外部命中。
+    connector = FakeSyncConnector(_payload(), 4)
+    ts._install_connector_hook(connector)
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)

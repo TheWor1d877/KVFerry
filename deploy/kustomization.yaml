@@ -13,10 +13,10 @@ resources:
   - gateway-service.yaml
 images:
   - name: ghcr.io/thewor1d877/kvferry/kvferry-storage
-    newTag: v0.6.0
+    newTag: v0.6.1
   - name: ghcr.io/thewor1d877/kvferry/kvferry-decision
-    newTag: v0.6.0
+    newTag: v0.6.1
   - name: ghcr.io/thewor1d877/kvferry/kvferry-gateway
-    newTag: v0.6.0
+    newTag: v0.6.1
   - name: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock
-    newTag: v0.6.0
+    newTag: v0.6.1

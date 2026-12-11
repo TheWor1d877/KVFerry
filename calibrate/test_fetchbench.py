@@ -17,6 +17,23 @@ def _linear(block_mib: int, ic: float = 0.01) -> float:
     return block_mib / 1024 + ic
 
 
+@pytest.fixture(autouse=True)
+def _zero_recv_overhead():
+    """单测统一注入零接收侧开销：真实实现按本机 CRC 与拷贝速度浮动，不能进
+    手算断言的算术（真实实现与接线另有专例，D31）。"""
+    fetchbench.set_recv_overhead_measure(lambda block_bytes: 0.0)
+    yield
+    fetchbench.set_recv_overhead_measure(None)
+
+
+@pytest.fixture(autouse=True)
+def _clear_block_anchor():
+    """单测默认不声明工作点锚点，档位表保持五档原样。"""
+    fetchbench.set_block_bytes(None)
+    yield
+    fetchbench.set_block_bytes(None)
+
+
 def _seq(center: float, spread: float) -> tuple[float, ...]:
     return (
         center - spread,
@@ -618,3 +635,53 @@ def test_gds_mode_injection_and_default(monkeypatch):
     assert fetchbench.gds_mode() == "unavailable"
     monkeypatch.setattr(fetchbench, "_GDS_MODE", "compat")
     assert fetchbench.gds_mode() == "compat"
+
+
+def test_block_anchor_becomes_min_rung(monkeypatch):
+    # 工作点锚点：真实块字节落在档位表首档以下时，最小档改为该字节直测，
+    # 决策侧按它折算，不再用首档线性折算丢掉带宽项（D27）
+    fetchbench.set_block_bytes(7 * fetchbench._MIB_BYTES)
+    assert fetchbench.block_anchor_mib() == 7
+    ladder = fetchbench._ladder_for("tcp-loopback")
+    assert ladder[0] == 7
+    assert 8 in ladder  # 首档保留，拟合分界仍是 8 MiB
+    assert fetchbench._fit_floor_mib() == float(fetchbench.MIN_FIT_BLOCK_MIB)
+    fake, calls = _make_fake()
+    monkeypatch.setattr(fetchbench, "measure_block", fake)
+    fit = fetchbench._calibrate_path("tcp-loopback", ladder, None)
+    assert calls[0] == ("tcp-loopback", 7)
+    assert fit.min_block_mib == 7
+    assert fit.min_block_s_p25 == pytest.approx(
+        _linear(7) - _linear(7) * 0.002, rel=1e-9
+    )
+
+
+def test_block_anchor_above_min_rung_moves_fit_floor(monkeypatch):
+    # 块字节大于首档时锚点并入档位表，拟合分界抬到锚点：锚点本身直测不进拟合
+    fetchbench.set_block_bytes(64 * fetchbench._MIB_BYTES)
+    assert fetchbench._fit_floor_mib() == 64.0
+    assert fetchbench._fit_blocks([8, 64, 256, 1024, 4096]) == [256, 1024, 4096]
+    assert 64 in fetchbench._ladder_for("dram")
+    fetchbench.set_block_bytes(0)
+    assert fetchbench.block_anchor_mib() is None
+
+
+def test_measure_block_adds_receive_side_overhead(monkeypatch):
+    # 接收侧校验与池拷贝计入每轮耗时：块可用时刻在 CRC 与拷贝之后（D31）
+    block_bytes = 7 * fetchbench._MIB_BYTES
+    fetchbench.set_recv_overhead_measure(lambda size: size / 1e9)
+    monkeypatch.setattr(
+        fetchbench, "_measure_tcp_loopback", lambda size, reps: [0.001, 0.002]
+    )
+    sample = fetchbench.measure_block("tcp-loopback", 7)
+    overhead = block_bytes / 1e9
+    assert sample.elapsed_s == pytest.approx((0.001 + overhead, 0.002 + overhead))
+    assert sample.block_mib == 7
+
+
+def test_receive_side_overhead_real_impl_positive():
+    # 真实现按块字节线性折算，正值且随字节增长（探针上限内）
+    small = fetchbench.receive_side_overhead_s(64 * 1024, reps=1)
+    large = fetchbench.receive_side_overhead_s(512 * 1024, reps=1)
+    assert small > 0
+    assert large > small

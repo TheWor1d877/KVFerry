@@ -68,7 +68,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-replica
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -86,6 +86,10 @@ spec:
             # 时 connector 退回运行时窗口与低端兜底（不挡引擎加载）。
             - name: KVFERRY_COST_TABLE_ROOT
               value: /var/lib/kvferry/tables
+            # CRC32C 实现强制 C 扩展：缺扩展在装配期报错，不静默回退纯 Python
+            # （纯 Python 实现把取回吞吐压到约 12MB/s，等于关闭取回能力）
+            - name: KVFERRY_CONNECTOR_CRC_IMPL
+              value: extension
           ports:
             - containerPort: 8000
               name: http
