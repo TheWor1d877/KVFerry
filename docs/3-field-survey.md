@@ -3,7 +3,7 @@
 
 - 加载 KV 不一定比重算快，收益取决于带宽与负载。参考：[LMCache 论文解析](https://gentlecold.top/20260613/lmcache-paper-analysis/)。
 
-- LMCache 团队 2026 年 5 月 MI300X 实测：低负载 8 用户、32K 上下文，原生前缀缓存完成 52 个请求，LMCache 完成 25 个；高负载 32 用户、100K 上下文，TTFT 102.17 s，原生 34.59 s。offload 静态开启后收益随负载档翻面。参考：[MI300X 实测](https://www.51cto.com/article/853886.html)。
+- LMCache 团队 MI300X 实测：低负载 8 用户、32K 上下文，原生前缀缓存完成 52 个请求，LMCache 完成 25 个；高负载 32 用户、100K 上下文，TTFT 102.17 s，原生 34.59 s。offload 静态开启后收益随负载档翻面。参考：[MI300X 实测](https://www.51cto.com/article/853886.html)。
 
 - 生产默认路由仍是前缀亲和（sticky）。取不取、从哪层取都由静态配置给出，没有在线组件读当前带宽与计算占用。参考：[vLLM/SGLang KV 调研](http://juejin.cn/entry/7685238126571208731)。
 

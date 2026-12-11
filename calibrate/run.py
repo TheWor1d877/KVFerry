@@ -108,6 +108,12 @@ def main(argv: list[str] | None = None) -> int:
         # 引擎客户端先装配：端点缺失时早失败，不空跑 T1
         engine = _build_engine_client(args.engine)
         nominal = _load_nominal(args.nominal_file)
+        # 工作点锚点：真实块字节按 block_tokens 乘每 token KV 字节折算，T1 最小档
+        # 落在该字节上直测；不声明锚点时最小档按档位表首档，块的实测值会落到
+        # 最小档以下被线性折算、丢掉带宽项（D27）
+        fetchbench.set_block_bytes(
+            args.block_tokens * int(kv_bytes_per_token),
+        )
         # D91：跨机行双机实测，远端地址未配置时 build_t1 跳过 tcp-remote 不产出表行
         fetchbench.set_remote_sink(args.remote_sink)
         # D180/D237：RDMA 探针装配失败（pyverbs 不可用、设备枚举为空）按缺装置

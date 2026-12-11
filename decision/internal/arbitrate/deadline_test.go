@@ -16,20 +16,34 @@ func deadlineSnap(queueLength int, stepSec float64) Snapshot {
 	}
 }
 
-// fixedClock 把决策时刻固定在单调毫秒 100000（R54），供算式手算对齐。
-func fixedClock(a *Arbiter) {
+// deadlineTestParams 是期限算例的口径：带宽下界按 1 GB/s 注入，让手算样例里的
+// 大数据量走估计项而不是被上限夹住；下界项、上下限与固定收尾各自单独成例。
+func deadlineTestParams() DeadlineParams {
+	return DeadlineParams{
+		FetchFloorBytesPerSec: 1e9,
+		FloorMs:               200,
+		CapMs:                 5000,
+		FixedTailMs:           100,
+	}
+}
+
+// newDeadlineArbiter 建立注入口径的算术器并固定决策时刻（R54）。
+func newDeadlineArbiter(t *testing.T, f *fakeTables) *Arbiter {
+	t.Helper()
+	a := New(f, WithDeadlineParams(deadlineTestParams()))
 	a.nowMs = func() int64 { return 100000 }
+	return a
 }
 
 // TestDeadlineFormulaHandCalculation 覆盖 D71 算式手算：决策时刻加等待队列长度乘
-// 近期平均 decode 步时间乘保守系数 1.5，加命中段传输估计乘保守系数 1.5，绝对时刻
-// 单调毫秒下发（D71、R54、D68）。
-// 手算：传输账 = 768000000/(1e9×0.8×0.8) + 0.01 + 1e-4 = 1.2101；
+// 近期平均 decode 步时间乘保守系数，加传输项（估计乘保守系数与块字节按带宽下界
+// 折算时间的较大者），再加固定收尾毫秒，绝对时刻单调毫秒下发（D71、R54、D68）。
+// 手算：传输账 = 768000000/(1e9×0.8×0.8) + 0.01 + 2×1e-4 = 1.2102；
+// 下界项 = 768000000/1e9×1.2 = 0.9216 < 估计项 1.8108，取估计项；
 // 等待项 = 4 × 0.05 × 1.5 = 0.3；
-// 期限 = 100000 + round((0.3 + 1.2101 × 1.5) × 1000) + 1200（D177 尾部宽限）= 103315。
+// 期限 = 100000 + round((0.3 + 1.2102 × 1.5) × 1000) + 100 = 102215。
 func TestDeadlineFormulaHandCalculation(t *testing.T) {
-	a := New(newFake())
-	fixedClock(a)
+	a := newDeadlineArbiter(t, newFake())
 	d := a.Decide(Input{
 		PrefixHashes: []string{"h1", "h2"},
 		Blocks: []HitBlock{
@@ -43,18 +57,18 @@ func TestDeadlineFormulaHandCalculation(t *testing.T) {
 	if d.Action != ActionRetrieve {
 		t.Fatalf("action = %v, want 取回", d.Action)
 	}
-	if d.DeadlineMs != 103315 {
-		t.Errorf("deadline = %d, want 103315", d.DeadlineMs)
+	if d.DeadlineMs != 102215 {
+		t.Errorf("deadline = %d, want 102215", d.DeadlineMs)
 	}
 }
 
 // TestDeadlineTransmitTermReusesRetrieveCost 覆盖期限第二项复用包内 retrieveCost
 // 传输账：期限与同一决策输出的 RetrieveSec 同源一致（D71）。
-// 手算：传输账 = 1.2101（块输入同 TestDeadlineFormulaHandCalculation）；等待项 = 2 × 0.04 × 1.5 = 0.12；
-// 期限 = 100000 + round((0.12 + 1.2101 × 1.5) × 1000) + 1200（D177）= 103135。
+// 手算：传输账 = 1.2102（块输入同 TestDeadlineFormulaHandCalculation）；
+// 等待项 = 2 × 0.04 × 1.5 = 0.12；
+// 期限 = 100000 + round((0.12 + 1.2102 × 1.5) × 1000) + 100 = 102035。
 func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
-	a := New(newFake())
-	fixedClock(a)
+	a := newDeadlineArbiter(t, newFake())
 	d := a.Decide(Input{
 		PrefixHashes: []string{"h1", "h2"},
 		Blocks: []HitBlock{
@@ -68,12 +82,12 @@ func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
 	if d.Action != ActionRetrieve {
 		t.Fatalf("action = %v, want 取回", d.Action)
 	}
-	want := 100000 + int64(math.Round((0.12+d.RetrieveSec*1.5)*1000)) + deadlineTailGraceMs
+	want := 100000 + int64(math.Round((0.12+d.RetrieveSec*1.5)*1000)) + deadlineTestParams().FixedTailMs
 	if d.DeadlineMs != want {
 		t.Errorf("deadline = %d, want %d (retrieve %.4f)", d.DeadlineMs, want, d.RetrieveSec)
 	}
-	if d.DeadlineMs != 103135 {
-		t.Errorf("deadline = %d, want 103135", d.DeadlineMs)
+	if d.DeadlineMs != 102035 {
+		t.Errorf("deadline = %d, want 102035", d.DeadlineMs)
 	}
 }
 
@@ -81,14 +95,15 @@ func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
 // （D71、D56）：两块分布两个来源节点，来源层块列表拆两组即拆两条指令，Decision
 // 只产出一个期限值供各指令共用；固定时钟下同输入两次决策期限同值。
 // 手算：传输账 = 640000/(1e9×0.64) + 320000/(1e8×0.64) + 0.01×2 + 1e-4 + 5e-3
-// = 0.001 + 0.005 + 0.02 + 0.0051 = 0.0311；等待项 = 2 × 0.04 × 1.5 = 0.12；
-// 期限 = 100000 + round((0.12 + 0.0311 × 1.5) × 1000) + 1200（D177）= 101367。
+// = 0.001 + 0.005 + 0.02 + 0.0051 = 0.0311；
+// 下界项 = 960000/1e9×1.2 = 0.001152 < 估计项 0.04665，取估计项；
+// 等待项 = 2 × 0.04 × 1.5 = 0.12；
+// 期限 = 100000 + round((0.12 + 0.0311 × 1.5) × 1000) + 100 = 100267。
 func TestDeadlineSameValueAcrossInstructionSplits(t *testing.T) {
 	f := newFake()
 	f.t1[PathTCPRemote] = pathRow{bw: 1e8, fixed: 5e-3}
 	f.tokenTime = 1e-4
-	a := New(f)
-	fixedClock(a)
+	a := newDeadlineArbiter(t, f)
 	in := Input{
 		PrefixHashes: []string{"h1", "h2"},
 		Blocks: []HitBlock{
@@ -106,8 +121,8 @@ func TestDeadlineSameValueAcrossInstructionSplits(t *testing.T) {
 	if len(d.Layers) != 2 {
 		t.Fatalf("layers = %+v, want two groups（拆两条指令）", d.Layers)
 	}
-	if d.DeadlineMs != 101367 {
-		t.Errorf("deadline = %d, want 101367", d.DeadlineMs)
+	if d.DeadlineMs != 100267 {
+		t.Errorf("deadline = %d, want 100267", d.DeadlineMs)
 	}
 	if again := a.Decide(in); again.DeadlineMs != d.DeadlineMs {
 		t.Errorf("deadline again = %d, want same %d", again.DeadlineMs, d.DeadlineMs)
@@ -118,16 +133,15 @@ func TestDeadlineSameValueAcrossInstructionSplits(t *testing.T) {
 // 的缺省行为：字段零值与负值按保守缺省 0.1 秒计，期限不因缺数据压到只剩传输估计
 // （D71）。Decide 全路径接同一缺省：步时间零值与显式 0.1 产出同值，不同前缀隔离
 // 迟滞（D72）。
-// 手算：等待项 = 4 × 0.1 × 1.5 = 0.6；computeDeadlineMs(100000, 4, 0, 0) = 100600。
+// 手算：等待项 = 4 × 0.1 × 1.5 = 0.6；computeDeadlineMs(100000, 4, 0, 0, 0) = 100700。
 func TestDeadlineMissingStepUsesConservativeDefault(t *testing.T) {
-	if got := computeDeadlineMs(100000, 4, 0, 0); got != 100600 {
-		t.Errorf("zero step = %d, want 100600", got)
+	a := newDeadlineArbiter(t, newFake())
+	if got := a.computeDeadlineMs(100000, 4, 0, 0, 0); got != 100700 {
+		t.Errorf("zero step = %d, want 100700", got)
 	}
-	if got := computeDeadlineMs(100000, 4, -0.01, 0); got != 100600 {
-		t.Errorf("negative step = %d, want 100600", got)
+	if got := a.computeDeadlineMs(100000, 4, -0.01, 0, 0); got != 100700 {
+		t.Errorf("negative step = %d, want 100700", got)
 	}
-	a := New(newFake())
-	fixedClock(a)
 	decide := func(hash string, step float64) Decision {
 		return a.Decide(Input{
 			PrefixHashes:  []string{hash},
@@ -146,13 +160,70 @@ func TestDeadlineMissingStepUsesConservativeDefault(t *testing.T) {
 	}
 }
 
-// TestDeadlineZeroQueueKeepsTransmitOnly 覆盖空队列时等待项归零：期限只覆盖命中段
-// 传输估计（乘保守系数），步时间缺省不参与（D71 乘法口径）。
-// 手算：computeDeadlineMs(100000, 0, 0, 2.304) = 100000 + round(2.304 × 1.5 × 1000)
-// + 1200（D177）= 104656。
+// TestDeadlineZeroQueueKeepsTransmitOnly 覆盖空队列时等待项归零：期限只覆盖传输项
+// 与固定收尾（D71 乘法口径）。
+// 手算：computeDeadlineMs(100000, 0, 0, 2.304, 0) = 100000 + round(2.304 × 1.5 × 1000)
+// + 100 = 103556。
 func TestDeadlineZeroQueueKeepsTransmitOnly(t *testing.T) {
-	if got := computeDeadlineMs(100000, 0, 0, 2.304); got != 104656 {
-		t.Errorf("deadline = %d, want 104656", got)
+	a := newDeadlineArbiter(t, newFake())
+	if got := a.computeDeadlineMs(100000, 0, 0, 2.304, 0); got != 103556 {
+		t.Errorf("deadline = %d, want 103556", got)
+	}
+}
+
+// TestDeadlineTailFollowsBytesAtBandwidthFloor 覆盖尾部项按数据量走带宽下界：
+// 估计项被严重低估（0.001 秒级）时，期限仍按块字节除以带宽下界乘余量给足，
+// 不再用与数据量无关的固定宽限兜（D71）。
+// 手算（缺省下界 20 MiB/s）：7340032 字节 ÷ 20971520 字节/秒 × 1.2 = 0.42 秒；
+// 期限 = 100000 + round(0.42 × 1000) + 100 = 100520。
+func TestDeadlineTailFollowsBytesAtBandwidthFloor(t *testing.T) {
+	a := New(newFake())
+	if got := a.computeDeadlineMs(100000, 0, 0, 0.001, 7340032); got != 100520 {
+		t.Errorf("deadline = %d, want 100520", got)
+	}
+	// 块数翻倍，尾部项翻倍：期限随数据量增长，不是定值。
+	if got := a.computeDeadlineMs(100000, 0, 0, 0.001, 2*7340032); got != 100940 {
+		t.Errorf("two blocks deadline = %d, want 100940", got)
+	}
+}
+
+// TestDeadlineClampedByFloorAndCap 覆盖期限偏移上下限（D71）：偏移低于下限取
+// 下限，高于上限取上限，估计再异常也不越过这两端。
+func TestDeadlineClampedByFloorAndCap(t *testing.T) {
+	a := New(newFake())
+	if got := a.computeDeadlineMs(100000, 0, 0, 0, 0); got != 100200 {
+		t.Errorf("empty deadline = %d, want floor 100200", got)
+	}
+	// 768000000 字节 ÷ 20 MiB/s × 1.2 ≈ 44 秒，被上限夹到 5 秒。
+	if got := a.computeDeadlineMs(100000, 0, 0, 0, 768000000); got != 105000 {
+		t.Errorf("huge deadline = %d, want cap 105000", got)
+	}
+}
+
+// TestDeadlineParamsInjectionOverridesDefaults 覆盖口径注入（D71）：下界带宽、
+// 上下限与固定收尾按注入值生效，未注入项取缺省，装配期换机器只换环境变量。
+func TestDeadlineParamsInjectionOverridesDefaults(t *testing.T) {
+	def := DefaultDeadlineParams()
+	if def.FetchFloorBytesPerSec != float64(deadlineFetchFloorBytesPerSecDefault) ||
+		def.FloorMs != deadlineFloorMsDefault || def.CapMs != deadlineCapMsDefault ||
+		def.FixedTailMs != deadlineFixedTailMsDefault {
+		t.Fatalf("default params = %+v, want package defaults", def)
+	}
+	a := New(newFake(), WithDeadlineParams(DeadlineParams{
+		FetchFloorBytesPerSec: 50 * 1024 * 1024,
+		FloorMs:               300,
+		CapMs:                 9000,
+		FixedTailMs:           50,
+	}))
+	// 7340032 字节 ÷ 52428800 字节/秒 × 1.2 = 0.168 秒，加固定收尾 50 毫秒 = 218
+	// 毫秒，低于注入下限 300 毫秒，取 300。
+	if got := a.computeDeadlineMs(1000, 0, 0, 0, 7340032); got != 1300 {
+		t.Errorf("injected deadline = %d, want 1300", got)
+	}
+	// 只注入下界，其余按缺省：上限仍为 5 秒。
+	a2 := New(newFake(), WithDeadlineParams(DeadlineParams{FetchFloorBytesPerSec: 1}))
+	if got := a2.computeDeadlineMs(0, 0, 0, 0, 1<<40); got != deadlineCapMsDefault {
+		t.Errorf("cap with partial injection = %d, want %d", got, deadlineCapMsDefault)
 	}
 }
 
@@ -161,8 +232,7 @@ func TestDeadlineZeroQueueKeepsTransmitOnly(t *testing.T) {
 func TestDeadlineOnlyFilledOnRetrieve(t *testing.T) {
 	f := newFake()
 	f.tokenTime = 1e-6 // 重算 = 512000 × 1e-6 × 1.5 = 0.768 < 取回 0.8101，裸比较输出重算
-	a := New(f)
-	fixedClock(a)
+	a := newDeadlineArbiter(t, f)
 	d := a.Decide(Input{
 		PrefixHashes:  []string{"p-recompute"},
 		Blocks:        []HitBlock{{Hash: "p-recompute", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},

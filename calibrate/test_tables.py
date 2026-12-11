@@ -305,8 +305,8 @@ def test_caliber_roundtrip(tmp_path):
         fixed_cost_s_median=2e-4,
         fixed_cost_s_p25=2.2e-4,
         min_block_mib=8,
-        min_block_s_median=9e-4,
-        min_block_s_p25=9.5e-4,
+        min_block_s_median=3e-3,
+        min_block_s_p25=3.2e-3,
         caliber="soft-roce",
     )
     root = tmp_path / "tables"
@@ -330,11 +330,71 @@ def test_old_table_without_caliber_loads_hardware(tmp_path):
         "fixed_cost_s_median": 3e-4,
         "fixed_cost_s_p25": 3.3e-4,
         "min_block_mib": 8,
-        "min_block_s_median": 8e-4,
-        "min_block_s_p25": 8.4e-4,
+        "min_block_s_median": 2.8e-3,
+        "min_block_s_p25": 3.0e-3,
     }
     (final / tables.T1_FILE).write_text(tables._json_text(payload), encoding="utf-8")
     tables.rewrite_manifest(final)
     loaded = tables.CostTables.load(root, final.name)
     assert loaded.t1["rdma-hbm"].caliber == "hardware"
     assert loaded.t1["dram"].caliber is None
+
+
+def _inconsistent_fit(anchor_s: float, bw_p25: float) -> tables.PathFit:
+    return tables.PathFit(
+        bandwidth_gib_s_median=bw_p25,
+        bandwidth_gib_s_p25=bw_p25,
+        fixed_cost_s_median=1e-4,
+        fixed_cost_s_p25=1.1e-4,
+        min_block_mib=8,
+        min_block_s_median=anchor_s,
+        min_block_s_p25=anchor_s,
+    )
+
+
+def test_write_rejects_min_block_faster_than_bandwidth(tmp_path):
+    # 最小档实测隐含带宽远超拟合带宽：两处测的不是同一条链路，写表即拒绝（D27）
+    source = _make_tables()
+    source.t1["dram"] = _inconsistent_fit(1.5e-4, 0.6)  # 8 MiB / 0.15ms ≈ 52 GiB/s
+    with pytest.raises(RuntimeError, match="不自洽"):
+        tables.write_version(tmp_path / "tables", source)
+
+
+def test_load_rejects_inconsistent_min_block(tmp_path, monkeypatch):
+    # 落盘被绕过（旧目录或手工改表）时装载期同判据拒绝，坏表不上线（D27）
+    source = _make_tables()
+    source.t1["dram"] = _inconsistent_fit(1.5e-4, 0.6)
+    monkeypatch.setattr(tables, "check_t1_consistency", lambda t1: None)
+    final = tables.write_version(tmp_path / "tables", source)
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError, match="不自洽"):
+        tables.CostTables.load(tmp_path / "tables", final.name)
+
+
+def test_min_block_at_work_point_roundtrip_and_lookup(tmp_path):
+    # 最小档按真实块字节（小数 MiB）落盘加载；等于最小档的块走直测值，
+    # 低于最小档按直测值线性折算（D27）
+    source = _make_tables()
+    fit = tables.PathFit(
+        bandwidth_gib_s_median=2.5,
+        bandwidth_gib_s_p25=2.5,
+        fixed_cost_s_median=1e-4,
+        fixed_cost_s_p25=1.1e-4,
+        min_block_mib=7.0,
+        min_block_s_median=2.8e-3,
+        min_block_s_p25=3.0e-3,
+    )
+    source.t1["tcp-loopback"] = fit
+    root = tmp_path / "tables"
+    final = tables.write_version(root, source)
+    loaded = tables.CostTables.load(root, final.name).t1["tcp-loopback"]
+    assert loaded.min_block_mib == 7.0
+    assert loaded.min_block_s_p25 == pytest.approx(3.0e-3)
+    table = tables.CostTables.load(root, final.name)
+    min_bytes = 7 * 1024**2
+    assert table.lookup_fetch("tcp-loopback", min_bytes) == pytest.approx(3.0e-3)
+    assert table.lookup_fetch("tcp-loopback", min_bytes // 2) == pytest.approx(1.5e-3)
+    above = min_bytes * 2
+    assert table.lookup_fetch("tcp-loopback", above) == pytest.approx(
+        above / (2.5 * 1024**3) + 1.1e-4
+    )

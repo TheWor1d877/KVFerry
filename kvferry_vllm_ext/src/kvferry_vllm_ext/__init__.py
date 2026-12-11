@@ -21,6 +21,20 @@ class VersionMismatchError(RuntimeError):
     """Raised when no target-state implementation exists for the running vLLM."""
 
 
+def _attach_log_handlers(logger: logging.Logger) -> None:
+    """把扩展日志接到 vLLM 已配置的 handler；vLLM 未配置时回落 root。"""
+    if logger.handlers:
+        return
+    handlers = list(logging.getLogger("vllm").handlers)
+    if handlers:
+        for handler in handlers:
+            logger.addHandler(handler)
+        logger.propagate = False
+        logger.setLevel(logging.INFO)
+    else:
+        logging.basicConfig(level=logging.INFO)
+
+
 def _read_enabled() -> bool:
     raw = os.environ.get(ENV_SWITCH)
     if raw is None:
@@ -63,6 +77,7 @@ def register() -> None:
     if _REGISTERED:
         return
 
+    _attach_log_handlers(LOGGER)
     enabled = _read_enabled()
     if not enabled:
         _log_startup(False, "", "ok")

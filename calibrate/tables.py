@@ -39,6 +39,11 @@ _GIB_BYTES = 1024**3
 _MIB_BYTES = 1024**2
 # D236：带行口径字段的两行，旧版本目录缺 caliber 键时按 hardware 兼容加载
 _CALIBER_ROWS = ("rdma-hbm", "rdma-pinned")
+# 最小档直测与带宽拟合的自洽容差：按拟合 p25 带宽折算的最小档时间，最多只能比
+# 实测快一倍，即实测隐含带宽不超过拟合带宽的两倍。实测明显快于拟合说明两处测的
+# 不是同一条链路（典型是探针没走真实接收侧的校验与拷贝），这样的表会把块耗时估
+# 成微秒级、把取回账估小两个数量级，写表与装载两端都拒绝（D27）。
+_MIN_BLOCK_IMPLIED_BW_RATIO = 2.0
 
 
 @dataclass(frozen=True)
@@ -47,7 +52,7 @@ class PathFit:
     bandwidth_gib_s_p25: float
     fixed_cost_s_median: float
     fixed_cost_s_p25: float
-    min_block_mib: int  # 最小档字节，直测档
+    min_block_mib: float  # 最小档字节折算的 MiB，可为小数（工作点锚点不保证整 MiB）
     min_block_s_median: float  # 最小档实测耗时，秒
     min_block_s_p25: float
     caliber: str | None = None  # D236：行口径 hardware 或 soft-roce，非 RDMA 行为空
@@ -138,6 +143,9 @@ class CostTables:
             path: _load_path_fit(path, body)
             for path, body in head.get("t1_write", {}).items()
         }
+        # 装载自洽校验：与写表同一判据，坏表在装载期拒绝而不是带着偏差算账（D27）
+        check_t1_consistency(t1)
+        check_t1_consistency(t1_write)
         mr_payload = head.get("mr_registration")
         mr_registration = (
             MrRegistration(**mr_payload) if isinstance(mr_payload, dict) else None
@@ -182,7 +190,9 @@ class CostTables:
         if fit is None:
             return None
         min_block_bytes = fit.min_block_mib * _MIB_BYTES
-        if fetch_bytes < min_block_bytes:
+        # 最小档就是真实工作点：等于最小档的块用直测值，低于最小档按直测值线性
+        # 折算（零字节零耗时，同为直测口径），高于最小档才用带宽项（D27）
+        if fetch_bytes <= min_block_bytes:
             return fit.min_block_s_p25 * (fetch_bytes / min_block_bytes)
         return (
             fetch_bytes / (fit.bandwidth_gib_s_p25 * _GIB_BYTES) + fit.fixed_cost_s_p25
@@ -212,6 +222,9 @@ class CostTables:
 
 
 def write_version(table_root: Path, tables: CostTables) -> Path:
+    # 落盘前自洽校验：最小档直测与带宽拟合必须描述同一条链路，不带着偏差写表（D27）
+    check_t1_consistency(tables.t1)
+    check_t1_consistency(tables.t1_write)
     table_root.mkdir(parents=True, exist_ok=True)
     for attempt in range(_COLLISION_RETRIES + 1):
         dirname = _format_timestamp(_now_utc())
@@ -292,6 +305,30 @@ def rewrite_manifest(version_dir: Path) -> dict[str, dict[str, str]]:
     manifest = {"version": version_dir.name, "files": manifest_files}
     _write_file(version_dir / MANIFEST_FILE, _json_text(manifest))
     return manifest
+
+
+def check_t1_consistency(t1: dict[str, PathFit]) -> None:
+    """校验 T1 各行最小档直测与带宽拟合自洽（D27）：取值为正，且最小档实测隐含
+    带宽不超过拟合 p25 带宽的容差倍数；违反即抛错，写表与装载两端共用同一判据。"""
+    for path, fit in t1.items():
+        _check_path_fit(path, fit)
+
+
+def _check_path_fit(path: str, fit: PathFit) -> None:
+    if fit.min_block_mib <= 0 or fit.bandwidth_gib_s_p25 <= 0:
+        raise RuntimeError(f"T1 行 {path} 最小档字节或带宽非正，拒绝（D27）")
+    if fit.min_block_s_p25 <= 0 or fit.min_block_s_median <= 0:
+        raise RuntimeError(f"T1 行 {path} 最小档实测耗时非正，拒绝（D27）")
+    min_block_bytes = fit.min_block_mib * _MIB_BYTES
+    implied = min_block_bytes / fit.min_block_s_p25
+    limit = fit.bandwidth_gib_s_p25 * _GIB_BYTES * _MIN_BLOCK_IMPLIED_BW_RATIO
+    if implied > limit:
+        raise RuntimeError(
+            f"T1 行 {path} 最小档实测与带宽拟合不自洽：{fit.min_block_mib:g} MiB 实测 "
+            f"{fit.min_block_s_p25:.6f}s 隐含 {implied / _GIB_BYTES:.3f} GiB/s，超过拟合 "
+            f"p25 带宽 {fit.bandwidth_gib_s_p25:.3f} GiB/s 的 "
+            f"{_MIN_BLOCK_IMPLIED_BW_RATIO:g} 倍，两处测的不是同一条链路，拒绝（D27）"
+        )
 
 
 def _load_path_fit(path: str, body: dict) -> PathFit:

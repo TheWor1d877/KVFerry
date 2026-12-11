@@ -24,11 +24,11 @@ func writeTableRoot(t *testing.T, root, version string) string {
 	t.Helper()
 	files := map[string]map[string]any{
 		"t1_fetch.json": {"version": version, "t1": map[string]any{
-			"dram":        map[string]any{"bandwidth_gib_s_p25": 2.0, "fixed_cost_s_p25": 1e-4},
-			"tcp-remote":  map[string]any{"bandwidth_gib_s_p25": 1.0, "fixed_cost_s_p25": 2e-4},
-			"rdma-hbm":    map[string]any{"bandwidth_gib_s_p25": 8.0, "fixed_cost_s_p25": 5e-4},
-			"rdma-pinned": map[string]any{"bandwidth_gib_s_p25": 4.0, "fixed_cost_s_p25": 6e-4},
-			"nvme-direct": map[string]any{"bandwidth_gib_s_p25": 3.0, "fixed_cost_s_p25": 3e-4},
+			"dram":        map[string]any{"bandwidth_gib_s_p25": 2.0, "fixed_cost_s_p25": 1e-4, "min_block_mib": 8, "min_block_s_median": 4e-3, "min_block_s_p25": 4e-3},
+			"tcp-remote":  map[string]any{"bandwidth_gib_s_p25": 1.0, "fixed_cost_s_p25": 2e-4, "min_block_mib": 8, "min_block_s_median": 8e-3, "min_block_s_p25": 8e-3},
+			"rdma-hbm":    map[string]any{"bandwidth_gib_s_p25": 8.0, "fixed_cost_s_p25": 5e-4, "min_block_mib": 8, "min_block_s_median": 1e-3, "min_block_s_p25": 1e-3},
+			"rdma-pinned": map[string]any{"bandwidth_gib_s_p25": 4.0, "fixed_cost_s_p25": 6e-4, "min_block_mib": 8, "min_block_s_median": 2e-3, "min_block_s_p25": 2e-3},
+			"nvme-direct": map[string]any{"bandwidth_gib_s_p25": 3.0, "fixed_cost_s_p25": 3e-4, "min_block_mib": 8, "min_block_s_median": 2.8e-3, "min_block_s_p25": 2.8e-3},
 		}},
 		"t2_recompute.json":    {"version": version, "t2": map[string]any{"prefill-only": map[string]any{"1024": map[string]any{"per_token_s_p25": 3e-6}}, "mixed": map[string]any{"1024": map[string]any{"per_token_s_p25": 4e-6}}}},
 		"t3_interference.json": {"version": version, "t3_forward": map[string]any{"1": map[string]any{"0": 1.0}}, "t3_reverse": map[string]any{"1": map[string]any{"1": 1.0}}},

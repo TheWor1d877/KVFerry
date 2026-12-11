@@ -34,14 +34,16 @@ def _prov() -> config.Provenance:
 
 
 def _make_fit(bandwidth: float = 2.0) -> tables.PathFit:
+    # 最小档取 8 MiB 在该行 p25 带宽下的时间，保证直测与拟合自洽（D27）
+    anchor_s = 8 / (bandwidth * 0.9) / 1024
     return tables.PathFit(
         bandwidth_gib_s_median=bandwidth,
         bandwidth_gib_s_p25=bandwidth * 0.9,
         fixed_cost_s_median=0.0,
         fixed_cost_s_p25=0.0,
         min_block_mib=8,
-        min_block_s_median=5e-4,
-        min_block_s_p25=5.5e-4,
+        min_block_s_median=anchor_s * 0.9,
+        min_block_s_p25=anchor_s,
     )
 
 

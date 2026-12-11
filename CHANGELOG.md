@@ -4,6 +4,13 @@
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
+## [v0.6.1] - 2026-12-11
+
+- connector CRC 实现显式化（D299）：`pyproject.toml` 声明 `crc32c>=2.3`，原镜像缺扩展时静默回退纯 Python（256 KB 帧校验 21.14 ms 对 0.014 ms，差三个量级且持 GIL）；新增 `KVFERRY_CONNECTOR_CRC_IMPL` 三值——`auto` 缺省缺扩展记 ERROR 后回退、`extension` 缺扩展装配即报错、`pure` 供自检，传输引擎装配日志带 `crc_impl=` 字段，real overlay 生产镜像设 `extension` 不允许静默降级
+- 期限算式改写（D71，D177 固定宽限作废）：尾部项从固定 1.2 秒改为 `块字节÷带宽下界×1.2` 与取回估计×1.5 取大，偏移夹在 `[200 ms, 5000 ms]`；带宽下界与上下限经 `KVFERRY_DECISION_FETCH_FLOOR_BYTES_PER_SEC`、`KVFERRY_DECISION_DEADLINE_FLOOR_MS`、`KVFERRY_DECISION_DEADLINE_CAP_MS` 装配期注入，非法值启动报错；三处调用点改传实际取回块字节和，等于最小档的块走直测值不落带宽外推
+- 标定表锚点与自洽判据（D298）：档位按真实块字节插工作点锚点（`min_block_mib` 支持小数），锚点直测不进拟合，分界取 `max(8 MiB, 锚点)`；每轮耗时加接收侧整块 CRC32C 校验与拷贝进池，探针只测不超过 7 MiB 段再按块字节折算；写表与装载同判据——最小档隐含带宽不得超过拟合 p25 带宽两倍，违反时写表报错不落版本目录、决策服务拒绝装载
+- 带洞命中块表对齐（D297 延续）：`allocate_slots` 包装，带洞请求在准入时把块表补到请求全长，槽 i 即绝对块号 i，驻留块按绝对块号装入、缺失块重算写同槽位，消除原生按段连续追加把驻留块压进前缀槽位的行下标错位；结构校验不通过的请求退回原生连续路径整段重算；扩展日志接 vLLM handler
+
 ## [v0.6.0] - 2026-12-11
 
 - 会话缓存策略接线（D295、D296）：决策查询请求新增 `session_policy` 字段，connector 从 `kv_transfer_params` 的 `kvferry_policy` 键透传 pin 与 release；决策服务对 pin 会话在取回响应后登记 pin 变更（缺省与 must_fetch 不登记），release 请求入口短路发空前缀信号查询，到达即解除该会话 pin 并随心跳下发撤除，不再等闲置清扫与节点侧 pin TTL 到期

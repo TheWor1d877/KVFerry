@@ -3,20 +3,21 @@ package arbitrate
 import "testing"
 
 // TestSegmentDeadlineReusesTransferFormula 覆盖段期限复用传输账算式（D264）：
-// 等待项按队列长度乘平均步时间，传输项为正时加 1200ms 尾部宽限，传输为零
-// 时不加宽限。
+// 等待项按队列长度乘平均步时间，传输项与块字节尾部项取较大者，再加固定收尾，
+// 偏移整体夹在期限上下限之间。
+// 手算（注入下界 1 GB/s）：等待 5×0.01×1.5 = 75ms；传输 0.2×1.5 = 300ms；
+// 期限 = 1000 + 375 + 100 = 1475。传输为零时偏移 175ms 低于下限 200ms，取 1200。
 func TestSegmentDeadlineReusesTransferFormula(t *testing.T) {
+	a := newDeadlineArbiter(t, newFake())
 	now := int64(1000)
-	if got, want := segment_deadline(now, 5, 0.01, 0.2), computeDeadlineMs(now, 5, 0.01, 0.2); got != want {
-		t.Errorf("segment_deadline with transmit = %d, want %d", got, want)
+	if got, want := a.segmentDeadline(now, 5, 0.01, 0.2, 0), a.computeDeadlineMs(now, 5, 0.01, 0.2, 0); got != want {
+		t.Errorf("segmentDeadline with transmit = %d, want %d", got, want)
 	}
-	// 手算：等待 5×0.01×1.5 = 75ms；传输 0.2×1.5 = 300ms，加 1200ms 宽限。
-	if got, want := segment_deadline(now, 5, 0.01, 0.2), int64(2575); got != want {
-		t.Errorf("segment_deadline = %d, want %d", got, want)
+	if got, want := a.segmentDeadline(now, 5, 0.01, 0.2, 0), int64(1475); got != want {
+		t.Errorf("segmentDeadline = %d, want %d", got, want)
 	}
-	// 手算：传输为零时只计等待项，不放大也不加尾部宽限。
-	if got, want := segment_deadline(now, 5, 0.01, 0), int64(1075); got != want {
-		t.Errorf("segment_deadline zero transfer = %d, want %d", got, want)
+	if got, want := a.segmentDeadline(now, 5, 0.01, 0, 0), int64(1200); got != want {
+		t.Errorf("segmentDeadline zero transfer = %d, want %d", got, want)
 	}
 }
 

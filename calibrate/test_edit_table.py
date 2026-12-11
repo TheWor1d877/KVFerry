@@ -44,8 +44,8 @@ def _make_tables() -> tables.CostTables:
                 fixed_cost_s_median=2e-4,
                 fixed_cost_s_p25=2.2e-4,
                 min_block_mib=8,
-                min_block_s_median=6e-4,
-                min_block_s_p25=6.6e-4,
+                min_block_s_median=3.4e-3,
+                min_block_s_p25=3.5e-3,
             ),
         },
         t2={
@@ -202,8 +202,8 @@ def test_edit_rdma_caliber_path(tmp_path):
         fixed_cost_s_median=3e-4,
         fixed_cost_s_p25=3.3e-4,
         min_block_mib=8,
-        min_block_s_median=9e-4,
-        min_block_s_p25=9.5e-4,
+        min_block_s_median=2.8e-3,
+        min_block_s_p25=2.9e-3,
         caliber="soft-roce",
     )
     root = tmp_path / "tables"

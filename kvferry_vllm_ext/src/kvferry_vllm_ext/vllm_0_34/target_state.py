@@ -7,9 +7,10 @@ The engine-side contract (D274):
   returns a frontier value that makes the native scheduler schedule exactly
   one missing segment per step (frontier = segment start + the tokens after
   the segment);
-* block allocation asks for new blocks for the missing segments only, resident
-  blocks keep their block number and slot; the frontier keeps the total block
-  count unchanged (frontier + this step's tokens = request length);
+* block allocation pads the request's block table to the request's full length
+  at admission, so slot ``i`` holds the block of absolute block number ``i``;
+  the frontier keeps the total block count unchanged (frontier + this step's
+  tokens = request length);
 * the prefill input carries this step's segment tokens only, at their absolute
   positions, with the sequence length taken as the last position plus one; the
   scheduler labels each segment step's positions on the connector metadata so
@@ -39,9 +40,17 @@ before the native step computes its token counts, under an admission hold that
 keeps reads at the pre-admission value until the scheduler's admission write
 lands. ``input_batch.prepare_prefill_inputs`` and ``prepare_pos_seq_lens``
 are wrapped so prefill rows carry the missing tokens at their absolute
-positions. ``KVCacheManager.allocate_slots`` is *not* wrapped: its one call
-already allocates blocks for ``num_external_computed_tokens`` and
-``num_new_tokens`` together.
+positions. ``KVCacheManager.allocate_slots`` is wrapped so the block table of a
+request with holes is padded to the request's full length at admission; see
+``_allocate_slots_wrapper``.
+
+块表对齐（块分配与步长解耦）：vLLM 原生把外部命中块按段升序连续追加，带洞命中
+的驻留块会被压进前缀槽位，而 worker 用 ``position // block_size`` 作为块表行
+下标，行下标必须等于请求内绝对块号。包装器在准入时把块表补到请求全长
+``cdiv(min(num_tokens, max_model_len), block_size)`` 个槽，槽 i 即绝对块号 i；
+驻留块由 connector 按 ``group[绝对块号]`` 装入，缺失块由重算写进同一槽位。
+只对「有洞且缺段非空」的请求启用，无洞与关开关走原生。结构校验不通过时不挂
+hit、记回退事件，该请求退回原生连续路径整段重算。
 
 Worker segment data source: the scheduler sends the bitmap on every
 ``KVFerryConnectorMetadata.loads`` plan (``bitmap``/``bitmap_blocks``/
@@ -75,6 +84,7 @@ WIRED = (
     "Request.num_computed_tokens (segment frontier read point, one segment per step)",
     "Scheduler.schedule (attach before the native step, label segment steps, converge after prefill)",
     "Connector.get_num_new_matched_tokens (sync first-step frontier steering with an admission hold)",
+    "KVCacheManager.allocate_slots (block table padded to the request length, slot i == absolute block i)",
     "GPUModelRunner.prepare_inputs (cache scheduler metadata for the batch)",
     "input_batch.prepare_prefill_inputs (missing-token input_ids rewrite)",
     "input_batch.prepare_pos_seq_lens (absolute positions rewrite)",
@@ -82,8 +92,9 @@ WIRED = (
 
 #: Target-state pieces with no patch point or no metadata channel.
 NOT_WIRED = (
-    "KVCacheManager.allocate_slots: not wrapped — it already allocates "
-    "num_external_computed_tokens and num_new_tokens in one call",
+    "Worker block table (block_table.py): not wrapped — the scheduler sends the "
+    "whole table for a new request and the row index stays position // block_size, "
+    "which the padded table already satisfies",
 )
 
 _installed = False
@@ -319,6 +330,8 @@ def attach_hit(request: Any, hit: HitInfo) -> None:
     request._kvferry_step_positions = ()
     request._kvferry_missing_cache = None
     request._kvferry_admission_hold = False
+    request._kvferry_table_fallback = False
+    clear_table_state(request)
 
 
 def attach_hit_from_connector(
@@ -535,6 +548,7 @@ def finalize_prefill(request: Any) -> bool:
     # Never read the connector binding again for this request: after prefill the
     # segment state must not be re-attached to a decode step.
     request._kvferry_hit_handled = True
+    _flush_table_cache(request)
     return True
 
 
@@ -591,6 +605,7 @@ class _ComputedTokens:
             obj._kvferry_base_computed = value
             obj._kvferry_step_positions = ()
             obj._kvferry_missing_cache = None
+            clear_table_state(obj)
             return
         state = None
         if getattr(obj, "_kvferry_segment_phase", False):
@@ -619,6 +634,7 @@ class _ComputedTokens:
             obj._kvferry_hit_handled = True
             obj._kvferry_step_positions = ()
             obj._kvferry_missing_cache = None
+            _flush_table_cache(obj)
             return
         obj._kvferry_computed_missing = value - base - resident
         obj._kvferry_step_positions = ()
@@ -753,6 +769,9 @@ def _steer_sync_first_step(connector: Any, request: Any, result: Any) -> Any:
     requests whose accounting already moved past zero.
     """
 
+    if getattr(request, _TABLE_FALLBACK_ATTR, False):
+        # 块表校验失败的请求退回原生连续路径：不再采纳外部命中，整段重算。
+        return (0, False)
     if not isinstance(result, tuple) or len(result) != 2:
         return result
     external_tokens, load_async = result
@@ -823,6 +842,368 @@ def _install_connector_hook(connector: Any) -> None:
     LOGGER.info("kvferry_vllm_ext wired connector first-step segment steering")
 
 
+#: 该请求的块表已按请求全长补齐。
+_TABLE_FULL_ATTR = "_kvferry_full_table"
+#: 该请求的块表校验失败，退回原生连续路径整段重算。
+_TABLE_FALLBACK_ATTR = "_kvferry_table_fallback"
+#: 补齐块表时用到的 KV cache manager，收尾时补一次 cache_blocks。
+_TABLE_MANAGER_ATTR = "_kvferry_kv_manager"
+#: 首个洞之前的连续前缀块数，即前缀缓存记账的上界。
+_TABLE_CACHED_ATTR = "_kvferry_cached_prefix_blocks"
+
+
+def _cdiv(value: int, divisor: int) -> int:
+    return -(-int(value) // int(divisor))
+
+
+def first_hole_block(hit: HitInfo) -> int:
+    """位图从块 0 起连续驻留的块数，也就是首个洞的绝对块号。"""
+
+    count = 0
+    while count < hit.bitmap_blocks and _bit_at(hit.bitmap, count):
+        count += 1
+    return count
+
+
+def clear_table_state(request: Any) -> None:
+    """清掉块表补齐状态：重新挂命中、抢占、收尾三处共用。"""
+
+    request._kvferry_full_table = False
+    request._kvferry_cached_prefix_blocks = None
+    request._kvferry_kv_manager = None
+
+
+def _table_single_manager(manager: Any) -> Any:
+    """单 KV cache group 时返回该 group 的 manager；多 group 返回 None。"""
+
+    coordinator = getattr(manager, "coordinator", None)
+    managers = getattr(coordinator, "single_type_managers", None)
+    if not managers or len(managers) != 1:
+        return None
+    if int(getattr(manager, "num_kv_cache_groups", len(managers))) != 1:
+        return None
+    return managers[0]
+
+
+def _table_spec_allows(manager: Any) -> bool:
+    """只有一个无滑动窗口的 group 时才允许对齐块表。"""
+
+    groups = getattr(getattr(manager, "kv_cache_config", None), "kv_cache_groups", None)
+    if not groups:
+        return False
+    try:
+        from vllm.v1.kv_cache_interface import get_kv_cache_spec_sliding_window
+    except Exception:
+        return False
+    for group in groups:
+        if get_kv_cache_spec_sliding_window(group.kv_cache_spec):
+            return False
+    return True
+
+
+def _table_target_blocks(request: Any, manager: Any, block_size: int) -> int:
+    """请求全长的块数 L = cdiv(min(num_tokens, max_model_len), block_size)。"""
+
+    max_model_len = int(getattr(manager, "max_model_len", 0) or 0)
+    total = _num_tokens_of(request)
+    if max_model_len <= 0 or total is None or block_size <= 0:
+        return 0
+    return _cdiv(min(int(total), max_model_len), block_size)
+
+
+def _extend_table(manager: Any, single: Any, request: Any, target: int) -> list[int]:
+    """把请求块表补到 target 个槽，返回本次从块池新取的块号。"""
+
+    req_blocks = single.req_to_blocks.setdefault(request.request_id, [])
+    need = int(target) - len(req_blocks)
+    if need <= 0:
+        return []
+    extra = manager.block_pool.get_new_blocks(need)
+    req_blocks.extend(extra)
+    if getattr(single, "_record_new_block_ids", False):
+        single.new_block_ids.extend(block.block_id for block in extra)
+    return [int(block.block_id) for block in extra]
+
+
+def _table_problem(
+    blocks: Sequence[Any], hit: HitInfo, target: int, block_size: int
+) -> str | None:
+    """结构校验：块表覆盖 [0, target)，每槽一个独立块，洞位都有归属。"""
+
+    if hit.block_size != block_size:
+        return "block_size_mismatch"
+    if hit.bitmap_blocks > target or hit.start_block >= target:
+        return "bitmap_beyond_request"
+    for segment in (*hit.resident_segments, *hit.missing_segments):
+        if segment.start_block < 0 or (
+            segment.start_block + segment.block_count > target
+        ):
+            return "segment_beyond_request"
+    if len(blocks) < target:
+        return "table_too_short"
+    block_ids = [int(block.block_id) for block in blocks[:target]]
+    if any(block_id < 0 for block_id in block_ids):
+        return "negative_block"
+    if len(set(block_ids)) != target:
+        return "duplicate_block"
+    covered: set[int] = set()
+    for segment in (*hit.resident_segments, *hit.missing_segments):
+        covered.update(
+            range(segment.start_block, segment.start_block + segment.block_count)
+        )
+    if covered != set(range(hit.start_block, hit.bitmap_blocks)):
+        return "hole_coverage"
+    return None
+
+
+def _set_cached_blocks(single: Any, request: Any, value: int | None) -> None:
+    """改写该请求的已缓存块数；None 表示恢复成未登记。"""
+
+    if value is None:
+        single.num_cached_block.pop(request.request_id, None)
+    else:
+        single.num_cached_block[request.request_id] = int(value)
+
+
+def _fallback_table(request: Any, hit: HitInfo, reason: str) -> None:
+    """块表校验失败：不挂 hit，该请求退回原生连续路径整段重算。
+
+    记账回到 0，并把请求标记成回退态，connector 命中查询包装见到该标记就把
+    外部命中按 0 返回，避免再次把驻留块压进连续槽位。
+    """
+
+    request._kvferry_hit = None
+    request._kvferry_computed_missing = 0
+    request._kvferry_base_computed = 0
+    request._kvferry_segment_phase = False
+    request._kvferry_step_positions = ()
+    request._kvferry_missing_cache = None
+    request._kvferry_admission_hold = False
+    request._kvferry_hit_handled = True
+    request._kvferry_table_fallback = True
+    clear_table_state(request)
+    LOGGER.warning(
+        "kvferry table fallback request_id=%s reason=%s bitmap_version=%d",
+        hit.request_id,
+        reason,
+        hit.bitmap_version,
+    )
+
+
+def _flush_table_cache(request: Any) -> None:
+    """prefill 收尾：恢复前缀缓存记账并补一次正常的 cache_blocks。"""
+
+    manager = getattr(request, _TABLE_MANAGER_ATTR, None)
+    cached = getattr(request, _TABLE_CACHED_ATTR, None)
+    if manager is None or cached is None:
+        return
+    clear_table_state(request)
+    total = _num_tokens_of(request)
+    cache_blocks = getattr(manager, "cache_blocks", None)
+    if not callable(cache_blocks) or total is None:
+        return
+    try:
+        for single in getattr(manager.coordinator, "single_type_managers", ()):
+            _set_cached_blocks(single, request, cached)
+        cache_blocks(request, int(total))
+    except Exception:
+        LOGGER.warning(
+            "kvferry table cache flush failed for %s",
+            getattr(request, "request_id", ""),
+            exc_info=True,
+        )
+
+
+def _table_fill_log(
+    request: Any, blocks: Sequence[Any], target: int, added: list[int]
+) -> None:
+    """块表补齐诊断：槽下标→块号全序列与本次新增块号。"""
+
+    slots = ",".join(
+        f"{index}:{int(block.block_id)}" for index, block in enumerate(blocks[:target])
+    )
+    LOGGER.info(
+        "kvferry table fill request_id=%s slots=%s added=%s",
+        getattr(request, "request_id", ""),
+        slots,
+        ",".join(str(block_id) for block_id in added) or "-",
+    )
+
+
+def _log_table_step(request: Any, positions: Sequence[int]) -> None:
+    """本步重算的位置首尾、个数与目标块槽位区间。"""
+
+    hit = request_hit(request)
+    block_size = int(getattr(hit, "block_size", 0) or 0)
+    if block_size <= 0:
+        return
+    first = int(positions[0])
+    last = int(positions[-1])
+    LOGGER.info(
+        "kvferry table step request_id=%s first_position=%d last_position=%d "
+        "count=%d slot_start=%d slot_end=%d",
+        getattr(request, "request_id", ""),
+        first,
+        last,
+        len(positions),
+        first // block_size,
+        last // block_size,
+    )
+
+
+_original_allocate_slots: Callable[..., Any] | None = None
+
+
+def _allocate_slots_wrapper(
+    manager: Any,
+    request: Any,
+    num_new_tokens: int,
+    num_new_computed_tokens: int = 0,
+    new_computed_blocks: Any = None,
+    num_lookahead_tokens: int = 0,
+    num_external_computed_tokens: int = 0,
+    delay_cache_blocks: bool = False,
+    num_encoder_tokens: int = 0,
+    full_sequence_must_fit: bool = False,
+    reserved_blocks: int = 0,
+    has_scheduled_reqs: bool = True,
+    skip_zeroing_group_ids: tuple[int, ...] = (),
+) -> Any:
+    """准入时把块表按请求全长对齐，块分配与步长解耦。
+
+    vLLM 原生按 token 数量连续追加块，带洞命中的驻留块会被压进前缀槽位；worker
+    用 ``position // block_size`` 作为块表行下标，行下标必须等于请求内绝对块号。
+    包装器把块表补到 ``cdiv(min(num_tokens, max_model_len), block_size)`` 个槽，
+    槽 i 即绝对块号 i：驻留块的数据由 connector 按 ``group[绝对块号]`` 装入，
+    缺失块由重算写进同一槽位，两步口径一致。步长仍由前沿值逻辑
+    （``_ComputedTokens``/``_frontier_value``/``_segment_state``）控制。
+
+    仅当请求带洞且缺段非空、单 group、无滑动窗口、无 spec decode lookahead、
+    无本地前缀命中时接管；其余情况原样透传。已补齐且长度达到 L 时返回空增量，
+    覆盖异步加载复入与 chunk 每步重复调用。结构校验不通过时拆掉 hit 并记回退。
+    """
+
+    assert _original_allocate_slots is not None
+
+    def native() -> Any:
+        return _original_allocate_slots(
+            manager,
+            request,
+            num_new_tokens,
+            num_new_computed_tokens=num_new_computed_tokens,
+            new_computed_blocks=new_computed_blocks,
+            num_lookahead_tokens=num_lookahead_tokens,
+            num_external_computed_tokens=num_external_computed_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+            num_encoder_tokens=num_encoder_tokens,
+            full_sequence_must_fit=full_sequence_must_fit,
+            reserved_blocks=reserved_blocks,
+            has_scheduled_reqs=has_scheduled_reqs,
+            skip_zeroing_group_ids=skip_zeroing_group_ids,
+        )
+
+    if not is_enabled() or num_lookahead_tokens:
+        return native()
+    hit = request_hit(request)
+    if hit is None or not hit.missing_segments:
+        return native()
+    single = _table_single_manager(manager)
+    if single is None or not _table_spec_allows(manager):
+        return native()
+    if getattr(manager, "retained_hit_group_ids", ()):
+        return native()
+    if num_new_computed_tokens:
+        # 本地前缀命中会走 add_local_computed_blocks，记账口径与本包装不兼容。
+        return native()
+    blocks_in_hit = getattr(new_computed_blocks, "blocks", ())
+    if any(len(group) for group in blocks_in_hit):
+        return native()
+    block_size = int(getattr(single, "block_size", 0) or 0)
+    target = _table_target_blocks(request, manager, block_size)
+    if target <= 0:
+        return native()
+    req_blocks = single.req_to_blocks.get(request.request_id) or []
+    existing = len(req_blocks)
+    if getattr(request, _TABLE_FULL_ATTR, False) and existing >= target:
+        return manager.create_kv_cache_blocks(((),))
+
+    free_blocks = int(manager.block_pool.get_num_free_blocks())
+    need = target - existing
+    plan = plan_block_allocation(hit)
+    LOGGER.info(
+        "kvferry table plan request_id=%s L=%d block_size=%d resident_blocks=%d "
+        "missing_blocks=%d need=%d free_blocks=%d",
+        getattr(request, "request_id", ""),
+        target,
+        block_size,
+        len(plan.resident_block_numbers),
+        len(plan.request_block_numbers),
+        need,
+        free_blocks,
+    )
+    if need > free_blocks - int(reserved_blocks or 0):
+        # 容量不够时不动块池，调度器本步不排该请求，下步重试。
+        return None
+
+    cached_prefix = first_hole_block(hit)
+    previous_cached = single.num_cached_block.get(request.request_id)
+    # 原生 cache_blocks 会把洞位与空块写进前缀缓存，先记账到全长挡住本轮写入。
+    _set_cached_blocks(single, request, max(target, existing))
+    try:
+        result = native()
+    except BaseException:
+        _set_cached_blocks(single, request, previous_cached)
+        raise
+    if result is None:
+        _set_cached_blocks(single, request, previous_cached)
+        return None
+
+    # 补槽只追加 [existing, target)：驻留块的 slot 解析缺省为恒等，块表补到全长后
+    # plan_block_allocation(hit).resident_slots 与 resident_block_numbers 一致。
+    try:
+        added = _extend_table(manager, single, request, target)
+    except Exception:
+        LOGGER.warning(
+            "kvferry table extend failed for %s",
+            getattr(request, "request_id", ""),
+            exc_info=True,
+        )
+        _set_cached_blocks(single, request, previous_cached)
+        _fallback_table(request, hit, "extend_failed")
+        return None
+
+    blocks = single.req_to_blocks[request.request_id]
+    problem = _table_problem(blocks, hit, target, block_size)
+    if problem is not None:
+        _set_cached_blocks(single, request, 0)
+        _fallback_table(request, hit, problem)
+        # 块表已按原生连续口径分配，本步不排该请求，下步原生整段重算。
+        return None
+
+    _set_cached_blocks(single, request, cached_prefix)
+    request._kvferry_full_table = True
+    request._kvferry_cached_prefix_blocks = cached_prefix
+    request._kvferry_kv_manager = manager
+    _table_fill_log(request, blocks, target, added)
+    return manager.create_kv_cache_blocks((list(blocks[existing:]),))
+
+
+def _install_kv_cache_manager() -> None:
+    """包装 KVCacheManager.allocate_slots，准入时按请求全长对齐块表。"""
+
+    global _original_allocate_slots
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    current = KVCacheManager.__dict__.get("allocate_slots")
+    if current is None or getattr(current, "_kvferry_patched", False):
+        return
+    _original_allocate_slots = current
+    wrapper = functools.wraps(current)(_allocate_slots_wrapper)
+    wrapper._kvferry_patched = True  # type: ignore[attr-defined]
+    KVCacheManager.allocate_slots = wrapper
+    LOGGER.info("kvferry_vllm_ext wired KVCacheManager.allocate_slots table alignment")
+
+
 def _annotate_prefill_positions(scheduler: Any, output: Any) -> None:
     """Label each scheduled segment step with its absolute positions.
 
@@ -851,6 +1232,8 @@ def _annotate_prefill_positions(scheduler: Any, output: Any) -> None:
         positions = getattr(request, "_kvferry_step_positions", ())
         if positions and len(positions) == int(num_tokens):
             labeled[req_id] = tuple(positions)
+            if getattr(request, _TABLE_FULL_ATTR, False):
+                _log_table_step(request, positions)
     if labeled:
         try:
             meta.kvferry_prefill_positions = labeled
@@ -1304,6 +1687,7 @@ def install() -> None:
         return
     _install_accounting()
     _install_scheduler()
+    _install_kv_cache_manager()
     _install_worker()
     _installed = True
     LOGGER.info(

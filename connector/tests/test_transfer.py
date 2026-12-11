@@ -164,6 +164,31 @@ def test_crc32c_extension_matches_pure_reference():
     assert crc32c(big) == _crc32c_pure(big)
 
 
+def test_crc32c_impl_resolution_modes():
+    """CRC32C 实现解析三模式：pure 强制纯 Python，非法取值报错，
+    extension 缺扩展时直接报错不降级（依赖漏声明当期暴露，不静默变慢）。"""
+    import importlib.util
+
+    from kvferry_connector import frame
+
+    pure, pure_name = frame.resolve_crc32c(frame.CRC_IMPL_PURE)
+    assert pure_name == "python"
+    assert pure(b"123456789") == 0xE3069283
+
+    with pytest.raises(RuntimeError, match="取值非法"):
+        frame.resolve_crc32c("hardware")
+
+    if importlib.util.find_spec("crc32c") is None:
+        with pytest.raises(RuntimeError, match="crc32c"):
+            frame.resolve_crc32c(frame.CRC_IMPL_EXTENSION)
+    else:
+        ext, ext_name = frame.resolve_crc32c(frame.CRC_IMPL_EXTENSION)
+        assert ext_name == "extension"
+        assert ext(b"123456789") == 0xE3069283
+
+    assert frame.crc_impl() in ("extension", "python")
+
+
 def test_tampered_data_fails_crc():
     buf = bytearray(
         encode(Frame(type=FRAME_DATA, block_id="aa", length=len(DATA), data=DATA))

@@ -19,6 +19,9 @@ requires-python = ">=3.12"
 dependencies = [
     "protobuf>=7",
     "grpcio>=1.60",
+    # 帧 CRC32C 的 C 扩展：缺失时 frame 回退纯 Python 查表，256KB 段约 21ms，
+    # 接收线程被校验占满，一块 28 段要 600ms 以上，两块的取回赶不上期限。
+    "crc32c>=2.3",
 ]
 
 [tool.setuptools.packages.find]

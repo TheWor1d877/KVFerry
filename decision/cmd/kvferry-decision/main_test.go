@@ -129,6 +129,42 @@ func TestLoadTransferPathDefaultsAndValues(t *testing.T) {
 	}
 }
 
+// TestLoadDeadlineParamsDefaultsAndValues 覆盖期限算式口径的环境变量接线（D71）：
+// 未设置取包内缺省；三项各自可覆盖；非法取值、非正取值与下限大于上限报错退出，
+// 不静默吞配置。
+func TestLoadDeadlineParamsDefaultsAndValues(t *testing.T) {
+	p, err := loadDeadlineParams(func(string) string { return "" })
+	if err != nil || p != arbitrate.DefaultDeadlineParams() {
+		t.Fatalf("defaults = (%+v, %v), want package defaults nil err", p, err)
+	}
+	env := map[string]string{
+		envDecisionFetchFloorBytesPerSec: "52428800",
+		envDecisionDeadlineFloorMs:       "300",
+		envDecisionDeadlineCapMs:         "9000",
+	}
+	p, err = loadDeadlineParams(func(k string) string { return env[k] })
+	if err != nil || p.FetchFloorBytesPerSec != 52428800 || p.FloorMs != 300 || p.CapMs != 9000 {
+		t.Fatalf("overrides = (%+v, %v), want 52428800/300/9000 nil err", p, err)
+	}
+	if p.FixedTailMs != arbitrate.DefaultDeadlineParams().FixedTailMs {
+		t.Fatalf("fixed tail = %d, want package default", p.FixedTailMs)
+	}
+	for key, bad := range map[string]string{
+		envDecisionFetchFloorBytesPerSec: "0",
+		envDecisionDeadlineFloorMs:       "-5",
+		envDecisionDeadlineCapMs:         "abc",
+	} {
+		env = map[string]string{key: bad}
+		if _, err = loadDeadlineParams(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), key) {
+			t.Fatalf("err = %v, want invalid %s rejected with key", err, key)
+		}
+	}
+	env = map[string]string{envDecisionDeadlineFloorMs: "6000", envDecisionDeadlineCapMs: "5000"}
+	if _, err = loadDeadlineParams(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), envDecisionDeadlineFloorMs) {
+		t.Fatalf("err = %v, want floor above cap rejected", err)
+	}
+}
+
 // TestLoadDirectModeDefaultsAndValues 覆盖装配期直连定档键的取值口径（D248）：
 // 定档取 gds、compat 或 disabled，未设置缺省 disabled；非法取值报错且错误消息
 // 带键名 KVFERRY_DECISION_DIRECT_MODE。

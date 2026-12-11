@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 # 三种帧共用的定长头长度，布局见 frame_header 注释。
 FRAME_HEADER_SIZE = 88
@@ -80,18 +85,51 @@ def _crc32c_pure(data: bytes) -> int:
     return crc ^ 0xFFFFFFFF
 
 
-try:
-    # C 扩展优先（SSE4.2 硬件加速）：7MB 块校验 <2ms，纯 Python 实现约 570ms
-    # 且持 GIL，会把传输接收线程与引擎调度线程一起拖慢，取回批次在期限内
-    # 无法推进一步。扩展缺失时回退纯 Python，结果同多项式一致。
-    from crc32c import crc32c as _crc32c_ext
+# CRC32C 实现选择（KVFERRY_CONNECTOR_CRC_IMPL）：auto 优先 C 扩展、缺失时回退
+# 纯 Python 并记 ERROR；extension 强制 C 扩展，缺失即报错不降级；pure 强制纯
+# Python（自检与对照用）。纯 Python 实现在 256KB 帧上约 21ms（约 12MB/s），
+# 一块 7MB 的数据面耗时从毫秒级涨到数百毫秒并把 GIL 拖住整条链路，生产装配
+# 必须用 extension，缺扩展要在装配期暴露而不是运行期静默变慢。
+CRC_IMPL_ENV = "KVFERRY_CONNECTOR_CRC_IMPL"
+CRC_IMPL_AUTO = "auto"
+CRC_IMPL_EXTENSION = "extension"
+CRC_IMPL_PURE = "pure"
+_CRC_IMPLS = (CRC_IMPL_AUTO, CRC_IMPL_EXTENSION, CRC_IMPL_PURE)
 
-    def crc32c(data: bytes) -> int:
-        """CRC32C（Castagnoli）：C 扩展优先，缺失回退纯 Python。"""
-        return _crc32c_ext(data)
 
-except ImportError:
-    crc32c = _crc32c_pure
+def resolve_crc32c(mode: str) -> tuple[Callable[[bytes], int], str]:
+    """按模式解析 CRC32C 实现，返回 (实现函数, 实现名)（实现名取 extension 或 python）。"""
+    chosen = (mode or CRC_IMPL_AUTO).strip().lower()
+    if chosen not in _CRC_IMPLS:
+        raise RuntimeError(
+            f"{CRC_IMPL_ENV} 取值非法: {mode!r}，只取 {'、'.join(_CRC_IMPLS)}"
+        )
+    if chosen == CRC_IMPL_PURE:
+        return _crc32c_pure, "python"
+    try:
+        from crc32c import crc32c as extension
+    except ImportError as exc:
+        if chosen == CRC_IMPL_EXTENSION:
+            raise RuntimeError(
+                f"{CRC_IMPL_ENV}={CRC_IMPL_EXTENSION} 要求 crc32c 扩展可用，"
+                "当前环境导入失败；crc32c 已在 connector/pyproject.toml 声明，"
+                "镜像装配须安装依赖，不接受静默降级"
+            ) from exc
+        logger.error(
+            "kvferry connector crc extension missing reason=import_error "
+            "impl=python result=degraded；纯 Python CRC32C 约 12MB/s，"
+            "取回吞吐与 decode 步都会被拖慢，请安装 crc32c",
+        )
+        return _crc32c_pure, "python"
+    return extension, "extension"
+
+
+crc32c, _CRC_IMPL = resolve_crc32c(os.environ.get(CRC_IMPL_ENV, ""))
+
+
+def crc_impl() -> str:
+    """当前生效的 CRC32C 实现名，供装配期打点核对（extension 或 python）。"""
+    return _CRC_IMPL
 
 
 @dataclass

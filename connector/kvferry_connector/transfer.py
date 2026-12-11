@@ -27,7 +27,7 @@ from .config import TransferConfig
 from .conn import DEFAULT_TIMEOUT_S, connect, send_frame
 from .cufile import CuFileError
 from .direct import DirectError
-from .frame import FRAME_REQUEST, Frame
+from .frame import FRAME_REQUEST, Frame, crc_impl
 from .ledger import get_ledger
 from .scheduler import (
     AbortEvent,
@@ -738,11 +738,12 @@ class TransferEngine:
         self._registrar = SchedulerRegistrar(self._scheduler)
         logger.info(
             "kvferry transfer engine assembled storage_addr=%s transfer_addr=%s "
-            "block_bytes=%d slots=%d result=ready",
+            "block_bytes=%d slots=%d crc_impl=%s result=ready",
             self._storage_addr,
             self._transfer_addr,
             self._block_bytes,
             self._buffer.slot_count,
+            crc_impl(),
         )
         return True
 
