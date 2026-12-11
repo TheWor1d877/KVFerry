@@ -92,10 +92,10 @@ jobs:
           PY
           kubectl kustomize deploy > install.yaml
           images=$(grep -c 'image: ghcr.io/thewor1d877/kvferry/.*@sha256:' install.yaml)
-          # storage daemonset 的 initContainer render-config 与主容器共用
-          # storage 镜像，同一 digest 出现两次：1 decision + 1 gateway + 2 storage。
-          test "$images" -eq 4 || {
-            echo "install.yaml 的 digest 镜像引用数不符（$images != 4）"; exit 1; }
+          # storage 双 DaemonSet（local/remote）各有 initContainer render-config
+          # 与主容器，共用 storage 镜像：1 decision + 1 gateway + 4 storage。
+          test "$images" -eq 6 || {
+            echo "install.yaml 的 digest 镜像引用数不符（$images != 6）"; exit 1; }
 
       - name: Checksums
         run: sha256sum install.yaml > SHA256SUMS
