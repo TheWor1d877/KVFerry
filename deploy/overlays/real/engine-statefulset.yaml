@@ -68,7 +68,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-replica
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.5.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
