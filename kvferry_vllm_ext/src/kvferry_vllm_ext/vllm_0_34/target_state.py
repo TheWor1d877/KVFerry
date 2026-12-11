@@ -2,14 +2,22 @@
 
 The engine-side contract (D274):
 
-* computed tokens are held as a segment list on the request; every engine read
-  of ``Request.num_computed_tokens`` returns the sum of the segments;
+* computed tokens are held as a segment list on the request; while missing
+  segments remain, every engine read of ``Request.num_computed_tokens``
+  returns a frontier value that makes the native scheduler schedule exactly
+  one missing segment per step (frontier = segment start + the tokens after
+  the segment);
 * block allocation asks for new blocks for the missing segments only, resident
-  blocks keep their block number and slot;
-* the prefill input carries missing tokens only, at their absolute positions,
-  with the sequence length taken as computed-total plus this step's tokens;
-* after prefill, computed tokens collapse back to a contiguous prefix and the
-  native path continues for decode and later requests.
+  blocks keep their block number and slot; the frontier keeps the total block
+  count unchanged (frontier + this step's tokens = request length);
+* the prefill input carries this step's segment tokens only, at their absolute
+  positions, with the sequence length taken as the last position plus one; the
+  scheduler labels each segment step's positions on the connector metadata so
+  the worker picks the right segment even when two segments share the same
+  (computed, query_len) shape;
+* after all missing segments are computed, the read point collapses back to
+  the contiguous prefix sum, the native contiguous tail and later decode
+  steps run unmodified.
 
 Verified vLLM 0.34 anchors:
 
@@ -24,8 +32,12 @@ Verified vLLM 0.34 anchors:
 Wiring status: the accounting read point is wired by replacing the
 ``Request.num_computed_tokens`` attribute with a descriptor. ``Scheduler.schedule``
 is wrapped so each request admitted in a step reads the segment list from the
-connector and collapses back to a contiguous prefix once prefill finishes.
-``input_batch.prepare_prefill_inputs`` and ``input_batch.prepare_pos_seq_lens``
+connector and collapses back to a contiguous prefix once prefill finishes. The
+connector's ``get_num_new_matched_tokens`` is wrapped on the scheduler-side
+instance so the synchronous (layered-prefill) first step attaches the segments
+before the native step computes its token counts, under an admission hold that
+keeps reads at the pre-admission value until the scheduler's admission write
+lands. ``input_batch.prepare_prefill_inputs`` and ``prepare_pos_seq_lens``
 are wrapped so prefill rows carry the missing tokens at their absolute
 positions. ``KVCacheManager.allocate_slots`` is *not* wrapped: its one call
 already allocates blocks for ``num_external_computed_tokens`` and
@@ -33,11 +45,17 @@ already allocates blocks for ``num_external_computed_tokens`` and
 
 Worker segment data source: the scheduler sends the bitmap on every
 ``KVFerryConnectorMetadata.loads`` plan (``bitmap``/``bitmap_blocks``/
-``bitmap_version``). ``GPUModelRunner.prepare_inputs`` is wrapped so the
-current ``SchedulerOutput`` and its batch request ids are cached for the
-duration of the call; the ``prepare_prefill_inputs`` / ``prepare_pos_seq_lens``
-wrappers then read the plans for the requests in that same batch. An explicit
-``set_worker_hit_provider`` still wins when registered.
+``bitmap_version``) and labels each segment step with its absolute positions
+on ``KVFerryConnectorMetadata.kvferry_prefill_positions``.
+``GPUModelRunner.prepare_inputs`` is wrapped so the current ``SchedulerOutput``
+and its batch request ids are cached for the duration of the call; the
+``prepare_prefill_inputs`` / ``prepare_pos_seq_lens`` wrappers then read the
+plans for the requests in that same batch and prefer the step labels when
+present. An explicit ``set_worker_hit_provider`` still wins when registered;
+without labels the wrappers keep deriving positions from the batch tensors.
+Both paths' first prefill steps carry scheduler labels: the async path attaches
+before the promoted step runs, and the connector hit-query wrap attaches the
+synchronous (layered-prefill) first step inside its own admission step.
 """
 
 from __future__ import annotations
@@ -54,8 +72,9 @@ ENV_SWITCH = "KVFERRY_NON_CONTIGUOUS_HIT_ENABLED"
 
 #: Target-state pieces installed into the running engine.
 WIRED = (
-    "Request.num_computed_tokens (segment sum read point)",
-    "Scheduler.schedule (attach connector segments, converge after prefill)",
+    "Request.num_computed_tokens (segment frontier read point, one segment per step)",
+    "Scheduler.schedule (attach before the native step, label segment steps, converge after prefill)",
+    "Connector.get_num_new_matched_tokens (sync first-step frontier steering with an admission hold)",
     "GPUModelRunner.prepare_inputs (cache scheduler metadata for the batch)",
     "input_batch.prepare_prefill_inputs (missing-token input_ids rewrite)",
     "input_batch.prepare_pos_seq_lens (absolute positions rewrite)",
@@ -287,13 +306,19 @@ def attach_hit(request: Any, hit: HitInfo) -> None:
 
     The bitmap covers blocks from ``hit.start_block`` onward; the tokens before
     that block are the local prefix already computed by the engine and stay in
-    ``_kvferry_base_computed``.
+    ``_kvferry_base_computed``. ``_kvferry_segment_phase`` enables the frontier
+    read that advances one missing segment per scheduling step; a direct
+    attach starts at the first segment.
     """
 
     request._kvferry_hit = hit
     request._kvferry_computed_missing = 0
     request._kvferry_base_computed = hit.start_block * hit.block_size
     request._kvferry_hit_handled = False
+    request._kvferry_segment_phase = True
+    request._kvferry_step_positions = ()
+    request._kvferry_missing_cache = None
+    request._kvferry_admission_hold = False
 
 
 def attach_hit_from_connector(
@@ -346,7 +371,70 @@ def computed_token_count(request: Any) -> int:
         return int(getattr(request, "num_computed_tokens", 0))
     base = int(getattr(request, "_kvferry_base_computed", 0))
     resident = sum_segment_tokens(hit.resident_segments, hit.block_size)
-    return base + resident + int(getattr(request, "_kvferry_computed_missing", 0))
+    return int(_frontier_value(request, hit, base, resident))
+
+
+def _missing_positions_cached(request: Any, hit: HitInfo, total: int) -> tuple[int, ...]:
+    """All missing token positions for this request length (cached)."""
+
+    cached = getattr(request, "_kvferry_missing_cache", None)
+    if cached is not None and cached[1] == total:
+        return cached[0]
+    positions = missing_positions(hit, total, 0)
+    request._kvferry_missing_cache = (positions, total)
+    return positions
+
+
+def _segment_state(
+    hit: HitInfo, positions: tuple[int, ...], total: int, m: int
+) -> tuple[int, int, int, int, int] | None:
+    """Frontier data for progress ``m`` over the missing positions.
+
+    Returns ``(f, e, missing_before, seg_start, total_missing)``: ``f`` is the
+    absolute position of the next missing token, ``e`` the exclusive end of the
+    current segment step — the segment end when resident blocks follow it, the
+    request end otherwise, so a trailing missing segment stays one contiguous
+    step — ``missing_before`` counts the positions of earlier segments and
+    ``seg_start`` is the current segment's token start. ``None`` once every
+    missing segment is done.
+    """
+
+    total_missing = len(positions)
+    if m >= total_missing:
+        return None
+    f = positions[m]
+    seg_start = seg_end = None
+    for segment in hit.missing_segments:
+        start = segment.start_block * hit.block_size
+        end = (segment.start_block + segment.block_count) * hit.block_size
+        if start <= f < end:
+            seg_start, seg_end = start, end
+            break
+    if seg_start is None:
+        return None
+    has_resident_after = any(
+        segment.start_block * hit.block_size >= seg_end
+        for segment in hit.resident_segments
+    )
+    e = min(seg_end, total) if has_resident_after else total
+    missing_before = m - (f - seg_start)
+    return f, e, missing_before, seg_start, total_missing
+
+
+def _frontier_value(request: Any, hit: HitInfo, base: int, resident: int) -> int:
+    """The computed-token value the engine should read right now."""
+
+    m = int(getattr(request, "_kvferry_computed_missing", 0))
+    if not getattr(request, "_kvferry_segment_phase", False):
+        return base + resident + m
+    total = _num_tokens_of(request)
+    if total is None:
+        return base + resident + m
+    state = _segment_state(hit, _missing_positions_cached(request, hit, total), total, m)
+    if state is None:
+        return base + resident + m
+    f, e = state[0], state[1]
+    return f + (total - e)
 
 
 def plan_block_allocation(
@@ -441,6 +529,9 @@ def finalize_prefill(request: Any) -> bool:
         request._kvferry_hit = None
         request._kvferry_computed_missing = 0
         request._kvferry_base_computed = total
+        request._kvferry_segment_phase = False
+        request._kvferry_step_positions = ()
+        request._kvferry_missing_cache = None
     # Never read the connector binding again for this request: after prefill the
     # segment state must not be re-attached to a decode step.
     request._kvferry_hit_handled = True
@@ -451,9 +542,18 @@ class _ComputedTokens:
     """Descriptor replacing the plain ``Request.num_computed_tokens`` attribute.
 
     With no hit attached it behaves exactly like the native integer attribute.
-    With a hit attached, reads return the resident segment token sum plus any
-    missing tokens computed so far, and a write that reaches ``num_tokens``
-    collapses the state back to a contiguous prefix.
+    With a hit attached during the segment phase, reads return the frontier
+    value ``f + (total - e)`` so the native scheduler schedules the current
+    missing segment only, and a write ``R + q`` advances the progress by ``q``
+    tokens inside that segment without ever collapsing the state. Once every
+    missing segment is done, reads return the true contiguous sum
+    ``base + resident + m`` and a write reaching ``num_tokens`` collapses the
+    state back to a contiguous prefix. A write below the resident prefix
+    (preemption, failed load) drops the hit and stores the value plainly.
+    While ``_kvferry_admission_hold`` is set the hit was attached mid-step by
+    the connector hit-query wrap before the native scheduler wrote its own
+    admission value, so reads stay at the pre-admission ``0`` — the native
+    admission gate and the block-allocation base keep seeing zero.
     """
 
     def __get__(self, obj: Any, objtype: Any = None) -> Any:
@@ -462,9 +562,11 @@ class _ComputedTokens:
         hit = getattr(obj, "_kvferry_hit", None)
         if hit is None:
             return getattr(obj, "_kvferry_base_computed", 0)
+        if getattr(obj, "_kvferry_admission_hold", False):
+            return 0
         base = getattr(obj, "_kvferry_base_computed", 0)
         resident = sum_segment_tokens(hit.resident_segments, hit.block_size)
-        return base + resident + getattr(obj, "_kvferry_computed_missing", 0)
+        return _frontier_value(obj, hit, base, resident)
 
     def __set__(self, obj: Any, value: int) -> None:
         value = int(value)
@@ -472,16 +574,54 @@ class _ComputedTokens:
         if hit is None:
             obj._kvferry_base_computed = value
             return
+        obj._kvferry_admission_hold = False
+        base = getattr(obj, "_kvferry_base_computed", 0)
+        resident = sum_segment_tokens(hit.resident_segments, hit.block_size)
+        m = int(getattr(obj, "_kvferry_computed_missing", 0))
         total = _num_tokens_of(obj)
-        if total is not None and value >= total:
+        if total is None:
+            obj._kvferry_computed_missing = value - base - resident
+            obj._kvferry_step_positions = ()
+            return
+        if value < base + resident:
+            # The engine rewound below the resident prefix (preemption, failed
+            # load): the segment fiction no longer describes the request.
+            obj._kvferry_hit = None
+            obj._kvferry_computed_missing = 0
+            obj._kvferry_base_computed = value
+            obj._kvferry_step_positions = ()
+            obj._kvferry_missing_cache = None
+            return
+        state = None
+        if getattr(obj, "_kvferry_segment_phase", False):
+            state = _segment_state(
+                hit, _missing_positions_cached(obj, hit, total), total, m
+            )
+        if state is not None:
+            f, e, missing_before, seg_start, total_missing = state
+            f_new = value - (total - e)
+            if f_new < seg_start:
+                # A true-value admission write lands before the segment start;
+                # the step has not advanced any missing token.
+                obj._kvferry_computed_missing = 0
+                obj._kvferry_step_positions = ()
+                return
+            obj._kvferry_computed_missing = min(
+                missing_before + (f_new - seg_start), total_missing
+            )
+            hi = min(f_new, e, total)
+            obj._kvferry_step_positions = tuple(range(f, hi)) if hi > f else ()
+            return
+        if value >= total:
             obj._kvferry_hit = None
             obj._kvferry_computed_missing = 0
             obj._kvferry_base_computed = value
             obj._kvferry_hit_handled = True
+            obj._kvferry_step_positions = ()
+            obj._kvferry_missing_cache = None
             return
-        base = getattr(obj, "_kvferry_base_computed", 0)
-        resident = sum_segment_tokens(hit.resident_segments, hit.block_size)
         obj._kvferry_computed_missing = value - base - resident
+        obj._kvferry_step_positions = ()
 
 
 def _install_accounting() -> None:
@@ -514,14 +654,19 @@ def attach_hit_after_native(request: Any, hit: HitInfo) -> None:
 
     ``request.num_computed_tokens`` then equals local-prefix + resident +
     missing computed so far; the difference from the segment sum becomes
-    ``_kvferry_computed_missing``.
+    ``_kvferry_computed_missing``. The frontier segment phase only starts when
+    no missing token has been computed yet (the async path attaching before
+    the first prefill step); a late attach keeps the true-value accounting the
+    step already established.
     """
 
     native = _native_computed(request)
     attach_hit(request, hit)
     base = hit.start_block * hit.block_size
     resident = sum_segment_tokens(hit.resident_segments, hit.block_size)
-    request._kvferry_computed_missing = max(0, native - base - resident)
+    m = max(0, native - base - resident)
+    request._kvferry_computed_missing = m
+    request._kvferry_segment_phase = m == 0
     _finalize_if_complete(request)
 
 
@@ -550,12 +695,181 @@ def _attach_running_hits(scheduler: Any) -> None:
         attach_hit_after_native(request, hit)
 
 
+def _attach_pending_hits(scheduler: Any) -> None:
+    """Read connector segments before the native step runs.
+
+    Attaching before ``Scheduler.schedule`` lets the first prefill step of a
+    promoted async load see the frontier value and schedule one missing
+    segment at a time. Only requests whose accounting already moved past zero
+    are attached: a fresh waiting request must keep the native
+    ``num_computed_tokens == 0`` admission gate, and a request without a
+    connector binding is skipped by ``read_hit`` anyway. A fresh waiting
+    request on the synchronous path has no binding yet; its first step is
+    attached by the connector hit-query wrap inside the admission step.
+    """
+
+    if not is_enabled():
+        return
+    connector = getattr(scheduler, "connector", None)
+    if connector is None:
+        return
+    queues = (
+        getattr(scheduler, "running", ()),
+        getattr(scheduler, "waiting", ()),
+        getattr(scheduler, "async_kv_waiting", ()),
+        getattr(scheduler, "kv_holding_waiting", ()),
+    )
+    for queue in queues:
+        try:
+            requests = list(queue)
+        except TypeError:
+            continue
+        for request in requests:
+            if getattr(request, "_kvferry_hit_handled", False):
+                continue
+            if request_hit(request) is not None:
+                continue
+            if _native_computed(request) <= 0:
+                continue
+            hit = read_hit(connector, getattr(request, "request_id", ""))
+            if hit is None:
+                continue
+            attach_hit_after_native(request, hit)
+
+
+def _steer_sync_first_step(connector: Any, request: Any, result: Any) -> Any:
+    """Steer the first synchronous (layered-prefill) step to one segment.
+
+    ``Scheduler.schedule`` runs the connector hit query inside the native step,
+    the earliest point the binding exists on the synchronous path. When the
+    query returns a positive resident count for a fresh waiting request, the
+    segment list is read here, the frontier count replaces the returned
+    external-token count, and the hit is attached under an admission hold, so
+    the native step computes its token count from the frontier and schedules
+    the first missing segment only — the same accounting the promoted async
+    path runs on. A hit whose first missing segment has no resident segment
+    after it (a single trailing segment) already matches the native step and
+    is left untouched, as are async results, replays of an attached binding and
+    requests whose accounting already moved past zero.
+    """
+
+    if not isinstance(result, tuple) or len(result) != 2:
+        return result
+    external_tokens, load_async = result
+    if load_async or not external_tokens:
+        return result
+    if getattr(request, "_kvferry_hit_handled", False):
+        return result
+    if request_hit(request) is not None:
+        return result
+    if _native_computed(request) > 0:
+        return result
+    hit = read_hit(connector, getattr(request, "request_id", ""))
+    if hit is None or not hit.missing_segments:
+        return result
+    total = _num_tokens_of(request)
+    if total is None:
+        return result
+    state = _segment_state(
+        hit, _missing_positions_cached(request, hit, total), total, 0
+    )
+    if state is None:
+        return result
+    base = hit.start_block * hit.block_size
+    steered = state[0] + (total - state[1]) - base
+    if steered <= external_tokens:
+        return result
+    attach_hit(request, hit)
+    request._kvferry_admission_hold = True
+    return steered, False
+
+
+def _install_connector_hook(connector: Any) -> None:
+    """Wrap the scheduler-side connector's hit query once (D297 sync path).
+
+    The wrapper is an instance attribute on the connector the scheduler holds,
+    so worker-side connector instances and engines without the extension keep
+    the untouched class method. Connectors that do not expose the segment
+    reader are skipped.
+    """
+
+    if connector is None or getattr(connector, "_kvferry_sync_hooked", False):
+        return
+    if not callable(getattr(connector, "get_non_contiguous_hit", None)):
+        return
+    original = getattr(connector, "get_num_new_matched_tokens", None)
+    if not callable(original):
+        return
+
+    @functools.wraps(original)
+    def hook(request: Any, num_computed_tokens: int) -> Any:
+        result = original(request, num_computed_tokens)
+        try:
+            return _steer_sync_first_step(connector, request, result)
+        except Exception:
+            LOGGER.warning(
+                "kvferry sync first-step steering failed for %s",
+                getattr(request, "request_id", ""),
+                exc_info=True,
+            )
+            return result
+
+    try:
+        connector.get_num_new_matched_tokens = hook
+    except Exception:
+        LOGGER.warning("kvferry connector hit-query hook rejected", exc_info=True)
+        return
+    connector._kvferry_sync_hooked = True
+    LOGGER.info("kvferry_vllm_ext wired connector first-step segment steering")
+
+
+def _annotate_prefill_positions(scheduler: Any, output: Any) -> None:
+    """Label each scheduled segment step with its absolute positions.
+
+    Two equal-length missing segments can produce the same
+    (computed, query_len) shape, so the worker cannot derive which segment a
+    step recomputes from the tensors alone. The positions recorded by the
+    descriptor on this step's advance write go onto the connector metadata,
+    which reaches the worker unchanged on the same ``SchedulerOutput``.
+    """
+
+    if not is_enabled() or output is None:
+        return
+    scheduled = getattr(output, "num_scheduled_tokens", None)
+    meta = getattr(output, "kv_connector_metadata", None)
+    requests = getattr(scheduler, "requests", None)
+    if not scheduled or meta is None or requests is None:
+        return
+    labeled: dict[str, tuple[int, ...]] = {}
+    for req_id, num_tokens in scheduled.items():
+        try:
+            request = requests.get(req_id)
+        except AttributeError:
+            continue
+        if request is None or request_hit(request) is None:
+            continue
+        positions = getattr(request, "_kvferry_step_positions", ())
+        if positions and len(positions) == int(num_tokens):
+            labeled[req_id] = tuple(positions)
+    if labeled:
+        try:
+            meta.kvferry_prefill_positions = labeled
+        except Exception:
+            LOGGER.debug(
+                "kvferry segment-step labels rejected by connector metadata",
+                exc_info=True,
+            )
+
+
 _original_schedule: Callable[..., Any] | None = None
 
 
 def _schedule_wrapper(scheduler: Any, *args: Any, **kwargs: Any) -> Any:
     assert _original_schedule is not None
+    _install_connector_hook(getattr(scheduler, "connector", None))
+    _attach_pending_hits(scheduler)
     output = _original_schedule(scheduler, *args, **kwargs)
+    _annotate_prefill_positions(scheduler, output)
     _attach_running_hits(scheduler)
     return output
 
@@ -610,21 +924,40 @@ def set_worker_hit_provider(
 #: Current worker batch: connector load plans and request ids, cached for the
 #: synchronous span of ``GPUModelRunner.prepare_inputs``.
 _current_batch: tuple[Any, tuple[str, ...]] | None = None
+#: Scheduler labels for the current step: req_id -> absolute positions of the
+#: segment tokens this step recomputes (``_annotate_prefill_positions``).
+_current_prefill_positions: Mapping[str, Sequence[int]] | None = None
 
 
 def _set_current_batch(scheduler_output: Any, req_ids: Sequence[str]) -> None:
-    global _current_batch
+    global _current_batch, _current_prefill_positions
     meta = getattr(scheduler_output, "kv_connector_metadata", None)
     loads = getattr(meta, "loads", None)
     if loads is None:
         _current_batch = None
+        _current_prefill_positions = None
         return
     _current_batch = (loads, tuple(req_ids))
+    labeled = getattr(meta, "kvferry_prefill_positions", None)
+    _current_prefill_positions = labeled if isinstance(labeled, Mapping) else None
 
 
 def _clear_current_batch() -> None:
-    global _current_batch
+    global _current_batch, _current_prefill_positions
     _current_batch = None
+    _current_prefill_positions = None
+
+
+def _annotated_positions(hit: HitInfo, query_len: int) -> tuple[int, ...] | None:
+    """Scheduler-labelled absolute positions for this step, if any."""
+
+    labeled = _current_prefill_positions
+    if not labeled:
+        return None
+    positions = labeled.get(hit.request_id)
+    if positions is None or len(positions) != query_len:
+        return None
+    return tuple(int(position) for position in positions)
 
 
 def _plan_payload(plan: Any) -> dict[str, Any] | None:
@@ -719,6 +1052,19 @@ def rewrite_prefill_inputs(
         query_len = end - start
         if query_len <= 0:
             continue
+        annotated = _annotated_positions(hit, query_len)
+        if annotated is not None:
+            # Scheduler-labelled segment step: the tokens sit at these exact
+            # absolute positions.
+            import torch
+
+            index = torch.as_tensor(
+                annotated, dtype=torch.long, device=view.all_token_ids.device
+            )
+            tokens = view.all_token_ids[req_state, index]
+            input_ids[start : start + query_len] = tokens.to(input_ids.dtype)
+            changed = True
+            continue
         total = computed + query_len
         base = hit.start_block * hit.block_size
         resident = sum_segment_tokens(hit.resident_segments, hit.block_size)
@@ -768,6 +1114,21 @@ def rewrite_positions(
         end = _int_at(view.query_start_loc, batch_index + 1)
         query_len = end - start
         if query_len <= 0:
+            continue
+        annotated = _annotated_positions(hit, query_len)
+        if annotated is not None:
+            # Scheduler-labelled segment step: absolute positions and a
+            # sequence length ending at the last scheduled position, so the
+            # attention rows read the prefix up to this segment only and the
+            # sampler stays gated until the final segment step.
+            import torch
+
+            index = torch.as_tensor(
+                annotated, dtype=torch.long, device=positions.device
+            )
+            positions[start : start + query_len] = index.to(positions.dtype)
+            seq_lens[batch_index] = annotated[-1] + 1
+            changed = True
             continue
         total = computed + query_len
         base = hit.start_block * hit.block_size
