@@ -21,6 +21,15 @@ enum ForceAction {
   FORCE_ACTION_RECOMPUTE = 2; // 强制重算
 }
 
+// D295：会话策略三值，随请求的 kvferry_policy 键解析携带（2 架构），缺省按无
+// 策略。pin 声明该会话取回命中块登记 pin 保护（D255），release 声明会话结束，
+// 到达即解除该会话 pin（D296）。
+enum SessionPolicy {
+  SESSION_POLICY_UNSPECIFIED = 0;
+  SESSION_POLICY_PIN = 1;
+  SESSION_POLICY_RELEASE = 2;
+}
+
 // D85：取回结果成败三值。成功表示该请求取回终态成功；失败表示装配前置失败等
 // 终态失败，completed_ms 为终态时刻。未携带按旧口径只看取回产出标记（D107）。
 enum FetchStatus {
@@ -114,6 +123,7 @@ message DecisionQueryRequest {
   int64 bitmap_blocks = 17;          // D262：本次扫描的前缀块数，非负
   uint64 bitmap_version = 18;        // D262：位图版本，成功扫描递增，失败为 0
   repeated SegmentRange segments = 19; // D263：驻留段范围，按起始块号升序、段间不重叠
+  SessionPolicy session_policy = 20; // D295：会话策略，release 触发立即解除 pin（D296）
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；

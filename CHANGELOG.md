@@ -2,7 +2,12 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本号与 git tag 逐字一致，带 `v`；最新版本在最上面。
 写在 `## 未发布` 下，先不写版本号；发版时把该节标题改成 `## [vX.Y.Z] - 日期`。
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
-CHANGLOG不要长篇大论，每个version字数控制在500字之内
+CHANGELOG不要长篇大论，每个version字数控制在500字之内
+
+## [v0.6.0] - 2026-12-11
+
+- 会话缓存策略接线（D295、D296）：决策查询请求新增 `session_policy` 字段，connector 从 `kv_transfer_params` 的 `kvferry_policy` 键透传 pin 与 release；决策服务对 pin 会话在取回响应后登记 pin 变更（缺省与 must_fetch 不登记），release 请求入口短路发空前缀信号查询，到达即解除该会话 pin 并随心跳下发撤除，不再等闲置清扫与节点侧 pin TTL 到期
+- 非连续命中分段 prefill（D297）：当前缺失段之后仍有驻留段时 prefill 每个调度步只计算当前缺失段，段相内已计算 token 读取点返回前沿值、调度步绝对位置经 `KVConnectorMetadata` 下发，全部缺失段完成后收敛为连续前缀；同步路径命中查询在原生调度步内执行，命中即挂段状态按段推进
 
 ## [v0.5.0] - 2026-12-11
 

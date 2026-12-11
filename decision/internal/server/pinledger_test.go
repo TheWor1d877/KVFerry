@@ -88,9 +88,9 @@ func TestHeartbeatDeliversPinLedgerChanges(t *testing.T) {
 	}
 }
 
-// TestQueryRegistersSessionPinChanges 覆盖会话 pin 状态差分登记（D255）：动作
-// 取回时同主机层命中块构成会话快照并登记 pin，下一轮快照缩水差分登记 release，
-// 非取回轮不更新快照，登记异步执行不阻塞响应路径。
+// TestQueryRegistersSessionPinChanges 覆盖会话 pin 状态差分登记（D255）：pin 会话
+// 动作取回时同主机层命中块构成会话快照并登记 pin，下一轮快照缩水差分登记 release，
+// 非取回轮不更新快照，缺省策略不登记，登记异步执行不阻塞响应路径。
 func TestQueryRegistersSessionPinChanges(t *testing.T) {
 	s := NewDecisionService(WithPinLedger(NewPinLedger()))
 	local := func(hashes ...string) *decisionapi.LayerBlocks {
@@ -103,7 +103,8 @@ func TestQueryRegistersSessionPinChanges(t *testing.T) {
 	resp := func(action decisionapi.DecisionAction, lbs ...*decisionapi.LayerBlocks) *decisionapi.DecisionQueryResponse {
 		return &decisionapi.DecisionQueryResponse{Action: action, LayerBlocks: lbs}
 	}
-	req := &decisionapi.DecisionQueryRequest{Session: "sess-1"}
+	req := &decisionapi.DecisionQueryRequest{Session: "sess-1", SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_PIN}
+	defaultReq := &decisionapi.DecisionQueryRequest{Session: "sess-1"}
 
 	// 首轮取回命中两块：差分登记两条 pin。
 	s.registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-a", "hash-b")))
@@ -128,8 +129,73 @@ func TestQueryRegistersSessionPinChanges(t *testing.T) {
 		t.Fatalf("pending after recompute round = %v, want unchanged %v", got, want)
 	}
 
+	// 缺省策略不登记（D295）：无策略会话取回不产 pin 变更。
+	s.registerPins(defaultReq, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-d")))
+	time.Sleep(20 * time.Millisecond)
+	if got := s.pins.Pending(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("pending after default-policy round = %v, want unchanged %v", got, want)
+	}
+
 	// 未注入账本时不登记，方法直接返回。
 	NewDecisionService().registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-a")))
+}
+
+// TestReleaseUnpinsSnapshotAndClearsSnapshot 覆盖 release 立即解除（D296、R165）：
+// release 请求到达即按会话快照全量记 Unpin 并删除快照条目，撤除随账本下发，
+// 快照删除后同会话的 pin 请求按新会话重建快照。
+func TestReleaseUnpinsSnapshotAndClearsSnapshot(t *testing.T) {
+	s := NewDecisionService(WithPinLedger(NewPinLedger()))
+	local := func(hashes ...string) *decisionapi.LayerBlocks {
+		blocks := make([]*decisionapi.BlockEntry, 0, len(hashes))
+		for _, hash := range hashes {
+			blocks = append(blocks, &decisionapi.BlockEntry{BlockHash: hash, NodeId: "node-1"})
+		}
+		return &decisionapi.LayerBlocks{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Blocks: blocks}
+	}
+	pinReq := &decisionapi.DecisionQueryRequest{Session: "sess-r", SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_PIN}
+	releaseReq := &decisionapi.DecisionQueryRequest{Session: "sess-r", SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_RELEASE}
+	retrieve := &decisionapi.DecisionQueryResponse{
+		Action:      decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE,
+		LayerBlocks: []*decisionapi.LayerBlocks{local("hash-a", "hash-b")},
+	}
+
+	s.registerPins(pinReq, retrieve)
+	waitFor(t, "pin round registered", func() bool {
+		got := s.pins.Pending()
+		return len(got) == 2
+	})
+
+	s.registerPins(releaseReq, &decisionapi.DecisionQueryResponse{Action: decisionapi.DecisionAction_DECISION_ACTION_RECOMPUTE})
+	// 账本按哈希去重保当前期望状态（D41）：release 后两块都是 Unpin。
+	want := []*storageapi.PinChange{
+		{BlockHash: "hash-a", Pinned: false},
+		{BlockHash: "hash-b", Pinned: false},
+	}
+	waitFor(t, "release unpins all", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
+	s.pinMu.Lock()
+	_, snapshotLeft := s.pinSnapshots["sess-r"]
+	s.pinMu.Unlock()
+	if snapshotLeft {
+		t.Fatalf("snapshot still present after release")
+	}
+}
+
+// TestReleaseWithoutSnapshotIsNoOp 覆盖无快照会话的 release 解除（D296）：不产出
+// pin 变更，不报错，快照表保持为空。
+func TestReleaseWithoutSnapshotIsNoOp(t *testing.T) {
+	s := NewDecisionService(WithPinLedger(NewPinLedger()))
+	releaseReq := &decisionapi.DecisionQueryRequest{Session: "sess-empty", SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_RELEASE}
+	s.registerPins(releaseReq, &decisionapi.DecisionQueryResponse{Action: decisionapi.DecisionAction_DECISION_ACTION_RECOMPUTE})
+	time.Sleep(20 * time.Millisecond)
+	if got := s.pins.Pending(); len(got) != 0 {
+		t.Fatalf("pending after release without snapshot = %v, want none", got)
+	}
+	s.pinMu.Lock()
+	_, present := s.pinSnapshots["sess-empty"]
+	s.pinMu.Unlock()
+	if present {
+		t.Fatalf("snapshot created by release without snapshot")
+	}
 }
 
 // TestPinLedgerAliveEntriesStillDelivered 覆盖账本存留条目照常下发（D256）：
@@ -265,8 +331,8 @@ func TestPinSnapshotSweepTriggeredByRegisterPins(t *testing.T) {
 			LayerBlocks: []*decisionapi.LayerBlocks{local(hash)},
 		}
 	}
-	req1 := &decisionapi.DecisionQueryRequest{Session: "sess-1"}
-	req2 := &decisionapi.DecisionQueryRequest{Session: "sess-2"}
+	req1 := &decisionapi.DecisionQueryRequest{Session: "sess-1", SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_PIN}
+	req2 := &decisionapi.DecisionQueryRequest{Session: "sess-2", SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_PIN}
 
 	// 首轮登记：sess-1 快照落表，账本登记 pin。
 	s.registerPins(req1, retrieve("hash-a"))
@@ -291,4 +357,36 @@ func TestPinSnapshotSweepTriggeredByRegisterPins(t *testing.T) {
 		{BlockHash: "hash-b", Pinned: true},
 	}
 	waitFor(t, "ledger alive entries", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
+}
+
+// TestPinSnapshotFromSegmentResponse 覆盖段级响应形态的快照构造（D255、D262-D264）：
+// 响应无逐块列表时，来源层 local 的取回段按请求前缀链与段范围定位块哈希进快照；
+// remote 层段与重算段不进快照。
+func TestPinSnapshotFromSegmentResponse(t *testing.T) {
+	s := NewDecisionService(WithPinLedger(NewPinLedger()))
+	req := &decisionapi.DecisionQueryRequest{
+		Session:       "sess-seg",
+		SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_PIN,
+		PrefixHashes:  []string{"h0", "h1", "h2", "h3"},
+	}
+	resp := &decisionapi.DecisionQueryResponse{
+		Action: decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE,
+		Segments: []*decisionapi.SegmentDecision{
+			{StartBlock: 0, BlockCount: 2, Action: decisionapi.SegmentAction_SEGMENT_ACTION_RETRIEVE, Layer: "local"},
+			{StartBlock: 2, BlockCount: 2, Action: decisionapi.SegmentAction_SEGMENT_ACTION_RETRIEVE, Layer: "remote"},
+			{StartBlock: 2, BlockCount: 1, Action: decisionapi.SegmentAction_SEGMENT_ACTION_RECOMPUTE, Layer: "local"},
+		},
+	}
+	s.registerPins(req, resp)
+	waitFor(t, "segment snapshot pins", func() bool {
+		got := s.pins.Pending()
+		return len(got) == 2 && got[0].GetBlockHash() == "h0" && got[0].GetPinned() &&
+			got[1].GetBlockHash() == "h1" && got[1].GetPinned()
+	})
+	s.pinMu.Lock()
+	snap := s.pinSnapshots["sess-seg"]
+	s.pinMu.Unlock()
+	if snap == nil || len(snap.blocks) != 2 {
+		t.Fatalf("segment snapshot = %v, want only h0 h1", snap)
+	}
 }
