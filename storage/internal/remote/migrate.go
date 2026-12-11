@@ -90,7 +90,7 @@ func Migrate(ctx context.Context, opts MigrateOptions) MigrationStats {
 		blocks = opts.Blocks()
 	}
 	// 本地节点不在上一个环成员里时整轮跳过（D282）：引擎侧存储节点不在
-	// remote_nodes 名单内，普通落地块不迁走。
+	// members 名单内，普通落地块不迁走。
 	if opts.PrevRing == nil || !containsNode(opts.PrevRing.Nodes(), opts.NodeID) {
 		return MigrationStats{Skipped: int64(len(blocks))}
 	}

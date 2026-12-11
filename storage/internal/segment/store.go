@@ -641,6 +641,17 @@ func (s *Store) watermarkPctLocked() int {
 	return int(int64(s.bm.UsedCount()) * 100 / s.totalSegments)
 }
 
+// clearHeaderLocked 把已释放段的段头清零并落盘（D294）：重启扫描按段头状态判定
+// 占用，清零后该块不再被重建登记。调用方须持 s.mu 且位图尚未回位，避免段号被
+// 并发写复用后又被清零。
+func (s *Store) clearHeaderLocked(seq int64) error {
+	buf := make([]byte, HeaderSize)
+	if _, err := s.f.WriteAt(buf, s.offset(seq)); err != nil {
+		return err
+	}
+	return s.f.Sync()
+}
+
 // pickVictimLocked 选最后访问最早且未 pin 的候选（D42、R34），调用方须持写锁。
 // 全部候选带 pin 标记时返回空。
 func (s *Store) pickVictimLocked() (string, int64, *atomic.Int32) {
@@ -723,6 +734,15 @@ func (s *Store) evictOldest(reason string) bool {
 	})
 	s.metrics.IncEvict(reason)
 	s.incEvict(reason)
+	if err := s.clearHeaderLocked(seq); err != nil {
+		s.log.Warn("segment header clear failed", telemetry.Fields{
+			NodeID:     s.nodeID,
+			BlockHash:  hash,
+			SegmentSeq: seq,
+			Reason:     err.Error(),
+			Result:     "clear_failed",
+		})
+	}
 	s.bm.Release(seq)
 	if cnt != nil {
 		delete(s.inflight, seq)
@@ -790,6 +810,15 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 		s.metrics.IncEvict(reason)
 	}
 	s.incEvict(reason)
+	if err := s.clearHeaderLocked(seq); err != nil {
+		s.log.Warn("segment header clear failed", telemetry.Fields{
+			NodeID:     s.nodeID,
+			BlockHash:  blockHash,
+			SegmentSeq: seq,
+			Reason:     err.Error(),
+			Result:     "clear_failed",
+		})
+	}
 	s.bm.Release(seq)
 	if cnt != nil {
 		delete(s.inflight, seq)

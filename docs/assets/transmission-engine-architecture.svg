@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1560" height="950" viewBox="0 0 1560 950" role="img" aria-labelledby="title desc" font-family="'Noto Sans CJK SC','Inter',sans-serif">
   <title id="title">传输引擎架构</title>
-  <desc id="desc">决策层下发取回指令，传输引擎向存储节点批量查询块地址。TCP 路径经独立通道把块收进共享 pinned 中转区；RDMA 路径按地址与 rkey 发起 RDMA READ，落直落显存或主机中转，存储节点暂存块按读完成回执释放。worker 进程再异步拷进 HBM 并捎回装配完成回执；期限由引擎侧计时，超期块按失败集合上报。</desc>
+  <desc id="desc">决策层下发取回指令，传输引擎向本地存储批量查询块地址。TCP 路径经独立通道把块收进共享 pinned 中转区；RDMA 路径按地址与 rkey 发起 RDMA READ，落直落显存或主机中转，本地存储暂存块按读完成回执释放。worker 进程再异步拷进 HBM 并捎回装配完成回执；期限由引擎侧计时，超期块按失败集合上报。</desc>
   <defs>
     <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4F46E5"/></marker>
     <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
@@ -33,7 +33,7 @@
 
     <rect x="1084" y="36" width="440" height="500" rx="13" fill="#F6F2FE" stroke="#DDD0F5" stroke-width="1.3"/>
     <rect x="1100" y="50" width="4" height="15" rx="2" fill="#7C3AED"/>
-    <text x="1114" y="62" class="zone">③ 存储节点侧</text>
+    <text x="1114" y="62" class="zone">③ 本地存储侧 · 与引擎同机</text>
     <text x="1114" y="80" class="zone-sub">段文件 · 读缓存 · 暂存注册区</text>
 
     <rect x="36" y="560" width="1488" height="190" rx="13" fill="#F0F5FE" stroke="#BFDBFE" stroke-width="1.3"/>

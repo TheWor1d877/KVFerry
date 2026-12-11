@@ -14,7 +14,7 @@ import (
 // virtualNodesPerNode 是每个物理节点在环上的虚拟节点数（D50）：散列键降低节点数少时的倾斜。
 const virtualNodesPerNode = 160
 
-// Ring 是远端块服务一致性哈希环（D50）：节点按 remote_nodes 列表建环，块哈希经哈希落到
+// Ring 是远端块服务一致性哈希环（D50）：节点按 members 列表建环，块哈希经哈希落到
 // 环上一个节点，同键永远收敛同一处。环成员只在启动时构建一次，键到节点归属在进程
 // 生命周期内固定；扩缩容靠重启全部远端节点重建同一个环，不提供在线变更路径（R27）。
 type Ring struct {

@@ -754,7 +754,7 @@ def test_upstream_decision_carries_per_block_nodes(hub):
 
 
 def test_upstream_decision_carries_must_fetch_policy(hub):
-    """n=must_fetch 的请求策略随决策查询携带承诺标记（D126、D84）。"""
+    """kvferry_policy=must_fetch 的请求策略随决策查询携带承诺标记（D126、D84）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
     keys = [h.hex() for h in hashes]
@@ -768,7 +768,7 @@ def test_upstream_decision_carries_must_fetch_policy(hub):
         decision=DecisionClient(call), lookup=FakeLookup(_found(hashes[:1]))
     )
     request = _real_request("r1", hashes)
-    request.kv_transfer_params = {"n": "must_fetch"}
+    request.kv_transfer_params = {"kvferry_policy": "must_fetch"}
 
     assert connector.get_num_new_matched_tokens(request, 0) == (
         4,
@@ -798,7 +798,7 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
     for index, policy in enumerate(("pin", "release", None)):
         request = _real_request(f"r-{index}", hashes)
         if policy is not None:
-            request.kv_transfer_params = {"n": policy}
+            request.kv_transfer_params = {"kvferry_policy": policy}
         assert connector.get_num_new_matched_tokens(request, 0) == (
             4,
             False,

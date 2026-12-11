@@ -5,11 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+)
+
+// 存储角色取值（D281）：local 为引擎同机入口节点，remote 为远端存储成员。
+const (
+	RoleLocal  = "local"
+	RoleRemote = "remote"
 )
 
 // DefaultEventBufferCapacity 是事件环形缓冲容量的缺省值（D171）：与
@@ -61,10 +68,16 @@ type Config struct {
 	// BlockTTLS 是块写入后的存活时长（D278），秒；0 关闭 TTL 释放，负数拒绝。
 	BlockTTLS           int64
 	ManifestShardBlocks int
-	RemoteNodes         []string
-	// RemoteReplicationFactor 是远端块服务的副本数（D281），缺省 1；小于 1 在
-	// Load 阶段按键名报错。
-	RemoteReplicationFactor int
+	// Role 是存储角色（D281），取 local 或 remote。
+	Role string
+	// RemoteEntry 是本地角色下沉与回源使用的入口地址列表（D281），1 到 2 项。
+	RemoteEntry []string
+	// Members 是远端角色建环的成员地址列表（D281、D282），含本机地址。
+	Members []string
+	// ReplicationFactor 是远端副本数（D281），缺省 1。
+	ReplicationFactor int
+	// MinAck 是入口写判定成功所需的最少确认副本数（D281），缺省 1。
+	MinAck int
 	// RemoteToken 是节点互调携带的 Bearer token（D283），空串不附 metadata。
 	RemoteToken     string
 	RPCMaxMessageMB int
@@ -151,9 +164,16 @@ type fileConfig struct {
 	PinTTLS             *int64   `yaml:"pin_ttl_s"`
 	BlockTTLS           *int64   `yaml:"block_ttl_s"`
 	ManifestShardBlocks *int     `yaml:"manifest_shard_blocks"`
-	RemoteNodes         []string `yaml:"remote_nodes"`
+	// 存储角色（D281），取 local 或 remote。
+	Role string `yaml:"role"`
+	// 本地角色的入口地址列表（D281），1 到 2 项。
+	RemoteEntry []string `yaml:"remote_entry"`
+	// 远端角色的环成员（D281、D282），含本机地址。
+	Members []string `yaml:"members"`
 	// 空值表示未配置，缺省值由 defaults 补 1；远端副本数（D281）。
-	RemoteReplicationFactor *int `yaml:"remote_replication_factor"`
+	ReplicationFactor *int `yaml:"replication_factor"`
+	// 空值表示未配置，缺省值由 defaults 补 1；入口写最少确认数（D281）。
+	MinAck *int `yaml:"min_ack"`
 	// 空串表示未配置；节点互调 token（D283）。
 	RemoteToken         string `yaml:"remote_token"`
 	RPCMaxMessageMB     *int   `yaml:"rpc_max_message_mb"`
@@ -218,18 +238,21 @@ func defaults() Config {
 		// save_rate_ratio 未配置时限速关闭（D253），取 0 表示关闭；ratio 配置正值
 		// 且 t1_table_path 未配置时限速关闭继续启动（装配打点 reason 记
 		// t1_table_path missing），写速率上限按 T1 产物写方向 p25 带宽乘比例折算。
-		SaveRateRatio:           0,
-		PinQuotaBytes:           0,
-		PinTTLS:                 86400,
-		BlockTTLS:               0,
-		ManifestShardBlocks:     4096,
-		RemoteNodes:             []string{},
-		RemoteReplicationFactor: 1,
-		RPCMaxMessageMB:         10,
-		AuditIntervalS:          3600,
-		AuditSamplePct:          1,
-		AuditMaxMbps:            128,
-		EventBufferCapacity:     DefaultEventBufferCapacity,
+		SaveRateRatio:       0,
+		PinQuotaBytes:       0,
+		PinTTLS:             86400,
+		BlockTTLS:           0,
+		ManifestShardBlocks: 4096,
+		Role:                "",
+		RemoteEntry:         []string{},
+		Members:             []string{},
+		ReplicationFactor:   1,
+		MinAck:              1,
+		RPCMaxMessageMB:     10,
+		AuditIntervalS:      3600,
+		AuditSamplePct:      1,
+		AuditMaxMbps:        128,
+		EventBufferCapacity: DefaultEventBufferCapacity,
 		// 段 pin 超期宽限缺省 30s（D254），零与负值在校验处拒绝。
 		PinGracePeriod: DefaultPinGracePeriod,
 		TransferPath:   "tcp",
@@ -266,6 +289,14 @@ func Load(path string) (Config, error) {
 	var fc fileConfig
 	if err := yaml.Unmarshal(raw, &fc); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	// 键出现集合用于区分「未配置」与「显式配置空值/缺省值」：本地角色禁止出现的
+	// members、replication_factor、min_ack 即便写成本身缺省值也按违规拒绝（D281）。
+	var presentKeys map[string]any
+	_ = yaml.Unmarshal(raw, &presentKeys)
+	present := func(key string) bool {
+		_, ok := presentKeys[key]
+		return ok
 	}
 
 	cfg := defaults()
@@ -315,11 +346,18 @@ func Load(path string) (Config, error) {
 	if fc.ManifestShardBlocks != nil {
 		cfg.ManifestShardBlocks = *fc.ManifestShardBlocks
 	}
-	if len(fc.RemoteNodes) > 0 {
-		cfg.RemoteNodes = append([]string(nil), fc.RemoteNodes...)
+	cfg.Role = fc.Role
+	if len(fc.RemoteEntry) > 0 {
+		cfg.RemoteEntry = append([]string(nil), fc.RemoteEntry...)
 	}
-	if fc.RemoteReplicationFactor != nil {
-		cfg.RemoteReplicationFactor = *fc.RemoteReplicationFactor
+	if len(fc.Members) > 0 {
+		cfg.Members = append([]string(nil), fc.Members...)
+	}
+	if fc.ReplicationFactor != nil {
+		cfg.ReplicationFactor = *fc.ReplicationFactor
+	}
+	if fc.MinAck != nil {
+		cfg.MinAck = *fc.MinAck
 	}
 	if fc.RemoteToken != "" {
 		cfg.RemoteToken = fc.RemoteToken
@@ -454,6 +492,11 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("missing required config keys: %s", strings.Join(missing, ", "))
 	}
 
+	// 角色与角色专属键一次校验：违规项全部收集后合并报错，避免逐条试错（D281）。
+	if err := validateRole(cfg, present); err != nil {
+		return Config{}, err
+	}
+
 	if cfg.SaveRateRatio < 0 || cfg.SaveRateRatio > 1 {
 		return Config{}, fmt.Errorf("save_rate_ratio must be in [0, 1], got %v", cfg.SaveRateRatio)
 	}
@@ -467,11 +510,6 @@ func Load(path string) (Config, error) {
 	// 块存活期取非负整数秒（D278）：0 表示关闭 TTL 释放，负值无意义，拒绝而不是按 0 处理。
 	if cfg.BlockTTLS < 0 {
 		return Config{}, fmt.Errorf("block_ttl_s must be non-negative, got %d", cfg.BlockTTLS)
-	}
-
-	// 远端副本数必须为正整数（D281）：0 与负值无意义，显式配置非法值拒绝。
-	if cfg.RemoteReplicationFactor < 1 {
-		return Config{}, fmt.Errorf("remote_replication_factor must be positive, got %d", cfg.RemoteReplicationFactor)
 	}
 
 	// 取值只允许 tcp 或 rdma，不做大小写归一，避免配置里的笔误被悄悄接受（D60）。
@@ -568,6 +606,78 @@ func Load(path string) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// validateRole 校验存储角色与角色专属键（D281）：违规项全部收集后合并返回。
+// 本地角色用 remote_entry 指向入口，禁止 members 与副本相关键；远端角色用
+// members 建环，禁止 remote_entry，副本数与最少确认数须落在成员数量范围内。
+func validateRole(cfg Config, present func(string) bool) error {
+	var violations []string
+	switch cfg.Role {
+	case RoleLocal:
+		if present("members") {
+			violations = append(violations, "members is not allowed for local role")
+		}
+		if present("replication_factor") {
+			violations = append(violations, "replication_factor is not allowed for local role")
+		}
+		if present("min_ack") {
+			violations = append(violations, "min_ack is not allowed for local role")
+		}
+		if len(cfg.RemoteEntry) < 1 || len(cfg.RemoteEntry) > 2 {
+			violations = append(violations, fmt.Sprintf("remote_entry must list 1 to 2 entries for local role, got %d", len(cfg.RemoteEntry)))
+		}
+	case RoleRemote:
+		if present("remote_entry") {
+			violations = append(violations, "remote_entry is not allowed for remote role")
+		}
+		if len(cfg.Members) == 0 {
+			violations = append(violations, "members must not be empty for remote role")
+		}
+		seen := make(map[string]struct{}, len(cfg.Members))
+		hasSelf := false
+		for _, member := range cfg.Members {
+			if _, ok := seen[member]; ok {
+				violations = append(violations, fmt.Sprintf("members contains duplicate entry %q", member))
+			}
+			seen[member] = struct{}{}
+			if memberIsSelf(cfg, member) {
+				hasSelf = true
+			}
+		}
+		if len(cfg.Members) > 0 && !hasSelf {
+			violations = append(violations, "members must contain this node's host:port")
+		}
+		if cfg.ReplicationFactor < 1 || cfg.ReplicationFactor > len(cfg.Members) {
+			violations = append(violations, fmt.Sprintf("replication_factor must be in [1, %d], got %d", len(cfg.Members), cfg.ReplicationFactor))
+		}
+		if cfg.MinAck < 1 || cfg.MinAck > cfg.ReplicationFactor {
+			violations = append(violations, fmt.Sprintf("min_ack must be in [1, %d], got %d", cfg.ReplicationFactor, cfg.MinAck))
+		}
+	default:
+		violations = append(violations, fmt.Sprintf("role must be %q or %q, got %q", RoleLocal, RoleRemote, cfg.Role))
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("invalid role config: %s", strings.Join(violations, "; "))
+	}
+	return nil
+}
+
+// memberIsSelf 按现有地址口径判断成员是否指向本机（D281）：成员可直接写
+// node_id，也可写 host:port，host 与 node_id 或 listen 地址的 host 对齐。
+func memberIsSelf(cfg Config, member string) bool {
+	if member == cfg.NodeID || member == cfg.Listen {
+		return true
+	}
+	host, _, err := net.SplitHostPort(member)
+	if err != nil {
+		return false
+	}
+	if host == cfg.NodeID {
+		return true
+	}
+	listenHost, _, err := net.SplitHostPort(cfg.Listen)
+	return err == nil && listenHost != "" && host == listenHost
 }
 
 // loadTokenFile 读取 token 到租户的 YAML 映射文件（D283），空键或空租户报错。

@@ -79,7 +79,8 @@ decision_pod() {
 
 storage_addr() {
     local pod ip
-    pod="$(kubectl -n "$NAMESPACE" get pods -l app=kvferry-storage \
+    pod="$(kubectl -n "$NAMESPACE" get pods \
+        -l 'app in (kvferry-storage-local,kvferry-storage-remote)' \
         --field-selector "spec.nodeName=${NODE}" -o jsonpath='{.items[0].metadata.name}')"
     [[ -n "$pod" ]] || fail "no storage pod on node ${NODE}"
     ip="$(kubectl -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.status.podIP}')"

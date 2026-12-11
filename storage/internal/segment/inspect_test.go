@@ -1,6 +1,7 @@
 package segment
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
@@ -151,6 +152,41 @@ func TestVerifyBlockCRCMismatch(t *testing.T) {
 
 	if res := s.VerifyBlock("aa01"); res.Status != VerifyCRCMismatch {
 		t.Errorf("verify after corrupt = %s, want crc_mismatch", res.Status)
+	}
+}
+
+// TestDropClearsHeaderAcrossReopen 覆盖释放清段头（D294）：释放落盘后重开数据
+// 文件，被释放块不再登记，未释放块保持可读。
+func TestDropClearsHeaderAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{Log: telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})}
+	s, err := Open(dir, "node-1", testSpec(), 256*8, opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+		t.Fatalf("put aa01: %v", err)
+	}
+	if _, _, err := s.Put("aa02", make([]byte, 64)); err != nil {
+		t.Fatalf("put aa02: %v", err)
+	}
+	if _, ok := s.DropBlock("aa01", ReasonExplicitRelease); !ok {
+		t.Fatal("drop aa01 = false, want true")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	reopened, err := Open(dir, "node-1", testSpec(), 256*8, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	if _, _, err := reopened.Get("aa01"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("get dropped block after reopen = %v, want ErrNotFound", err)
+	}
+	if _, _, err := reopened.Get("aa02"); err != nil {
+		t.Errorf("get retained block after reopen = %v, want hit", err)
 	}
 }
 

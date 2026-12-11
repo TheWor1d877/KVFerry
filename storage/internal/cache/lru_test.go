@@ -24,6 +24,24 @@ func TestEvictionOrder(t *testing.T) {
 	}
 }
 
+// TestRemoveClearsHit 覆盖显式移除（D293）：移除后同一哈希不再命中，
+// 字节计数同步回落。
+func TestRemoveClearsHit(t *testing.T) {
+	lru := New(100)
+	lru.Put("a", make([]byte, 40))
+	if _, ok := lru.Get("a"); !ok {
+		t.Fatal("a should hit before remove")
+	}
+	lru.Remove("a")
+	if _, ok := lru.Get("a"); ok {
+		t.Error("removed a should not hit")
+	}
+	if lru.Bytes() != 0 {
+		t.Errorf("bytes = %d, want 0 after remove", lru.Bytes())
+	}
+	lru.Remove("missing")
+}
+
 func TestHitPromotes(t *testing.T) {
 	lru := New(100)
 	a := make([]byte, 40)

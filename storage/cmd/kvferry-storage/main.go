@@ -315,13 +315,14 @@ func run(args []string) int {
 	defer cancelAudit()
 	go aud.Run(auditCtx)
 
-	// 远端块服务客户端（D50、D51）：remote_nodes 为空时不启用，行为与单机一致（D42）。
+	// 远端块服务客户端（D281）：本地角色用 remote_entry，远端角色用 members 建环；
+	// 两者均为空时不启用，行为与单机一致（D42）。
 	// mTLS 优先用 tls_client_cert_file/tls_client_key_file 的独立客户端证书；
 	// 未配置时回退服务端证书，装配期校验 ClientAuth EKU（D283），证书用途不符
 	// 直接退出，不留到握手期才发现。没有远端节点且未配独立客户端证书时不装载
 	// 客户端 TLS，避免只做入站 mTLS 的部署被客户端 EKU 校验拦住。
 	var clientTLS *tls.Config
-	if len(cfg.RemoteNodes) > 0 || cfg.TLSClientCertFile != "" {
+	if len(cfg.RemoteEntry) > 0 || len(cfg.Members) > 0 || cfg.TLSClientCertFile != "" {
 		clientCertFile, clientKeyFile := cfg.TLSClientCertFile, cfg.TLSClientKeyFile
 		if clientCertFile == "" {
 			clientCertFile, clientKeyFile = cfg.TLSCertFile, cfg.TLSKeyFile
@@ -332,37 +333,61 @@ func run(args []string) int {
 			return 1
 		}
 	}
+	// 远端块服务客户端按角色装配（D281）：本地角色只建入口客户端，不建环；
+	// 远端角色用 members 建环并保留副本数与最少确认数。
 	var remoteClient *remote.Client
-	if len(cfg.RemoteNodes) > 0 {
+	switch cfg.Role {
+	case config.RoleLocal:
+		remoteClient = remote.New(remote.Options{
+			NodeID:          cfg.NodeID,
+			Entries:         cfg.RemoteEntry,
+			NodeSpec:        nodeSpec,
+			Emit:            emit,
+			DataDir:         cfg.DataDir,
+			TLS:             clientTLS,
+			Token:           cfg.RemoteToken,
+			Log:             log,
+			MaxMessageBytes: server.MaxRecvMsgSize(int64(cfg.RPCMaxMessageMB)),
+		})
+	case config.RoleRemote:
 		remoteClient = remote.New(remote.Options{
 			NodeID:            cfg.NodeID,
-			Nodes:             cfg.RemoteNodes,
+			Members:           cfg.Members,
 			NodeSpec:          nodeSpec,
 			Emit:              emit,
-			ReplicationFactor: cfg.RemoteReplicationFactor,
+			ReplicationFactor: cfg.ReplicationFactor,
+			MinAck:            cfg.MinAck,
 			DataDir:           cfg.DataDir,
 			TLS:               clientTLS,
 			Token:             cfg.RemoteToken,
-			LocalPut: func(blockHash string, data []byte) error {
-				_, _, err := store.Put(blockHash, data)
-				return err
-			},
-			Log: log,
+			Log:               log,
+			MaxMessageBytes:   server.MaxRecvMsgSize(int64(cfg.RPCMaxMessageMB)),
 		})
+	}
+	if remoteClient != nil {
 		defer remoteClient.Close()
 	}
+	roleFields := telemetry.Fields{NodeID: cfg.NodeID, Role: cfg.Role, Result: "ready"}
+	if cfg.Role == config.RoleLocal {
+		roleFields.EntryCount = len(cfg.RemoteEntry)
+	} else {
+		roleFields.NodesCount = len(cfg.Members)
+		roleFields.ReplicationFactor = cfg.ReplicationFactor
+		roleFields.MinAck = cfg.MinAck
+	}
+	log.Info("storage role configured", roleFields)
 
-	// 环成员快照与异步迁移（D282）：remote_nodes 非空时读 data_dir/remote-ring.json，
+	// 环成员快照与异步迁移（D282）：仅远端角色读 data_dir/remote-ring.json，
 	// 与当前成员和复制因子比对。无快照写入当前快照并视为无变化；有变化时起 goroutine
 	// 按旧环与新环迁移本地块，全部块落定（无 retained 与 failed）后才落新快照，
-	// 中断或部分失败时保留旧快照，下次启动重新比对并重试迁移。
+	// 中断或部分失败时保留旧快照，下次启动重新比对并重试迁移。本地角色不建环不迁移。
 	var migrationStats *migrationTracker
-	if remoteClient != nil {
+	if cfg.Role == config.RoleRemote && remoteClient != nil {
 		snapshotPath := remote.MembershipPath(cfg.DataDir)
 		prev, prevOK := remote.LoadMembership(snapshotPath, log)
 		current := remote.Membership{
-			Members:           append([]string(nil), cfg.RemoteNodes...),
-			ReplicationFactor: cfg.RemoteReplicationFactor,
+			Members:           append([]string(nil), cfg.Members...),
+			ReplicationFactor: cfg.ReplicationFactor,
 		}
 		switch {
 		case !prevOK:
@@ -427,26 +452,6 @@ func run(args []string) int {
 		}
 	}
 
-	// 下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。决策侧保留决策输出
-	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读同主机块字节按环推远端，
-	// 下沉成功后同主机段按普通驱逐流程回收（D50）。pin 变更仅走 pin 语义（R25），
-	// 不触发下沉。
-	sink := &sinkRunner{
-		getBlock: func(blockHash string) ([]byte, bool) {
-			data, _, err := store.Get(blockHash)
-			return data, err == nil
-		},
-		sink: func(ctx context.Context, blockHash string, data []byte) (remote.Outcome, error) {
-			if remoteClient == nil {
-				return 0, remote.ErrNoRing
-			}
-			return remoteClient.Sink(ctx, blockHash, data)
-		},
-		drop: func(blockHash string) {
-			store.DropBlock(blockHash, reasonSinkDemoted)
-		},
-	}
-
 	// 事件流客户端（D41、D47）：断线续传与重连补传，决策不可达时循环重试不阻塞服务（D51）。
 	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{})
 	streamCtx, cancelStream := context.WithCancel(context.Background())
@@ -496,6 +501,22 @@ func run(args []string) int {
 		go runStagingSweeper(stagingCtx, lru, log)
 	}
 
+	// 下沉触发编排（D50、D76）：触发源为保留决策指定的下沉块。决策侧保留决策输出
+	// 沉远层时，块哈希经 BlockStore 下沉端点到达本编排：读同主机块字节按环推远端，
+	// 下沉成功后同主机段按普通驱逐流程回收（D50），并同步清读缓存（D293）。
+	// pin 变更仅走 pin 语义（R25），不触发下沉。
+	sink := &sinkRunner{
+		getBlock: func(blockHash string) ([]byte, bool) {
+			data, _, err := store.Get(blockHash)
+			return data, err == nil
+		},
+		sink: storageSink(cfg.Role, remoteClient),
+		drop: func(blockHash string) {
+			store.DropBlock(blockHash, reasonSinkDemoted)
+			lru.Remove(blockHash)
+		},
+	}
+
 	// 数据通道发送端装配（最小接线）：与 gRPC 服务同进程（R36），段文件
 	// 句柄与 DRAM LRU 都在本进程内。限速按 rate_limit_mbps 注入，0 关闭（D60）；
 	// 路径选择在启动早期完成，rdma 装配失败已在入口退出。
@@ -539,9 +560,16 @@ func run(args []string) int {
 		}
 		go func() {
 			migration := adminOptions{
-				authRequired: cfg.AuthRequired,
-				verifier:     verifier,
-				tenants:      quotaTenantProvider(quotaTable, cfg.TenantQuotas),
+				authRequired:      cfg.AuthRequired,
+				verifier:          verifier,
+				tenants:           quotaTenantProvider(quotaTable, cfg.TenantQuotas),
+				role:              cfg.Role,
+				members:           cfg.Members,
+				replicationFactor: cfg.ReplicationFactor,
+				minAck:            cfg.MinAck,
+				remoteEntryCount:  len(cfg.RemoteEntry),
+				sink:              sink.Sink,
+				cache:             lru,
 			}
 			if migrationStats != nil {
 				migration.migration = migrationStats.snapshot
@@ -644,6 +672,12 @@ func run(args []string) int {
 		grpc.UnaryInterceptor(server.UnaryAuthInterceptorWithLog(cfg.AuthRequired, verifier, cfg.NodeID, log)),
 		tlsOption,
 	)
+	var localRemote, entryRemote *remote.Client
+	if cfg.Role == config.RoleLocal {
+		localRemote = remoteClient
+	} else {
+		entryRemote = remoteClient
+	}
 	api.RegisterBlockStoreServer(gsrv, server.New(server.Deps{
 		NodeID:          cfg.NodeID,
 		Store:           store,
@@ -653,7 +687,8 @@ func run(args []string) int {
 		Ready:           ready.Load,
 		Emit:            emit,
 		Pins:            pins,
-		Remote:          remoteClient,
+		Remote:          localRemote,
+		Entry:           entryRemote,
 		Sink:            sink.Sink,
 		SaveLimiter:     saveLimiter,
 		Direct:          cfg.DirectRead,
@@ -777,12 +812,21 @@ func (t *migrationTracker) snapshot() adminMigrationCounters {
 // 不进本编排。
 type sinkRunner struct {
 	getBlock func(blockHash string) ([]byte, bool)
-	sink     func(ctx context.Context, blockHash string, data []byte) (remote.Outcome, error)
+	sink     func(ctx context.Context, blockHash string, data []byte) (int, error)
 	drop     func(blockHash string)
 }
 
-// Sink 处理一次保留决策指定的下沉（D76）：sink 未接线（未启用远端块服务）或本地
-// 无该块时直接返回。
+// storageSink 按角色给出下沉入口（D281）：只有本地角色经入口 StoreBlock 下沉，
+// 远端角色不接线，避免远端驱逐或水位路径回调入口。
+func storageSink(role string, c *remote.Client) func(context.Context, string, []byte) (int, error) {
+	if role != config.RoleLocal || c == nil {
+		return nil
+	}
+	return c.StoreEntry
+}
+
+// Sink 处理一次保留决策指定的下沉（D76）：sink 未接线（非本地角色或未配置入口）
+// 或本地无该块时直接返回；入口回成功后才回收同主机段。
 func (r *sinkRunner) Sink(blockHash string) {
 	if r.sink == nil {
 		return
@@ -793,13 +837,10 @@ func (r *sinkRunner) Sink(blockHash string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	outcome, err := r.sink(ctx, blockHash, data)
-	if err != nil {
+	if _, err := r.sink(ctx, blockHash, data); err != nil {
 		return
 	}
-	if outcome == remote.SinkRemote {
-		r.drop(blockHash)
-	}
+	r.drop(blockHash)
 }
 
 // newPinConsumer 建立心跳响应 pin 变更消费者（R25、R34）：pin 变更仅走 pin 语义

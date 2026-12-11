@@ -108,6 +108,32 @@ message SinkBlockRequest {
 // 失败按受理完成返回，结果经既有事件链路上报（D47、D51）。
 message SinkBlockResponse {}
 
+// D281：入口下沉写请求，入口按块哈希环选副本目标并并行 PutBlock。
+message StoreBlockRequest {
+  string node_id = 1;
+  string block_hash = 2;
+  KVSpec spec = 3;
+  bytes block_data = 4;
+}
+
+// D281：入口回成功与已确认副本数；成功数不小于 min_ack 时 success 为 true。
+message StoreBlockResponse {
+  bool success = 1;
+  int32 acks = 2;
+}
+
+// D281：入口读请求，入口先查环第一目标，未命中按成员逐个回退。
+message FetchBlockRequest {
+  string node_id = 1;
+  string block_hash = 2;
+}
+
+// D281：入口读响应，命中时 hit 为 true 并携块字节。
+message FetchBlockResponse {
+  bytes block_data = 1;
+  bool hit = 2;
+}
+
 // D40
 service BlockStore {
   rpc PutBlock(PutBlockRequest) returns (PutBlockResponse);
@@ -120,4 +146,8 @@ service BlockStore {
   rpc AbortRead(AbortReadRequest) returns (AbortReadResponse);
   // D76：下沉触发入口，入口把块哈希交给节点侧下沉编排执行（D50）。
   rpc SinkBlock(SinkBlockRequest) returns (SinkBlockResponse);
+  // D281：入口下沉写，按环放置副本并按 min_ack 判定成功。
+  rpc StoreBlock(StoreBlockRequest) returns (StoreBlockResponse);
+  // D281：入口读，先查环第一目标，未命中向其余成员回退。
+  rpc FetchBlock(FetchBlockRequest) returns (FetchBlockResponse);
 }

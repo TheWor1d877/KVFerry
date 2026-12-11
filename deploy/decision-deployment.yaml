@@ -22,19 +22,20 @@ spec:
       containers:
         - name: kvferry-decision
           # 版本标签与仓库 git tag 逐字一致（CLAUDE.md 版本规范）。
-          image: ghcr.io/thewor1d877/kvferry/kvferry-decision:v0.4.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-decision:v0.5.0
           imagePullPolicy: IfNotPresent
           args:
             - "-listen"
             - ":9200"
             # 重建窗口登记节点集合（D49）：逐机替换为实际 node_id 名单（D210），
-            # 存储侧 node_id 经 downward API 注入调度节点名（D210），真部署按
-            # 部署机清单填写；kind mock 场景由 overlay patch 改写为集群节点名名单。
+            # 存储侧 node_id 经 downward API 注入调度节点名（D210），列全部存储
+            # 节点（本地一项、远端若干）；真部署按部署机清单填写，kind mock
+            # 场景由 overlay patch 改写为集群节点名名单。
             - "-nodes"
-            - "node-a,node-b"
-            # sink_remote 下发地址（D76）：存储节点为 hostNetwork DaemonSet，业务
-            # gRPC 在节点 :9100，按部署机清单逐机填入，与网关 upstreams 口径一致
-            # （gateway-configmap.yaml）；存储管理端点不在此列。
+            - "node-a,node-b,node-c"
+            # sink_remote 下发地址（D76、D281）：只填本地存储地址（引擎节点
+            # :9100），远端存储由本地存储经 remote_entry 调入，不进本参数；
+            # 存储管理端点不在此列。
             - "-sink-addr"
             - "10.0.0.11:9100"
           ports:

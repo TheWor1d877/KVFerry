@@ -225,6 +225,7 @@ stage_prereqs() {
 stage_cluster() {
   if kind get clusters | grep -qx "$CLUSTER_NAME"; then
     echo "cluster: 复用现有集群 $CLUSTER_NAME（D194）"
+    label_storage_roles
     return 0
   fi
   # GPU 口径创建前置（D223）：宿主机一次性配置 docker 默认 runtime 为 nvidia，
@@ -339,9 +340,34 @@ EOF
       || die_stage "集群创建" "kind create cluster 失败，可用 down 子命令清理后重跑"
   fi
   prepare_data_dirs
+  label_storage_roles
   if has_host_gpu; then
     stage_gpu
   fi
+}
+
+# label_storage_roles 按存储角色给节点打标签（M5、D281）：引擎副本跑在 worker
+# 上，取 worker 列表第一个节点打 kvferry.io/storage=local，其余节点（控制面与
+# 另一个 worker）打 kvferry.io/storage=remote。本地存储 DaemonSet 与真副本
+# StatefulSet 的 nodeSelector 都取 local，二者因此同机；标签覆盖写，重复执行幂等。
+label_storage_roles() {
+  local local_node nodes node
+  local_node="$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+    | sort | head -1)"
+  [ -n "$local_node" ] || die_stage "节点标签" "未找到可跑引擎副本的 worker 节点"
+  nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')" \
+    || die_stage "节点标签" "读取节点列表失败"
+  for node in $nodes; do
+    if [ "$node" = "$local_node" ]; then
+      kubectl label node --overwrite "$node" kvferry.io/storage=local >/dev/null \
+        || die_stage "节点标签" "节点 $node 打 local 标签失败"
+    else
+      kubectl label node --overwrite "$node" kvferry.io/storage=remote >/dev/null \
+        || die_stage "节点标签" "节点 $node 打 remote 标签失败"
+    fi
+  done
+  echo "cluster: 存储角色标签 local=$local_node，其余节点 remote"
 }
 
 # ensure_gpu_node_image 保证 GPU 节点镜像在本地（D223）：缺失时把 container
@@ -599,12 +625,14 @@ stage_check() {
 Deployment	kvferry-gateway
 Deployment	kvferry-decision
 StatefulSet	kvferry-replica-mock
-DaemonSet	kvferry-storage
+DaemonSet	kvferry-storage-local
+DaemonSet	kvferry-storage-remote
 Service	kvferry-gateway
 Service	kvferry-decision
 Service	kvferry-replica-mock
 ConfigMap	kvferry-gateway-config
-ConfigMap	kvferry-storage-config
+ConfigMap	kvferry-storage-local
+ConfigMap	kvferry-storage-remote
 ConfigMap	kvferry-replica-mock-config
 EOF
   # 镜像标签一致（D197）：渲染产物中四组件镜像的 tag 必须唯一。

@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/server"
@@ -78,6 +81,16 @@ type adminOptions struct {
 	authRequired bool
 	verifier     *server.TokenVerifier
 	tenants      tenantUsageProvider
+	// role 与环参数供 GET /admin/ring 输出（M4）。
+	role              string
+	members           []string
+	replicationFactor int
+	minAck            int
+	remoteEntryCount  int
+	// sink 是本地角色的下沉入口（M4）：nil 表示当前角色不允许下沉。
+	sink func(blockHash string)
+	// cache 是读缓存（D293）：显式释放后同步清缓存，避免删除后仍命中旧数据。
+	cache *cache.LRU
 }
 
 // adminStats 是 GET /admin/stats 的响应体（D276、D279）。
@@ -97,6 +110,28 @@ type adminStats struct {
 type adminVerify struct {
 	BlockHash string `json:"block_hash"`
 	Status    string `json:"status"`
+}
+
+// adminPutResult 是 PUT /admin/blocks/{hash} 的响应体（M4）。
+type adminPutResult struct {
+	BlockHash  string `json:"block_hash"`
+	SegmentSeq int64  `json:"segment_seq"`
+	BlockBytes int64  `json:"block_bytes"`
+}
+
+// adminSinkResult 是 POST /admin/sink 的响应体（M4）。
+type adminSinkResult struct {
+	BlockHash string `json:"block_hash"`
+	Result    string `json:"result"`
+}
+
+// adminRing 是 GET /admin/ring 的响应体（M4）。
+type adminRing struct {
+	Role              string   `json:"role"`
+	Members           []string `json:"members"`
+	ReplicationFactor int      `json:"replication_factor"`
+	MinAck            int      `json:"min_ack"`
+	RemoteEntryCount  int      `json:"remote_entry_count"`
 }
 
 // adminMux 装配管理端点路由（D276）：块列表、单块释放、统计、逐块校验与复位。
@@ -124,10 +159,17 @@ func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Log
 			}
 			handleAdminBlocks(w, r, store)
 		case strings.HasPrefix(r.URL.Path, "/admin/blocks/"):
-			if !allowMethod(w, r, http.MethodDelete) {
+			handleAdminBlockRoute(w, r, store, log, opts.cache)
+		case r.URL.Path == "/admin/sink":
+			if !allowMethod(w, r, http.MethodPost) {
 				return
 			}
-			handleAdminDelete(w, r, store)
+			handleAdminSink(w, r, opts)
+		case r.URL.Path == "/admin/ring":
+			if !allowMethod(w, r, http.MethodGet) {
+				return
+			}
+			handleAdminRing(w, opts)
 		case r.URL.Path == "/admin/stats":
 			if !allowMethod(w, r, http.MethodGet) {
 				return
@@ -199,14 +241,143 @@ func handleAdminBlocks(w http.ResponseWriter, r *http.Request, store *segment.St
 	writeJSON(w, http.StatusOK, adminBlockList{Blocks: items, Count: len(items)})
 }
 
-// handleAdminDelete 按块哈希显式释放，重复删除返回 deleted=false（D276、D277）。
-func handleAdminDelete(w http.ResponseWriter, r *http.Request, store *segment.Store) {
+// handleAdminBlockRoute 按路径与请求方法分派单块端点（M4）：`/bytes` 只读原始
+// 字节，裸哈希支持 PUT 导入与 DELETE 释放。
+func handleAdminBlockRoute(w http.ResponseWriter, r *http.Request, store *segment.Store, log *telemetry.Logger, readCache *cache.LRU) {
+	if strings.HasSuffix(r.URL.Path, "/bytes") {
+		if !allowMethod(w, r, http.MethodGet) {
+			return
+		}
+		handleAdminBlockBytes(w, r, store)
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		handleAdminPutBlock(w, r, store, log)
+	case http.MethodDelete:
+		handleAdminDelete(w, r, store, readCache)
+	default:
+		w.Header().Set("Allow", http.MethodPut+", "+http.MethodDelete)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleAdminBlockBytes 返回原始块字节（M4）：Content-Type 为
+// application/octet-stream，块不存在回 404。
+func handleAdminBlockBytes(w http.ResponseWriter, r *http.Request, store *segment.Store) {
+	hash := blockHashFromPath(r.URL.Path, "/bytes")
+	if hash == "" {
+		http.Error(w, "block hash is required", http.StatusBadRequest)
+		return
+	}
+	data, _, err := store.Get(hash)
+	if err != nil {
+		if errors.Is(err, segment.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "get block failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// handleAdminPutBlock 把请求体按原始块字节落盘（M4）：块哈希由调用方给出，引擎
+// 侧是块序哈希，不按块字节内容重算；该端点只供实验夹具复制块，日志标 debug。
+func handleAdminPutBlock(w http.ResponseWriter, r *http.Request, store *segment.Store, log *telemetry.Logger) {
+	hash := blockHashFromPath(r.URL.Path, "")
+	if hash == "" {
+		http.Error(w, "block hash is required", http.StatusBadRequest)
+		return
+	}
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "read block body failed", http.StatusBadRequest)
+		return
+	}
+	seq, _, err := store.Put(hash, data)
+	if err != nil {
+		if errors.Is(err, segment.ErrBadPutLength) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Error(w, "put block failed", http.StatusInternalServerError)
+		return
+	}
+	log.Info("admin block put debug=true", telemetry.Fields{
+		BlockHash:  hash,
+		SegmentSeq: seq,
+		Bytes:      int64(len(data)),
+		Result:     "debug_put",
+		Layer:      "local",
+	})
+	writeJSON(w, http.StatusOK, adminPutResult{BlockHash: hash, SegmentSeq: seq, BlockBytes: int64(len(data))})
+}
+
+// handleAdminSink 触发本地角色的下沉入口（M4）：sink 未接线（远端角色或未配置
+// 入口）时回 409 并说明角色不允许。
+func handleAdminSink(w http.ResponseWriter, r *http.Request, opts adminOptions) {
+	hash := r.URL.Query().Get("block_hash")
+	if hash == "" {
+		http.Error(w, "block_hash is required", http.StatusBadRequest)
+		return
+	}
+	if opts.sink == nil {
+		role := opts.role
+		if role == "" {
+			role = "local"
+		}
+		http.Error(w, "sink not allowed for role "+role, http.StatusConflict)
+		return
+	}
+	opts.sink(hash)
+	writeJSON(w, http.StatusAccepted, adminSinkResult{BlockHash: hash, Result: "accepted"})
+}
+
+// handleAdminRing 返回角色与环参数（M4）：本地角色 members 为空、rf 与 min_ack 为 0。
+func handleAdminRing(w http.ResponseWriter, opts adminOptions) {
+	role := opts.role
+	if role == "" {
+		role = "local"
+	}
+	members := opts.members
+	if members == nil {
+		members = []string{}
+	}
+	writeJSON(w, http.StatusOK, adminRing{
+		Role:              role,
+		Members:           members,
+		ReplicationFactor: opts.replicationFactor,
+		MinAck:            opts.minAck,
+		RemoteEntryCount:  opts.remoteEntryCount,
+	})
+}
+
+// blockHashFromPath 取 `/admin/blocks/` 与可选后缀之间的块哈希（M4）。
+func blockHashFromPath(path, suffix string) string {
+	hash := strings.TrimPrefix(path, "/admin/blocks/")
+	if suffix != "" {
+		hash = strings.TrimSuffix(hash, suffix)
+	}
+	return hash
+}
+
+// handleAdminDelete 按块哈希显式释放，重复删除返回 deleted=false（D276、D277）；
+// 释放成功后同步清读缓存（D293），后续读不再命中旧数据。
+func handleAdminDelete(w http.ResponseWriter, r *http.Request, store *segment.Store, readCache *cache.LRU) {
 	hash := strings.TrimPrefix(r.URL.Path, "/admin/blocks/")
 	if hash == "" {
 		http.Error(w, "block hash is required", http.StatusBadRequest)
 		return
 	}
 	seq, deleted := store.DropBlock(hash, segment.ReasonExplicitRelease)
+	// 显式释放后同一哈希不再服务：段文件没有该块、缓存可能持有回源读回的字节，
+	// 两种情况都从读缓存移除（D293）。
+	if readCache != nil {
+		readCache.Remove(hash)
+	}
 	writeJSON(w, http.StatusOK, adminDeleteResult{Deleted: deleted, SegmentSeq: seq})
 }
 

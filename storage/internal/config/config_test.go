@@ -18,12 +18,29 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
-const fullRequired = `
+const baseRequired = `
 node_id: node-1
 decision_endpoint: "localhost:9200"
 data_dir: /tmp/kvferry-data
 capacity_bytes: 1073741824
 engine_endpoint: "localhost:9300"
+`
+
+// fullRequired 是合法本地角色配置：用入口地址下沉与回源，不建环（D281）。
+const fullRequired = baseRequired + `
+role: local
+remote_entry:
+  - "127.0.0.1:9100"
+`
+
+// remoteRequired 是合法远端角色配置：members 含本机，副本数与最少确认数在范围内。
+const remoteRequired = baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-2:9100"
+replication_factor: 2
+min_ack: 1
 `
 
 func TestDefaults(t *testing.T) {
@@ -67,12 +84,21 @@ func TestDefaults(t *testing.T) {
 	if cfg.ManifestShardBlocks != 4096 {
 		t.Errorf("manifest_shard_blocks = %d, want 4096", cfg.ManifestShardBlocks)
 	}
-	if len(cfg.RemoteNodes) != 0 {
-		t.Errorf("remote_nodes = %v, want empty", cfg.RemoteNodes)
+	if cfg.Role != RoleLocal {
+		t.Errorf("role = %q, want %q", cfg.Role, RoleLocal)
 	}
-	// remote_replication_factor 未配置取 1（D281），远端单副本。
-	if cfg.RemoteReplicationFactor != 1 {
-		t.Errorf("remote_replication_factor = %d, want 1", cfg.RemoteReplicationFactor)
+	if len(cfg.RemoteEntry) != 1 || cfg.RemoteEntry[0] != "127.0.0.1:9100" {
+		t.Errorf("remote_entry = %v, want one entry", cfg.RemoteEntry)
+	}
+	if len(cfg.Members) != 0 {
+		t.Errorf("members = %v, want empty", cfg.Members)
+	}
+	// replication_factor 与 min_ack 未配置取 1（D281）。
+	if cfg.ReplicationFactor != 1 {
+		t.Errorf("replication_factor = %d, want 1", cfg.ReplicationFactor)
+	}
+	if cfg.MinAck != 1 {
+		t.Errorf("min_ack = %d, want 1", cfg.MinAck)
 	}
 	if cfg.RPCMaxMessageMB != 10 {
 		t.Errorf("rpc_max_message_mb = %d, want 10", cfg.RPCMaxMessageMB)
@@ -147,23 +173,142 @@ func TestBlockTTLSExplicitAndInvalid(t *testing.T) {
 	}
 }
 
-// TestRemoteReplicationFactorExplicitAndInvalid 覆盖远端副本数键（D281）：显式
-// 取值生效，0 与负值在 Load 阶段按键名报错。
-func TestRemoteReplicationFactorExplicitAndInvalid(t *testing.T) {
-	cfg, err := Load(writeConfig(t, fullRequired+"\nremote_replication_factor: 3\n"))
+// TestRoleRemoteValid 覆盖合法远端角色（D281）：成员、副本数与最少确认数生效。
+func TestRoleRemoteValid(t *testing.T) {
+	cfg, err := Load(writeConfig(t, remoteRequired))
 	if err != nil {
-		t.Fatalf("load explicit: %v", err)
+		t.Fatalf("load remote: %v", err)
 	}
-	if cfg.RemoteReplicationFactor != 3 {
-		t.Errorf("remote_replication_factor = %d, want 3", cfg.RemoteReplicationFactor)
+	if cfg.Role != RoleRemote {
+		t.Errorf("role = %q, want %q", cfg.Role, RoleRemote)
 	}
-	for _, value := range []string{"0", "-1"} {
-		_, err := Load(writeConfig(t, fullRequired+"\nremote_replication_factor: "+value+"\n"))
-		if err == nil {
-			t.Errorf("remote_replication_factor %s should be rejected", value)
-		} else if !strings.Contains(err.Error(), "remote_replication_factor") {
-			t.Errorf("error %q should mention remote_replication_factor", err.Error())
-		}
+	if len(cfg.Members) != 2 {
+		t.Errorf("members = %v, want 2", cfg.Members)
+	}
+	if cfg.ReplicationFactor != 2 || cfg.MinAck != 1 {
+		t.Errorf("replication_factor/min_ack = %d/%d, want 2/1", cfg.ReplicationFactor, cfg.MinAck)
+	}
+}
+
+// TestRoleViolations 覆盖角色配置的全部违规类别（D281）：每类均拒绝，且本地与远端
+// 的多项违并在一次错误里全部列出。
+func TestRoleViolations(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		wants   []string
+	}{
+		{
+			name:    "missing role",
+			content: baseRequired,
+			wants:   []string{"role must be"},
+		},
+		{
+			name:    "unknown role",
+			content: baseRequired + "\nrole: bogus\n",
+			wants:   []string{"role must be"},
+		},
+		{
+			name:    "local with members",
+			content: fullRequired + "\nmembers:\n  - \"node-1:9100\"\n",
+			wants:   []string{"members is not allowed"},
+		},
+		{
+			name:    "local with replication_factor",
+			content: fullRequired + "\nreplication_factor: 1\n",
+			wants:   []string{"replication_factor is not allowed"},
+		},
+		{
+			name:    "local with min_ack",
+			content: fullRequired + "\nmin_ack: 1\n",
+			wants:   []string{"min_ack is not allowed"},
+		},
+		{
+			name: "local lists all violations",
+			content: baseRequired + `
+role: local
+remote_entry: []
+members: []
+replication_factor: 1
+min_ack: 1
+`,
+			wants: []string{
+				"members is not allowed",
+				"replication_factor is not allowed",
+				"min_ack is not allowed",
+				"remote_entry must list 1 to 2",
+			},
+		},
+		{
+			name:    "local with too many entries",
+			content: baseRequired + "\nrole: local\nremote_entry: [\"a:9100\", \"b:9100\", \"c:9100\"]\n",
+			wants:   []string{"remote_entry must list 1 to 2"},
+		},
+		{
+			name:    "remote with remote_entry",
+			content: remoteRequired + "\nremote_entry: [\"a:9100\"]\n",
+			wants:   []string{"remote_entry is not allowed"},
+		},
+		{
+			name:    "remote with empty members",
+			content: baseRequired + "\nrole: remote\nmembers: []\n",
+			wants:   []string{"members must not be empty"},
+		},
+		{
+			name: "remote with duplicate member",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-1:9100"
+`,
+			wants: []string{"duplicate entry"},
+		},
+		{
+			name: "remote without self",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-9:9100"
+  - "node-8:9100"
+`,
+			wants: []string{"must contain this node"},
+		},
+		{
+			name: "remote replication_factor out of range",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-2:9100"
+replication_factor: 3
+`,
+			wants: []string{"replication_factor must be in [1, 2]"},
+		},
+		{
+			name: "remote min_ack out of range",
+			content: baseRequired + `
+role: remote
+members:
+  - "node-1:9100"
+  - "node-2:9100"
+replication_factor: 2
+min_ack: 3
+`,
+			wants: []string{"min_ack must be in [1, 2]"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.content))
+			if err == nil {
+				t.Fatalf("config should be rejected")
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q should contain %q", err.Error(), want)
+				}
+			}
+		})
 	}
 }
 

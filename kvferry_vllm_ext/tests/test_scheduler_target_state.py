@@ -304,7 +304,7 @@ def test_install_is_idempotent_and_wires_real_request():
 def test_install_patches_scheduler_and_worker_idempotently():
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.worker.gpu import input_batch
+    from vllm.v1.worker.gpu import input_batch, model_runner
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     ts.install()
@@ -319,6 +319,10 @@ def test_install_patches_scheduler_and_worker_idempotently():
     assert Scheduler.__dict__["schedule"] is scheduler_hook
     assert input_batch.prepare_prefill_inputs is prefill_hook
     assert input_batch.prepare_pos_seq_lens is pos_hook
+    # GPUModelRunner 以 from ... import 持有同名引用，model_runner 模块属性
+    # 也必须换成同一个 wrapper，否则 prepare_inputs 内部仍走原生函数。
+    assert model_runner.prepare_prefill_inputs is prefill_hook
+    assert model_runner.prepare_pos_seq_lens is pos_hook
     assert GPUModelRunner.__dict__["prepare_inputs"] is prepare_inputs_hook
     # allocate_slots already allocates external resident and missing tokens in
     # one call, so it must stay unpatched.

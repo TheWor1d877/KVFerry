@@ -63,6 +63,15 @@ type Fields struct {
 	Members           string
 	OldMembers        string
 	ReplicationFactor int
+	// Role、EntryCount 记存储角色与本地角色入口数（D281），启动打点输出。
+	Role       string
+	EntryCount int
+	// Acks、MinAck 记入口写已确认副本数与最少确认数（D281）。
+	Acks   int
+	MinAck int
+	// FirstTarget 与 Fallback 记入口读的第一目标与回退尝试次数（D281）。
+	FirstTarget string
+	Fallback    int
 	// Found 与 Missing 记批量查询命中与未命中块数（D279）。
 	Found   int64
 	Missing int64
@@ -225,6 +234,24 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.ReplicationFactor != 0 {
 		attrs = append(attrs, slog.Int("replication_factor", f.ReplicationFactor))
+	}
+	if f.Role != "" {
+		attrs = append(attrs, slog.String("role", f.Role))
+	}
+	if f.EntryCount != 0 {
+		attrs = append(attrs, slog.Int("entry_count", f.EntryCount))
+	}
+	if f.Acks != 0 {
+		attrs = append(attrs, slog.Int("acks", f.Acks))
+	}
+	if f.MinAck != 0 {
+		attrs = append(attrs, slog.Int("min_ack", f.MinAck))
+	}
+	if f.FirstTarget != "" {
+		attrs = append(attrs, slog.String("first_target", f.FirstTarget))
+	}
+	if f.Fallback != 0 {
+		attrs = append(attrs, slog.Int("fallback", f.Fallback))
 	}
 	if f.Found != 0 {
 		attrs = append(attrs, slog.Int64("found", f.Found))

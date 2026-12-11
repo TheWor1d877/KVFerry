@@ -4,11 +4,14 @@
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 CHANGLOG不要长篇大论，每个version字数控制在500字之内
 
-## 未发布
+## [v0.5.0] - 2026-12-11
 
+- 破坏性变更：存储配置改为 `role` 角色化，删除 `remote_nodes` 与 `remote_replication_factor`；本地角色只配 `remote_entry`，远端角色配 `members`、`replication_factor`、`min_ack`，入口写按 `min_ack` 判成功；启动参数文档改名为 `docs/OPERATIONS.md`
 - 存储节点新增块管理面与命令行（D276-D277、D279-D280）：段层 inspect 与 `/admin/blocks`、`/admin/stats`、`/admin/verify` 端点，`kvferry-storagectl` 子命令，部署清单接线
 - 块生命周期与可观测（D278、D282）：`block_ttl_s` 周期释放超期块，块级日志与计数器接入 `/admin/stats` 与 Prometheus
-- 远端复制、安全与恢复（D281、D283-D286）：环内副本选择与异步迁移、mTLS 独立客户端证书与启动期 EKU 校验、静态 token 白名单映射租户、租户驻留字节配额与快照落盘、决策管理端点 Bearer 鉴权、决策 `/admin/index` 与索引漂移检查脚本
+- 远端放置、安全与恢复（D281、D283-D286）：环内放置目标与 `min_ack` 成功判据、异步迁移、mTLS 独立客户端证书与启动期 EKU 校验、静态 token 白名单映射租户、租户驻留字节配额与快照落盘、决策管理端点 Bearer 鉴权、决策 `/admin/index` 与索引漂移检查脚本
+- 远端回源读与删除语义（D292、D293）：入口客户端按 RPC 消息上限接收块字节，大于默认 4 MiB 的块可随 `FetchBlock` 回传；显式释放与下沉回收同步清读缓存，删除后同一哈希不再命中旧字节
+- 释放清段头（D294）：显式释放、下沉回收与水位/TTL 驱逐在段号回位图前清零段头并落盘，重启扫描不再登记已释放的块
 
 ## [v0.4.0] - 2026-12-08
 
@@ -58,4 +61,4 @@ CHANGLOG不要长篇大论，每个version字数控制在500字之内
 - 传输引擎 Python connector：TCP 数据通道、档位控制律、层间流水预取与观测层接线
 - 代价表库装载与标定装置（calibrate）：探针、漂移与开销异常九键配置
 - 发布流水线：L1 快速 CI、L2 全量验证、L3 tag 门禁发布；发布物为三组件 GHCR 镜像与 `@sha256` digest 渲染的 install.yaml
-- 文档：docs/CLI-CONFIG.md 组件启动参数与配置、docs/RELEASE.md 版本规则与发布约定
+- 文档：docs/OPERATIONS.md 组件启动参数与配置、docs/RELEASE.md 版本规则与发布约定

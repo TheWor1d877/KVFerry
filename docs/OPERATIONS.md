@@ -1,10 +1,10 @@
-# 组件启动与参数
+# 服务端启动与存储块操作
 
-KVFerry 服务端无客户端 CLI。三个服务端组件读一份 YAML 配置或一组环境变量，部署清单在 `deploy/`；引擎模型与存储口径由 `scripts/gen_model_spec.py` 生成（见「接入自己的模型」节），集群部署入口是 `scripts/deploy.sh`（见「集群部署入口」节），实验装置命令见 docs/4.4-bench-manual.md。
+KVFerry 服务端无客户端 CLI。三个服务端组件读一份 YAML 配置或一组环境变量，部署清单在 `deploy/`。本文覆盖服务端启动参数、存储块操作命令与实验夹具做法：服务端启动按组件列 flag 与配置键；存储块操作经 `kvferry-storagectl` 与管理面完成，覆盖导出、导入、复制、删除、强制下沉、分层定位与环参数；实验夹具按序号到哈希建块、按 mask 删块、按需 sink、再用 where 确认。
 
 | 组件 | 二进制 | 默认监听 | 部署形态 | 配置载体 |
 |---|---|---|---|---|
-| 存储节点 | `kvferry-storage` | gRPC `:9100`，数据通道 `:9101` | DaemonSet，一机一个 | `--config` 指向的 YAML |
+| 存储节点 | `kvferry-storage` | gRPC `:9100`，数据通道 `:9101`，管理面 `:9102`（可选） | DaemonSet，本地与远端两个工作负载 | `--config` 指向的 YAML |
 | 决策服务 | `kvferry-decision` | gRPC `:9200` | Deployment，全局单副本 | 命令行 flag + 环境变量 |
 | 网关 | `gateway` | HTTP `:9000` | 按拓扑部署 | `--config` 指向的 YAML，`--set` 覆盖 |
 
@@ -22,10 +22,17 @@ kvferry-storage --config PATH --spec-file PATH [--admin-listen ADDR] [--metrics-
 |---|---|---|
 | `--config` | 无，必填 | YAML 配置文件路径，缺失打印 `--config is required` 退 1 |
 | `--spec-file` | 无，必填 | 引擎 KVCacheSpec JSON 文件路径 |
-| `--admin-listen` | 空，不启用 | 管理端点监听地址，bench 装置清态复位用（`POST /admin/reset`），部署不配置 |
+| `--admin-listen` | 空，不启用 | 管理端点监听地址，挂块列表、字节读写、强制下沉、环参数、统计与复位；缺省端口 `:9102` |
 | `--metrics-listen` | 空，不启用 | 指标端点监听地址，独立 HTTP 监听挂 /metrics，Prometheus 文本格式（D154） |
 
-必填配置键五个，缺一个或多个时一次性列出全部缺失键名：`node_id`、`decision_endpoint`、`data_dir`、`capacity_bytes`、`engine_endpoint`。`capacity_bytes` 必须大于 0。
+必填配置键六个：`role`、`node_id`、`decision_endpoint`、`data_dir`、`capacity_bytes`、`engine_endpoint`，缺一个或多个时一次性列出全部缺失键名。`capacity_bytes` 必须大于 0。`role` 取 `local` 或 `remote`，两种角色的专属键与禁止键：
+
+| 角色 | 专属键 | 禁止键 |
+|---|---|---|
+| `local` | `remote_entry`，1 到 2 项 | `members`、`replication_factor`、`min_ack` |
+| `remote` | `members`（含本机、无重复）、`replication_factor`、`min_ack` | `remote_entry` |
+
+远端角色按 `members` 人数约束：`1 <= replication_factor <= len(members)`，`1 <= min_ack <= replication_factor`。违规项在启动时一次性列出。
 
 ### spec-file
 
@@ -44,6 +51,11 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 
 | 键 | 默认值 | 说明 |
 |---|---|---|
+| `role` | 无，必填 | `local` 或 `remote` |
+| `remote_entry` | 空 | 本地角色的远端入口地址列表，1 到 2 项 |
+| `members` | 空 | 远端角色的环成员地址，含本机 |
+| `replication_factor` | `1` | 远端放置目标数，1 到成员数 |
+| `min_ack` | `1` | 入口写判定成功的最少确认数，1 到 `replication_factor` |
 | `listen` | `:9100` | gRPC 监听地址，健康检查（grpc.health.v1）同端口 |
 | `transfer_listen` | `:9101` | 数据通道监听地址，与 gRPC 分开 |
 | `transfer_path` | `tcp` | 数据通道路径，取 `tcp` 或 `rdma`；`rdma` 当前是空实现，配置它启动失败 |
@@ -51,7 +63,7 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 | `read_cache_bytes` | 64 GiB | DRAM 读缓存字节上限 |
 | `nvme_watermark_pct` | `90` | NVMe 占用水位百分比 |
 
-`decision_endpoint` 填决策服务 Service 地址，部署清单默认 `kvferry-decision.kvferry.svc.cluster.local:9200`。`node_id` 按部署机逐机替换，与决策服务 `-nodes` 名单一致。`data_dir` 部署在 NVMe 挂载点内，清单用 hostPath 挂进 Pod。
+`decision_endpoint` 填决策服务 Service 地址，部署清单默认 `kvferry-decision.kvferry.svc.cluster.local:9200`。`node_id` 按部署机逐机替换，与决策服务 `-nodes` 名单一致。`data_dir` 部署在 NVMe 挂载点内，清单用 hostPath 挂进 Pod。`remote_entry` 填远端存储入口地址，按顺序尝试；`members`、`replication_factor`、`min_ack` 只属于远端角色。
 
 ### 进阶配置键
 
@@ -65,13 +77,55 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 | `pin_quota_bytes` | `0` |
 | `pin_ttl_s` | `86400` |
 | `manifest_shard_blocks` | `4096` |
-| `remote_nodes` | 空，多机远端块服务名单 |
 | `rpc_max_message_mb` | `10` |
 | `audit_interval_s` | `3600` |
 | `audit_sample_pct` | `1` |
 | `audit_max_mbps` | `128` |
 
 `save_rate_ratio` 取值 [0, 1]；`rate_limit_mbps` 负值拒绝启动，其余键按缺省口径运行。
+
+## 存储块操作命令
+
+管理面复用 `--admin-listen` 的 HTTP 服务，带 admin token 时校验 `authorization: Bearer`。远端角色同样开放管理面，块操作对两种角色都可用。
+
+| 接口 | 作用 |
+|---|---|
+| `GET /admin/blocks` | 列出块哈希、段序号与块字节，支持 prefix、after、limit |
+| `GET /admin/blocks/{hash}/bytes` | 导出原始块字节，不存在回 404 |
+| `PUT /admin/blocks/{hash}` | 按调用方给出的块哈希写入原始块字节 |
+| `DELETE /admin/blocks/{hash}` | 删除单个块，重复删除回 deleted=false |
+| `POST /admin/sink?block_hash=` | 强制走本地到入口的下沉路径，远端角色回 409；202 表示请求已受理，完成结果看 `where` 与存储日志 |
+| `GET /admin/ring` | 返回 role、members、replication_factor、min_ack、remote_entry_count |
+| `GET /admin/stats` | 容量、水位、块数、进程内计数、驱逐分桶与迁移统计 |
+| `GET /admin/verify?block_hash=` | 逐块校验，status 取 ok、crc_mismatch、missing |
+| `POST /admin/reset` | 清回空态，实验装置复位用 |
+
+命令行 `kvferry-storagectl` 覆盖同一组操作：
+
+| 命令 | 用法 |
+|---|---|
+| `list` | `--addr <地址> [--prefix <前缀>] [--after <游标>] [--limit <条数>]` |
+| `get` | `--addr <地址> --hash <块哈希> --out <文件>` |
+| `put` | `--addr <地址> --hash <块哈希> --file <文件>` |
+| `copy` | `--from <源地址> --to <目标地址> --hash <块哈希>` |
+| `delete` | `--addr <地址> (--hash <哈希> ... \| --block <哈希> ... \| --hash-file <文件> \| <哈希> ...)` |
+| `sink` | `--addr <地址> --hash <块哈希> [--hash <块哈希> ...]` |
+| `where` | `--hash <块哈希> --addr <地址> [--addr <地址> ...]` |
+| `stats` | `--addr <地址>` |
+| `verify` | `--addr <地址> --block <块哈希>` |
+| `ring` | `--addr <地址>` |
+
+公共参数 `--token` 附 Bearer 令牌，`--ca` 用 HTTPS 并校验服务端证书。成功退出 0，远端或 HTTP 错误退出 1，参数错误退出 2。
+
+### 实验夹具做法
+
+1. 用真实请求按块边界递增建块，实验脚本维护序号到块哈希的映射表。
+2. 按 mask 删块：脚本按 mask 取需置零的序号集合，查表得到哈希，逐个执行 `delete`。
+3. 对需要位于远端的块执行 `sink`，仅本地角色可执行；远端角色返回 409。
+4. 用 `where` 对本地与全部远端地址逐个查询，确认块所在层与节点。
+5. 跑请求，比对命中位图与段日志。
+
+存储不引入序号概念，序号到哈希的映射只存在实验脚本里。
 
 ## kvferry-decision
 
@@ -82,7 +136,8 @@ kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-adm
 | flag | 默认值 | 说明 |
 |---|---|---|
 | `-listen` | `:9200` | gRPC 监听地址，健康检查同端口 |
-| `-nodes` | 空 | 存储节点编号名单，逗号分隔，作为重启后重建窗口的登记节点集合；须与各机 ConfigMap 的 `node_id` 一致 |
+| `-nodes` | 空 | 全部存储节点编号名单，逗号分隔，作为重启后重建窗口的登记节点集合；须与各机 ConfigMap 的 `node_id` 一致 |
+| `-sink-addr` | 空 | 下沉触发地址，只填本地存储地址；留空不触发下沉 |
 | `-decision_rpc_timeout_ms` | `100` | 决策查询处理时限毫秒数，负值退 2 |
 | `-admin-listen` | 空，不启用 | HTTP 管理端点监听地址，挂 /healthz 与 /metrics（D87、D161），同开关，空为都不暴露 |
 | `-admin-token` | 空 | 管理端点 Bearer token，空则读 `KVFERRY_DECISION_ADMIN_TOKEN`，再空不校验；/healthz 始终放行（D286） |

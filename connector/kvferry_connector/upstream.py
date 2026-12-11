@@ -165,10 +165,10 @@ _ADMISSION_OCCUPANCY_RATIO_CAP = 0.9
 # 避免把期限推到分钟级。
 _MAX_DEADLINE_BUDGET_MS = 30_000
 
-# 策略随请求携带在 kv_transfer_params 的 n 键，网关只透传不解释（5.0）；
+# 策略随请求携带在 kv_transfer_params 的 kvferry_policy 键，网关只透传不解释（5.0）；
 # 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
 # 消费 must_fetch 承诺语义：随决策查询携带（D126），其余值与缺省按非承诺。
-POLICY_KEY = "n"
+POLICY_KEY = "kvferry_policy"
 POLICY_MUST_FETCH = "must_fetch"
 
 # stats 装配开关键（10.1 引擎内接线）：布尔，缺省 true，与 hook_report_enabled
@@ -2407,7 +2407,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _must_fetch_of(request: Any) -> bool:
-        """must_fetch 策略解析（D126）：kv_transfer_params 的 n 键取 must_fetch。
+        """must_fetch 策略解析（D126）：kv_transfer_params 的 kvferry_policy 键取 must_fetch。
 
         pin 与 release 不构成承诺，键缺省与未知取值同样按非承诺处理；策略
         三值语义不变（2 架构），connector 只把承诺标记透传给决策查询。

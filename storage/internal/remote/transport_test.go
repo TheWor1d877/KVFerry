@@ -107,12 +107,30 @@ type testNode struct {
 
 func startTestNode(t *testing.T, nodeID string, nodeSpec spec.KVCacheSpec, capacity int64, rc *remote.Client) *testNode {
 	t.Helper()
-	return startTestNodeWithInterceptor(t, nodeID, nodeSpec, capacity, rc, nil)
+	return startTestNodeDeps(t, nodeID, nodeSpec, capacity, rc, nil, nil)
+}
+
+// startTestNodeWithEntry 在测试节点服务端挂入口环客户端（D281）：远端角色收到
+// StoreBlock/FetchBlock 时按环放置或回退读。
+func startTestNodeWithEntry(t *testing.T, nodeID string, nodeSpec spec.KVCacheSpec, capacity int64, entry *remote.Client) *testNode {
+	t.Helper()
+	return startTestNodeDeps(t, nodeID, nodeSpec, capacity, nil, entry, nil)
 }
 
 // startTestNodeWithInterceptor 在测试节点服务端挂一元拦截器：鉴权用例用它校验
 // 节点互调携带的 Bearer metadata（D283）。
 func startTestNodeWithInterceptor(t *testing.T, nodeID string, nodeSpec spec.KVCacheSpec, capacity int64, rc *remote.Client, interceptor grpc.UnaryServerInterceptor) *testNode {
+	t.Helper()
+	return startTestNodeDeps(t, nodeID, nodeSpec, capacity, rc, nil, interceptor)
+}
+
+// startTestNodeWithEntryInterceptor 同时挂入口环客户端与一元拦截器（D281、D283）。
+func startTestNodeWithEntryInterceptor(t *testing.T, nodeID string, nodeSpec spec.KVCacheSpec, capacity int64, entry *remote.Client, interceptor grpc.UnaryServerInterceptor) *testNode {
+	t.Helper()
+	return startTestNodeDeps(t, nodeID, nodeSpec, capacity, nil, entry, interceptor)
+}
+
+func startTestNodeDeps(t *testing.T, nodeID string, nodeSpec spec.KVCacheSpec, capacity int64, rc, entry *remote.Client, interceptor grpc.UnaryServerInterceptor) *testNode {
 	t.Helper()
 	dir := t.TempDir()
 	store, err := segment.Open(dir, nodeID, nodeSpec, capacity, segment.Options{Log: telemetry.New()})
@@ -134,6 +152,7 @@ func startTestNodeWithInterceptor(t *testing.T, nodeID string, nodeSpec spec.KVC
 		Ready:           func() bool { return true },
 		Log:             telemetry.New(),
 		Remote:          rc,
+		Entry:           entry,
 	}))
 	go func() { _ = gsrv.Serve(lis) }()
 	conn, err := grpc.NewClient("passthrough:///bufnet",

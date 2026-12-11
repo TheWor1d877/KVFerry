@@ -35,9 +35,13 @@ type Deps struct {
 	// Pins 是 pin 表实例，请求带 pin 时块写入完成后把键写进清单并落盘（R34）；
 	// 取 nil 时 pin 请求被忽略，写入照常成功。
 	Pins *pin.Table
-	// Remote 是远端块服务客户端（D50）：本地未命中时按环取远端，远端不可达或读失败
-	// 按未命中返回（D51）；取 nil 时行为与不启用远端块服务一致（D42）。
+	// Remote 是本地角色的入口客户端（D281）：本地未命中时经入口回源，入口不可达
+	// 或读失败按未命中返回；取 nil 时行为与不启用远端块服务一致（D42）。
 	Remote *remote.Client
+	// Entry 是远端角色的环客户端（D281）：收到 StoreBlock/FetchBlock 时按环放置
+	// 副本或回退读，转发只调 PutBlock/GetBlock，不递归回入口；取 nil 时两个入口
+	// 方法按未实现或未命中返回。
+	Entry *remote.Client
 	// Sink 是下沉触发编排入口（D76）：保留决策指定的块哈希到达时同步执行节点侧
 	// 下沉流程（D50）；取 nil 时端点按受理完成返回，不触发下沉（D42）。
 	Sink func(blockHash string)
@@ -299,7 +303,7 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 		// 本地未命中且启用远端块服务时按环取远端（D50）：远端不可达或读失败按未命中返回，
 		// 不重试其他节点（D51）；CRC 失败与段损坏类数据错误不转远端（D46）。
 		if s.deps.Remote != nil && isLocalMiss(err) {
-			if rdata, ok := s.deps.Remote.GetRemote(ctx, hash); ok {
+			if rdata, ok := s.deps.Remote.FetchEntry(ctx, hash); ok {
 				s.deps.Cache.Put(hash, rdata)
 				s.log.Info("getblock returned", telemetry.Fields{
 					TraceID:    traceID,
@@ -384,6 +388,54 @@ func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api
 		DurationMs: time.Since(start).Milliseconds(),
 	})
 	return &api.SinkBlockResponse{}, nil
+}
+
+// StoreBlock 是远端角色的入口写（D281）：按环取副本目标并行 PutBlock，成功数
+// 不小于 min_ack 时回成功并带 acks；不足时回 success=false 与已确认数，由本地
+// 保留块，不回传错误。
+func (s *Server) StoreBlock(ctx context.Context, req *api.StoreBlockRequest) (*api.StoreBlockResponse, error) {
+	start := time.Now()
+	hash := req.GetBlockHash()
+	if s.deps.Entry == nil {
+		return &api.StoreBlockResponse{Success: false}, nil
+	}
+	acks, err := s.deps.Entry.PlaceBlock(ctx, hash, req.GetBlockData())
+	if err != nil {
+		s.log.Warn("storeblock failed", telemetry.Fields{
+			TraceID:    telemetry.NewTraceID("store", hash, time.Now().String()),
+			NodeID:     s.deps.NodeID,
+			BlockHash:  hash,
+			Acks:       acks,
+			Result:     "fallback",
+			Reason:     err.Error(),
+			Layer:      "remote",
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+		return &api.StoreBlockResponse{Success: false, Acks: int32(acks)}, nil
+	}
+	s.log.Info("storeblock accepted", telemetry.Fields{
+		TraceID:    telemetry.NewTraceID("store", hash, time.Now().String()),
+		NodeID:     s.deps.NodeID,
+		BlockHash:  hash,
+		Acks:       acks,
+		Result:     "sunk",
+		Layer:      "remote",
+		DurationMs: time.Since(start).Milliseconds(),
+	})
+	return &api.StoreBlockResponse{Success: true, Acks: int32(acks)}, nil
+}
+
+// FetchBlock 是远端角色的入口读（D281）：先查环第一目标，未命中向其余成员逐个
+// 回退，首个命中即返回；全部未命中回 hit=false。
+func (s *Server) FetchBlock(ctx context.Context, req *api.FetchBlockRequest) (*api.FetchBlockResponse, error) {
+	if s.deps.Entry == nil {
+		return &api.FetchBlockResponse{Hit: false}, nil
+	}
+	data, hit := s.deps.Entry.FetchRing(ctx, req.GetBlockHash())
+	if !hit {
+		return &api.FetchBlockResponse{Hit: false}, nil
+	}
+	return &api.FetchBlockResponse{BlockData: data, Hit: true}, nil
 }
 
 // isLocalMiss 判定本地读失败是否为未命中（D50）：映射无键与段被回收复用两类转远端，

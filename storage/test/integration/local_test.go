@@ -470,7 +470,7 @@ func TestRemoteMigrationMovesOwnedBlocks(t *testing.T) {
 	}
 	cl := remote.New(remote.Options{
 		NodeID:            "engine-node",
-		Nodes:             []string{"mig-a", "mig-b", "mig-c"},
+		Members:           []string{"mig-a", "mig-b", "mig-c"},
 		NodeSpec:          kv,
 		Dial:              dial,
 		ReplicationFactor: 1,
@@ -503,7 +503,7 @@ func TestRemoteMigrationMovesOwnedBlocks(t *testing.T) {
 		if _, _, err := a.store.Get(hash); err == nil {
 			t.Errorf("old owner still serves %s after migration", hash)
 		}
-		got, ok := cl.GetRemote(context.Background(), hash)
+		got, ok := cl.FetchRing(context.Background(), hash)
 		if !ok || !bytes.Equal(got, want[hash]) {
 			t.Errorf("new replica read %s = ok %v", hash, ok)
 		}

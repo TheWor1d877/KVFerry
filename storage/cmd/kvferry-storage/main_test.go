@@ -15,6 +15,7 @@ import (
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
+	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
 	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
@@ -55,21 +56,21 @@ func (f *fakeSegments) dropped() []string {
 	return append([]string(nil), f.drops...)
 }
 
-// fakeRemote 记录下沉调用并按脚本回结果（D50、D51）。
+// fakeRemote 记录下沉调用并按脚本回确认数与错误（D281）。
 type fakeRemote struct {
-	mu      sync.Mutex
-	hashes  []string
-	datas   [][]byte
-	outcome remote.Outcome
-	err     error
+	mu     sync.Mutex
+	hashes []string
+	datas  [][]byte
+	acks   int
+	err    error
 }
 
-func (f *fakeRemote) sink(_ context.Context, blockHash string, data []byte) (remote.Outcome, error) {
+func (f *fakeRemote) sink(_ context.Context, blockHash string, data []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hashes = append(f.hashes, blockHash)
 	f.datas = append(f.datas, data)
-	return f.outcome, f.err
+	return f.acks, f.err
 }
 
 func (f *fakeRemote) calls() int {
@@ -91,7 +92,7 @@ func newTestSinkRunner(segs *fakeSegments, rem *fakeRemote) *sinkRunner {
 // 指定块哈希读同主机块字节按环推远端，下沉成功后同主机段按普通驱逐流程回收（D50）。
 func TestSinkSpecifiedBlockSinksAndDrops(t *testing.T) {
 	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
-	rem := &fakeRemote{outcome: remote.SinkRemote}
+	rem := &fakeRemote{acks: 1}
 	s := newTestSinkRunner(segs, rem)
 
 	s.Sink("b1")
@@ -104,19 +105,18 @@ func TestSinkSpecifiedBlockSinksAndDrops(t *testing.T) {
 	}
 }
 
-// TestSinkKeepsSegmentOnFallback 覆盖远端写失败回退落同主机（D51）：回退落同主机与
-// 双方写失败两种结果都不回收同主机段（D50）。
+// TestSinkKeepsSegmentOnFallback 覆盖入口回失败时保留同主机段（D281）：入口不可达
+// 与确认数不足最少确认数两类失败都不回收段。
 func TestSinkKeepsSegmentOnFallback(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		outcome remote.Outcome
-		err     error
+		name string
+		err  error
 	}{
-		{"fallback keep local", remote.KeepLocal, nil},
-		{"discard on double failure", remote.Discard, context.DeadlineExceeded},
+		{"entry unreachable", context.DeadlineExceeded},
+		{"acks below min_ack", context.Canceled},
 	} {
 		segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
-		rem := &fakeRemote{outcome: tc.outcome, err: tc.err}
+		rem := &fakeRemote{err: tc.err}
 		s := newTestSinkRunner(segs, rem)
 
 		s.Sink("b1")
@@ -134,7 +134,7 @@ func TestSinkKeepsSegmentOnFallback(t *testing.T) {
 // 不读远端不回收段。
 func TestSinkSkipsUnregisteredBlock(t *testing.T) {
 	segs := newFakeSegments(nil)
-	rem := &fakeRemote{outcome: remote.SinkRemote}
+	rem := &fakeRemote{acks: 1}
 	s := newTestSinkRunner(segs, rem)
 
 	s.Sink("missing")
@@ -164,6 +164,21 @@ func TestSinkInactiveWithoutRemoteClient(t *testing.T) {
 	}
 }
 
+// TestStorageSinkOnlyLocalRole 覆盖下沉接线按角色分流（D281）：远端角色不接下沉，
+// 本地角色接入口 StoreBlock，本地角色缺入口也不接线。
+func TestStorageSinkOnlyLocalRole(t *testing.T) {
+	client := &remote.Client{}
+	if storageSink(config.RoleRemote, client) != nil {
+		t.Error("remote role must not wire sink")
+	}
+	if storageSink(config.RoleLocal, client) == nil {
+		t.Error("local role with entry client must wire sink")
+	}
+	if storageSink(config.RoleLocal, nil) != nil {
+		t.Error("local role without entry client must leave sink nil")
+	}
+}
+
 // TestPinChangeAppliesPinOnly 覆盖 pin 变更仅走 pin 语义本身（R25）：pin 变更写进
 // pin 表并落盘，不再触发下沉（D76 触发源替换后的行为）。
 func TestPinChangeAppliesPinOnly(t *testing.T) {
@@ -173,7 +188,7 @@ func TestPinChangeAppliesPinOnly(t *testing.T) {
 		DefaultTTL: time.Minute,
 	})
 	segs := newFakeSegments(map[string][]byte{"b1": []byte("payload")})
-	rem := &fakeRemote{outcome: remote.SinkRemote}
+	rem := &fakeRemote{acks: 1}
 	s := newTestSinkRunner(segs, rem)
 	consumer := newPinConsumer("node-1", pins, telemetry.New())
 

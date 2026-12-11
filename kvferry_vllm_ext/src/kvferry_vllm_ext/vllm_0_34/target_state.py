@@ -879,10 +879,27 @@ def _prepare_pos_seq_lens_wrapper(
         rewrite_positions(pos, seq_lens, view, hits)
 
 
+def _patch_shared(
+    modules: tuple[Any, ...], name: str, wrapper: Callable[..., Any]
+) -> None:
+    """把多个模块上的同名输入函数替换为同一个 wrapper。
+
+    vLLM 0.34 的 GPUModelRunner 以 ``from ... import prepare_prefill_inputs``
+    持有 input_batch 的函数引用；只改 input_batch 模块属性时，prepare_inputs
+    内部仍调用原函数，位图补丁不会生效。两处模块属性都要替换，wrapper 经
+    全局变量调用原函数。
+    """
+
+    patched = functools.wraps(getattr(modules[0], name))(wrapper)
+    patched._kvferry_patched = True  # type: ignore[attr-defined]
+    for module in modules:
+        setattr(module, name, patched)
+
+
 def _install_worker() -> None:
     global _original_prepare_prefill_inputs, _original_prepare_pos_seq_lens
     global _original_prepare_inputs
-    from vllm.v1.worker.gpu import input_batch
+    from vllm.v1.worker.gpu import input_batch, model_runner
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     current_prepare = GPUModelRunner.__dict__.get("prepare_inputs")
@@ -897,20 +914,20 @@ def _install_worker() -> None:
 
     if not getattr(input_batch.prepare_prefill_inputs, "_kvferry_patched", False):
         _original_prepare_prefill_inputs = input_batch.prepare_prefill_inputs
-        prefill_wrapper = functools.wraps(input_batch.prepare_prefill_inputs)(
-            _prepare_prefill_inputs_wrapper
+        _patch_shared(
+            (input_batch, model_runner),
+            "prepare_prefill_inputs",
+            _prepare_prefill_inputs_wrapper,
         )
-        prefill_wrapper._kvferry_patched = True  # type: ignore[attr-defined]
-        input_batch.prepare_prefill_inputs = prefill_wrapper
         LOGGER.info("kvferry_vllm_ext wired prepare_prefill_inputs")
 
     if not getattr(input_batch.prepare_pos_seq_lens, "_kvferry_patched", False):
         _original_prepare_pos_seq_lens = input_batch.prepare_pos_seq_lens
-        pos_wrapper = functools.wraps(input_batch.prepare_pos_seq_lens)(
-            _prepare_pos_seq_lens_wrapper
+        _patch_shared(
+            (input_batch, model_runner),
+            "prepare_pos_seq_lens",
+            _prepare_pos_seq_lens_wrapper,
         )
-        pos_wrapper._kvferry_patched = True  # type: ignore[attr-defined]
-        input_batch.prepare_pos_seq_lens = pos_wrapper
         LOGGER.info("kvferry_vllm_ext wired prepare_pos_seq_lens")
 
 
