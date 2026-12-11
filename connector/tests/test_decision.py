@@ -779,7 +779,8 @@ def test_upstream_decision_carries_must_fetch_policy(hub):
 
 
 def test_upstream_decision_must_fetch_defaults_false(hub):
-    """pin 与 release 不构成承诺，键缺省同样不携带（D126、2 架构三值语义不变）。"""
+    """pin 与 release 不构成承诺（D126），缺省键同样不携带；pin 随查询携带
+    会话策略（D295），release 在入口短路发解除信号（D296）。"""
     _arm_hub(hub)
     hashes = _hashes(2)
     keys = [h.hex() for h in hashes]
@@ -795,16 +796,42 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
         clock=FakeClock(),
     )
 
-    for index, policy in enumerate(("pin", "release", None)):
-        request = _real_request(f"r-{index}", hashes)
-        if policy is not None:
-            request.kv_transfer_params = {"kvferry_policy": policy}
-        assert connector.get_num_new_matched_tokens(request, 0) == (
-            4,
-            False,
-        )  # D112 层间流水同步放行口径
+    request = _real_request("r-pin", hashes)
+    request.kv_transfer_params = {"kvferry_policy": "pin"}
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        4,
+        False,
+    )  # D112 层间流水同步放行口径
 
+    request = _real_request("r-none", hashes)
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        4,
+        False,
+    )  # D112 层间流水同步放行口径
+
+    request = _real_request("r-release", hashes)
+    request.kv_transfer_params = {"kvferry_policy": "release"}
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+
+    # pin 走命中查询携带 PIN 策略，缺省走命中查询落 UNSPECIFIED，两笔 must_fetch
+    # 都是 False（D126）；release 只发一笔空前缀信号查询（D296）。
     assert [req.must_fetch for req in call.requests] == [False, False, False]
+    assert call.requests[0].session_policy == decision_pb2.SESSION_POLICY_PIN
+    assert call.requests[1].session_policy == decision_pb2.SESSION_POLICY_UNSPECIFIED
+    assert call.requests[2].session_policy == decision_pb2.SESSION_POLICY_RELEASE
+    assert call.requests[2].prefix_hashes == []
+
+
+def test_upstream_release_without_decision_is_silent(hub):
+    """未配置决策客户端时 release 请求静默放行（D296）：返回无外部命中，不发
+    查询不报错，解除由闲置清扫与节点侧 pin TTL 兜底（D256）。"""
+    _arm_hub(hub)
+    hashes = _hashes(2)
+    connector = _make_connector(lookup=FakeLookup(_found(hashes[:1])))
+    request = _real_request("r-release", hashes)
+    request.kv_transfer_params = {"kvferry_policy": "release"}
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
 
 
 def test_upstream_decision_carries_force_action_from_extra_config(hub):

@@ -88,6 +88,10 @@ type Fields struct {
 	Tenant string
 	Limit  int64
 	Used   int64
+	// PinnedSet 标记本条打点携带 pin 变更布尔，Pinned 记 pin 变更标记（R25）：
+	// 真值登记 pin，假值解除 pin；pin 变更消费打点两字段成对输出。
+	PinnedSet bool
+	Pinned    bool
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希与时间戳，经短哈希得到，
@@ -159,6 +163,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Layer != "" {
 		attrs = append(attrs, slog.String("layer", f.Layer))
+	}
+	if f.PinnedSet {
+		attrs = append(attrs, slog.Bool("pinned", f.Pinned))
 	}
 	if f.Seq != 0 {
 		attrs = append(attrs, slog.Int64("seq", f.Seq))

@@ -44,6 +44,13 @@ _SEGMENT_ACTIONS = {
     decision_pb2.SEGMENT_ACTION_RECOMPUTE: SEGMENT_ACTION_RECOMPUTE,
 }
 
+# 会话策略名到枚举的映射（D295）：kvferry_policy 键原值映射，缺省与未知取值
+# 落 UNSPECIFIED 按无策略处理。
+_SESSION_POLICY_BY_NAME = {
+    "pin": decision_pb2.SESSION_POLICY_PIN,
+    "release": decision_pb2.SESSION_POLICY_RELEASE,
+}
+
 # 保留决策三态输出与处置指令对应动作（D129、D76）：留近层跳过驱逐、沉远层
 # 触发下沉、丢弃放行驱逐。
 RETENTION_KEEP_LOCAL = "keep_local"
@@ -259,6 +266,7 @@ class DecisionClient:
         last_prefill_tokens: int = 0,
         force_action: int = decision_pb2.FORCE_ACTION_UNSPECIFIED,
         must_fetch: bool = False,
+        session_policy: str = "",
         last_layer_no: int = 0,
         inflight_bytes_per_ms: int = 0,
         hit_bitmap: bytes = b"",
@@ -274,7 +282,9 @@ class DecisionClient:
         小数（D136），零值表示无 p50 样本，开销判据回落平均口径（D136）。
         force_action 是旁路动作（D125），非零即旁路，服务侧对非法值拒绝
         （D125）；must_fetch 是承诺标记（D126），随查询携带进决策记录（D84），
-        取回失败退回重算时按它判违约（D126）。last_layer_no 是钩子聚合的
+        取回失败退回重算时按它判违约（D126）。session_policy 是会话策略
+        （D295），取 pin 或 release 原值随查询携带，其余取值按无策略处理；
+        release 请求由上游短路发送（D296）。last_layer_no 是钩子聚合的
         层号读数（D110），层号从 0 起计数，零值表示 prefill 未推进（D110）。
         inflight_bytes_per_ms 是在途取回的窗口聚合搬运速率，字节/毫秒（D100
         窗口实测口径），随请求携带（D88 快照随查询携带）；零值表示无数据或
@@ -298,6 +308,7 @@ class DecisionClient:
             replica_id=self._replica_id,
             force_action=int(force_action),
             must_fetch=bool(must_fetch),
+            session_policy=_SESSION_POLICY_BY_NAME.get(session_policy, 0),
             hit_bitmap=bytes(hit_bitmap),
             bitmap_blocks=max(0, int(bitmap_blocks)),
             bitmap_version=max(0, int(bitmap_version)),

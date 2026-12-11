@@ -383,9 +383,14 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 // 跳过仲裁算术的最终动作比较直接输出指定动作（D125）；强制取回的块枚举、来源节点
 // 与逐块期限仍走决策服务既有链路，经仲裁实现的枚举出口产出真实块列表，形态或索引
 // 判不可取回时退回重算并记 bypass 注入违约（D126）；退回状态机照常推进与覆盖（D125），
-// 动作来源标 bypass 写进决策记录（D125）；must_fetch 请求的承诺违约按 D126 判定落清单。
+// 动作来源标 bypass 写进决策记录（D125）；must_fetch 请求的承诺违约按 D126 判定
+// 落清单。会话策略随请求携带（D295）：release 信号查询放行空前缀、不参与仲裁直
+// 接输出重算，pin 解除按会话快照处理（D296）；pin 声明参与 pin 变更登记（D255）；
+// 未知策略值非法拒绝（D295）。
 func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, error) {
-	if len(req.GetPrefixHashes()) == 0 {
+	// 前缀非空校验（D67）：release 信号查询允许空前缀（D296），其余请求
+	// 空前缀按 InvalidArgument 拒绝。
+	if len(req.GetPrefixHashes()) == 0 && req.GetSessionPolicy() != api.SessionPolicy_SESSION_POLICY_RELEASE {
 		return nil, status.Error(codes.InvalidArgument, "prefix_hashes is required")
 	}
 	if req.GetQueueLength() < 0 {
@@ -424,6 +429,13 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	default:
 		return nil, status.Error(codes.InvalidArgument, "force_action is not a valid value")
 	}
+	// session_policy 枚举值校验（D295）：只接受未指定与 pin、release 三值，
+	// 未知值非法拒绝。
+	switch req.GetSessionPolicy() {
+	case api.SessionPolicy_SESSION_POLICY_UNSPECIFIED, api.SessionPolicy_SESSION_POLICY_PIN, api.SessionPolicy_SESSION_POLICY_RELEASE:
+	default:
+		return nil, status.Error(codes.InvalidArgument, "session_policy is not a valid value")
+	}
 	// 步时间缓存（D88、D136）：请求携带的步时间 p50 与近期平均 decode 步时间
 	// 写入缓存，开销判据装配读取（D75、D90、D136），判据以 p50 优先（D136）。
 	if s.steps != nil {
@@ -444,7 +456,12 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	bypass := req.GetForceAction() != api.ForceAction_FORCE_ACTION_UNSPECIFIED
 	bypassMissed := false
 	var resp *api.DecisionQueryResponse
-	if bypass {
+	if req.GetSessionPolicy() == api.SessionPolicy_SESSION_POLICY_RELEASE {
+		// release 信号查询（D296）：会话结束声明不参与仲裁，动作直接输出重算；
+		// pin 解除由 registerPins 的 release 分支按会话快照处理，响应仍走统一
+		// 尾部路径（决策记录、日志与计数照常产出）。
+		resp = &api.DecisionQueryResponse{Action: api.DecisionAction_DECISION_ACTION_RECOMPUTE}
+	} else if bypass {
 		if req.GetForceAction() == api.ForceAction_FORCE_ACTION_RETRIEVE {
 			// 强制取回（D125）：旁路只跳过最终动作选择这一步比较，块枚举、来源
 			// 节点与逐块期限仍走既有链路，经仲裁实现的枚举出口产出真实块列表；
@@ -583,6 +600,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 		RequestID:  req.GetRequestId(),
 		Session:    req.GetSession(),
 		Action:     actionLabel(resp.GetAction()),
+		Policy:     sessionPolicyLabel(req.GetSessionPolicy()),
 		Entries:    int64(len(req.GetPrefixHashes())),
 		DurationMs: dur,
 		Result:     "ok",
@@ -593,6 +611,19 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	s.countQuery(actionLabel(resp.GetAction())) // 决策查询计数（D162），动作标签取覆盖后动作（D74）
 	s.log.Info("decision query", logFields)
 	return resp, nil
+}
+
+// sessionPolicyLabel 输出会话策略三值标签（D295）：unspecified、pin 或 release，
+// 未知值输出 unspecified。
+func sessionPolicyLabel(p api.SessionPolicy) string {
+	switch p {
+	case api.SessionPolicy_SESSION_POLICY_PIN:
+		return "pin"
+	case api.SessionPolicy_SESSION_POLICY_RELEASE:
+		return "release"
+	default:
+		return "unspecified"
+	}
 }
 
 // countQuery 累加决策查询计数（D162）：action 标签取动作三值或 timeout，指标
@@ -983,13 +1014,46 @@ type pinSnapshotEntry struct {
 	seen   time.Time
 }
 
-// registerPins 按会话登记 pin 状态变更（D255）：动作是取回时本轮响应的同主机层
-// 命中块构成会话期望 pin 快照，与该会话上轮快照差分——新增块登记 pin、退出块
-// 登记 release；快照表同步更新，PinLedger 登记在独立执行体执行，不阻塞决策响
-// 应路径。must_fetch 只落决策记录与违约清单（D126），不产 pin 变更。未注入账
-// 本或会话为空时不登记。
+// registerPins 按会话登记 pin 状态变更（D255、D296）。会话策略为 release 时
+// 到达即解除：该会话快照的全部块记 Unpin 并删除快照条目，撤除随下一次心跳下发，
+// 不等闲置清扫与节点侧 pin TTL；会话无快照时为空操作。会话策略为 pin 且动作是
+// 取回时，本轮响应的同主机层命中块构成会话期望 pin 快照——连续前缀形态取逐块
+// 列表，段级形态（D262-D264）按段范围与请求前缀链定位；快照与该会话上轮快照
+// 差分——新增块登记 pin、退出块登记 release；快照表同步更新。缺省与 must_fetch
+// 策略不产 pin 变更（D295、D126）。PinLedger 登记在独立执行体执行，不阻塞决策
+// 响应路径。未注入账本或会话为空时不登记。
 func (s *DecisionService) registerPins(req *api.DecisionQueryRequest, resp *api.DecisionQueryResponse) {
 	if s.pins == nil || req.GetSession() == "" {
+		return
+	}
+	session := req.GetSession()
+	if req.GetSessionPolicy() == api.SessionPolicy_SESSION_POLICY_RELEASE {
+		// release 立即解除（D296、R165）：快照读取与条目删除在同一临界区完成，
+		// 撤除与打点在异步执行体执行；Unpin 对账本是幂等覆盖（D41），快照缺失
+		// 时不产出撤除。
+		s.pinMu.Lock()
+		prev := s.pinSnapshots[session]
+		delete(s.pinSnapshots, session)
+		s.pinMu.Unlock()
+		var hashes []string
+		if prev != nil {
+			for hash := range prev.blocks {
+				hashes = append(hashes, hash)
+			}
+		}
+		go func() {
+			for _, hash := range hashes {
+				s.pins.Unpin(hash)
+			}
+			s.log.Info("pin session release", telemetry.Fields{
+				Session: session,
+				Entries: int64(len(hashes)),
+				Result:  "released",
+			})
+		}()
+		return
+	}
+	if req.GetSessionPolicy() != api.SessionPolicy_SESSION_POLICY_PIN {
 		return
 	}
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
@@ -1004,7 +1068,24 @@ func (s *DecisionService) registerPins(req *api.DecisionQueryRequest, resp *api.
 			snapshot[e.GetBlockHash()] = struct{}{}
 		}
 	}
-	session := req.GetSession()
+	if len(resp.GetLayerBlocks()) == 0 {
+		// 段级决策形态（D262-D264）：命中位图与段范围随请求携带时，响应按段
+		// 输出动作与来源层，无逐块列表；取回段内块哈希按请求前缀链与段范围
+		// 定位，来源层 local 的取回段进快照（D255）。
+		for _, seg := range resp.GetSegments() {
+			if seg.GetAction() != api.SegmentAction_SEGMENT_ACTION_RETRIEVE || seg.GetLayer() != "local" {
+				continue
+			}
+			start, count := int(seg.GetStartBlock()), int(seg.GetBlockCount())
+			if start < 0 || count <= 0 || start+count > len(req.GetPrefixHashes()) {
+				continue
+			}
+			for _, hash := range req.GetPrefixHashes()[start : start+count] {
+				snapshot[hash] = struct{}{}
+			}
+		}
+	}
+
 	now := s.pinNow()
 	s.pinMu.Lock()
 	prev := s.pinSnapshots[session]

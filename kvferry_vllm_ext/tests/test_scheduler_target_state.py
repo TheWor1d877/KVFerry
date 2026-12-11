@@ -76,6 +76,12 @@ class FakeRequest:
         return len(self.all_token_ids)
 
 
+class DescriptorRequest(FakeRequest):
+    """FakeRequest carrying the installed descriptor, like a real Request."""
+
+    num_computed_tokens = ts._ComputedTokens()
+
+
 class FakeConnector:
     def __init__(self, payload):
         self.payload = payload
@@ -149,8 +155,11 @@ def test_prefill_seq_len_tracks_computed_missing_progress():
     hit = _hit(block_size=4)
     request = FakeRequest(list(range(32)))
     ts.attach_hit(request, hit)
-    assert ts.computed_token_count(request) == 16
+    # Frontier read: the scheduler schedules segment [4,8) only.
+    assert ts.computed_token_count(request) == 28
     request._kvferry_computed_missing = 2
+    # Frontier mid-segment: positions 6 and 7 remain in this segment.
+    assert ts.computed_token_count(request) == 30
     prefill = ts.build_prefill_input(
         request.all_token_ids, hit, computed_missing=request._kvferry_computed_missing
     )
@@ -204,7 +213,8 @@ def test_attach_through_fake_scheduler_and_connector():
     connector = FakeConnector(_payload(version=7))
     assert ts.attach_hit_from_scheduler(request, FakeScheduler(connector)) is True
     assert connector.calls == ["req"]
-    assert ts.computed_token_count(request) == 16
+    # Frontier read: segment [4,8) is the next step.
+    assert ts.computed_token_count(request) == 28
 
 
 def test_version_mismatch_falls_back_to_recompute():
@@ -226,7 +236,8 @@ def test_start_block_keeps_local_prefix_in_accounting():
     request = FakeRequest(list(range(40)))
     ts.attach_hit(request, hit)
     # local prefix 2 blocks + resident blocks 0 and 2 relative to start_block.
-    assert ts.computed_token_count(request) == 8 + 8
+    # Frontier read: segment [12,16) is the next step of the 40-token request.
+    assert ts.computed_token_count(request) == 36
     prefill = ts.build_prefill_input(request.all_token_ids, hit)
     assert prefill is not None
     # Missing tokens start after the local prefix and never touch it.
@@ -292,11 +303,17 @@ def test_install_is_idempotent_and_wires_real_request():
     assert request.num_computed_tokens == 5
 
     ts.attach_hit(request, _hit())
-    assert request.num_computed_tokens == 16
+    # Frontier read: segment [4,8) is the next scheduled step.
+    assert request.num_computed_tokens == 28
     request.num_computed_tokens += 4
+    # Segment [4,8) done; the frontier now points at segment [16,28).
     assert request.num_computed_tokens == 20
     assert ts.request_hit(request) is not None
     request.num_computed_tokens += 12
+    # All segments done: the read collapses to the true contiguous sum.
+    assert request.num_computed_tokens == 32
+    assert ts.request_hit(request) is not None
+    request.num_computed_tokens += 0
     assert ts.request_hit(request) is None
     assert request.num_computed_tokens == 32
 
@@ -418,7 +435,8 @@ def test_schedule_wrapper_attaches_segment_sum(monkeypatch):
     assert ts._schedule_wrapper(scheduler) == "native"
     assert connector.calls == ["req"]
     assert ts.request_hit(request) is not None
-    assert ts.computed_token_count(request) == 16
+    # Frontier read: the next native step schedules segment [4,8) only.
+    assert ts.computed_token_count(request) == 28
 
 
 def test_attach_hit_after_native_reconciles_chunk_progress():
@@ -433,7 +451,7 @@ def test_attach_hit_after_native_reconciles_chunk_progress():
 
 
 def test_schedule_wrapper_converges_after_prefill(monkeypatch):
-    request = FakeRequest(list(range(32)))
+    request = DescriptorRequest(list(range(32)))
     request.num_computed_tokens = 16
     connector = FakeConnector(_payload())
     scheduler = FakeSchedulerWithConnector(connector)
@@ -442,11 +460,19 @@ def test_schedule_wrapper_converges_after_prefill(monkeypatch):
 
     ts._schedule_wrapper(scheduler)
     assert ts.request_hit(request) is not None
+    assert request.num_computed_tokens == 28
 
-    # Native step finished the missing tokens.
+    # A native step advances one segment: [4,8).
     request.num_computed_tokens = 32
-    ts._schedule_wrapper(scheduler)
+    assert request.num_computed_tokens == 20
+    assert ts.request_hit(request) is not None
 
+    # The next native step advances segment [16,28); the read then collapses
+    # to the true contiguous sum of the whole prefix.
+    request.num_computed_tokens = 32
+    assert request.num_computed_tokens == 32
+
+    ts._schedule_wrapper(scheduler)
     assert ts.request_hit(request) is None
     assert request.num_computed_tokens == 32
     assert ts.computed_token_count(request) == 32
@@ -455,6 +481,102 @@ def test_schedule_wrapper_converges_after_prefill(monkeypatch):
     ts._schedule_wrapper(scheduler)
     assert connector.calls == ["req"]
     assert ts.request_hit(request) is None
+
+
+def test_frontier_advances_one_segment_per_step():
+    # e2e shape: 200 tokens, 3 blocks of 64, middle block missing.
+    hit = _hit(n_blocks=3, block_size=64, resident_blocks=(0, 2))
+    request = DescriptorRequest(list(range(200)))
+    ts.attach_hit(request, hit)
+    # Step 1: seq_len 128 = segment end; the scheduler asks for 200-136 = 64.
+    assert request.num_computed_tokens == 136
+    assert request.num_tokens - request.num_computed_tokens == 64
+    request.num_computed_tokens = 200
+    assert request._kvferry_computed_missing == 64
+    assert request._kvferry_step_positions == tuple(range(64, 128))
+    # Converged: the contiguous tail [192,200) runs natively.
+    assert request.num_computed_tokens == 192
+    request.num_computed_tokens = 200
+    assert ts.request_hit(request) is None
+    assert request.num_computed_tokens == 200
+
+
+def test_equal_length_segments_advance_in_order():
+    # Two one-block missing segments give the same (frontier, query_len)
+    # shape; the recorded step positions must still follow segment order.
+    hit = ts.HitInfo(
+        request_id="req",
+        bitmap=_bitmap(5, (0, 2, 4)),
+        bitmap_blocks=5,
+        bitmap_version=1,
+        start_block=0,
+        block_size=4,
+        resident_segments=(ts.Segment(0, 1), ts.Segment(2, 1), ts.Segment(4, 1)),
+        missing_segments=(ts.Segment(1, 1), ts.Segment(3, 1)),
+    )
+    request = DescriptorRequest(list(range(20)))
+    ts.attach_hit(request, hit)
+    assert request.num_computed_tokens == 16
+    request.num_computed_tokens = 20
+    assert request._kvferry_computed_missing == 4
+    assert request._kvferry_step_positions == (4, 5, 6, 7)
+    assert request.num_computed_tokens == 16
+    request.num_computed_tokens = 20
+    assert request._kvferry_computed_missing == 8
+    assert request._kvferry_step_positions == (12, 13, 14, 15)
+    assert request.num_computed_tokens == 20
+
+
+def test_single_trailing_missing_matches_contiguous_accounting():
+    # A missing segment with no resident blocks after it stays one native
+    # contiguous step: the frontier equals the true-value accounting.
+    hit = _hit(n_blocks=3, block_size=4, resident_blocks=(0, 1))
+    request = DescriptorRequest(list(range(12)))
+    ts.attach_hit(request, hit)
+    assert request.num_computed_tokens == 8
+    assert ts.computed_token_count(request) == 8
+    request.num_computed_tokens = 12
+    assert request.num_computed_tokens == 12
+    request.num_computed_tokens += 0
+    assert ts.request_hit(request) is None
+
+
+def test_descriptor_rewind_below_resident_drops_hit():
+    hit = _hit()
+    request = DescriptorRequest(list(range(32)))
+    request.num_computed_tokens = 16
+    ts.attach_hit_after_native(request, hit)
+    assert ts.request_hit(request) is not None
+    # Preemption (or a failed load) rewrites the accounting below the
+    # resident prefix: the segment state is dropped, the value stays plain.
+    request.num_computed_tokens = 0
+    assert ts.request_hit(request) is None
+    assert request.num_computed_tokens == 0
+    assert ts.computed_token_count(request) == 0
+
+
+def test_schedule_wrapper_labels_segment_positions(monkeypatch):
+    request = DescriptorRequest(list(range(32)))
+    request.num_computed_tokens = 16
+    connector = FakeConnector(_payload())
+    scheduler = FakeSchedulerWithConnector(connector)
+    scheduler.running = [request]
+    scheduler.requests = {"req": request}
+    meta = SimpleNamespace(loads=())
+    output = SimpleNamespace(
+        num_scheduled_tokens={"req": 4}, kv_connector_metadata=meta
+    )
+
+    def native_schedule(scheduler, *args, **kwargs):
+        computed = request.num_computed_tokens
+        assert computed == 28
+        request.num_computed_tokens = computed + 4
+        return output
+
+    monkeypatch.setattr(ts, "_original_schedule", native_schedule)
+
+    assert ts._schedule_wrapper(scheduler) is output
+    assert meta.kvferry_prefill_positions == {"req": (4, 5, 6, 7)}
 
 
 def test_schedule_wrapper_switch_off_and_missing_bitmap_are_noop(monkeypatch):
@@ -474,6 +596,144 @@ def test_schedule_wrapper_switch_off_and_missing_bitmap_are_noop(monkeypatch):
     scheduler.connector = FakeConnector(None)
     ts._schedule_wrapper(scheduler)
     assert ts.request_hit(request) is None
+
+
+class FakeSyncConnector:
+    """Scheduler-side connector fake with the hit query and the segment reader."""
+
+    def __init__(self, payload, external_tokens, load_async=False):
+        self.payload = payload
+        self.external_tokens = external_tokens
+        self.load_async = load_async
+        self.queries = []
+
+    def get_non_contiguous_hit(self, request_id):
+        return self.payload
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        self.queries.append((request.request_id, num_computed_tokens))
+        return (self.external_tokens, self.load_async)
+
+
+def test_sync_first_step_hook_steers_to_first_segment():
+    connector = FakeSyncConnector(_payload(), 16)
+    ts._install_connector_hook(connector)
+    request = DescriptorRequest(list(range(32)))
+
+    result = connector.get_num_new_matched_tokens(request, 0)
+
+    # Frontier read for the first segment [4,8): 4 + (32 - 8) = 28.
+    assert result == (28, False)
+    assert ts.request_hit(request) is not None
+    assert request._kvferry_admission_hold is True
+    # The hold keeps the native admission gate and the allocation base at zero.
+    assert request.num_computed_tokens == 0
+
+    # The scheduler's admission write lands the frontier and releases the hold.
+    request.num_computed_tokens = 28
+    assert request._kvferry_admission_hold is False
+    assert request.num_computed_tokens == 28
+    assert request._kvferry_step_positions == ()
+
+    # _update_after_schedule advances the scheduled segment [4,8) only.
+    request.num_computed_tokens += 4
+    assert request._kvferry_computed_missing == 4
+    assert request._kvferry_step_positions == (4, 5, 6, 7)
+    assert request.num_computed_tokens == 20  # frontier for segment [16,28)
+
+
+def test_schedule_wrapper_labels_sync_first_step(monkeypatch):
+    connector = FakeSyncConnector(_payload(), 16)
+    scheduler = FakeSchedulerWithConnector(connector)
+    request = DescriptorRequest(list(range(32)))
+    scheduler.requests = {"req": request}
+    meta = SimpleNamespace(loads=())
+    output = SimpleNamespace(num_scheduled_tokens={}, kv_connector_metadata=meta)
+
+    def native_schedule(scheduler, *args, **kwargs):
+        # The waiting branch admits on the native zero read, before the query.
+        assert request.num_computed_tokens == 0
+        external, load_async = scheduler.connector.get_num_new_matched_tokens(
+            request, 0
+        )
+        assert load_async is False
+        # The native step derives its token count from the frontier: the first
+        # missing segment [4,8) and nothing else.
+        num_new = request.num_tokens - external
+        assert num_new == 4
+        request.num_computed_tokens = external  # admission write
+        request.num_computed_tokens += num_new  # _update_after_schedule
+        output.num_scheduled_tokens["req"] = num_new
+        return output
+
+    monkeypatch.setattr(ts, "_original_schedule", native_schedule)
+
+    assert ts._schedule_wrapper(scheduler) is output
+    assert meta.kvferry_prefill_positions == {"req": (4, 5, 6, 7)}
+
+
+def test_schedule_wrapper_installs_connector_hook(monkeypatch):
+    connector = FakeSyncConnector(_payload(), 16)
+    scheduler = FakeSchedulerWithConnector(connector)
+    calls = []
+
+    def native_schedule(scheduler, *args, **kwargs):
+        calls.append(getattr(scheduler.connector, "_kvferry_sync_hooked", False))
+        return None
+
+    monkeypatch.setattr(ts, "_original_schedule", native_schedule)
+    ts._schedule_wrapper(scheduler)
+    ts._schedule_wrapper(scheduler)
+
+    assert calls == [True, True]
+    method = connector.get_num_new_matched_tokens
+    ts._install_connector_hook(connector)
+    assert connector.get_num_new_matched_tokens is method  # wrapped once
+
+
+def test_sync_first_step_hook_async_result_untouched():
+    connector = FakeSyncConnector(_payload(), 16, load_async=True)
+    ts._install_connector_hook(connector)
+    request = DescriptorRequest(list(range(32)))
+    assert connector.get_num_new_matched_tokens(request, 0) == (16, True)
+    assert ts.request_hit(request) is None
+
+
+def test_sync_first_step_hook_trailing_only_and_contiguous_stay_native():
+    # Single trailing missing segment: the frontier equals the resident sum.
+    connector = FakeSyncConnector(
+        _payload(n_blocks=3, block_size=4, resident_blocks=(0, 1)), 8
+    )
+    ts._install_connector_hook(connector)
+    request = DescriptorRequest(list(range(12)))
+    assert connector.get_num_new_matched_tokens(request, 0) == (8, False)
+    assert ts.request_hit(request) is None
+
+    # Contiguous hit: no missing segments, nothing to steer.
+    connector = FakeSyncConnector(
+        _payload(n_blocks=8, resident_blocks=tuple(range(8))), 32
+    )
+    ts._install_connector_hook(connector)
+    request = DescriptorRequest(list(range(32)))
+    assert connector.get_num_new_matched_tokens(request, 0) == (32, False)
+    assert ts.request_hit(request) is None
+
+
+def test_sync_first_step_hook_replay_after_failed_admission():
+    connector = FakeSyncConnector(_payload(), 16)
+    ts._install_connector_hook(connector)
+    request = DescriptorRequest(list(range(32)))
+    assert connector.get_num_new_matched_tokens(request, 0) == (28, False)
+    # The native step did not admit the request (no admission write): the
+    # connector replay returns its resident sum unchanged and the steering
+    # does not run a second time.
+    assert connector.get_num_new_matched_tokens(request, 0) == (16, False)
+    assert request._kvferry_admission_hold is True
+    # The true-value admission write releases the hold; the frontier read for
+    # the segment phase resumes from the first missing segment.
+    request.num_computed_tokens = 16
+    assert request._kvferry_admission_hold is False
+    assert request.num_computed_tokens == 28
 
 
 def _make_worker_state(all_token_ids_row):
@@ -693,6 +953,117 @@ def test_worker_prefill_rewrite_crosses_missing_tail_boundary(monkeypatch):
         tokens[position] for position in tuple(range(16, 24)) + (28, 29)
     )
     assert int(seq_lens[0]) == total
+
+
+def test_worker_prefill_rewrite_prefers_scheduler_labels(monkeypatch):
+    hit = _hit()
+    tokens = [1000 + position for position in range(32)]
+    all_token_ids = _make_worker_state(tokens)
+    (
+        input_batch,
+        idx_mapping,
+        query_start_loc,
+        prefill_len,
+        num_computed,
+        input_ids,
+        next_prefill,
+        pos,
+        seq_lens,
+    ) = _call_worker_prefill(
+        # Frontier value for the first segment step [4,8).
+        computed=28,
+        query_len=4,
+        provider=lambda view: {0: hit},
+    )
+    meta = SimpleNamespace(
+        loads=(), kvferry_prefill_positions={"req": (4, 5, 6, 7)}
+    )
+    ts._set_current_batch(SimpleNamespace(kv_connector_metadata=meta), ("req",))
+    monkeypatch.setattr(ts, "_original_prepare_prefill_inputs", _fake_native_prefill())
+    monkeypatch.setattr(ts, "_original_prepare_pos_seq_lens", _fake_native_pos())
+    try:
+        input_batch.prepare_prefill_inputs(
+            input_ids,
+            next_prefill,
+            idx_mapping,
+            query_start_loc,
+            all_token_ids,
+            prefill_len,
+            num_computed,
+        )
+        input_batch.prepare_pos_seq_lens(
+            idx_mapping, query_start_loc, num_computed, pos, seq_lens
+        )
+    finally:
+        ts._clear_current_batch()
+
+    assert tuple(int(value) for value in pos[:4]) == (4, 5, 6, 7)
+    assert tuple(int(value) for value in input_ids[:4]) == tuple(
+        tokens[position] for position in (4, 5, 6, 7)
+    )
+    # Sequence length ends at the segment end, not at the frontier total.
+    assert int(seq_lens[0]) == 8
+
+
+def test_worker_prefill_labels_win_over_ambiguous_derivation(monkeypatch):
+    # Two equal-length segments share the (computed=16, query_len=4) shape;
+    # the label selects the second segment's absolute positions.
+    hit = ts.HitInfo(
+        request_id="req",
+        bitmap=_bitmap(5, (0, 2, 4)),
+        bitmap_blocks=5,
+        bitmap_version=1,
+        start_block=0,
+        block_size=4,
+        resident_segments=(ts.Segment(0, 1), ts.Segment(2, 1), ts.Segment(4, 1)),
+        missing_segments=(ts.Segment(1, 1), ts.Segment(3, 1)),
+    )
+    total = 20
+    tokens = [1000 + position for position in range(total)]
+    all_token_ids = _make_worker_state(tokens)
+    (
+        input_batch,
+        idx_mapping,
+        query_start_loc,
+        prefill_len,
+        num_computed,
+        input_ids,
+        next_prefill,
+        pos,
+        seq_lens,
+    ) = _call_worker_prefill(
+        computed=16,
+        query_len=4,
+        provider=lambda view: {0: hit},
+        total=total,
+    )
+    meta = SimpleNamespace(
+        loads=(), kvferry_prefill_positions={"req": (12, 13, 14, 15)}
+    )
+    ts._set_current_batch(SimpleNamespace(kv_connector_metadata=meta), ("req",))
+    monkeypatch.setattr(ts, "_original_prepare_prefill_inputs", _fake_native_prefill())
+    monkeypatch.setattr(ts, "_original_prepare_pos_seq_lens", _fake_native_pos())
+    try:
+        input_batch.prepare_prefill_inputs(
+            input_ids,
+            next_prefill,
+            idx_mapping,
+            query_start_loc,
+            all_token_ids,
+            prefill_len,
+            num_computed,
+        )
+        input_batch.prepare_pos_seq_lens(
+            idx_mapping, query_start_loc, num_computed, pos, seq_lens
+        )
+    finally:
+        ts._clear_current_batch()
+
+    assert tuple(int(value) for value in pos[:4]) == (12, 13, 14, 15)
+    assert tuple(int(value) for value in input_ids[:4]) == tuple(
+        tokens[position] for position in (12, 13, 14, 15)
+    )
+    assert int(seq_lens[0]) == 16
 
 
 def test_worker_prefill_switch_off_is_noop(monkeypatch):

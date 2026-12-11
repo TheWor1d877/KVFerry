@@ -850,6 +850,8 @@ func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) serve
 		log.Info("pin change received", telemetry.Fields{
 			NodeID:    nodeID,
 			BlockHash: change.GetBlockHash(),
+			PinnedSet: true,
+			Pinned:    change.GetPinned(),
 			Result:    "pin_received",
 		})
 		var err error

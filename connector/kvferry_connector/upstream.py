@@ -166,10 +166,13 @@ _ADMISSION_OCCUPANCY_RATIO_CAP = 0.9
 _MAX_DEADLINE_BUDGET_MS = 30_000
 
 # 策略随请求携带在 kv_transfer_params 的 kvferry_policy 键，网关只透传不解释（5.0）；
-# 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 只
-# 消费 must_fetch 承诺语义：随决策查询携带（D126），其余值与缺省按非承诺。
+# 取值 pin、must_fetch、release 三值（2 架构），语义三值不变。connector 三值都消费：
+# must_fetch 随决策查询携带承诺标记（D126），pin 与 release 是会话策略（D295），
+# release 在查询入口短路发解除信号（D296），pin 随命中查询携带进登记判定（D255）。
 POLICY_KEY = "kvferry_policy"
 POLICY_MUST_FETCH = "must_fetch"
+POLICY_PIN = "pin"
+POLICY_RELEASE = "release"
 
 # stats 装配开关键（10.1 引擎内接线）：布尔，缺省 true，与 hook_report_enabled
 # 同模式（D88）。关闭时调度进程侧不装配 StepStatsHub，get_kv_connector_stats
@@ -2409,8 +2412,8 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _must_fetch_of(request: Any) -> bool:
         """must_fetch 策略解析（D126）：kv_transfer_params 的 kvferry_policy 键取 must_fetch。
 
-        pin 与 release 不构成承诺，键缺省与未知取值同样按非承诺处理；策略
-        三值语义不变（2 架构），connector 只把承诺标记透传给决策查询。
+        pin 与 release 不构成承诺（D126），键缺省与未知取值同样按非承诺处理；
+        策略三值语义不变（2 架构），承诺标记只由 must_fetch 触发。
         """
         params = getattr(request, "kv_transfer_params", None)
         if not isinstance(params, dict):
@@ -2418,8 +2421,42 @@ class KVFerryConnector(KVConnectorBase_V1):
         return params.get(POLICY_KEY) == POLICY_MUST_FETCH
 
     @staticmethod
+    def _session_policy_of(request: Any) -> str:
+        """会话策略解析（D295）：kv_transfer_params 的 kvferry_policy 键原值返回。
+
+        键缺省与非法取值返回空串，随查询按无策略处理（D295）。
+        """
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, dict):
+            return ""
+        return str(params.get(POLICY_KEY) or "")
+
+    @staticmethod
     def _trace_id_of(request: Any, request_id: str) -> str:
         return str(getattr(request, "trace_id", "") or "") or request_id
+
+    def _release_signal(self, request: Any, request_id: str) -> None:
+        """release 解除信号查询（D296）：空前缀决策查询携带 release 策略，决策
+        服务到达即解除该会话 pin 并随心跳下发撤除（D296、R25）。查询失败与超
+        时静默放过，不重试不阻塞，解除由闲置清扫与节点侧 pin TTL 兜底（D256）。
+        """
+        if self._decision is None:
+            return
+        try:
+            self._decision.query(
+                prefix_hashes=[],
+                queue_length=int(self._queue_length()),
+                request_id=request_id,
+                session=self._session_of(request),
+                trace_id=self._trace_id_of(request, request_id),
+                session_policy=POLICY_RELEASE,
+            )
+        except Exception as exc:
+            logger.warning(
+                "kvferry upstream release request_id=%s result=signal_failed reason=%s",
+                request_id,
+                str(exc),
+            )
 
     def _lookup_plan(
         self,
@@ -2555,6 +2592,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         num_computed_tokens: int,
         *,
         must_fetch: bool = False,
+        session_policy: str = "",
     ) -> (
         tuple[int, tuple[int, ...], tuple[str, ...], int, HitBitmap, tuple[object, ...]]
         | None
@@ -2565,6 +2603,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         recompute 驻留段从位图清掉，retrieve 段保留。lookup 不可用或扫描失败
         时保持“响应后建位图”的回退，空位图不作为已扫描结果发送。
         must_fetch 是请求策略的承诺标记（D126），随查询携带进决策记录（D84）。
+        session_policy 是会话策略（D295），pin 随查询携带进 pin 变更登记判定
+        （D255），release 不走本路径、在查询入口短路发解除信号（D296）。
         force_action 是组级旁路动作（D125）：强制对照组随每次查询携带，决策
         跳过仲裁直接输出指定动作并标 bypass；0 即不旁路走真实仲裁（kvferry 组）。
         """
@@ -2645,6 +2685,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 last_prefill_tokens=self._hooks.prefill_tokens(),
                 force_action=self._force_action,
                 must_fetch=must_fetch,
+                session_policy=session_policy,
                 last_layer_no=self._hooks.last_layer_no(),
                 # 在途取回的窗口聚合速率随查询携带（D88 快照随查询携带、D100 窗口
                 # 实测口径）：零值表示无数据，决策侧保持现状口径。
@@ -3206,6 +3247,12 @@ class KVFerryConnector(KVConnectorBase_V1):
             # R71 请求到达取点：引擎请求入口时刻，调度器首次查询该请求即
             # 记，重复查询不覆盖（D101，记录器首次落点为准）。
             self._overlap.record_arrival(request_id)
+        if self._session_policy_of(request) == POLICY_RELEASE:
+            # release 信号短路（D296）：会话结束声明不参与命中查询与取回，到达
+            # 即发解除信号查询，推理按无外部命中放行；信号发送失败不阻塞推理，
+            # 解除由闲置清扫与节点侧 pin TTL 兜底（D256）。
+            self._release_signal(request, request_id)
+            return 0, False
         with self._bindings_lock:
             binding = self._bindings.get(request_id)
         if binding is not None:
@@ -3350,7 +3397,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 return 0, False
             # 配置 decision_addr：命中查询先调决策服务（D67），决策输出替代
             # 「命中多少取多少」占位（D68）；超时按重算（D69、R58）。must_fetch
-            # 承诺标记随查询携带（D126）。
+            # 承诺标记随查询携带（D126），pin 会话策略随查询携带（D295、D255）。
             plan = self._decision_plan(
                 request,
                 request_id,
@@ -3359,6 +3406,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 block_size,
                 num_computed_tokens,
                 must_fetch=self._must_fetch_of(request),
+                session_policy=self._session_policy_of(request),
             )
         else:
             plan = self._lookup_plan(
