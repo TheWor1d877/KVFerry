@@ -35,7 +35,7 @@ data:
     role: local
     remote_entry:
       - "172.19.0.4:9100"
-      - "172.19.0.3:9100"
+      - "172.19.0.2:9100"
     node_id: __NODE_ID__
     decision_endpoint: kvferry-decision.kvferry.svc.cluster.local:9200
     data_dir: /var/lib/kvferry

@@ -107,6 +107,7 @@ from .hooks import (
 )
 from .layer import LayerAggregator
 from .ledger import get_ledger
+from . import storage_pb2
 from .lookup import GrpcLookupClient, LookupResult
 from .metrics import (
     MODE_OVERLAP,
@@ -553,6 +554,65 @@ class _MissLookup:
         return [LookupResult(block_hash=h, found=False) for h in hashes]
 
 
+class _DataPathRefetch:
+    """跨机段块数据面回源（D303）：GetBlock 经本地 storage 按哈希寻址，本地
+    miss 时存储节点自动转远端环取回并落读缓存（D50/D51）；PutBlock 把回源
+    字节写回本机段层，登记与帧面校验复用既有通路（D200 CRC 不绕过）。回源
+    失败的块记 warn 留给登记失败口径拒绝，不抛错不重试。"""
+
+    def __init__(
+        self,
+        client: Any,
+        spec: Any,
+        node_id: str,
+        block_bytes: int,
+        timeout_ms: int = 5000,
+    ) -> None:
+        self._client = client
+        self._spec = spec
+        self._node_id = node_id
+        self._block_bytes = int(block_bytes)
+        self._timeout_ms = int(timeout_ms)
+
+    def refetch_all(self, block_hashes: Sequence[str]) -> bool:
+        """回源一组块到本机段层：任一块成功即返回 True，最终登记面由调用
+        方重新查询决定；全部失败返回 False，调用方按既有失败口径拒绝。"""
+        fetched = False
+        for block_hash in block_hashes:
+            # GetBlock 随请求携带节点同源 spec（D44）：节点按请求口径等值
+            # 校验，空 spec 一律拒绝，转远端通路走不到。
+            data = self._client.get_block(
+                block_hash, self._timeout_ms, spec=self._spec
+            )
+            if data is None or len(data) != self._block_bytes:
+                logger.warning(
+                    "kvferry transfer datapath refetch block_id=%s bytes=%d "
+                    "want=%d result=fetch_failed",
+                    block_hash,
+                    0 if data is None else len(data),
+                    self._block_bytes,
+                )
+                continue
+            if not self._client.put_block(
+                self._node_id, block_hash, data, self._spec, self._timeout_ms
+            ):
+                logger.warning(
+                    "kvferry transfer datapath refetch block_id=%s bytes=%d "
+                    "result=put_failed",
+                    block_hash,
+                    len(data),
+                )
+                continue
+            fetched = True
+            logger.info(
+                "kvferry transfer datapath refetch block_id=%s bytes=%d "
+                "result=ok",
+                block_hash,
+                len(data),
+            )
+        return fetched
+
+
 @dataclass(frozen=True)
 class BlockMapping:
     """一个外部命中块与 vLLM 分配块槽位的对应关系。"""
@@ -706,6 +766,24 @@ def _clear_outside(bitmap: HitBitmap, keep: set[int]) -> HitBitmap:
     return HitBitmap(words=bytes(words), n_blocks=bitmap.n_blocks, version=bitmap.version)
 
 
+def _set_retrieve_segments(
+    bitmap: HitBitmap, segments: tuple[BindingSegment, ...]
+) -> HitBitmap:
+    """决策 retrieve 段的块置位进位图（D303）：块被 sink 下沉远端后本机副本
+    已驱逐，扫描位图不含跨机段块，置位后取回、映射与 external_tokens 按绑定
+    驻留口径走。越界段块忽略；版本与块数不变（R151 与绑定同源）。"""
+    words = bytearray(bitmap.words)
+    for segment in segments:
+        if segment.action != ACTION_RETRIEVE:
+            continue
+        for block in range(
+            segment.start_block, segment.start_block + segment.block_count
+        ):
+            if 0 <= block < bitmap.n_blocks:
+                words[block // 8] |= 1 << (block % 8)
+    return HitBitmap(words=bytes(words), n_blocks=bitmap.n_blocks, version=bitmap.version)
+
+
 def _resident_binding_segments(
     bitmap: HitBitmap, start_block: int, deadline_ms: int
 ) -> tuple[BindingSegment, ...]:
@@ -723,10 +801,13 @@ def _resident_binding_segments(
 
 
 def _clip_binding_segments(
-    segments: tuple[BindingSegment, ...], bitmap: HitBitmap
+    segments: tuple[BindingSegment, ...], resident: set[int]
 ) -> tuple[BindingSegment, ...]:
-    """把取回段裁到位图驻留块：留尾截断后段与 external_tokens 保持一致。"""
-    resident = set(resident_block_numbers(bitmap))
+    """把取回段裁到驻留块集合：留尾截断后段与 external_tokens 保持一致。
+
+    resident 是位图驻留与决策 retrieve 段覆盖块的并集（D303），决策显式
+    retrieve 段的块都在集合内，段原样保留，不被位图裁掉。
+    """
     clipped: list[BindingSegment] = []
     for segment in segments:
         if segment.action != "retrieve":
@@ -2120,6 +2201,35 @@ class KVFerryConnector(KVConnectorBase_V1):
             metadata=storage_metadata(storage_cfg),
         )
 
+    def _build_datapath(self, extra: dict[str, Any]) -> Any:
+        """跨机段块数据面回源客户端装配（D303）：GetBlock 经本地 storage 自动
+        转远端环取回（D50/D51），PutBlock 回写本机段层，登记与帧面校验复用
+        既有通路（D200 CRC 不绕过）。spec 与超时取保存通路同源口径（D143），
+        node_id 与写侧同源（self._source_node）；lookup 客户端无数据面方法
+        （测试桩）或保存口径不可得时返回 None，登记按既有失败口径拒绝。"""
+        client = self._lookup
+        if not (hasattr(client, "get_block") and hasattr(client, "put_block")):
+            return None
+        try:
+            save_cfg = _build_save_config(
+                extra, self._block_size, self._kv_cache_config
+            )
+        except ConfigError:
+            return None
+        spec = storage_pb2.KVSpec(
+            block_bytes=save_cfg.spec.block_bytes,
+            kv_precision=save_cfg.spec.kv_precision,
+            bytes_per_token=save_cfg.spec.bytes_per_token,
+            alignment_pad=save_cfg.spec.alignment_pad,
+        )
+        return _DataPathRefetch(
+            client,
+            spec,
+            self._source_node,
+            save_cfg.spec.block_bytes,
+            timeout_ms=save_cfg.timeout_ms,
+        )
+
     @staticmethod
     def _build_decision(extra: dict[str, Any]) -> DecisionClient | None:
         """配置 decision_addr 时建决策客户端；未配置返回 None。
@@ -2349,6 +2459,9 @@ class KVFerryConnector(KVConnectorBase_V1):
                 ),
                 tick_interval_s=0.005,
                 direct=direct_channel,
+                # 跨机段块数据面回源（D303）：登记期对本机无段的块经 GetBlock
+                # 自动转远端取回并回写段层，帧面装配复用既有通路。
+                datapath=self._build_datapath(extra),
             )
         except (RdmaUnavailable, RdmaError):
             # rdma 装配失败上抛退出：verbs 不可用与注册失败同一待遇，不回退
@@ -2635,9 +2748,13 @@ class KVFerryConnector(KVConnectorBase_V1):
                 scanned = scan_hit_bitmap(
                     results, start_block, self._bitmap_counter.next()
                 )
+                # 留尾截断前抓驻留块号（D303）：截断块是交本地 prefill 的故意
+                # 不取语义（D139），截断后 miss 但不随 miss 段进决策查询。
+                tail_cut_blocks: set[int] = set()
                 num_tokens = getattr(request, "num_tokens", None)
                 if isinstance(num_tokens, int) and num_tokens > 0:
                     remaining = max(0, num_tokens - num_computed_tokens)
+                    tail_cut_blocks = set(resident_block_numbers(scanned))
                     scanned = _limit_resident_tail(
                         scanned, max(0, (remaining - 1) // block_size)
                     )
@@ -2670,6 +2787,17 @@ class KVFerryConnector(KVConnectorBase_V1):
             request_bitmap, request_blocks, request_segments = _prefix_view(
                 scanned, start_block
             )
+            # 位图 miss 块以单块段随查询发出（D303）：块被 sink 下沉远端后本机
+            # 副本已驱逐，本机位图不含它们，决策按跨机候选裁决进段。留尾截断
+            # 块排除（D139 故意不取），miss 段按块号升序追加在驻留段之后。
+            resident_now = set(resident_block_numbers(scanned))
+            miss_segments = tuple(
+                (block - start_block, 1)
+                for block in range(start_block, scanned.n_blocks)
+                if block not in resident_now and block not in tail_cut_blocks
+            )
+            if miss_segments:
+                request_segments = request_segments + miss_segments
         try:
             outcome = self._decision.query(
                 prefix_hashes=prefix,
@@ -2804,11 +2932,20 @@ class KVFerryConnector(KVConnectorBase_V1):
                 bitmap = _limit_resident_tail(
                     bitmap, max(0, (remaining - 1) // block_size)
                 )
-        resident = tuple(
+        # D303：决策显式 retrieve 段的块置位进绑定位图——块被 sink 下沉远端后
+        # 本机副本已驱逐，扫描位图不含跨机段块，置位后取回、映射与
+        # external_tokens 按绑定驻留口径走，准入块数、期限与节点组装随之覆盖
+        # 跨机块；scan 日志仍按本机位图报 hit_blocks（口径不变）。回退分支位图
+        # 从段重建、缺失只来自留尾截断（D139），不置位，留尾语义不动。
+        binding_bitmap = bitmap
+        if scanned is not None and decision_segments:
+            binding_bitmap = _set_retrieve_segments(bitmap, decision_segments)
+        resident_set = {
             block
-            for block in resident_block_numbers(bitmap)
+            for block in resident_block_numbers(binding_bitmap)
             if block >= start_block
-        )
+        }
+        resident = tuple(sorted(resident_set))
         if not resident:
             logger.info(
                 "kvferry upstream lookup request_id=%s blocks=%d matched=0 "
@@ -2862,8 +2999,10 @@ class KVFerryConnector(KVConnectorBase_V1):
             binding_segments = _resident_binding_segments(
                 bitmap, start_block, uniform_ms
             )
-        # 留尾截断后取回段与位图对齐，binding.segments 与 external_tokens 同源。
-        binding_segments = _clip_binding_segments(binding_segments, bitmap)
+        # 留尾截断后取回段与驻留口径对齐，binding.segments 与 external_tokens
+        # 同源；决策显式 retrieve 段的块在 resident 并集内（D303），段不被位
+        # 图裁掉。
+        binding_segments = _clip_binding_segments(binding_segments, resident_set)
         # 准入排队校验（D100 速率窗口、D215 队列口径）：决策按表行稳态带宽
         # 估的取回成本不含并发积压，批量请求同时放行时后到请求排在已有块流
         # 之后，期限到点仍收不齐。用调度器积压块数、其他请求的已放行未登记
@@ -2927,7 +3066,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             deadlines,
             nodes,
             min(deadlines),
-            bitmap,
+            binding_bitmap,
             binding_segments,
         )
 
@@ -3384,6 +3523,11 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 期限锚点（D71）：两条命中路径统一取查询发起时刻。占位路径在
         # _lookup_plan 里生成期限，决策路径期限来自决策服务；锚点差值在
         # update_state_after_alloc 平移，锚点偏晚只让期限偏紧（毫秒级），无碍。
+        if not self._non_contiguous_hit_enabled:
+            # 开关关闭（D268）：不扫描、不建位图、不登记预留，回到连续前缀
+            # 语义与整块交付——不发命中查询与决策查询，不取回，整请求按
+            # 重算放行；输出与开启侧取回装配逐字节一致（KV 等价口径）。
+            return 0, False
         queried_ms = self._clock()
         if self._decision is not None:
             # 同一请求在同一前缀上只查询一次决策服务：重算、缺行、形态不支持

@@ -96,7 +96,9 @@ func (a *Arbiter) DecideSegments(in SegmentInput) []SegmentDecision {
 }
 
 // segmentResident 判断段内块是否全部驻留且有候选副本（D262、D264）：位图为空
-// 表示不做过滤；位图长度不足或位未置位按缺失处理。缺候选副本的块同样缺失。
+// 表示不做过滤；位图长度不足按缺失处理；位未置位的块存在跨机候选时仍算驻留
+// （D303：块被 sink 下沉远端后本机副本已驱逐，登记只剩远端节点，跨机取回段
+// 进段裁决），replica_id 为空不判跨机（D301 缺省口径）。缺候选副本的块同样缺失。
 func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool {
 	for i, b := range blocks {
 		blockNo := seg.StartBlock + i
@@ -104,13 +106,31 @@ func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool 
 			return false
 		}
 		if len(in.Bitmap) > 0 && !bitSet(in.Bitmap, blockNo) {
-			return false
+			// 位图缺失块按跨机候选放行（D303）：hasRemoteReplica 在 replica_id
+			// 为空时恒为 false，维持位图缺失即缺失的现状口径。
+			if !hasRemoteReplica(b, in.ReplicaID) {
+				return false
+			}
 		}
 		if b.Hash == "" || len(b.Replicas) == 0 {
 			return false
 		}
 	}
 	return true
+}
+
+// hasRemoteReplica 判断块候选是否有跨机登记（D303）：候选登记节点不等于查询
+// 方 replica_id 即跨机；replica_id 为空恒为 false，避免缺 replica_id 部署误判。
+func hasRemoteReplica(b HitBlock, replicaID string) bool {
+	if replicaID == "" {
+		return false
+	}
+	for _, r := range b.Replicas {
+		if r.Node != replicaID {
+			return true
+		}
+	}
+	return false
 }
 
 // bitSet 读位图第 i 位，字节内低位在前（D262）。

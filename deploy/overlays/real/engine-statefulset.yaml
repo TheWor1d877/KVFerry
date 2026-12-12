@@ -44,13 +44,15 @@ spec:
               readOnly: true
         # 配置渲染（D220）：source_node 占位符替换为 Pod 名，storage_addr 的
         # 占位符替换为 Pod 所在节点地址拼 9100（存储 DaemonSet 以 hostNetwork
-        # 监听节点地址），产物供主容器读入 --kv-transfer-config。
+        # 监听节点地址），replica_id 占位符替换为 Pod 所在节点名（向下 API
+        # spec.nodeName，与 storage 登记节点标识同命名空间，D301），产物供主
+        # 容器读入 --kv-transfer-config。
         - name: render-config
           image: vllm/vllm-openai:v0.34.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
-            - 'sed -e "s/__SOURCE_NODE__/${POD_NAME}/" -e "s/__STORAGE_ADDR__/${NODE_IP}:9100/" /config-src/kv-transfer-config.json > /config-out/kv-transfer-config.json'
+            - 'sed -e "s/__SOURCE_NODE__/${POD_NAME}/" -e "s/__STORAGE_ADDR__/${NODE_IP}:9100/" -e "s/__REPLICA_ID__/${KVFERRY_NODE_NAME}/" /config-src/kv-transfer-config.json > /config-out/kv-transfer-config.json'
           env:
             - name: POD_NAME
               valueFrom:
@@ -60,6 +62,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            # 引擎 Pod 所在节点名（D301）：replica_id 与 storage 登记节点标识
+            # 同命名空间，跨机判定按它对账。
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           volumeMounts:
             - name: config-src
               mountPath: /config-src
@@ -86,6 +94,12 @@ spec:
             # 时 connector 退回运行时窗口与低端兜底（不挡引擎加载）。
             - name: KVFERRY_COST_TABLE_ROOT
               value: /var/lib/kvferry/tables
+            # 引擎 Pod 所在节点名（D301）：与 kv_connector_extra_config 的
+            # replica_id 同值，跨机判定按节点身份对账。
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             # CRC32C 实现强制 C 扩展：缺扩展在装配期报错，不静默回退纯 Python
             # （纯 Python 实现把取回吞吐压到约 12MB/s，等于关闭取回能力）
             - name: KVFERRY_CONNECTOR_CRC_IMPL

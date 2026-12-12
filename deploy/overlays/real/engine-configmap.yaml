@@ -6,9 +6,11 @@
 # 输出即 save-env-configmap.yaml），改口径时重新生成两侧并跑
 #   python3 scripts/gen_model_spec.py --verify-deploy
 # 校验仓库清单口径一致，改容器启动参数时同步改本文件。
-# kv-transfer-config.json 是 vLLM --kv-transfer-config 的内容，source_node 与
-# storage_addr 写占位符，Pod 内 initContainer 按向下 API 的 Pod 名与节点地址
-# 替换（D220）；写块通路七键不经该文件，由 KVFERRY_* 环境变量注入（D221）。
+# kv-transfer-config.json 是 vLLM --kv-transfer-config 的内容，source_node、
+# storage_addr 与 replica_id 写占位符，Pod 内 initContainer 按向下 API 的 Pod
+# 名与节点地址替换（D220）；replica_id 替换为引擎 Pod 所在节点名，与 storage
+# 登记节点标识同命名空间（D301）；写块通路七键不经该文件，由 KVFERRY_* 环境
+# 变量注入（D221）。
 # 存储安全四项（D283）由 kvferry-engine-storage-auth Secret 提供：Secret 可选，
 # 挂载到 /etc/kvferry/storage-auth，键为 token、ca.crt、client.crt、client.key；
 # 部署时把 token 写进 storage_token，把文件路径写进 storage_tls_* 三项。
@@ -33,6 +35,7 @@ data:
         "storage_addr": "__STORAGE_ADDR__",
         "decision_addr": "kvferry-decision.kvferry.svc.cluster.local:9200",
         "source_node": "__SOURCE_NODE__",
+        "replica_id": "__REPLICA_ID__",
         "recv_buffer_mib": 2048,
         "storage_token": "",
         "storage_tls_ca_file": "",

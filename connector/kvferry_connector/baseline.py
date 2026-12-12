@@ -22,6 +22,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import tables_local
+
 logger = logging.getLogger(__name__)
 
 # 表库定位环境变量：表库根必填（D36），声明版本未设置按 unknown（D30）。
@@ -90,8 +92,10 @@ def load_static_baseline(
         tables = module.CostTables.load(Path(root), declared)
         row = tables.t3_reverse.get(BASELINE_ROW_BLOCKS)
     except Exception as exc:
-        # 表目录缺失、文件不可读、版本不一致与结构异常同归表不可用（D92 缺行
-        # 口径）：退 None 不抛，只记缺行日志。
+        # 完整装载不可用时经包内装载模块兜底（D302）：calibrate 实现随仓库发
+        # 布，pip 安装的容器里不可定位；兜底按同一版本与校验口径读数，失败已
+        # 记日志。表目录缺失、文件不可读、版本不一致与结构异常同归表不可用
+        # （D92 缺行口径）：退 None 不抛。
         logger.warning(
             "kvferry baseline load target=t3_reverse root=%s version=%s "
             "result=table_missing error=%s",
@@ -99,7 +103,7 @@ def load_static_baseline(
             declared,
             exc,
         )
-        return None
+        return tables_local.load_t3_baseline(root, declared, decode_batch)
     if row is None:
         logger.warning(
             "kvferry baseline load target=t3_reverse root=%s version=%s row=%d "
@@ -147,6 +151,8 @@ def load_fetch_capacity_bytes_per_ms(
         tables = module.CostTables.load(Path(root), declared)
         fit = tables.t1.get(path)
     except Exception as exc:
+        # 完整装载不可用时经包内装载模块兜底（D302）：兜底按同一版本与校验
+        # 口径读 T1 行，失败已记日志；换算保持同一口径（字节/毫秒）。
         logger.warning(
             "kvferry admission capacity target=t1 root=%s version=%s path=%s "
             "result=table_missing error=%s",
@@ -155,7 +161,10 @@ def load_fetch_capacity_bytes_per_ms(
             path,
             exc,
         )
-        return None
+        bandwidth_gib_s, _, _, _, ok = tables_local.load_t1_fit(root, declared, path)
+        if not ok or bandwidth_gib_s <= 0:
+            return None
+        return int(bandwidth_gib_s * (1024**3) / 1000)
     if fit is None:
         logger.warning(
             "kvferry admission capacity target=t1 root=%s version=%s path=%s "
