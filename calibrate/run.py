@@ -147,7 +147,9 @@ def main(argv: list[str] | None = None) -> int:
         interbench._rpc_probe_spec = _rpc_probe_spec(kv_bytes_per_token, args)
         # D37：定值扫描重放的两笔账按显式或推算的每 token KV 字节换算
         interbench._REPLAY_KV_BYTES_PER_TOKEN = kv_bytes_per_token
-        t3_forward, t3_reverse = interbench.build_t3("nvme-direct")
+        # T3 对测口径随部署定档：transfer_path=tcp 下走 tcp-loopback，
+        # nvme-direct 需 cuFile/GDS，无 GDS 环境不可用（D38）
+        t3_forward, t3_reverse = interbench.build_t3("tcp-loopback")
         cost_tables = tables.CostTables(
             version="",
             provenance=provenance,
@@ -311,6 +313,10 @@ class _VllmEngineClient:
         start = time.perf_counter()
         usage = _post_json(self._completions_url(), payload, _HTTP_TIMEOUT_S)
         elapsed = time.perf_counter() - start
+        # vLLM 0.34 的 usage 嵌在响应体 usage 键下，老版本顶层直给，两形态兼容
+        nested = usage.get("usage")
+        if isinstance(nested, dict):
+            usage = nested
         computed = int(usage.get("prompt_tokens", 0))
         if computed <= 0:
             raise RuntimeError("completions 响应 usage.prompt_tokens 非正（D27）")
@@ -351,9 +357,20 @@ class _VllmEngineClient:
         # 清引擎 KV 池走 /sleep 与 /wake_up 管理端点：两路由 vllm dev 路由提供，
         # 服务器须以环境变量 VLLM_SERVER_DEV_MODE=1 启动才挂载该组端点，且引擎
         # 须带 --enable-sleep-mode 启动；sleep level=1 丢弃 KV cache 并把权重
-        # 挪到 CPU，wake_up 恢复推理服务
-        _post_json(self._admin_url(_VLLM_SLEEP_PATH) + "?level=1", {}, _HTTP_TIMEOUT_S)
-        _post_json(self._admin_url(_VLLM_WAKE_UP_PATH), {}, _HTTP_TIMEOUT_S)
+        # 挪到 CPU，wake_up 恢复推理服务。replica 部署未带 sleep mode 时端点
+        # 404：无前缀缓存下请求结束即归还 KV 槽位，清池仅防污染，跳过不阻断
+        try:
+            _post_json(
+                self._admin_url(_VLLM_SLEEP_PATH) + "?level=1", {}, _HTTP_TIMEOUT_S
+            )
+            _post_json(self._admin_url(_VLLM_WAKE_UP_PATH), {}, _HTTP_TIMEOUT_S)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            print(
+                "跳过清池：引擎未挂 dev 管理端点（无 --enable-sleep-mode），D27",
+                file=sys.stderr,
+            )
 
     def _completions_url(self) -> str:
         return self._endpoint + _VLLM_COMPLETIONS_PATH

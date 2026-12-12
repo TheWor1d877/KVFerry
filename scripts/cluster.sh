@@ -538,9 +538,16 @@ stage_images() {
   echo "cluster: 构建镜像 $rimage"
   docker build -q -f "$REPO_ROOT/deploy/Dockerfile.replica" -t "$rimage" "$REPO_ROOT" >/dev/null \
     || die_stage "镜像构建与导入" "docker build $REPO_ROOT/deploy/Dockerfile.replica 失败"
-  kind load docker-image "$rimage" --name "$CLUSTER_NAME" >/dev/null \
+  # 真副本两个大镜像（各 25.9GB）只灌引擎节点：真副本 StatefulSet 只调度在
+  # kvferry.io/storage=local 节点，三节点灌一轮浪费 ~100GB 磁盘与分钟级导入。
+  local engine_node
+  engine_node="$(kubectl get nodes -l kvferry.io/storage=local \
+    -o jsonpath='{.items[0].metadata.name}')" \
+    || die_stage "镜像构建与导入" "读取 storage=local 引擎节点失败"
+  [ -n "$engine_node" ] || die_stage "镜像构建与导入" "未找到 storage=local 引擎节点"
+  kind load docker-image "$rimage" --name "$CLUSTER_NAME" --nodes "$engine_node" >/dev/null \
     || die_stage "镜像构建与导入" "kind load $rimage 失败"
-  kind load docker-image "$vllm_base" --name "$CLUSTER_NAME" >/dev/null \
+  kind load docker-image "$vllm_base" --name "$CLUSTER_NAME" --nodes "$engine_node" >/dev/null \
     || die_stage "镜像构建与导入" "kind load 底座 $vllm_base 失败"
 }
 

@@ -284,8 +284,10 @@ def test_lookup_fetch_missing_path_returns_none():
     assert source.lookup_fetch("nope", 1024) is None
 
 
-def test_replay_missing_path_falls_back_to_recompute():
-    # D92/R62：重放路径缺行退回重算，不走取回分支，迟滞比较不进行
+def test_replay_missing_path_falls_back_to_recompute(monkeypatch):
+    # D92/R62：重放路径缺行退回重算，不走取回分支，迟滞比较不进行。
+    # _make_tables 含 dram 行，monkeypatch 到无表值路径制造缺行场景
+    monkeypatch.setattr(interbench, "_REPLAY_FETCH_PATH", "tcp-remote")
     source = _make_tables()
     inputs = [1024, 4096]
     flips, ttft_sum = interbench._replay_once(0.8, source, inputs)

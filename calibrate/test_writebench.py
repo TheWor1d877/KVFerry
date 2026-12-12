@@ -52,8 +52,9 @@ def test_build_write_fit_ladder_and_fit(monkeypatch):
     fake, calls = _make_fake()
     monkeypatch.setattr(writebench, "measure_write_block", fake)
     fit = writebench.build_write_fit(None)
-    # 档位与读口径 nvme-direct 同五档（D39）
-    assert calls == [8, 64, 256, 1024, 4096]
+    # 8GB 卡环境适配三档 (8, 256, 512)：4096 MiB 档显存/内存开销超空闲额度
+    # 封顶 512，64 MiB 档与读口径慢形态同源剔除（D39）
+    assert calls == [8, 256, 512]
     assert fit.bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)
     assert fit.fixed_cost_s_median == pytest.approx(0.02, abs=1e-9)
     assert fit.min_block_mib == 8
@@ -64,11 +65,14 @@ def test_build_write_fit_ladder_and_fit(monkeypatch):
 
 
 def test_build_write_fit_check_fail_raises(monkeypatch):
-    # 最小档不进三重检查（D31），用 1024 MiB 档放一个大偏离触发相邻档隐含带宽检查
-    fake, _ = _make_fake({1024: _seq(2.5, 0.01)})
+    # 最小档不进三重检查（D31）。档位裁到 (8, 256, 512) 后拟合档只剩两点，
+    # 两点直线精确过两点：相邻档隐含带宽偏差恒为零、残差恒为零，两条检查
+    # 失去分辨力；512 MiB 顺序写不可能快于 256 MiB 的物理异常在拟合前置
+    # 校验处拦截（拟合斜率非正，D27），同样以 RuntimeError 让标定命令退出码 1
+    fake, _ = _make_fake({512: _seq(0.15, 0.002)})
     monkeypatch.setattr(writebench, "measure_write_block", fake)
-    # 三重检查未过抛 RuntimeError，由标定命令按 D31 以退出码 1 结束
-    with pytest.raises(RuntimeError, match="三重检查"):
+
+    with pytest.raises(RuntimeError, match="拟合斜率非正"):
         writebench.build_write_fit(None)
 
 

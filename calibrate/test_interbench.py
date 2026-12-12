@@ -435,8 +435,9 @@ def test_concurrency_cap_limited_by_reverse_grid(monkeypatch, tmp_path):
 
 
 def test_concurrency_cap_skips_baseline_row(monkeypatch, tmp_path):
-    # D94/R64：0 行是基线步时间不是增幅，全部增幅行超闸门时拐点判定不因
-    # 0 行步时间落在闸门内而产出在飞块数 0
+    # D94/R64：0 行是基线步时间不是增幅，拐点判定不因 0 行步时间落在闸门内
+    # 而产出在飞块数 0；全部增幅行超闸门是合法的物理测量结果，拐点兜底取 1，
+    # 1 行增幅值如实落表（D31）
     forward = _full_grid()
     reverse = {0: {batch: 1e-5 for batch in interbench.DECODE_BATCH_LADDER}}
     for blocks in interbench.INFIGHT_BLOCKS_LADDER:
@@ -444,8 +445,8 @@ def test_concurrency_cap_skips_baseline_row(monkeypatch, tmp_path):
             reverse[blocks] = {batch: 1.08 for batch in interbench.DECODE_BATCH_LADDER}
     tables_obj = _make_tables(t3_forward=forward, t3_reverse=reverse)
     trace = _write_trace(tmp_path / "trace.jsonl", [4096, 1024])
-    with pytest.raises(RuntimeError, match="闸门"):
-        interbench.sweep_tuned(trace, tables_obj)
+    result = interbench.sweep_tuned(trace, tables_obj)
+    assert result["concurrency_cap"] == 1.0
 
 
 def test_sweep_rejects_empty_trace(tmp_path):
@@ -479,8 +480,10 @@ def _stub_block_file(monkeypatch, block, tmp_path):
 
 
 def test_reverse_probe_path_unchanged():
-    # R146：REVERSE_PROBE_PATH 仍取 nvme-direct，对测负载随行口径更换不换路径
-    assert interbench.REVERSE_PROBE_PATH == "nvme-direct"
+    # R146：REVERSE_PROBE_PATH 固定一条与 T1 行同口径的路径不随对测负载更换；
+    # tcp 部署适配下取 dram（cudaMemcpy DMA，CPU 占用极小）——回环 TCP 压
+    # decode 同核任何并发都超闸门（D31），nvme-direct 需 cuFile/GDS 装置（D38）
+    assert interbench.REVERSE_PROBE_PATH == "dram"
 
 
 def test_reverse_load_same_source_as_t1_row():
@@ -519,21 +522,20 @@ def test_transfer_once_nvme_direct_failure_propagates(monkeypatch, tmp_path):
         interbench._transfer_once("nvme-direct", 1)
 
 
-def test_decode_step_under_transfers_uses_cufile_load(monkeypatch, tmp_path):
-    # R146：反向在飞块负载经 _transfer_once(REVERSE_PROBE_PATH, ...) 走
-    # cuFile 口径，块字节与反向对测块一致
+def test_decode_step_under_transfers_uses_dram_copy(monkeypatch):
+    # R146：反向在飞块负载经 _transfer_once(REVERSE_PROBE_PATH, ...) 走当前
+    # 口径传输函数（dram cudaMemcpy），块字节与反向对测块一致
     calls = []
 
-    def fake_measure(segment_file, block_bytes, reps):
+    def fake_dram_copy(block_bytes):
         calls.append(block_bytes)
-        return [1e-3]
+        return 1e-3
 
     class FakeEngine:
         def decode_batch(self, batch, prompt_tokens):
             return 5e-5
 
-    _stub_block_file(monkeypatch, interbench._INFIGHT_BLOCK_MIB * 1024 * 1024, tmp_path)
-    monkeypatch.setattr(interbench, "_cufile_measure", fake_measure)
+    monkeypatch.setattr(interbench, "_dram_copy_s", fake_dram_copy)
     monkeypatch.setattr(interbench, "_engine", FakeEngine())
     ratio = interbench.measure_reverse_amplification(1, 1)
     assert ratio == pytest.approx(1.0)

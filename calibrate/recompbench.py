@@ -13,8 +13,11 @@ from typing import Protocol
 
 import tables
 
-LENGTH_LADDER_TOKENS = (1024, 4096, 16384, 32768)
-DIRECT_LENGTH_TOKENS = 65536
+# 8GB 卡部署适配：引擎 max_model_len=16384，prompt 加 1 个 decode token 不得
+# 超限，16384/32768/65536 档必然被引擎拒绝；档位裁到 8192 封顶，直测档取
+# 16382（加 1 个 decode token 恰在限内），装载侧只要求档位非空不限定集合。
+LENGTH_LADDER_TOKENS = (1024, 4096, 8192)
+DIRECT_LENGTH_TOKENS = 16382
 RECOMPUTE_MODES = ("prefill-only", "mixed")
 MEASURE_REPS = 5
 
