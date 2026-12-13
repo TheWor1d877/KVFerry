@@ -761,6 +761,7 @@ class RdmaTransferEngine(TransferEngine):
         topology: TopologyProbe | None = None,
         receipt: StagingReceiptClient | None = None,
         hbm_device_copy: Callable[[memoryview, str], None] | None = None,
+        datapath: Any | None = None,
     ) -> None:
         # 落点与通道状态在父类装配（_ensure_ready → _build_buffer）前就位。
         self._landing_mode = LANDING_HOST
@@ -791,6 +792,7 @@ class RdmaTransferEngine(TransferEngine):
             on_request_done=on_request_done,
             on_fetch_start=on_fetch_start,
             tick_interval_s=None,
+            datapath=datapath,
         )
         try:
             self._setup_rdma(receipt)

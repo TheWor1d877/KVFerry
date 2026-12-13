@@ -104,6 +104,19 @@ class GrpcLookupClient(LookupClient):
             request_serializer=storage_pb2.LookupBlocksRequest.SerializeToString,
             response_deserializer=storage_pb2.LookupBlocksResponse.FromString,
         )
+        # 数据面回源双方法（D303）：GetBlock 按哈希寻址，本地 miss 时存储
+        # 节点自动转远端环取回并落读缓存（D50/D51）；PutBlock 把回源字节
+        # 写回本机段层，登记与帧面校验复用既有通路（D200 CRC 不绕过）。
+        self._get_stub = channel.unary_unary(
+            "/kvferry.storage.v1.BlockStore/GetBlock",
+            request_serializer=storage_pb2.GetBlockRequest.SerializeToString,
+            response_deserializer=storage_pb2.GetBlockResponse.FromString,
+        )
+        self._put_stub = channel.unary_unary(
+            "/kvferry.storage.v1.BlockStore/PutBlock",
+            request_serializer=storage_pb2.PutBlockRequest.SerializeToString,
+            response_deserializer=storage_pb2.PutBlockResponse.FromString,
+        )
         super().__init__(self._grpc_call, timeout_ms)
 
     def _grpc_call(self, block_hashes: list[str], timeout: float) -> list[LookupResult]:
@@ -128,3 +141,57 @@ class GrpcLookupClient(LookupClient):
             )
             for entry in response.entries
         ]
+
+    def get_block(
+        self,
+        block_hash: str,
+        timeout_ms: int = 5000,
+        spec: storage_pb2.KVSpec | None = None,
+    ) -> bytes | None:
+        """GetBlock 单块拉取（D303）：失败或未命中返回 None，不抛错不重试。
+
+        spec 是块口径声明（D44）：节点按请求 spec 与节点 spec 等值校验，空
+        spec 与任何节点 spec 都不等值，调用方必须携带与节点同源的口径。"""
+        request = storage_pb2.GetBlockRequest(block_hash=block_hash, spec=spec)
+        try:
+            if self._metadata:
+                response = self._get_stub(
+                    request,
+                    timeout=timeout_ms / 1000.0,
+                    metadata=self._metadata,
+                )
+            else:
+                response = self._get_stub(request, timeout=timeout_ms / 1000.0)
+        except grpc.RpcError:
+            return None
+        # block_data 是 bytes 标量字段（proto3）：按属性取值，消息型 GetXxx
+        # 访问器在标量字段上不存在（AttributeError 会被上层记成登记失败）。
+        data = response.block_data
+        return bytes(data) if data else None
+
+    def put_block(
+        self,
+        node_id: str,
+        block_hash: str,
+        data: bytes,
+        spec: storage_pb2.KVSpec,
+        timeout_ms: int = 5000,
+    ) -> bool:
+        """PutBlock 单块回写段层（D303）：失败返回 False，不抛错不重试。"""
+        request = storage_pb2.PutBlockRequest(
+            node_id=node_id,
+            block_hash=block_hash,
+            spec=spec,
+            block_data=data,
+            pin=False,
+        )
+        try:
+            if self._metadata:
+                self._put_stub(
+                    request, timeout=timeout_ms / 1000.0, metadata=self._metadata
+                )
+            else:
+                self._put_stub(request, timeout=timeout_ms / 1000.0)
+        except grpc.RpcError:
+            return False
+        return True

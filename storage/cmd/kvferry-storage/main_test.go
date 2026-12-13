@@ -239,6 +239,43 @@ func TestRunFailsFastOnRDMAPath(t *testing.T) {
 	}
 }
 
+// writeRunConfig 写一份满足必填键的最小本地角色配置，供 --set 报错路径的 run 级
+// 用例复用；spec 文件缺失时 run 在配置装载之后退出，不影响本组断言。
+func writeRunConfig(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cfg.yaml")
+	content := "node_id: node-1\n" +
+		"decision_endpoint: \"localhost:9200\"\n" +
+		"data_dir: " + dir + "\n" +
+		"capacity_bytes: 1073741824\n" +
+		"engine_endpoint: \"localhost:9300\"\n" +
+		"role: local\n" +
+		"remote_entry:\n  - \"127.0.0.1:9100\"\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return cfgPath
+}
+
+// TestRunRejectsUnknownSetKey 覆盖 --set 未知键拒绝启动：run 在配置装载处退 1，
+// 报错列出全部可用键，不进入服务状态。
+func TestRunRejectsUnknownSetKey(t *testing.T) {
+	cfgPath := writeRunConfig(t)
+	if code := run([]string{"--config", cfgPath, "--spec-file", filepath.Join(t.TempDir(), "spec.json"), "--set", "bogus=1"}); code != 1 {
+		t.Fatalf("run with unknown --set key exit = %d, want 1", code)
+	}
+}
+
+// TestRunRejectsBadSetValueType 覆盖 --set 类型不合法拒绝启动：int 键收到非数字
+// 时 run 在配置装载处退 1。
+func TestRunRejectsBadSetValueType(t *testing.T) {
+	cfgPath := writeRunConfig(t)
+	if code := run([]string{"--config", cfgPath, "--spec-file", filepath.Join(t.TempDir(), "spec.json"), "--set", "heartbeat_interval_s=abc"}); code != 1 {
+		t.Fatalf("run with non-integer --set value exit = %d, want 1", code)
+	}
+}
+
 func adminTestSpec() spec.KVCacheSpec {
 	return spec.KVCacheSpec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
 }

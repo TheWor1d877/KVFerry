@@ -20,11 +20,23 @@ spec:
     spec:
       containers:
         - name: kvferry-gateway
-          image: ghcr.io/thewor1d877/kvferry/kvferry-gateway:v0.6.1
+          image: ghcr.io/thewor1d877/kvferry/kvferry-gateway:v0.6.2
           imagePullPolicy: IfNotPresent
           args:
             - "--config"
             - "/etc/kvferry/config.yaml"
+            # 转发地址（D16、D211）：集群段 nodes ConfigMap 的键值经 --set 注入，
+            # 配置文件与清单不写站点值。
+            - "--set"
+            - "upstreams=$(KVFERRY_CLUSTER_GATEWAY_UPSTREAMS)"
+          env:
+            # 转发地址（D16、D211）：值取集群段 nodes ConfigMap，args 的 $(VAR)
+            # 展开引用本 env。
+            - name: KVFERRY_CLUSTER_GATEWAY_UPSTREAMS
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-cluster-nodes
+                  key: KVFERRY_CLUSTER_GATEWAY_UPSTREAMS
           ports:
             - containerPort: 9000
               name: http
@@ -50,4 +62,4 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: kvferry-gateway-config
+            name: kvferry-cluster-gateway

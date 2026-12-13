@@ -1,0 +1,6 @@
+# 集群段 gateway 段（L2）：网关容器 --config 读此文件。upstreams 不在此写值，
+# 由集群段 nodes 段经 --set upstreams 注入；探针键不写，取代码缺省（D21），
+# mock 装置的显式值留在 mock overlay 的本段文件。
+listen: :9000
+drill:
+  events_path: /var/lib/kvferry/drill-events.jsonl

@@ -30,7 +30,7 @@ func writeMainConfig(t *testing.T, body string) string {
 
 func TestLoadConfigRequiresConfigFlag(t *testing.T) {
 	for _, args := range [][]string{nil, {"--set", "listen=127.0.0.1:19000"}} {
-		if _, err := loadConfig(args); err == nil || !strings.Contains(err.Error(), "--config is required") {
+		if _, _, err := loadConfig(args); err == nil || !strings.Contains(err.Error(), "--config is required") {
 			t.Fatalf("loadConfig(%v) err = %v, want --config is required", args, err)
 		}
 	}
@@ -38,21 +38,21 @@ func TestLoadConfigRequiresConfigFlag(t *testing.T) {
 
 func TestLoadConfigRejectsBadYAML(t *testing.T) {
 	path := writeMainConfig(t, "upstreams: [\n")
-	if _, err := loadConfig([]string{"--config", path}); err == nil {
+	if _, _, err := loadConfig([]string{"--config", path}); err == nil {
 		t.Fatal("loadConfig succeeded on invalid YAML, want error")
 	}
 }
 
 func TestLoadConfigRejectsMissingUpstreams(t *testing.T) {
 	path := writeMainConfig(t, "listen: 127.0.0.1:9000\n")
-	if _, err := loadConfig([]string{"--config", path}); err == nil {
+	if _, _, err := loadConfig([]string{"--config", path}); err == nil {
 		t.Fatal("loadConfig succeeded without upstreams, want error")
 	}
 }
 
 func TestLoadConfigSetOverrides(t *testing.T) {
 	path := writeMainConfig(t, mainTestTwoUpstreams)
-	cfg, err := loadConfig([]string{
+	cfg, _, err := loadConfig([]string{
 		"--config", path,
 		"--set", "listen=127.0.0.1:18080",
 		"--set", "probe.interval=250ms",
@@ -73,7 +73,7 @@ func TestLoadConfigSetOverrides(t *testing.T) {
 
 func TestLoadConfigSetUpstreamsCommaList(t *testing.T) {
 	path := writeMainConfig(t, mainTestTwoUpstreams)
-	cfg, err := loadConfig([]string{"--config", path, "--set", "upstreams=10.0.0.1:8001, 10.0.0.2:8002"})
+	cfg, _, err := loadConfig([]string{"--config", path, "--set", "upstreams=10.0.0.1:8001, 10.0.0.2:8002"})
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestLoadConfigSetUpstreamsCommaList(t *testing.T) {
 
 func TestLoadConfigRejectsUnknownSetKey(t *testing.T) {
 	path := writeMainConfig(t, mainTestTwoUpstreams)
-	if _, err := loadConfig([]string{"--config", path, "--set", "probe.retries=2"}); err == nil {
+	if _, _, err := loadConfig([]string{"--config", path, "--set", "probe.retries=2"}); err == nil {
 		t.Fatal("loadConfig succeeded on unknown override key, want error")
 	}
 }

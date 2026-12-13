@@ -15,7 +15,7 @@ const (
 	StateNormal State = iota
 	// StateSuspect 疑似：连接断开即进入，摘出调度池，数据保留。
 	StateSuspect
-	// StateDead 判死：疑似持续 down_after_s 未重连，决策绕行该节点。
+	// StateDead 判死：疑似持续判死时长（D305）未重连，决策绕行该节点。
 	StateDead
 	// StateHysteresis 滞回：重连后滞回一个心跳周期，期满回正常。
 	StateHysteresis
@@ -131,7 +131,7 @@ func (t *Tracker) Disconnected(node string) {
 	})
 }
 
-// State 返回惰性评估后的节点状态（D51）：疑似超 down_after_s 迁判死，滞回超周期迁正常。
+// State 返回惰性评估后的节点状态（D51）：疑似超判死时长（D305）迁判死，滞回超周期迁正常。
 func (t *Tracker) State(node string) State {
 	t.mu.Lock()
 	defer t.mu.Unlock()

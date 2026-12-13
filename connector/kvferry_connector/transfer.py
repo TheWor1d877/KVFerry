@@ -119,9 +119,9 @@ def _is_retrieve_segment(segment: Any) -> bool:
         return False
 
 
-# 取回分段计时开关（KVFERRY_TRANSFER_TIMING=1）：每块收齐层段后记一条# INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
+# 取回分段计时开关（KVFERRY_CONNECTOR_TRANSFER_TIMING=1）：每块收齐层段后记一条# INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
 # 每块耗时口径排查；缺省关闭，不改变生产日志体积与行为。
-_TRANSFER_TIMING = os.environ.get("KVFERRY_TRANSFER_TIMING", "0") not in ("", "0")
+_TRANSFER_TIMING = os.environ.get("KVFERRY_CONNECTOR_TRANSFER_TIMING", "0") not in ("", "0")
 
 
 def _monotonic_ms() -> int:
@@ -151,10 +151,15 @@ class TransferEngine:
         on_fetch_start: Callable[[str], None] | None = None,
         tick_interval_s: float | None = None,
         direct: Any | None = None,
+        datapath: Any | None = None,
     ) -> None:
         self._storage_addr = storage_addr
         self._transfer_addr = transfer_addr
         self._lookup = lookup
+        # 跨机段块数据面回源（D303）：duck type refetch_all(hashes) -> bool，
+        # 登记期对本机无段的块经本地 storage 自动转远端取回并回写段层；未
+        # 注入时本机无段块按既有失败口径登记拒绝。
+        self._datapath = datapath
         self._cfg = cfg
         self._clock = clock or _monotonic_ms
         self._on_abort = on_abort
@@ -411,6 +416,32 @@ class TransferEngine:
 
         self._registrar(binding)
 
+    @staticmethod
+    def _shift_deadlines(
+        retrieve: list[Any], elapsed_ms: int
+    ) -> list[dict[str, Any]]:
+        """把 retrieve 段期限整体平移 elapsed_ms（D303）：回源耗时补偿。
+
+        段重建为字典形态（_segment_field 兼容读取），保留起始块号、块数、
+        位图版本与动作；期限非正的段照原样转字典。"""
+        shifted: list[dict[str, Any]] = []
+        for segment in retrieve:
+            start = int(_segment_field(segment, "start_block", 0))
+            count = int(_segment_field(segment, "block_count", 0))
+            deadline = int(_segment_field(segment, "deadline_ms", 0))
+            shifted.append(
+                {
+                    "start_block": start,
+                    "block_count": count,
+                    "action": "retrieve",
+                    "deadline_ms": deadline + elapsed_ms if deadline > 0 else 0,
+                    "bitmap_version": int(
+                        _segment_field(segment, "bitmap_version", 0)
+                    ),
+                }
+            )
+        return shifted
+
     def _register_segments(self, binding: Any, segments: Sequence[Any]) -> None:
         """段模式登记（D263、D264、D265）：只登记取回段，期限取段期限。
 
@@ -426,6 +457,8 @@ class TransferEngine:
             return
         scopes: list[_SegmentScope] = []
         entries: list[tuple[str, int, int, int]] = []
+
+        hashes: list[str] = []
         for segment in retrieve:
             start = int(_segment_field(segment, "start_block", 0))
             count = int(_segment_field(segment, "block_count", 0))
@@ -436,6 +469,48 @@ class TransferEngine:
                     f"segment {start}+{count} exceeds block hashes "
                     f"{len(binding.block_hashes)}"
                 )
+            hashes.extend(binding.block_hashes[start : start + count])
+        if not hashes:
+            scheduler.reserve_segments(binding.request_id, (), self._block_bytes)
+            return
+
+        results = self._lookup.lookup(hashes)
+        if len(results) != len(hashes):
+            raise RuntimeError(
+                f"lookup returned {len(results)} entries for {len(hashes)} blocks"
+            )
+        # 跨机段块本机无段时先经数据面回源（D303）：GetBlock 本地 miss 自动
+        # 转远端环取回，回写段层后重新查询，登记与帧面校验复用既有通路
+        # （D200 CRC 不绕过）；回源后仍 miss 的块按既有失败口径拒绝。
+        # 回源与期限平移都在段账构造之前，scope 与入队块期限取平移后口径。
+        missing = [hash for hash, result in zip(hashes, results) if not result.found]
+        if missing and self._datapath is not None:
+            refetch_start = time.monotonic_ns()
+            refetched = self._datapath.refetch_all(missing)
+            if refetched:
+                # 回源耗时补偿进段期限（D303）：回源是跨机取回链路的一段，
+                # D71 期限覆盖整条取回路径——把实测回源耗时平移进各 retrieve
+                # 段期限，避免回源先吃掉期限预算导致装配被期限撤读。
+                elapsed_ms = (time.monotonic_ns() - refetch_start) // 1_000_000
+                if elapsed_ms > 0:
+                    retrieve = self._shift_deadlines(retrieve, elapsed_ms)
+                results = self._lookup.lookup(hashes)
+                if len(results) != len(hashes):
+                    raise RuntimeError(
+                        f"lookup returned {len(results)} entries "
+                        f"for {len(hashes)} blocks"
+                    )
+        for index, result in enumerate(results):
+            if not result.found:
+                raise RuntimeError(
+                    f"block {hashes[index]!r} not found on storage {self._storage_addr}"
+                )
+
+        for segment in retrieve:
+            start = int(_segment_field(segment, "start_block", 0))
+            count = int(_segment_field(segment, "block_count", 0))
+            if count <= 0:
+                continue
             deadline = int(_segment_field(segment, "deadline_ms", 0))
             scope = _SegmentScope(
                 request_id=binding.request_id,
@@ -451,16 +526,6 @@ class TransferEngine:
             scopes.append(scope)
             for seq in range(start, start + count):
                 entries.append((binding.block_hashes[seq], seq, start, count))
-        if not entries:
-            scheduler.reserve_segments(binding.request_id, (), self._block_bytes)
-            return
-
-        hashes = [block_hash for block_hash, _, _, _ in entries]
-        results = self._lookup.lookup(hashes)
-        if len(results) != len(hashes):
-            raise RuntimeError(
-                f"lookup returned {len(results)} entries for {len(hashes)} blocks"
-            )
         offsets: list[int] = []
         direct_accounts: dict[str, _DirectAccount] = {}
         for index, result in enumerate(results):

@@ -14,7 +14,7 @@
 acceptance 段落盘、验收失败写 blockers 非零退出）、跑后清理（M8：/tmp/drillload
 与 pf 日志删除、负载日志句柄关闭、SIGTERM 转 SystemExit）、轮目录归档与同名
 避让（M8：archive/registry.jsonl 用途登记）、restart-loop 子命令按次数删除
-并等 Ready、未 Ready 即非零（M9，stub kubectl/kind 假件）、显存与进程数采集
+并等 Ready、未 Ready 即非零（M9，stub kubectl 与集群命令假件）、显存与进程数采集
 函数解析注入文本（M9）、快照比对容差内外与显存可用性翻转（M9）、生命周期
 彩排经 restart-loop 后回比落 resource_reconcile 段、超容差即终止且不再跑验收
 （M9）、哨兵拉起 argv 注入与拉起失败不阻断（M4）、哨兵命中退出码 2 即
@@ -1108,7 +1108,7 @@ def test_drill_run_sh_syntax():
     assert result.returncode == 0, result.stderr
 
 
-# ---- M9：restart-loop 子命令（shell 层，stub kubectl/kind）----
+# ---- M9：restart-loop 子命令（shell 层，stub kubectl 与集群命令）----
 
 
 def _write_stub(path: Path, content: str) -> Path:

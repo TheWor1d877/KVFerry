@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键拉起脚本（D193、D194）：up 按环境前置检查、kind 集群创建、镜像构建与
+# 一键拉起脚本（D193、D194）：up 按环境前置检查、集群创建、镜像构建与
 # 导入、清单渲染、apply、就绪等待的顺序拉起四组件；down 删除目标集群；
 # check 渲染 deploy/overlays/mock 与 deploy/overlays/real 并校验资源齐备与
 # 镜像标签一致，不访问集群。GPU 机器（有 nvidia-smi）上，up 创建集群用带
@@ -11,9 +11,10 @@
 # 任一阶段失败，2 参数非法（D193）。重复执行 up 按复用处理（D194）。
 #
 # 用法：bash scripts/cluster.sh up|down|check [--cluster <名称>]
-# 集群名缺省 kvferry-dev；kind 节点镜像可用环境变量 KIND_NODE_IMAGE 覆盖
+# 集群名缺省 kvferry-dev；集群节点镜像可用环境变量 KVFERRY_CLUSTER_NODE_IMAGE 覆盖
 # （拉取加速由 docker daemon 的 registry-mirrors 处理，脚本不写镜像站域名）；
-# GPU 口径的节点镜像缺省 kindest/node-gpu:v1.37.0，KIND_NODE_IMAGE 仍优先。
+# GPU 口径的节点镜像缺省 kindest/node-gpu:v1.37.0，KVFERRY_CLUSTER_NODE_IMAGE 仍优先；
+# 导入镜像的临时目录可用 KVFERRY_CLUSTER_TMPDIR 覆盖，缺省 /var/tmp/kind-load。
 set -euo pipefail
 
 CLUSTER_NAME="kvferry-dev"
@@ -37,8 +38,15 @@ GPU_WAIT_TIMEOUT_S=120
 # 占用（D193）。
 HOST_PORTS=(9000 9100 9102 9200 9201)
 # docker 数据根所在盘可用空间阈值（GiB），取 4.4 手册「建议可用量不低于
-# 20 GiB」，可用 KVFERRY_DOCKER_DISK_MIN_GIB 覆盖。
-DOCKER_DISK_MIN_GIB="${KVFERRY_DOCKER_DISK_MIN_GIB:-20}"
+# 20 GiB」，可用 KVFERRY_CLUSTER_DOCKER_DISK_MIN_GIB 覆盖。
+DOCKER_DISK_MIN_GIB="${KVFERRY_CLUSTER_DOCKER_DISK_MIN_GIB:-20}"
+# 导入镜像的临时目录：kind load docker-image 先把镜像存成 tar，落点在
+# TMPDIR。宿主机 /tmp 是 systemd tmp.mount 的 tmpfs，缺省 size=50% 内存，
+# 大镜像装不下（实测 vLLM 底座 25.9 GiB）。缺省放 /var/tmp/kind-load，与根盘
+# 同为持久盘，可用 KVFERRY_CLUSTER_TMPDIR 覆盖。
+KIND_TMPDIR="${KVFERRY_CLUSTER_TMPDIR:-/var/tmp/kind-load}"
+export TMPDIR="$KIND_TMPDIR"
+mkdir -p "$TMPDIR" || true
 
 KIND_CONFIG_TMP=""
 RENDER_TMP=""
@@ -103,10 +111,10 @@ has_host_gpu() {
   command -v nvidia-smi >/dev/null 2>&1
 }
 
-# cost_table_src_dir 输出表库源目录：取环境变量 KVFERRY_COST_TABLE_SRC，
+# cost_table_src_dir 输出表库源目录：取环境变量 KVFERRY_CLUSTER_COST_TABLE_SRC，
 # 缺省 ~/kvferry-bench/data/tables，与 seed_cost_tables 及决策装载同源（D208）。
 cost_table_src_dir() {
-  echo "${KVFERRY_COST_TABLE_SRC:-$HOME/kvferry-bench/data/tables}"
+  echo "${KVFERRY_CLUSTER_COST_TABLE_SRC:-$HOME/kvferry-bench/data/tables}"
 }
 
 # latest_cost_table_version 输出表库源下字典序最新的版本目录名，无可用版本
@@ -151,14 +159,14 @@ free_gib_at() { # free_gib_at <路径>
   df -Pk "$path" 2>/dev/null | awk 'NR == 2 {printf "%d", $4 / 1024 / 1024}'
 }
 
-# target_cluster_exists 判断目标 kind 集群是否已存在，复用场景据此跳过端口
+# target_cluster_exists 判断目标集群是否已存在，复用场景据此跳过端口
 # 占用检查（集群自身的 hostNetwork 存储会持有目标端口，D194）。
 target_cluster_exists() {
   kind get clusters 2>/dev/null | grep -qx "$CLUSTER_NAME"
 }
 
 # stage_prereqs 拉起前硬检查（D193），逐项收集全部失败后一次性列出并以退出
-# 码 1 结束，集群与清单不发生任何变化。硬项：kind/kubectl/docker 可执行且
+# 码 1 结束，集群与清单不发生任何变化。硬项：kubectl 与 docker 等外部命令可执行且
 # docker 守护进程可用（docker info）；目标端口空闲（复用已有集群时端口由
 # 集群自身持有，跳过占用检查，D194）；docker 数据根所在盘可用空间达 20 GiB
 # 阈值（4.4 手册）；表库源目录及其版本目录存在——缺表在此阻断，不让决策
@@ -237,11 +245,11 @@ stage_cluster() {
       die_stage "集群创建" "docker 默认 runtime 为 ${default_runtime:-未知}，GPU 口径要求 nvidia（宿主机一次性前置：sudo nvidia-ctk runtime configure --runtime=docker；/etc/docker/daemon.json 加 \"default-runtime\": \"nvidia\"；sudo systemctl restart docker）"
     fi
   fi
-  # 节点镜像选择（D223）：KIND_NODE_IMAGE 仍优先；GPU 机器缺省用带 container
+  # 节点镜像选择（D223）：KVFERRY_CLUSTER_NODE_IMAGE 仍优先；GPU 机器缺省用带 container
   # toolkit 的节点镜像，本地缺失时经 deb 缓存目录构建。
   local node_image=""
-  if [ -n "${KIND_NODE_IMAGE:-}" ]; then
-    node_image="$KIND_NODE_IMAGE"
+  if [ -n "${KVFERRY_CLUSTER_NODE_IMAGE:-}" ]; then
+    node_image="$KVFERRY_CLUSTER_NODE_IMAGE"
   elif has_host_gpu; then
     node_image="$KIND_NODE_GPU_IMAGE"
     ensure_gpu_node_image
@@ -249,9 +257,9 @@ stage_cluster() {
   KIND_CONFIG_TMP="$(mktemp)"
   # 真副本模型目录（D219）：模型由部署前置步骤在宿主机预置（modelscope
   # 下载到 ~/models/qwen3-1.7b），创建集群时以 extraMounts 只读挂进每个
-  # kind 节点，容器内路径 /models/qwen3-1.7b。源目录缺失时不写挂载并提示；
+  # 集群节点，容器内路径 /models/qwen3-1.7b。源目录缺失时不写挂载并提示；
   # 节点内缺失由 StatefulSet 的 check-model initContainer 显式失败。
-  local model_src="${KVFERRY_MODEL_SRC:-$HOME/models}"
+  local model_src="${KVFERRY_CLUSTER_MODEL_SRC:-$HOME/models}"
   local model_dir="$model_src/qwen3-1.7b"
   local node_role
   {
@@ -457,9 +465,9 @@ EOF
     || die_stage "GPU 装置" "docker build $DEVICE_PLUGIN_IMAGE 失败"
 }
 
-# prepare_data_dirs 在每个 kind 节点建存储数据目录并属主改为容器内运行用户
+# prepare_data_dirs 在每个集群节点建存储数据目录并属主改为容器内运行用户
 # （uid 10001）：存储节点 hostPath 挂 /var/lib/kvferry（D55），kubelet 以 root
-# 建 DirectoryOrCreate 目录后容器内非 root 用户不可写，kind 开发集群按此预备
+# 建 DirectoryOrCreate 目录后容器内非 root 用户不可写，开发集群按此预备
 # 运行时目录；mkdir 与 chown 都幂等，重复执行无害（D194）。目录预备后执行
 # 表库种子（D208）。
 prepare_data_dirs() {
@@ -473,9 +481,9 @@ prepare_data_dirs() {
   seed_cost_tables
 }
 
-# seed_cost_tables 把宿主机表库源的最新版本目录复制进每个 kind 节点的
+# seed_cost_tables 把宿主机表库源的最新版本目录复制进每个集群节点的
 # /var/lib/kvferry/tables，决策 Pod 经 hostPath 挂载（D208）：表源路径取环境
-# 变量 KVFERRY_COST_TABLE_SRC，缺省 ~/kvferry-bench/data/tables；版本目录取
+# 变量 KVFERRY_CLUSTER_COST_TABLE_SRC，缺省 ~/kvferry-bench/data/tables；版本目录取
 # 字典序最新，与决策装载口径一致（D30）。表源存在性已在 stage_prereqs 拉起
 # 前阻断，这里再取到空版本即按异常处理，不静默跳过。复制前清空同名版本目录，
 # 重复执行幂等（D194）。
@@ -522,15 +530,15 @@ stage_images() {
   # 真副本引擎镜像（D222）：官方 vLLM 底座加 connector wheel 安装（R134），
   # tag 取 real overlay images 块的 newTag，与四组件同构建导入路径。底座与
   # initContainer（check-model、render-config）都引官方名，官方名本地缺失时
-  # 经 KVFERRY_VLLM_BASE 指定的镜像代理源 tag 补齐；底座镜像同样导入节点，
+  # 经 KVFERRY_CLUSTER_VLLM_BASE 指定的镜像代理源 tag 补齐；底座镜像同样导入节点，
   # initContainer 不依赖外网拉取。
   local rtag rimage vllm_base
   vllm_base="vllm/vllm-openai:v0.34.0"
   if ! docker image inspect "$vllm_base" >/dev/null 2>&1; then
-    [ -n "${KVFERRY_VLLM_BASE:-}" ] \
-      || die_stage "镜像构建与导入" "缺底座镜像 $vllm_base：宿主机先经镜像代理拉取后设 KVFERRY_VLLM_BASE=<代理镜像名> 重跑，或自行 tag 为官方名"
-    docker tag "$KVFERRY_VLLM_BASE" "$vllm_base" \
-      || die_stage "镜像构建与导入" "底座镜像 $KVFERRY_VLLM_BASE tag 为 $vllm_base 失败"
+    [ -n "${KVFERRY_CLUSTER_VLLM_BASE:-}" ] \
+      || die_stage "镜像构建与导入" "缺底座镜像 $vllm_base：宿主机先经镜像代理拉取后设 KVFERRY_CLUSTER_VLLM_BASE=<代理镜像名> 重跑，或自行 tag 为官方名"
+    docker tag "$KVFERRY_CLUSTER_VLLM_BASE" "$vllm_base" \
+      || die_stage "镜像构建与导入" "底座镜像 $KVFERRY_CLUSTER_VLLM_BASE tag 为 $vllm_base 失败"
   fi
   rtag="$(read_new_tag "$REPO_ROOT/deploy/overlays/real/kustomization.yaml" "$IMAGE_PREFIX/kvferry-replica")"
   [ -n "$rtag" ] || die_stage "镜像构建与导入" "real overlay 缺 $IMAGE_PREFIX/kvferry-replica 的 newTag"
@@ -538,9 +546,16 @@ stage_images() {
   echo "cluster: 构建镜像 $rimage"
   docker build -q -f "$REPO_ROOT/deploy/Dockerfile.replica" -t "$rimage" "$REPO_ROOT" >/dev/null \
     || die_stage "镜像构建与导入" "docker build $REPO_ROOT/deploy/Dockerfile.replica 失败"
-  kind load docker-image "$rimage" --name "$CLUSTER_NAME" >/dev/null \
+  # 真副本两个大镜像（各 25.9GB）只灌引擎节点：真副本 StatefulSet 只调度在
+  # kvferry.io/storage=local 节点，三节点灌一轮浪费 ~100GB 磁盘与分钟级导入。
+  local engine_node
+  engine_node="$(kubectl get nodes -l kvferry.io/storage=local \
+    -o jsonpath='{.items[0].metadata.name}')" \
+    || die_stage "镜像构建与导入" "读取 storage=local 引擎节点失败"
+  [ -n "$engine_node" ] || die_stage "镜像构建与导入" "未找到 storage=local 引擎节点"
+  kind load docker-image "$rimage" --name "$CLUSTER_NAME" --nodes "$engine_node" >/dev/null \
     || die_stage "镜像构建与导入" "kind load $rimage 失败"
-  kind load docker-image "$vllm_base" --name "$CLUSTER_NAME" >/dev/null \
+  kind load docker-image "$vllm_base" --name "$CLUSTER_NAME" --nodes "$engine_node" >/dev/null \
     || die_stage "镜像构建与导入" "kind load 底座 $vllm_base 失败"
 }
 
@@ -610,6 +625,22 @@ check_resource() { # check_resource <渲染文件> <kind> <name>
   ' "$1"
 }
 
+# check_resource_prefix 判渲染产物里指定 kind 与名字前缀的资源齐备（D193），
+# 供 configMapGenerator 生成的内容哈希后缀名使用。
+check_resource_prefix() { # check_resource_prefix <渲染文件> <kind> <name前缀>
+  awk -v kind="$2" -v prefix="$3" '
+    BEGIN { ok = 0; ink = 0 }
+    /^[[:space:]]*-?[[:space:]]*(apiVersion|kind):/ {
+      if ($0 ~ /kind:/) { ink = ($0 ~ ("kind:[[:space:]]*" kind "$")) }
+    }
+    ink && /^[[:space:]]*name:[[:space:]]*/ {
+      n = $0; sub(/^[[:space:]]*name:[[:space:]]*/, "", n)
+      if (n ~ ("^" prefix)) { ok = 1; exit }
+    }
+    END { exit !ok }
+  ' "$1"
+}
+
 # stage_check 渲染 overlay 并校验资源齐备与镜像标签一致，不访问集群（D193、
 # D222）：先校验 mock 四组件，再渲染 real overlay 校验真副本资源；校验失败
 # 以退出码 1 结束。
@@ -630,11 +661,15 @@ DaemonSet	kvferry-storage-remote
 Service	kvferry-gateway
 Service	kvferry-decision
 Service	kvferry-replica-mock
-ConfigMap	kvferry-gateway-config
-ConfigMap	kvferry-storage-local
-ConfigMap	kvferry-storage-remote
 ConfigMap	kvferry-replica-mock-config
 EOF
+  # 集群段五段 ConfigMap（D193、D307）：configMapGenerator 名字带内容哈希
+  # 后缀，按前缀校验齐备；storage 拆 env 段与 files 段，两段分别校验。
+  local seg
+  for seg in nodes storage storage-files decision gateway; do
+    check_resource_prefix "$RENDER_TMP" ConfigMap "kvferry-cluster-$seg-" \
+      || die_stage "check 渲染" "渲染产物缺集群段 ConfigMap kvferry-cluster-$seg"
+  done
   # 镜像标签一致（D197）：渲染产物中四组件镜像的 tag 必须唯一。
   local tags
   tags="$(grep -o 'image: '"$IMAGE_PREFIX"'/[^[:space:]]*' "$RENDER_TMP" \

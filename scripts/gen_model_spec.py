@@ -2,9 +2,9 @@
 """模型 KV 口径生成器：从模型 config.json 或显式结构参数推算 KV 口径，输出三件套。
 
 三件套：存储节点 spec-file JSON、决策 FORM 环境变量、connector 写块通路七键
-环境变量。--format configmap 输出可直接 kubectl apply 的 save-env ConfigMap
-（deploy/overlays/real/save-env-configmap.yaml 由本命令生成）。无网络依赖，
-纯标准库实现，本地缓存的 config.json 与手工参数两种输入都能离线运行。
+环境变量。--format configmap 输出可直接 kubectl apply 的写块通路七键 ConfigMap
+（引擎容器 envFrom 注入形态）。无网络依赖，纯标准库实现，本地缓存的 config.json
+与手工参数两种输入都能离线运行。
 
 算式：bytes_per_token = num_key_value_heads × head_dim × dtype 字节数 × 2
 （K 与 V 各一份）× num_hidden_layers，block_bytes = bytes_per_token ×
@@ -44,14 +44,29 @@ FORM_BYTES_PER_TOKEN_ENV = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"
 FORM_KV_PRECISION_ENV = "KVFERRY_DECISION_FORM_KV_PRECISION"
 FORM_ALIGNMENT_PAD_ENV = "KVFERRY_DECISION_FORM_ALIGNMENT_PAD"
 
+# 站点键一致性校验的 decision 段键集（D305、D306 落点）：表库根、决策记录与三张
+# 事件表落盘路径、直连定档声明，base 与 mock 两份 decision 段逐键同值。
+SITE_ENV_KEYS = (
+    "KVFERRY_COST_TABLE_ROOT",
+    "KVFERRY_DECISION_RECORD_PATH",
+    "KVFERRY_DECISION_FALLBACK_EVENT_PATH",
+    "KVFERRY_DECISION_PROMISE_EVENT_PATH",
+    "KVFERRY_DECISION_RETENTION_EVENT_PATH",
+    "KVFERRY_DECISION_DIRECT_MODE",
+)
+
 # 部署清单口径校验（--verify-deploy）的缺省模型：真副本集群部署引擎模型，
 # 与 deploy/ 下七处落点的生成口径同源。
 DEFAULT_DEPLOY_MODEL = "Qwen/Qwen3-1.7B"
 
-# --verify-deploy 的落点数：local 存储 spec、remote 存储 spec、real 决策
-# FORM、real save-env 七键、real 引擎 configmap、mock 副本 configmap、
-# mock 决策 FORM。
-DEPLOY_VERIFY_TARGET_COUNT = 7
+# --verify-deploy 的落点数：口径四项落在 base 集群段 storage 的 spec.json、
+# base 与 real 的写块通路五键、base 与 mock 集群段 decision 的 FORM 四键、mock
+# 副本 configmap 的块字节；站点键一致性落在 base 与 mock 的 decision 段（表库根、
+# 事件落盘路径、直连定档声明）、real 的引擎表库根、三份网关段 config.yaml 的
+# drill.events_path、存储两角色模板的 auth_tokens_file、引擎
+# kv-transfer-config.json 的直连开关与 storage_token、两个 decision-patch 的
+# 管理端点 Secret 名。
+DEPLOY_VERIFY_TARGET_COUNT = 14
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -231,7 +246,7 @@ def save_env_lines(spec: dict[str, object]) -> list[str]:
 
 
 CONFIGMAP_HEADER_TEMPLATE = (
-    "# 真副本写块通路七键（D143、D221）：ConfigMap 键名即容器环境变量名，经\n"
+    "# 写块通路七键（D143、D221）：ConfigMap 键名即容器环境变量名，经\n"
     "# envFrom 注入引擎容器；connector 侧解析键名与键集见\n"
     "# connector/kvferry_connector/config.py 的 SAVE_ENV_KEYS 与 upstream 的\n"
     "# _SAVE_CFG_KEYS，两处同键集。本文件是生成物，生成命令：\n"
@@ -244,9 +259,8 @@ CONFIGMAP_HEADER_TEMPLATE = (
 
 
 def render_configmap(spec: dict[str, object], name: str, namespace: str) -> str:
-    """渲染 save-env ConfigMap YAML 完整文件（含注释头）：kubectl apply 即注入
-    引擎容器七键，仓库 deploy/overlays/real/save-env-configmap.yaml 即本函数
-    对部署引擎模型的产出。"""
+    """渲染写块通路七键 ConfigMap YAML 完整文件（含注释头）：kubectl apply 后
+    经 envFrom 注入引擎容器七键。"""
     header = CONFIGMAP_HEADER_TEMPLATE.format(
         block_bytes=spec["block_bytes"],
         precision=spec["precision"],
@@ -306,105 +320,133 @@ def _single_match(
     return found[0]
 
 
+def _env_key_values(text: str) -> dict[str, str]:
+    """解析 KEY=value 行文本（envs 生成器输入形态）为键值字典，忽略注释与空行。"""
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, value = stripped.partition("=")
+        if sep:
+            found[key.strip()] = value
+    return found
+
+
 def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]:
     """比对仓库部署清单的口径数字与推算值，返回差异描述列表（空列表为一致）。
 
-    落点七处：local 与 remote 两份存储清单内嵌 spec.json 四项、real 与 mock
-    两个 overlay 各自决策 patch 的 FORM 四键（CHUNKED 是形态开关，不在口径
-    校验范围）、real overlay save-env ConfigMap 的七键、real overlay 引擎
-    ConfigMap 的 block_bytes、mock overlay 副本 ConfigMap 的 block_bytes。
-    文件缺失或键匹配异常都记差异，不静默跳过。
+    口径四项落点：base 集群段 storage 的 spec.json 四项与写块通路五键、base 与
+    real 集群段 storage 的写块通路五键、base 与 mock 集群段 decision 的 FORM
+    四键（CHUNKED 是形态开关，不在口径校验范围）、mock overlay 副本 ConfigMap
+    的 block_bytes。站点键一致性落点：base 与 mock decision 段的表库根、事件
+    落盘路径与直连定档声明同值且声明取 disabled，real 引擎表库根与决策侧同值，
+    三份网关段 config.yaml 的 drill.events_path 键在位，存储两角色模板的
+    auth_tokens_file 同值，引擎 kv-transfer-config.json 的直连开关写 false 且
+    storage_token 键在位，两个 decision-patch 引同一管理端点 Secret。文件缺失
+    或键匹配异常都记差异，不静默跳过。
     """
     diffs: list[str] = []
     block_bytes = int(spec["block_bytes"])
     bytes_per_token = int(spec["bytes_per_token"])
     precision = str(spec["precision"])
     alignment_pad = int(spec["alignment_pad"])
+    spec_expect = {
+        "block_bytes": str(block_bytes),
+        "kv_precision": precision,
+        "bytes_per_token": str(bytes_per_token),
+        "alignment_pad": str(alignment_pad),
+    }
+    save_env_expect = {
+        KV_SPEC_BLOCK_BYTES_ENV: str(block_bytes),
+        KV_SPEC_PRECISION_ENV: precision,
+        KV_SPEC_BYTES_PER_TOKEN_ENV: str(bytes_per_token),
+        KV_SPEC_ALIGNMENT_PAD_ENV: str(alignment_pad),
+        PUT_KV_TIMEOUT_ENV: str(DEFAULT_TIMEOUT_MS),
+    }
+    form_expect = {
+        FORM_BLOCK_BYTES_ENV: str(block_bytes),
+        FORM_BYTES_PER_TOKEN_ENV: str(bytes_per_token),
+        FORM_KV_PRECISION_ENV: precision,
+        FORM_ALIGNMENT_PAD_ENV: str(alignment_pad),
+    }
 
-    for rel in ("storage-local-daemonset.yaml", "storage-remote-daemonset.yaml"):
-        path = deploy_dir / rel
-        text = _read_text(path, diffs)
-        if text is None:
-            continue
-        for key, expected in (
-            ("block_bytes", block_bytes),
-            ("bytes_per_token", bytes_per_token),
-        ):
-            raw = _single_match(
-                rf'"{key}":\s*(\d+)', text, path, f"spec.json 的 {key}", diffs
-            )
-            if raw is not None and int(raw) != expected:
-                diffs.append(f"{path}: spec.json 的 {key} 为 {raw}，期望 {expected}")
-        for key, expected in (
-            ("kv_precision", precision),
-            ("alignment_pad", alignment_pad),
-        ):
-            raw = _single_match(
-                rf'"{key}":\s*"?([^"\s]+)"?',
-                text,
-                path,
-                f"spec.json 的 {key}",
-                diffs,
-            )
-            if raw is not None and str(raw) != str(expected):
-                diffs.append(f"{path}: spec.json 的 {key} 为 {raw}，期望 {expected}")
-
-    # real 与 mock 两个 overlay 各持一份决策 patch，FORM 键同口径。
-    for rel_parts in (
-        ("overlays", "real", "decision-patch.yaml"),
-        ("overlays", "mock", "decision-patch.yaml"),
+    # base 与 mock 两份 decision 段键文件：real 的 decision 段生成器引用 base
+    # 文件，单写点在 base；FORM 键同口径，表库根、事件落盘路径与直连定档声明
+    # 以 base 为基准逐键比对同值（D305 落点、D306 落点）。
+    site_benchmark: dict[str, str] = {}
+    for index, rel_parts in enumerate(
+        (
+            ("cluster", "decision.env"),
+            ("overlays", "mock", "cluster", "decision.env"),
+        )
     ):
         path = deploy_dir.joinpath(*rel_parts)
         text = _read_text(path, diffs)
         if text is None:
             continue
-        for env_name, expected in (
-            (FORM_BLOCK_BYTES_ENV, block_bytes),
-            (FORM_BYTES_PER_TOKEN_ENV, bytes_per_token),
-            (FORM_KV_PRECISION_ENV, precision),
-            (FORM_ALIGNMENT_PAD_ENV, alignment_pad),
-        ):
-            raw = _single_match(
-                rf"name: {env_name}\n\s*value:\s*\"?([^\"\s]+)",
-                text,
-                path,
-                env_name,
-                diffs,
-            )
-            if raw is None:
-                continue
-            if str(raw) != str(expected):
-                diffs.append(f"{path}: {env_name} 为 {raw}，期望 {expected}")
-
-    path = deploy_dir / "overlays" / "real" / "save-env-configmap.yaml"
-    text = _read_text(path, diffs)
-    if text is not None:
-        found = dict(
-            re.findall(r'^  (KVFERRY_[A-Z_]+): "(.+)"$', text, flags=re.MULTILINE)
-        )
-        for line in save_env_lines(spec):
-            env_name, expected = line.split("=", 1)
+        found = _env_key_values(text)
+        for env_name, expected in form_expect.items():
             actual = found.get(env_name)
             if actual is None:
                 diffs.append(f"{path}: 缺少键 {env_name}")
             elif actual != expected:
                 diffs.append(f"{path}: {env_name} 为 {actual}，期望 {expected}")
+        for env_name in SITE_ENV_KEYS:
+            actual = found.get(env_name)
+            if actual is None:
+                diffs.append(f"{path}: 缺少键 {env_name}")
+            elif index == 0:
+                site_benchmark[env_name] = actual
+            elif site_benchmark.get(env_name) != actual:
+                diffs.append(
+                    f"{path}: {env_name} 为 {actual}，期望 {site_benchmark.get(env_name)}"
+                )
+    # 直连定档部署口径（D306）：决策侧声明取 disabled，三侧部署取值全关。
+    declared = site_benchmark.get("KVFERRY_DECISION_DIRECT_MODE")
+    if declared is not None and declared != "disabled":
+        diffs.append(
+            "cluster/decision.env: KVFERRY_DECISION_DIRECT_MODE 为 "
+            f"{declared}，期望 disabled"
+        )
 
-    path = deploy_dir / "overlays" / "real" / "engine-configmap.yaml"
+    # base 集群段 storage 的 spec.json：本地与远端两角色渲染共用同一写点。
+    path = deploy_dir / "cluster" / "storage" / "spec.json"
     text = _read_text(path, diffs)
     if text is not None:
-        raw = _single_match(
-            r"^\s*block_bytes:\s*(\d+)\s*$",
-            text,
-            path,
-            "config.yaml 的 block_bytes",
-            diffs,
-            flags=re.MULTILINE,
+        found = dict(
+            re.findall(r'"([a-z_]+)":\s*"?([^"\s,]+)"?', text, flags=re.MULTILINE)
         )
-        if raw is not None and int(raw) != block_bytes:
-            diffs.append(
-                f"{path}: config.yaml 的 block_bytes 为 {raw}，期望 {block_bytes}"
+        for key, expected in spec_expect.items():
+            actual = found.get(key)
+            if actual is None:
+                diffs.append(f"{path}: 缺少键 {key}")
+            elif actual != expected:
+                diffs.append(f"{path}: spec.json 的 {key} 为 {actual}，期望 {expected}")
+
+    # base 与 real 两份写块通路键文件：mock 的 storage 段生成器引用 base 文件，
+    # 单写点在 base；real 追加引擎三键，口径五键同校验，引擎表库根与决策侧
+    # 基准同值（D305 落点）。
+    for rel_parts in (
+        ("cluster", "storage", "save-env.env"),
+        ("overlays", "real", "cluster", "storage", "save-env.env"),
+    ):
+        path = deploy_dir.joinpath(*rel_parts)
+        text = _read_text(path, diffs)
+        if text is None:
+            continue
+        found = _env_key_values(text)
+        expected_envs = dict(save_env_expect)
+        if "overlays" in rel_parts:
+            expected_envs["KVFERRY_CONNECTOR_COST_TABLE_ROOT"] = site_benchmark.get(
+                "KVFERRY_COST_TABLE_ROOT"
             )
+        for env_name, expected in expected_envs.items():
+            actual = found.get(env_name)
+            if actual is None:
+                diffs.append(f"{path}: 缺少键 {env_name}")
+            elif expected is not None and actual != expected:
+                diffs.append(f"{path}: {env_name} 为 {actual}，期望 {expected}")
 
     path = deploy_dir / "overlays" / "mock" / "replica-mock-configmap.yaml"
     text = _read_text(path, diffs)
@@ -420,6 +462,81 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
         if raw is not None and int(raw) != block_bytes:
             diffs.append(
                 f"{path}: config.yaml 的 block_bytes 为 {raw}，期望 {block_bytes}"
+            )
+
+    # 三份网关段 config.yaml 的 drill.events_path 键在位（D204 落点）；值随装置
+    # 形态不同，不比同值。
+    for rel_parts in (
+        ("cluster", "gateway", "config.yaml"),
+        ("overlays", "mock", "cluster", "gateway", "config.yaml"),
+        ("overlays", "real", "cluster", "gateway", "config.yaml"),
+    ):
+        path = deploy_dir.joinpath(*rel_parts)
+        text = _read_text(path, diffs)
+        if text is None:
+            continue
+        if not re.search(r"^\s*events_path:\s*\S+", text, flags=re.MULTILINE):
+            diffs.append(f"{path}: 缺少 drill.events_path 键")
+
+    # 存储两角色模板的 token 白名单文件路径同值（D283 落点）：token 值走
+    # Secret，配置面唯一写点是模板键。
+    auth_tokens_file = None
+    for name in ("config-local.yaml", "config-remote.yaml"):
+        path = deploy_dir / "cluster" / "storage" / name
+        text = _read_text(path, diffs)
+        if text is None:
+            continue
+        found = re.search(r"^auth_tokens_file:\s*(\S+)\s*$", text, flags=re.MULTILINE)
+        if not found:
+            diffs.append(f"{path}: 缺少 auth_tokens_file 键")
+            continue
+        if auth_tokens_file is None:
+            auth_tokens_file = found.group(1)
+        elif auth_tokens_file != found.group(1):
+            diffs.append(
+                f"{path}: auth_tokens_file 为 {found.group(1)}，期望 {auth_tokens_file}"
+            )
+
+    # 引擎 kv-transfer-config.json（D306、D283 落点）：直连开关写 false，
+    # storage_token 键在位（空值合法，部署经 Secret 回填）。
+    path = (
+        deploy_dir
+        / "overlays"
+        / "real"
+        / "cluster"
+        / "storage"
+        / "kv-transfer-config.json"
+    )
+    text = _read_text(path, diffs)
+    if text is not None:
+        found = dict(re.findall(r'"([a-z_]+)":\s*("[^"]*"|[^,\s}]+)', text))
+        direct = found.get("direct_read_enabled", "").strip('"')
+        if "direct_read_enabled" not in found:
+            diffs.append(f"{path}: 缺少键 direct_read_enabled")
+        elif direct != "false":
+            diffs.append(
+                f"{path}: direct_read_enabled 为 {found['direct_read_enabled']}，期望 false"
+            )
+        if "storage_token" not in found:
+            diffs.append(f"{path}: 缺少键 storage_token")
+
+    # 决策管理端点 token 的 Secret 引用（D286 落点）：两个 overlay patch 引
+    # 同一 Secret 名，token 值在 Secret 里。
+    admin_secret = None
+    for target in ("mock", "real"):
+        path = deploy_dir / "overlays" / target / "decision-patch.yaml"
+        text = _read_text(path, diffs)
+        if text is None:
+            continue
+        found = re.search(r"secretKeyRef:\s*\n\s+name:\s*(\S+)", text)
+        if not found:
+            diffs.append(f"{path}: 缺少 secretKeyRef name")
+            continue
+        if admin_secret is None:
+            admin_secret = found.group(1)
+        elif admin_secret != found.group(1):
+            diffs.append(
+                f"{path}: secretKeyRef name 为 {found.group(1)}，期望 {admin_secret}"
             )
 
     return diffs
@@ -466,7 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="json",
         help=(
             "输出形态：json 为三件套文本，spec-file 为存储节点 spec JSON 单段，"
-            "configmap 为可直接 apply 的 save-env ConfigMap"
+            "configmap 为可直接 apply 的写块通路七键 ConfigMap"
         ),
     )
     parser.add_argument(

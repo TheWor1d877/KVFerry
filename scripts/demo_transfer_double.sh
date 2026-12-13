@@ -97,6 +97,8 @@ JSON
 
 cat > "$RES_DIR/config-a.yaml" <<EOF
 node_id: storage-node-a
+role: remote
+members: ["127.0.0.1:$GRPC_A"]
 decision_endpoint: 127.0.0.1:1
 data_dir: $RES_DIR/data-a
 capacity_bytes: 268435456
@@ -111,6 +113,8 @@ EOF
 
 cat > "$RES_DIR/config-b.yaml" <<EOF
 node_id: storage-node-b
+role: remote
+members: ["127.0.0.1:$GRPC_B"]
 decision_endpoint: 127.0.0.1:1
 data_dir: $RES_DIR/data-b
 capacity_bytes: 268435456

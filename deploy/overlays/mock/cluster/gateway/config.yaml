@@ -1,0 +1,12 @@
+# 网关配置 overlay 覆盖（D202、D204、D21）：探针周期与失败阈值显式化（mock
+# 装置显式值），检测延迟等于周期乘阈值；drill.events_path 是网关启动必填键，
+# 值取容器内可写路径；upstreams 不在此写值，由本 overlay 的 cluster/nodes.env
+# 经 --set upstreams 注入（D211 per-Pod 地址）。
+listen: :9000
+probe:
+  interval: 500ms
+  threshold: 3
+  timeout: 1s
+  path: /health
+drill:
+  events_path: /tmp/kvferry-gateway-drill-events.jsonl

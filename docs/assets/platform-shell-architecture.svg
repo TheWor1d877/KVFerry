@@ -76,7 +76,7 @@
     <text x="836" y="138" class="t">mock 引擎副本</text>
     <text x="836" y="168" class="b">kustomize overlay 可叠加</text>
     <text x="836" y="192" class="b">kubectl kustomize overlays/mock 一条命令拉起</text>
-    <text x="836" y="216" class="b">kind 集群跑四组件 TCP 全流程</text>
+    <text x="836" y="216" class="b">集群跑四组件 TCP 全流程</text>
     <text x="836" y="272" class="s">覆盖摘除 · 改路 · 演练语义</text>
   </g>
   <g>
@@ -84,7 +84,7 @@
     <text x="1191" y="138" class="t">真 vLLM 副本</text>
     <text x="1191" y="168" class="b">清单不进仓库</text>
     <text x="1191" y="192" class="b">走发布验收的手动验证通道</text>
-    <text x="1191" y="216" class="b">多进程 e2e 与 GPU kind 发版验收共用</text>
+    <text x="1191" y="216" class="b">多进程 e2e 与 GPU 发版验收共用</text>
     <text x="1191" y="272" class="s">GPU 透传配置只在发版验收执行</text>
   </g>
 
@@ -135,7 +135,7 @@
   <!-- 区⑤ 集群底座 -->
   <g>
     <rect x="56" y="724" width="706" height="100" rx="10" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.2"/>
-    <text x="72" y="752" class="t">k8s / kind 集群</text>
+    <text x="72" y="752" class="t">k8s 集群</text>
     <text x="72" y="780" class="b">集群底座承载网关 · 决策服务 · 存储工作负载三类组件清单</text>
     <text x="72" y="804" class="s">GPU 透传按固定顺序配置 · 只在发版验收口径执行</text>
   </g>

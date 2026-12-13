@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -115,6 +116,21 @@ func run(args []string) int {
 		adminAuthToken = os.Getenv("KVFERRY_DECISION_ADMIN_TOKEN")
 	}
 
+	// 配置来源条目收集（/admin/config 与启动打点共用）：flag 显式传值记 L1，
+	// 环境变量设置记 L3，未配置记 L0 代码缺省；admin token 类值脱敏。
+	visitedFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visitedFlags[f.Name] = true })
+	entries := buildConfigEntries(visitedFlags, decisionFlagValues{
+		listen:            *listen,
+		adminListen:       *adminListen,
+		adminToken:        *adminToken,
+		nodes:             *nodes,
+		sinkAddr:          *sinkAddr,
+		queryTimeoutMs:    *queryTimeout,
+		keepaliveTimeS:    *keepaliveTimeS,
+		keepaliveTimeoutS: *keepaliveTimeoutS,
+	}, adminAuthToken, os.Getenv)
+
 	log := telemetry.New()
 	ix := index.New()
 
@@ -125,8 +141,8 @@ func run(args []string) int {
 	// （D49、R32）。名单即登记节点集合；名单外节点经心跳 resync 分支 Enqueue 纳入接收集合（D47）。
 	rb := index.StartRebuild(ix, parseNodes(*nodes), log)
 
-	// 失联四态状态机（D51）：判死时长与滞回周期取部署缺省 30 秒（D42 的 down_after_s
-	// 与 heartbeat_interval_s 缺省值），判定来源是 StorageReporter 服务端对流断开的观测。
+	// 失联四态状态机（D51）：判死时长与滞回周期在决策进程内固定 30 秒（D305），
+	// 判定来源是 StorageReporter 服务端对流断开的观测。
 	tracker := health.NewTracker(30*time.Second, 30*time.Second, log)
 
 	// costtable 装载（D30、D36）：表库根与声明版本经 KVFERRY_COST_TABLE_* 注入。
@@ -425,7 +441,7 @@ func run(args []string) int {
 			})
 		}
 		adminSrv := &http.Server{
-			Handler:           buildAdminMux(ready, metrics, promiseFetch, ix, adminAuthToken),
+			Handler:           buildAdminMux(ready, metrics, promiseFetch, ix, adminAuthToken, entries),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() { _ = adminSrv.Serve(adminLis) }()
@@ -441,6 +457,7 @@ func run(args []string) int {
 		NodeID:  "decision",
 		Result:  *listen,
 		Version: version,
+		Config:  compactConfigEntries(entries),
 	})
 	if err := gsrv.Serve(lis); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -481,9 +498,10 @@ func healthzHandler(ready func() bool) http.HandlerFunc {
 // buildAdminMux 组装 admin HTTP 管理端点（D161、D189、D280、D286）：/healthz
 // 按 D87 判据且始终放行、/metrics 输出指标注册器读数（D160），违约事件拉取
 // 端点 /promise-events 复用同一 admin 开关（D189），索引导出端点 /admin/index
-// 导出节点登记哈希（D280）；token 非空时后三者要求 Bearer 鉴权。违约事件清单
-// 路径未注入（fetcher 为 nil）时拉取端点不挂载（D206）。
-func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher, ix *index.Index, token string) *http.ServeMux {
+// 导出节点登记哈希（D280），配置查询端点 /admin/config 输出配置键生效值与来源；
+// token 非空时后四者要求 Bearer 鉴权。违约事件清单路径未注入（fetcher 为 nil）
+// 时拉取端点不挂载（D206）。
+func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher, ix *index.Index, token string, entries []configEntry) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", healthzHandler(ready))
 	protected := func(next http.Handler) http.Handler { return requireBearerToken(next, token) }
@@ -492,6 +510,7 @@ func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *
 		mux.Handle("/promise-events", protected(promiseFetch))
 	}
 	mux.Handle("/admin/index", protected(server.IndexAdminHandler(ix)))
+	mux.Handle("/admin/config", protected(configEntriesHandler(entries)))
 	return mux
 }
 
@@ -512,6 +531,130 @@ func requireBearerToken(next http.Handler, token string) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// configEntry 是 /admin/config 的单条输出：配置键生效值、来源层与来源入口。
+// 来源层口径与 docs/OPERATIONS.md 配置分层一致：flag 显式传值属部署清单 args
+// （L1），环境变量属运行期覆盖（L3），未配置取代码缺省（L0）。
+type configEntry struct {
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	Layer  string `json:"layer"`
+	Source string `json:"source"`
+}
+
+// 来源层与来源取值：flag 显式传值记 L1，环境变量记 L3，未配置记 L0 代码缺省。
+const (
+	layerDecisionDefault = "L0"
+	layerDecisionFlag    = "L1"
+	layerDecisionEnv     = "L3"
+
+	sourceDecisionDefault = "代码缺省"
+	sourceDecisionFlag    = "命令行 flag"
+)
+
+// decisionFlagValues 收集 /admin/config 输出用的 flag 生效值，由 run 在解析后
+// 填写。
+type decisionFlagValues struct {
+	listen            string
+	adminListen       string
+	adminToken        string
+	nodes             string
+	sinkAddr          string
+	queryTimeoutMs    int64
+	keepaliveTimeS    int64
+	keepaliveTimeoutS int64
+}
+
+// configEnvKeys 是 /admin/config 输出的环境变量键全集：main 装配直接读取的
+// KVFERRY_DECISION_* 键、代价表九键与开销闸门键，按读取顺序排列。
+var configEnvKeys = []string{
+	envWarmupEnabled, envWarmupBandwidthMbps, envWarmupPathLimitMbps, envWarmupBlockBytes,
+	envDecisionRecordPath, envDecisionFallbackEventPath, envDecisionRetentionEventPath,
+	envDecisionPromiseEventPath, envFormKVShape, envFormBlockBytes, envFormBytesPerToken,
+	envFormChunked, envFormKVPrecision, envFormMigrationUnit, envFormAlignmentPad,
+	envDecisionPassiveEnabled, envDecisionTransferPath, envDecisionRDMATopology, envDecisionDirectMode,
+	envDecisionFetchFloorBytesPerSec, envDecisionDeadlineFloorMs, envDecisionDeadlineCapMs,
+	costtable.EnvCostTableRoot, costtable.EnvCostTableVersion,
+	costtable.EnvProbeIntervalS, costtable.EnvProbeBlockMib, costtable.EnvDriftThresholdPct,
+	costtable.EnvDriftTriggerConsecutive, costtable.EnvDriftSampleMin, costtable.EnvDriftWindowMinS,
+	costtable.EnvDriftWindowMaxS, costtable.EnvOverheadAnomalyConsecutive, costtable.EnvOverheadAnomalyRatio,
+	fallback.EnvOverheadFloorMs,
+}
+
+// buildConfigEntries 构造 flag 与环境变量两类配置键的来源条目：flag 显式传值
+// 记 L1 来源「命令行 flag」，环境变量设置记 L3 来源为键名，其余记 L0 代码缺省；
+// admin token 与 KVFERRY_DECISION_ADMIN_TOKEN 的值脱敏为 ***，token 原文不落
+// 端点输出与启动打点。
+func buildConfigEntries(visited map[string]bool, values decisionFlagValues, adminAuthToken string, getenv func(string) string) []configEntry {
+	entries := make([]configEntry, 0, len(configEnvKeys)+9)
+	flagEntry := func(name, value string) {
+		e := configEntry{Key: name, Value: value, Layer: layerDecisionDefault, Source: sourceDecisionDefault}
+		if visited[name] {
+			e.Layer, e.Source = layerDecisionFlag, sourceDecisionFlag
+		}
+		entries = append(entries, e)
+	}
+	flagEntry("listen", values.listen)
+	flagEntry("admin-listen", values.adminListen)
+	flagEntry("admin-token", maskSecret(values.adminToken))
+	flagEntry("nodes", values.nodes)
+	flagEntry("sink-addr", values.sinkAddr)
+	flagEntry("decision_rpc_timeout_ms", strconv.FormatInt(values.queryTimeoutMs, 10))
+	flagEntry("grpc_keepalive_time_s", strconv.FormatInt(values.keepaliveTimeS, 10))
+	flagEntry("grpc_keepalive_timeout_s", strconv.FormatInt(values.keepaliveTimeoutS, 10))
+
+	// admin token 条目：flag 显式传值记 L1，flag 未传而环境变量配置记 L3，两者
+	// 都空记 L0；值一律脱敏。
+	switch {
+	case visited["admin-token"]:
+	case adminAuthToken != "":
+		entries = append(entries, configEntry{
+			Key: "KVFERRY_DECISION_ADMIN_TOKEN", Value: maskSecret(adminAuthToken),
+			Layer: layerDecisionEnv, Source: "KVFERRY_DECISION_ADMIN_TOKEN",
+		})
+	}
+
+	for _, key := range configEnvKeys {
+		v := getenv(key)
+		e := configEntry{Key: key, Value: v, Layer: layerDecisionDefault, Source: sourceDecisionDefault}
+		if v != "" {
+			e.Layer, e.Source = layerDecisionEnv, key
+		}
+		entries = append(entries, e)
+	}
+	return entries
+}
+
+// configEntriesHandler 服务 GET /admin/config：返回配置键生效值与来源条目，
+// 鉴权经 buildAdminMux 的 requireBearerToken（D286）。
+func configEntriesHandler(entries []configEntry) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"entries": entries})
+	})
+}
+
+// maskSecret 把 Secret 类值脱敏为 ***，空值保持空串。
+func maskSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "***"
+}
+
+// compactConfigEntries 把来源条目压成 key=value 空格连接的紧凑串，启动打点
+// 输出使用；Secret 类值已在条目构造处脱敏。
+func compactConfigEntries(entries []configEntry) string {
+	parts := make([]string, 0, len(entries))
+	for _, e := range entries {
+		parts = append(parts, e.Key+"="+e.Value)
+	}
+	return strings.Join(parts, " ")
 }
 
 // assemblePromise 按清单路径装配违约事件清单写入器与拉取口（D126、D206）：路
@@ -639,9 +782,10 @@ func loadTransferPath(getenv func(string) string) (arbitrate.TransferPath, arbit
 }
 
 // loadDirectMode 读装配期直连定档（D248）：取 gds、compat 或 disabled，缺省
-// disabled；非法取值返回错误由启动方报错退出。声明值与 connector 装配档由部署
-// 清单同源下发，决策侧不做运行期校验，账目以声明值为准（R144）；映射随装配期
-// 确定，决策查询期间不重读配置（D249）。
+// disabled；非法取值返回错误由启动方报错退出。定档是决策侧账目映射声明（D306），
+// 引擎侧直连装配开关独立经 kv-transfer-config 下发，两侧取值部署期对齐，运行期
+// 不联动校验，账目以声明值为准（R144）；映射随装配期确定，决策查询期间不重读
+// 配置（D249）。
 func loadDirectMode(getenv func(string) string) (arbitrate.DirectMode, error) {
 	switch v := strings.ToLower(strings.TrimSpace(getenv(envDecisionDirectMode))); v {
 	case "", "disabled":

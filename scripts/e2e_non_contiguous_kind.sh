@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# 非连续命中真机验收脚本（docs/14.4-non-contiguous-hit-plan.md E1）：
-# 在 kind 集群上按 64/128/200 token 三段递增前缀建立 3 个块，用块集合差
-# 识别中间块 h1；基线跑 200 token 后删除 h1，再跑同一 prompt，断言
-# hit_blocks=2、miss_blocks=1、洞后仍有 retrieve 段动作、输出逐字节一致。
+# 非连续命中真机验收脚本：
+# 在集群上按 64/128/200 token 三段递增前缀建立 3 个块，用块集合差
+# 识别中间块 h1；基线与带洞请求都以 must_fetch 强制取回，基线断言
+# 取回 3 块，带洞断言 hit_blocks=2、miss_blocks=1、洞后仍有 retrieve 段、
+# 首 token 一致且首 token logprob 差不超过 0.1。取回路径与重算路径的
+# KV 存在 bf16 末位差，生成文本不保证逐字节一致。
 #
 # 用法：bash scripts/e2e_non_contiguous_kind.sh --case baseline|hole [--run-id <标识>]
-#   --case baseline  建 3 块后连跑两次 200 token，命中 3 块且两次输出一致
+#   --case baseline  建 3 块后连跑两次 200 token，均取回 3 块且两次输出一致
 #   --case hole      建 3 块后跑基线，删中间块，再跑 200 token 做带洞比对
 #
 # 前置：集群已按 scripts/cluster.sh up 拉起；网关经宿主端口转发可达
@@ -24,6 +26,9 @@ MODEL="${KVFERRY_E2E_MODEL:-Qwen/Qwen3-1.7B}"
 STORAGE_ADMIN_PORT="${KVFERRY_STORAGE_ADMIN_PORT:-9102}"
 PROMPT_TOKENS=200
 GEN_TOKENS=8
+# 首 token logprob 容差：取回与重算两条前向路径存在 bf16 级数值差，
+# 混合路径不保证逐字节一致，按首 token 与 logprob 容差判定。
+FIRST_LOGPROB_TOL=0.1
 # 块粒度：block_bytes / bytes_per_token = 7340032 / 114688 = 64 token。
 BLOCK_TOKENS=64
 
@@ -246,6 +251,7 @@ body = {
     "temperature": 0.0,
     "seed": 0,
     "ignore_eos": True,
+    "logprobs": 1,
 }
 if must == "1":
     body["kv_transfer_params"] = {"kvferry_policy": "must_fetch"}
@@ -257,11 +263,17 @@ req = urllib.request.Request(
 try:
     with urllib.request.urlopen(req, timeout=300) as resp:
         payload = json.load(resp)
+    choice = payload["choices"][0]
+    lp = choice.get("logprobs") or {}
+    tokens = lp.get("tokens") or []
+    logprobs = lp.get("token_logprobs") or []
     print(json.dumps({
         "ok": True,
         "tag": tag,
         "id": payload.get("id"),
-        "text": payload["choices"][0]["text"],
+        "text": choice["text"],
+        "first_token": tokens[0] if tokens else None,
+        "first_logprob": logprobs[0] if logprobs else None,
         "usage": payload.get("usage"),
     }, ensure_ascii=False))
 except Exception as exc:  # 请求失败按一次失败尝试记录，由脚本重试
@@ -340,16 +352,22 @@ main_build() { # 三段递增前缀建 3 块，写 H0/H1/H2
     die "决策索引 60 秒内未收录三块"
 }
 
-run_baseline() { # run_baseline <标签> <文本输出>；断言命中 3 块
+run_baseline() { # run_baseline <标签> <文本输出>；断言取回 3 块
   local tag="$1"
   local text="$2"
   local resp="$EVID/${tag}_response.json"
-  ask "$tag" "$PROMPT_TOKENS" 0 "$resp"
+  ask "$tag" "$PROMPT_TOKENS" 1 "$resp"
   response_text "$resp" "$text" || die "$tag 请求失败：$(cat "$resp")"
   capture_logs "$tag" "$EVID/${tag}_connector.log" || die "$tag 未见 scan 日志"
   has_line "$EVID/${tag}_connector.log" \
     "kvferry upstream scan request_id=[^ ]*$tag[^ ]* blocks=3 hit_blocks=3 miss_blocks=0" ||
     die "$tag 未命中 3 块"
+  has_line "$EVID/${tag}_connector.log" \
+    "kvferry upstream decision_segment request_id=[^ ]*$tag[^ ]* start_block=0 block_count=3 action=retrieve" ||
+    die "$tag 未按取回 3 块裁决"
+  has_line "$EVID/${tag}_connector.log" \
+    "kvferry upstream done request_id=[^ ]*$tag[^ ]* completed=3 failed=0" ||
+    die "$tag 取回未完成 3 块"
   grep -E "kvferry upstream scan request_id=[^ ]*$tag[^ ]* " "$EVID/${tag}_connector.log" | head -1
 }
 
@@ -424,6 +442,32 @@ run_hole() {
   [ "$ok" -eq 1 ] || die "两次带洞取回均未达到验收口径"
 }
 
+compare_first_token() { # compare_first_token <基线响应> <带洞响应> <logprob 容差>
+  python3 - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+
+base = json.load(open(sys.argv[1]))
+hole = json.load(open(sys.argv[2]))
+tol = float(sys.argv[3])
+for name, item in (("baseline", base), ("hole", hole)):
+    if not item.get("ok") or item.get("first_token") is None:
+        print(f"{name} 响应无首 token 记录", file=sys.stderr)
+        sys.exit(2)
+if base["first_token"] != hole["first_token"]:
+    print(f"首 token 不同：{base['first_token']!r} vs {hole['first_token']!r}", file=sys.stderr)
+    sys.exit(1)
+delta = abs(float(base["first_logprob"]) - float(hole["first_logprob"]))
+print(json.dumps({
+    "first_token": base["first_token"],
+    "baseline_logprob": base["first_logprob"],
+    "hole_logprob": hole["first_logprob"],
+    "delta": delta,
+}, ensure_ascii=False))
+sys.exit(0 if delta <= tol else 1)
+PY
+}
+
 main() {
   parse_args "$@"
   if [ -z "$RUN_ID" ]; then
@@ -454,6 +498,10 @@ PY
   [ -n "$H1" ] || die "中间块标识为空"
 
   if [ "$CASE" = "baseline" ]; then
+    # 搬运速率窗口 1 秒（D100）：首次取回刚结束就发同样的请求，窗口里的实测速率
+    # 会把路径占用比例顶高（D173），决策按占用折算的取回耗时高过重算，第二次
+    # 请求被判重算。等窗口排空再发，两次都是同一路径的取回。
+    sleep 2
     run_baseline "$RUN_ID-base2" "$EVID/baseline2.txt"
     cmp -s "$EVID/baseline.txt" "$EVID/baseline2.txt" ||
       die "两次基线输出不一致"
@@ -471,20 +519,24 @@ PY
 
   local hole_tag
   hole_tag="$(cat "$EVID/.hole_tag")"
-  cmp -s "$EVID/baseline.txt" "$EVID/${hole_tag}.txt" ||
-    die "带洞输出与基线不一致：$EVID/baseline.txt vs $EVID/${hole_tag}.txt"
+  local compare
+  compare="$(compare_first_token "$EVID/${RUN_ID}-base1_response.json" "$EVID/${hole_tag}_response.json" "$FIRST_LOGPROB_TOL" 2>"$EVID/compare_error.txt")" ||
+    die "带洞首 token 或 logprob 超出容差：$(cat "$EVID/compare_error.txt")"
+  log "首 token 与 logprob 对比：$compare"
 
   ctl verify --block "$H0" >"$EVID/verify-h0.json" || true
   ctl verify --block "$H2" >"$EVID/verify-h2.json" || true
   snapshot_blocks "$EVID/blocks_after.txt"
   ctl stats >"$EVID/stats_after.json" || true
 
-  local hole_hash base_hash
+  local hole_hash base_hash token_repr delta
   hole_hash="$(sha256sum "$EVID/${hole_tag}.txt" | cut -d' ' -f1)"
   base_hash="$(sha256sum "$EVID/baseline.txt" | cut -d' ' -f1)"
-  printf 'run_id=%s\ncase=%s\nengine_node=%s\nstorage_addr=%s\nadmin_addr=%s\nh0=%s\nh1=%s\nh2=%s\nbaseline_hash=%s\nhole_hash=%s\nhit_blocks=2\nmiss_blocks=1\ndiff=identical\nresult=ok\n' \
+  token_repr="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["first_token"], ensure_ascii=False))' "$compare")"
+  delta="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["delta"])' "$compare")"
+  printf 'run_id=%s\ncase=%s\nengine_node=%s\nstorage_addr=%s\nadmin_addr=%s\nh0=%s\nh1=%s\nh2=%s\nbaseline_hash=%s\nhole_hash=%s\nhit_blocks=2\nmiss_blocks=1\nfirst_token=%s\nlogprob_delta=%s\ndiff=first_token_match\nresult=ok\n' \
     "$RUN_ID" "$CASE" "$ENGINE_NODE" "$STORAGE_ADDR" "$ADMIN_ADDR" \
-    "$H0" "$H1" "$H2" "$base_hash" "$hole_hash" >"$EVID/summary.txt"
+    "$H0" "$H1" "$H2" "$base_hash" "$hole_hash" "$token_repr" "$delta" >"$EVID/summary.txt"
 
   cat "$EVID/summary.txt"
   echo "evidence=$EVID"

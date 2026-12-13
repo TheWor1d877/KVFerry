@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="512" height="512" role="img" aria-label="KVFerry">
+  <style>
+    :root{--tile:#0E1B2E;--near:#7FBBF2;--far:#2E7FD0;--route:#35D0EA;--block:#35D0EA;--slot:#8FC6E8}
+    .tile{fill:var(--tile)} .near{fill:var(--near)} .far{fill:var(--far)} .route{stroke:var(--route)} .block{fill:var(--block)} .slot{stroke:var(--slot)}
+  </style>
+  <rect class="tile" width="120" height="120" rx="26" fill="#0E1B2E"/>
+  <rect class="near" x="20" y="18" width="80" height="12" rx="6" fill="#7FBBF2"/>
+  <rect class="far" x="20" y="90" width="80" height="12" rx="6" fill="#2E7FD0"/>
+  <path class="route" d="M46 50 L72 76" stroke-width="5" fill="none" stroke-linecap="round" stroke="#35D0EA"/>
+  <rect class="block" x="34" y="38" width="24" height="24" rx="5" fill="#35D0EA"/>
+  <rect class="slot" x="60" y="64" width="24" height="24" rx="5" fill="none" stroke-width="3.5" stroke="#8FC6E8"/>
+</svg>

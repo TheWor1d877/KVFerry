@@ -16,7 +16,9 @@ import config
 import fetchbench
 import tables
 
-WRITE_BLOCK_LADDER_MIB = (8, 64, 256, 1024, 4096)  # 与读口径 nvme-direct 同五档（D39）
+# 8GB 卡环境适配：4096 MiB 档显存/内存开销超空闲额度封顶 512；64 MiB 档与
+# 读口径慢形态同源（残差超容许），剔除；拟合剩 256/512 两档（D39）。
+WRITE_BLOCK_LADDER_MIB = (8, 256, 512)
 WRITE_ROW = "nvme-write"  # T1 写方向列组内的数据目录顺序写行（D39）
 MEASURE_REPS = 5
 

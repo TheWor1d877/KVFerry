@@ -123,7 +123,8 @@ def test_fit_bandwidth_excludes_min_block():
 
 
 def test_check_fit_bandwidth_gap_violation():
-    samples = _linear_samples("dram", overrides={64: 0.12})
+    # dram 档位裁到 (8, 256, 512) 后无 64 档，改用仍含 64 中间档的 nvme-direct
+    samples = _linear_samples("nvme-direct", overrides={64: 0.12})
     fit = fetchbench.fit_bandwidth(samples)
     violations = fetchbench.check_fit(samples, fit, None)
     # 最小档是直测参考不进拟合，也不进相邻档线性检查（D31）：异常档 64 的
@@ -134,12 +135,12 @@ def test_check_fit_bandwidth_gap_violation():
 
 def test_check_fit_residual_violation():
     # 残差容许值取 max(批内极差, 档耗时中位数 10%)（D31）：异常放中间档
-    # 1024（+0.5s，约 33%）——高杠杆端点会被拟合直线追随、自身残差小，
-    # 中间档残差才能越过容许带。
-    samples = _linear_samples("dram", overrides={1024: _linear(1024) + 0.5})
+    # 256（+0.5s，约 100%）——高杠杆端点会被拟合直线追随、自身残差小，
+    # 中间档残差才能越过容许带。档位裁剪后 nvme-direct 含 64/256/512 三档拟合。
+    samples = _linear_samples("nvme-direct", overrides={256: _linear(256) + 0.5})
     fit = fetchbench.fit_bandwidth(samples)
     violations = fetchbench.check_fit(samples, fit, None)
-    assert any("1024" in item and "残差" in item for item in violations)
+    assert any("256" in item and "残差" in item for item in violations)
 
 
 def test_check_fit_nominal_bandwidth_violation():
@@ -188,13 +189,13 @@ def test_build_t1_min_block_noise_no_refine(monkeypatch):
 
 def test_build_t1_refine_rounds_exhausted(monkeypatch):
     # 非最小档单点异常：相邻档与残差持续违规，加密两轮仍不过即 raise（D31）。
+    # dram 档位 (8, 256, 512) 下异常档 256 的几何中点 512 已存在，加密不插新档
     fake, calls = _make_fake({("dram", 256): (0.3174, 0.3187, 0.32, 0.3213, 0.3226)})
     monkeypatch.setattr(fetchbench, "measure_block", fake)
     with pytest.raises(RuntimeError, match="三重检查"):
         fetchbench.build_t1(None)
     dram_calls = [b for p, b in calls if p == "dram"]
-    assert dram_calls[:5] == [8, 64, 256, 1024, 4096]
-    assert 128 in dram_calls
+    assert dram_calls == [8, 256, 512]
 
 
 def test_build_t1_all_paths_and_min_block_direct(monkeypatch):
@@ -212,7 +213,7 @@ def test_build_t1_all_paths_and_min_block_direct(monkeypatch):
     )
     assert fit.bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)
     assert fit.fixed_cost_s_median == pytest.approx(0.01, abs=1e-9)
-    assert [b for p, b in calls if p == "dram"] == [8, 64, 256, 1024, 4096]
+    assert [b for p, b in calls if p == "dram"] == [8, 256, 512]
 
 
 def test_remeasure_path_single_path(monkeypatch):
@@ -553,9 +554,10 @@ def test_measure_rdma_without_probe_raises(monkeypatch):
         fetchbench._measure_mr_registration()
 
 
-def test_direct_measure_injected_five_ladder_fit(tmp_path, monkeypatch):
-    # D241/D250：注入假测量后 nvme-direct 行按五档走注入测量，注入签名收
-    # 段文件路径与块字节；拟合与三重检查在 _calibrate_path 内执行，违规即抛错
+def test_direct_measure_injected_ladder_fit(tmp_path, monkeypatch):
+    # D241/D250：注入假测量后 nvme-direct 行按档位 (8, 64, 256, 512) 走注入
+    # 测量，注入签名收段文件路径与块字节；拟合与三重检查在 _calibrate_path
+    # 内执行，违规即抛错
     calls: list[tuple[Path, int, int]] = []
     monkeypatch.setattr(
         fetchbench,
@@ -572,8 +574,7 @@ def test_direct_measure_injected_five_ladder_fit(tmp_path, monkeypatch):
         8,
         64,
         256,
-        1024,
-        4096,
+        512,
     ]
     assert fit.bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-9)
     assert fit.fixed_cost_s_median == pytest.approx(0.01, abs=1e-9)
@@ -588,7 +589,8 @@ def test_direct_measure_without_injection_raises(tmp_path, monkeypatch):
 
 
 def test_build_t1_direct_and_staged_rows_same_round(tmp_path, monkeypatch):
-    # D241：nvme-direct 五档与 nvme-staged 三档在同轮 build_t1_with_mr 产出
+    # D241：nvme-direct 档位 (8, 64, 256, 512) 与 nvme-staged 三档在同轮
+    # build_t1_with_mr 产出
     direct_calls: list[tuple[Path, int, int]] = []
     fake, calls = _make_fake()
     monkeypatch.setattr(
@@ -604,8 +606,7 @@ def test_build_t1_direct_and_staged_rows_same_round(tmp_path, monkeypatch):
         8,
         64,
         256,
-        1024,
-        4096,
+        512,
     ]
     assert [b for p, b in calls if p == "nvme-staged"] == [8, 64, 256]
     assert t1["nvme-direct"].bandwidth_gib_s_median == pytest.approx(1.0, rel=1e-6)

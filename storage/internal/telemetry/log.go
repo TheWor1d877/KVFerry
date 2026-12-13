@@ -191,6 +191,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	if f.Spec != "" {
 		attrs = append(attrs, slog.String("spec", f.Spec))
 	}
+	if f.Config != "" {
+		attrs = append(attrs, slog.String("config", f.Config))
+	}
 	if f.Segments != 0 {
 		attrs = append(attrs, slog.Int64("segments", f.Segments))
 	}

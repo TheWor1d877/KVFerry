@@ -52,17 +52,17 @@ func TestDisconnectEntersSuspect(t *testing.T) {
 	}
 }
 
-// TestDeadAtDownAfterBoundary 覆盖疑似持续 down_after_s 判死，迁移落在阈值边界（D51）。
-func TestDeadAtDownAfterBoundary(t *testing.T) {
+// TestDeadAtDeadlineBoundary 覆盖疑似持续判死时长（D305）判死，迁移落在阈值边界（D51）。
+func TestDeadAtDeadlineBoundary(t *testing.T) {
 	clock, tracker, logs := newTracker(30*time.Second, 30*time.Second)
 	tracker.Disconnected("node-1")
 	clock.Advance(29 * time.Second)
 	if got := tracker.State("node-1"); got != StateSuspect {
-		t.Fatalf("state at down_after-1s = %s, want suspect", got)
+		t.Fatalf("state at deadline-1s = %s, want suspect", got)
 	}
 	clock.Advance(time.Second)
 	if got := tracker.State("node-1"); got != StateDead {
-		t.Fatalf("state at down_after = %s, want dead", got)
+		t.Fatalf("state at deadline = %s, want dead", got)
 	}
 	if !tracker.Skip("node-1") {
 		t.Fatal("dead node must be skipped")

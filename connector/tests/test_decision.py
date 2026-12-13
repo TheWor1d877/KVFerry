@@ -550,10 +550,12 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
     assert decision_request.queue_length == 2
     assert decision_request.bitmap_blocks == len(keys)
     assert decision_request.hit_bitmap == b"\x03"
+    # 位图 miss 块以单块段随查询发出（D303）：块 2 本机 miss（sink 下沉远端），
+    # 决策按跨机候选裁决进段。
     assert tuple(
         (segment.start_block, segment.block_count)
         for segment in decision_request.segments
-    ) == ((0, 2),)
+    ) == ((0, 2), (2, 1))
 
     connector.update_state_after_alloc(request, _real_blocks([7, 8]), 8)
 

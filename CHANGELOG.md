@@ -4,6 +4,14 @@
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
+## [v0.6.2] - 2026-12-13
+
+- 配置面产品化：配置载体收敛为五段集群段（`kvferry-cluster-nodes`、`-storage`、`-storage-files`、`-decision`、`-gateway`），由 `deploy/kustomization.yaml` 的 configMapGenerator 生成，各段独立内容哈希，改一段只重启读该段的负载；同一参数只在一个层写值
+- 环境变量命名统一为 `KVFERRY_CLUSTER_*`、`KVFERRY_DEPLOY_*`、`KVFERRY_CONNECTOR_*`；storage 新增可重复 `--set key=value`，未知键、缺等号、类型不合法拒绝启动；三组件新增 `GET /admin/config`，按 `entries` 返回生效值与来源层
+- 键清理：删 `down_after_s`（判死与滞回固定 30 秒，D305），删清单 `kv_pool_gib`（引擎 KV 池容量唯一真值是 `--kv-cache-memory-bytes`）；storage 配置面收缩为 8 个 `KVFERRY_*` 键加 `spec.*` 四项
+- 引擎 `kv-transfer-config.json` 模板改为纯 JSON：原注释头会让 vLLM 解析配置失败
+- 带洞命中尾段记账对齐（R170）：调度器按步下发已计算 token 起点，worker 前填前对齐，修复尾段按越过请求全长的位置取 token、首 token 偏离基线
+
 ## [v0.6.1] - 2026-12-11
 
 - connector CRC 实现显式化（D299）：`pyproject.toml` 声明 `crc32c>=2.3`，原镜像缺扩展时静默回退纯 Python（256 KB 帧校验 21.14 ms 对 0.014 ms，差三个量级且持 GIL）；新增 `KVFERRY_CONNECTOR_CRC_IMPL` 三值——`auto` 缺省缺扩展记 ERROR 后回退、`extension` 缺扩展装配即报错、`pure` 供自检，传输引擎装配日志带 `crc_impl=` 字段，real overlay 生产镜像设 `extension` 不允许静默降级

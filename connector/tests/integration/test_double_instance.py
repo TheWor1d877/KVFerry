@@ -321,6 +321,10 @@ def _spawn_storage(
         "\n".join(
             [
                 f"node_id: {node_id}",
+                # 角色必填（D281）：两台实例各自成环，成员只含本机，副本数与最少确认数
+                # 取缺省 1，写入不旁路、不复制，取回链路与角色无关。
+                "role: remote",
+                f'members: ["127.0.0.1:{grpc_port}"]',
                 # 决策懒连接（D51），演练不起决策服务，端口 1 快速失败后由循环重试。
                 "decision_endpoint: 127.0.0.1:1",
                 f"data_dir: {data_dir}",

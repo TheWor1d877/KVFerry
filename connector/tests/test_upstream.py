@@ -1749,7 +1749,7 @@ def test_registered_request_keeps_reserved_rate_for_later_admission(
             return 0
 
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
     keys = [h.hex() for h in _hashes(1)]
     call = FakeDecisionCall(
@@ -1793,7 +1793,7 @@ def test_reserved_rate_returns_to_capacity_after_request_finishes(
             return 0
 
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
     keys = [h.hex() for h in _hashes(1)]
     call = FakeDecisionCall(
@@ -2260,7 +2260,7 @@ def test_admission_reject_writes_ledger(hub, tmp_path, monkeypatch):
             return 1
 
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
     hub.note_transfer_scheduler(
         SimpleNamespace(
@@ -2313,7 +2313,7 @@ def test_admission_admit_and_register_write_ledger(hub, tmp_path, monkeypatch):
             return 1
 
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     _arm_hub(hub, registrar=lambda binding: None, fetch=_RateFetch())
     hub.note_transfer_scheduler(
         SimpleNamespace(
@@ -2434,7 +2434,7 @@ def test_admission_ledger_marks_reserved_rate_source(hub, tmp_path, monkeypatch)
             return 0
 
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     _arm_hub(hub, registrar=lambda binding: None, fetch=_ZeroRateFetch())
     keys = [h.hex() for h in _hashes(1)]
     call = FakeDecisionCall(

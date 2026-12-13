@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,7 +28,7 @@ func main() {
 }
 
 func run(args []string) int {
-	cfg, err := loadConfig(args)
+	cfg, entries, err := loadConfig(args)
 	if err != nil {
 		if errors.Is(err, errFlagParse) {
 			return 2
@@ -38,15 +39,15 @@ func run(args []string) int {
 
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
+	// 监听地址单一来源在 config.Load 的代码缺省（:9000），文件与 --set 可覆盖；
+	// 此处不再兜底二次缺省。
 	addr := cfg.Listen
-	if addr == "" {
-		addr = ":9000"
-	}
 
 	slog.Info("gateway started",
 		"component", "gateway",
 		"listen", addr,
 		"upstreams", cfg.Upstreams,
+		"config", config.Compact(entries),
 		"version", version,
 	)
 
@@ -82,6 +83,7 @@ func run(args []string) int {
 	mux := http.NewServeMux()
 	mux.Handle("/health", health.Handler())
 	mux.Handle("/drill-events", drill.Handler(events))
+	mux.Handle("/admin/config", configEntriesHandler(entries))
 	mux.Handle("/", proxy.New(cfg, table, probes, events))
 
 	srv := &http.Server{Addr: addr, Handler: mux}
@@ -102,13 +104,28 @@ var (
 	errMissingConfig = errors.New("--config is required")
 )
 
-// loadConfig 解析命令行参数并加载 YAML 配置，是 run 在监听之前唯一执行的阶段（D16）。
-func loadConfig(args []string) (config.Config, error) {
+// loadConfig 解析命令行参数并加载 YAML 配置，返回生效配置与来源条目，是 run
+// 在监听之前唯一执行的阶段（D16）。
+func loadConfig(args []string) (config.Config, []config.Entry, error) {
 	configPath, overrides, err := parseArgs(args)
 	if err != nil {
-		return config.Config{}, err
+		return config.Config{}, nil, err
 	}
 	return config.Load(configPath, overrides)
+}
+
+// configEntriesHandler 服务 GET /admin/config：返回每个配置键的生效值、来源层
+// 与来源文件。网关现状无 token 校验，本端点与 /health、/drill-events 同口径
+// 放行。
+func configEntriesHandler(entries []config.Entry) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"entries": entries})
+	})
 }
 
 // parseArgs 解析 --config 与可重复的 --set；flag 错误交回调用方区分退出码（D16）。

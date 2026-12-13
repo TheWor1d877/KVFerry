@@ -304,6 +304,35 @@ def test_decision_response_with_holes_builds_bitmap(hub):
     assert [mapping.block_seq for mapping in binding.mappings] == [0, 2, 5]
 
 
+def test_switch_off_short_circuits_lookup(hub):
+    """开关关闭（D268）：不扫描、不建位图、不登记预留——入口按全量重算
+    口径返回，命中查询与决策查询都不发起，不进传输。"""
+    hashes = _hashes(8)
+    call = FakeDecisionCall(
+        _response(
+            [
+                (
+                    storage_pb2.BLOCK_LAYER_LOCAL,
+                    [(h.hex(), 1000) for h in hashes],
+                )
+            ]
+        )
+    )
+    found = _hole_found(hashes, set())
+    _arm_hub(hub, FakeLookup(found))
+    connector = _make_connector(
+        FakeLookup(found), decision=DecisionClient(call), clock=lambda: 0
+    )
+    connector._non_contiguous_hit_enabled = False
+
+    external, async_flag = connector.get_num_new_matched_tokens(
+        _real_request("r1", hashes), 0
+    )
+    assert (external, async_flag) == (0, False)
+    assert call.calls == 0
+    assert connector._bindings.get("r1") is None
+
+
 def test_decision_request_carries_bitmap_and_segments(hub, caplog):
     """决策请求带位图与驻留段，重算段清位后再算取回量（D262、D264）。"""
     caplog.set_level(logging.INFO, logger="kvferry_connector.upstream")
@@ -335,9 +364,11 @@ def test_decision_request_carries_bitmap_and_segments(hub, caplog):
     query = queries[0]
     assert query.bitmap_blocks == len(hashes)
     assert query.hit_bitmap == b"\x63"
+    # 驻留段在前，位图 miss 块以单块段升序追加在后（D303）：块 2、3、4、7
+    # 本机 miss，随查询发决策按跨机候选裁决。
     assert tuple(
         (segment.start_block, segment.block_count) for segment in query.segments
-    ) == ((0, 2), (5, 2))
+    ) == ((0, 2), (5, 2), (2, 1), (3, 1), (4, 1), (7, 1))
     assert external == 2 * BLOCK_SIZE
 
     binding = connector._bindings["r1"]
@@ -444,7 +475,8 @@ def test_failed_lookup_falls_back_to_recompute(hub):
 
 
 def test_switch_off_returns_contiguous_prefix(hub):
-    """开关关闭（D268）：外部命中回到首个缺失块之前的连续前缀。"""
+    """开关关闭（D268）：不扫描、不建位图、不登记预留——带洞场景同样
+    按全量重算口径返回，缺失块不做连续前缀取回。"""
     hashes = _hashes(NUM_BLOCKS)
     found = _hole_found(hashes, {2})
     _arm_hub(hub, FakeLookup(found))
@@ -455,9 +487,162 @@ def test_switch_off_returns_contiguous_prefix(hub):
         _real_request("r1", hashes), 0
     )
     assert is_async is False
-    assert external == 2 * BLOCK_SIZE
+    assert external == 0
 
+    assert connector._bindings.get("r1") is None
+    assert connector.get_non_contiguous_hit("r1") is None
+
+def test_remote_miss_blocks_joined_via_retrieve_segment(hub, caplog):
+    """位图 miss 的跨机段块置位进绑定位图（D303）。
+
+    块被 sink 下沉远端后本机副本已驱逐：本机扫描位图只含块 0、1，决策显式
+    下发 retrieve 段覆盖全部 4 块（layer=remote）。绑定位图置位段块后取回、
+    映射与 external_tokens 按绑定驻留口径覆盖跨机块，决策段不被位图裁掉；
+    scan 日志仍按本机位图报 hit_blocks。
+    """
+    caplog.set_level(logging.INFO, logger="kvferry_connector.upstream")
+    hashes = _hashes(4)
+    hit = {hashes[index].hex() for index in (0, 1)}
+    response = _response([])
+    segment = response.segments.add(
+        start_block=0, block_count=4, action=decision_pb2.SEGMENT_ACTION_RETRIEVE
+    )
+    segment.deadline_ms = 6000
+    segment.layer = "remote"
+
+    def call(request, timeout):
+        return response
+
+    _arm_hub(hub, FakeLookup(hit))
+    connector = _make_connector(
+        FakeLookup(hit), decision=DecisionClient(call), clock=lambda: 0
+    )
+
+    external, _ = connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
+
+    assert external == 4 * BLOCK_SIZE
+    binding = connector._bindings["r1"]
+    assert tuple(
+        (seg.start_block, seg.block_count, seg.action) for seg in binding.segments
+    ) == ((0, 4, "retrieve"),)
+    # 绑定位图置位决策 retrieve 段块（含本机 miss 的跨机块 2、3），版本与
+    # 扫描位图同源；块期限取段期限。
+    assert resident_block_numbers(binding.bitmap) == (0, 1, 2, 3)
+    assert binding.bitmap_version == binding.bitmap.version
+    assert binding.block_deadlines == (6000, 6000, 6000, 6000)
+    scan_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "kvferry upstream scan" in record.getMessage()
+    ]
+    assert any("hit_blocks=2" in message for message in scan_logs)
+
+
+def test_fallback_tail_clip_keeps_decision_segments(hub):
+    """回退分支留尾语义不动（D139、D303）。
+
+    扫描失败时位图从决策段重建、缺失只来自留尾截断：retrieve 段按留尾后的
+    位图裁剪，external_tokens 与截断后位图一致，不把留尾块并回取回口径。
+    """
+    hashes = _hashes(4)
+    response = _response([])
+    segment = response.segments.add(
+        start_block=0, block_count=4, action=decision_pb2.SEGMENT_ACTION_RETRIEVE
+    )
+    segment.deadline_ms = 6000
+    segment.layer = "remote"
+
+    def call(request, timeout):
+        return response
+
+    _arm_hub(hub, FailingLookup())
+    connector = _make_connector(
+        FailingLookup(), decision=DecisionClient(call), clock=lambda: 0
+    )
+    request = SimpleNamespace(request_id="r1", block_hashes=hashes, num_tokens=10)
+
+    external, _ = connector.get_num_new_matched_tokens(request, 0)
+
+    # 留尾：10 token 按 (remaining-1)//block_size = 2 块截断，尾块留给本地。
+    assert external == 2 * BLOCK_SIZE
     binding = connector._bindings["r1"]
     assert resident_block_numbers(binding.bitmap) == (0, 1)
-    assert binding.segments == ()
-    assert connector.get_non_contiguous_hit("r1") is None
+    assert tuple(
+        (seg.start_block, seg.block_count) for seg in binding.segments
+    ) == ((0, 2),)
+
+def test_miss_blocks_sent_as_segments_and_remote_segment_binds(hub):
+    """位图 miss 块以单块段随查询发出，决策跨机段下发后绑定生效（D303）。
+
+    块 2、3 被 sink 下沉远端：本机扫描位图只含块 0、1，miss 段 (2,1)、(3,1)
+    随查询发出；决策返回覆盖全部 4 块的 retrieve remote 段后，绑定位图置位
+    段块、external_tokens 与段块数一致。
+    """
+    hashes = _hashes(4)
+    hit = {hashes[index].hex() for index in (0, 1)}
+    response = _response([])
+    segment = response.segments.add(
+        start_block=0, block_count=4, action=decision_pb2.SEGMENT_ACTION_RETRIEVE
+    )
+    segment.deadline_ms = 6000
+    segment.layer = "remote"
+    queries = []
+
+    def call(request, timeout):
+        queries.append(request)
+        return response
+
+    _arm_hub(hub, FakeLookup(hit))
+    connector = _make_connector(
+        FakeLookup(hit), decision=DecisionClient(call), clock=lambda: 0
+    )
+
+    external, _ = connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
+
+    # 驻留段 (0,2) 与 miss 段 (2,1)、(3,1) 都随查询发出。
+    assert tuple(
+        (segment.start_block, segment.block_count) for segment in queries[0].segments
+    ) == ((0, 2), (2, 1), (3, 1))
+    assert external == 4 * BLOCK_SIZE
+    binding = connector._bindings["r1"]
+    assert tuple(
+        (seg.start_block, seg.block_count, seg.action) for seg in binding.segments
+    ) == ((0, 4, "retrieve"),)
+    assert resident_block_numbers(binding.bitmap) == (0, 1, 2, 3)
+    assert binding.block_deadlines == (6000, 6000, 6000, 6000)
+
+
+def test_tail_cut_blocks_not_sent_as_miss_segments(hub):
+    """留尾截断块不追加 miss 段（D303、D139）。
+
+    全部 4 块本机驻留，留尾截断把块 2、3 清零（尾块交本地 prefill）：截断后
+    miss 但属故意不取，查询只带驻留段 (0,2)，决策不给截断块下发取回段。
+    """
+    hashes = _hashes(4)
+    found = {block_hash.hex() for block_hash in hashes}
+    response = _response([])
+    segment = response.segments.add(
+        start_block=0, block_count=2, action=decision_pb2.SEGMENT_ACTION_RETRIEVE
+    )
+    segment.deadline_ms = 6000
+    segment.layer = "local"
+    queries = []
+
+    def call(request, timeout):
+        queries.append(request)
+        return response
+
+    _arm_hub(hub, FakeLookup(found))
+    connector = _make_connector(
+        FakeLookup(found), decision=DecisionClient(call), clock=lambda: 0
+    )
+    request = SimpleNamespace(request_id="r1", block_hashes=hashes, num_tokens=10)
+
+    external, _ = connector.get_num_new_matched_tokens(request, 0)
+
+    assert tuple(
+        (segment.start_block, segment.block_count) for segment in queries[0].segments
+    ) == ((0, 2),)
+    assert external == 2 * BLOCK_SIZE
+    binding = connector._bindings["r1"]
+    assert resident_block_numbers(binding.bitmap) == (0, 1)
