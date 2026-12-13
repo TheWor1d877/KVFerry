@@ -1025,14 +1025,14 @@ func writeStorageConfig(t *testing.T, extra string) string {
 // TestConfigDirectReadDefaultClosed 覆盖直读定档开关（D252）：缺省 false 关闭，
 // 显式配置 true 生效。
 func TestConfigDirectReadDefaultClosed(t *testing.T) {
-	cfg, err := config.Load(writeStorageConfig(t, ""))
+	cfg, _, err := config.Load(writeStorageConfig(t, ""), nil)
 	if err != nil {
 		t.Fatalf("load default config: %v", err)
 	}
 	if cfg.DirectRead {
 		t.Error("direct_read_enabled default = true, want false")
 	}
-	cfg, err = config.Load(writeStorageConfig(t, "direct_read_enabled: true\n"))
+	cfg, _, err = config.Load(writeStorageConfig(t, "direct_read_enabled: true\n"), nil)
 	if err != nil {
 		t.Fatalf("load config with direct enabled: %v", err)
 	}
@@ -1044,7 +1044,7 @@ func TestConfigDirectReadDefaultClosed(t *testing.T) {
 // TestConfigSaveRateRatioValidation 覆盖 save_rate_ratio 校验（D253）：未配置取 0
 // 限速关闭，负值与超过 1 的取值装配报错，合法正值生效。
 func TestConfigSaveRateRatioValidation(t *testing.T) {
-	cfg, err := config.Load(writeStorageConfig(t, ""))
+	cfg, _, err := config.Load(writeStorageConfig(t, ""), nil)
 	if err != nil {
 		t.Fatalf("load default config: %v", err)
 	}
@@ -1052,11 +1052,11 @@ func TestConfigSaveRateRatioValidation(t *testing.T) {
 		t.Errorf("save_rate_ratio default = %v, want 0 (limiter off)", cfg.SaveRateRatio)
 	}
 	for _, bad := range []string{"save_rate_ratio: -0.1\n", "save_rate_ratio: 1.5\n"} {
-		if _, err := config.Load(writeStorageConfig(t, bad)); err == nil {
+		if _, _, err := config.Load(writeStorageConfig(t, bad), nil); err == nil {
 			t.Errorf("save_rate_ratio %q accepted, want error", strings.TrimSpace(bad))
 		}
 	}
-	cfg, err = config.Load(writeStorageConfig(t, "save_rate_ratio: 0.5\n"))
+	cfg, _, err = config.Load(writeStorageConfig(t, "save_rate_ratio: 0.5\n"), nil)
 	if err != nil {
 		t.Fatalf("load config with ratio 0.5: %v", err)
 	}
@@ -1068,7 +1068,7 @@ func TestConfigSaveRateRatioValidation(t *testing.T) {
 // TestConfigSaveRateRatioZeroClosesLimiter 覆盖显式配置 0 关闭限速（D253）：显式
 // 配置 0（非未配置）与未配置同效，装配不构造限速器，写入按盘能力执行。
 func TestConfigSaveRateRatioZeroClosesLimiter(t *testing.T) {
-	cfg, err := config.Load(writeStorageConfig(t, "save_rate_ratio: 0\n"))
+	cfg, _, err := config.Load(writeStorageConfig(t, "save_rate_ratio: 0\n"), nil)
 	if err != nil {
 		t.Fatalf("load config with explicit zero ratio: %v", err)
 	}
@@ -1080,7 +1080,7 @@ func TestConfigSaveRateRatioZeroClosesLimiter(t *testing.T) {
 // TestConfigPinGracePeriodValidation 覆盖段 pin 超期宽限校验（D254）：缺省 30s，
 // 零、负与非时长取值装配报错，合法时长生效。
 func TestConfigPinGracePeriodValidation(t *testing.T) {
-	cfg, err := config.Load(writeStorageConfig(t, ""))
+	cfg, _, err := config.Load(writeStorageConfig(t, ""), nil)
 	if err != nil {
 		t.Fatalf("load default config: %v", err)
 	}
@@ -1088,11 +1088,11 @@ func TestConfigPinGracePeriodValidation(t *testing.T) {
 		t.Errorf("pin_grace_period default = %s, want %s", cfg.PinGracePeriod, config.DefaultPinGracePeriod)
 	}
 	for _, bad := range []string{"pin_grace_period: 0s\n", "pin_grace_period: -5s\n", "pin_grace_period: not-a-duration\n"} {
-		if _, err := config.Load(writeStorageConfig(t, bad)); err == nil {
+		if _, _, err := config.Load(writeStorageConfig(t, bad), nil); err == nil {
 			t.Errorf("pin_grace_period %q accepted, want error", strings.TrimSpace(bad))
 		}
 	}
-	cfg, err = config.Load(writeStorageConfig(t, "pin_grace_period: 45s\n"))
+	cfg, _, err = config.Load(writeStorageConfig(t, "pin_grace_period: 45s\n"), nil)
 	if err != nil {
 		t.Fatalf("load config with grace 45s: %v", err)
 	}

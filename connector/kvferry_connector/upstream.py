@@ -2296,8 +2296,8 @@ class KVFerryConnector(KVConnectorBase_V1):
             logger.warning(
                 "kvferry stats hub baseline unavailable root=%s version=%s "
                 "result=self_estimate_only",
-                os.environ.get("KVFERRY_COST_TABLE_ROOT", ""),
-                os.environ.get("KVFERRY_COST_TABLE_VERSION", "unknown"),
+                os.environ.get("KVFERRY_CONNECTOR_COST_TABLE_ROOT", ""),
+                os.environ.get("KVFERRY_CONNECTOR_COST_TABLE_VERSION", "unknown"),
             )
         logger.info(
             "kvferry stats hub assembled window_steps=%d debounce=%d baseline=%s "
@@ -2312,7 +2312,7 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _load_baseline_static_s() -> float | None:
         """读表库反向子表 0 行静态基线（D94）；表库根未配置退纯自估（D92）。
 
-        KVFERRY_COST_TABLE_ROOT 未设置时 load_static_baseline 按表库必填报错
+        KVFERRY_CONNECTOR_COST_TABLE_ROOT 未设置时 load_static_baseline 按表库必填报错
         （D36）：stats 聚合点是可观测旁路，按纯自估模式继续（R68），不挡
         引擎加载；表库根已设置但表不可用时 load_static_baseline 内部已退
         None 并记缺行日志。
@@ -3127,12 +3127,12 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _dump_lookup_hashes(request_id: str, prefix: tuple[str, ...]) -> None:
-        """观测开关（实验用）：KVFERRY_HASH_DUMP_DIR 非空时把查询哈希逐行落盘。
+        """观测开关（实验用）：KVFERRY_CONNECTOR_HASH_DUMP_DIR 非空时把查询哈希逐行落盘。
 
         文件名 <request_id>.hashes，内容即决策查询的 prefix_hashes 全列表；写
         失败静默，不影响查询主链路。缺省关闭，正常轮次零开销。
         """
-        dump_dir = os.environ.get("KVFERRY_HASH_DUMP_DIR")
+        dump_dir = os.environ.get("KVFERRY_CONNECTOR_HASH_DUMP_DIR")
         if not dump_dir or not prefix:
             return
         try:

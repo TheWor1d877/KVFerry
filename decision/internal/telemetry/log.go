@@ -49,6 +49,9 @@ type Fields struct {
 	ProbeTsMs    int64
 	Result       string
 	Reason       string
+	// Config 记 resolved 配置键值紧凑描述，启动打点输出；Secret 类值由构造方
+	// 脱敏后传入。
+	Config       string
 	FromState    string
 	ToState      string
 	Retry        int64
@@ -160,6 +163,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Reason != "" {
 		attrs = append(attrs, slog.String("reason", f.Reason))
+	}
+	if f.Config != "" {
+		attrs = append(attrs, slog.String("config", f.Config))
 	}
 	if f.FromState != "" {
 		attrs = append(attrs, slog.String("state_from", f.FromState))

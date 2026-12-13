@@ -11,18 +11,28 @@
 # 退出码：0 成功，1 部署或健康验证失败，2 参数非法。
 #
 # 环境变量（可覆盖缺省）：
-#   KVFERRY_GATEWAY_LOCAL_PORT      网关本地转发端口，缺省 9000
-#   KVFERRY_DEPLOY_WAIT_TIMEOUT_S   单资源就绪等待超时秒，缺省 600
-#   KVFERRY_DEPLOY_HEALTH_TIMEOUT_S 健康验证超时秒，缺省 120
+#   KVFERRY_DEPLOY_GATEWAY_LOCAL_PORT   网关本地转发端口，缺省 9000
+#   KVFERRY_DEPLOY_WAIT_TIMEOUT_S       单资源就绪等待超时秒，缺省 600
+#   KVFERRY_DEPLOY_HEALTH_TIMEOUT_S     健康验证超时秒，缺省 120
+#   KVFERRY_CLUSTER_STORAGE_LOCAL_MEM   kvferry-storage-local 内存限额覆盖，缺省不
+#                                       覆盖（沿用清单渲染值：real 16Gi、mock 1Gi）
 set -euo pipefail
 
 NAMESPACE="kvferry"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OVERLAY_DIR="$REPO_ROOT/deploy/overlays"
 FORWARD_PID_FILE="/tmp/kvferry-deploy-port-forward.pid"
-GATEWAY_LOCAL_PORT="${KVFERRY_GATEWAY_LOCAL_PORT:-9000}"
+GATEWAY_LOCAL_PORT="${KVFERRY_DEPLOY_GATEWAY_LOCAL_PORT:-9000}"
 WAIT_TIMEOUT_S="${KVFERRY_DEPLOY_WAIT_TIMEOUT_S:-600}"
 HEALTH_TIMEOUT_S="${KVFERRY_DEPLOY_HEALTH_TIMEOUT_S:-120}"
+STORAGE_LOCAL_MEM="${KVFERRY_CLUSTER_STORAGE_LOCAL_MEM:-}"
+
+# 限额取值为 Kubernetes 资源量字符串，只接受整数加可选单位；不合法即按参数
+# 非法退出，避免把任意串拼进 patch 载荷。
+if [ -n "$STORAGE_LOCAL_MEM" ] && ! [[ "$STORAGE_LOCAL_MEM" =~ ^[0-9]+(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$ ]]; then
+  echo "KVFERRY_CLUSTER_STORAGE_LOCAL_MEM 取值非法: $STORAGE_LOCAL_MEM（形如 16Gi）" >&2
+  exit 2
+fi
 
 usage_exit() {
   cat >&2 <<'EOF'
@@ -49,6 +59,15 @@ kubectl kustomize --load-restrictor=LoadRestrictionsNone "$OVERLAY_DIR/$TARGET" 
 
 echo "==> kubectl apply"
 kubectl apply -f "$RENDERED"
+
+# 限额覆盖放在 apply 之后、就绪等待之前：apply 会把限额拉回清单渲染值，
+# 覆盖按容器名做战略合并，不依赖容器下标。
+if [ -n "$STORAGE_LOCAL_MEM" ] &&
+  kubectl -n "$NAMESPACE" get daemonset/kvferry-storage-local >/dev/null 2>&1; then
+  echo "==> 覆盖 kvferry-storage-local 内存限额为 $STORAGE_LOCAL_MEM"
+  kubectl -n "$NAMESPACE" patch daemonset kvferry-storage-local --type=strategic -p \
+    "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"kvferry-storage\",\"resources\":{\"limits\":{\"memory\":\"$STORAGE_LOCAL_MEM\"}}}]}}}}"
+fi
 
 echo "==> 等待工作负载就绪（单资源超时 ${WAIT_TIMEOUT_S}s）"
 for resource in \

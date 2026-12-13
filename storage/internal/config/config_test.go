@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,7 +45,7 @@ min_ack: 1
 `
 
 func TestDefaults(t *testing.T) {
-	cfg, err := Load(writeConfig(t, fullRequired))
+	cfg, _, err := Load(writeConfig(t, fullRequired), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -60,9 +61,7 @@ func TestDefaults(t *testing.T) {
 	if cfg.HeartbeatIntervalS != 30 {
 		t.Errorf("heartbeat_interval_s = %d, want 30", cfg.HeartbeatIntervalS)
 	}
-	if cfg.DownAfterS != 30 {
-		t.Errorf("down_after_s = %d, want 30", cfg.DownAfterS)
-	}
+
 	// save_rate_ratio 未配置取 0 限速关闭（D253），写入按盘能力执行。
 	if cfg.SaveRateRatio != 0 {
 		t.Errorf("save_rate_ratio = %v, want 0 (limiter off)", cfg.SaveRateRatio)
@@ -156,7 +155,7 @@ func TestDefaults(t *testing.T) {
 // TestBlockTTLSExplicitAndInvalid 覆盖 block_ttl_s（D278）：显式正值生效，
 // 负值在 Load 阶段按键名报错。
 func TestBlockTTLSExplicitAndInvalid(t *testing.T) {
-	cfg, err := Load(writeConfig(t, fullRequired+"\nblock_ttl_s: 120\n"))
+	cfg, _, err := Load(writeConfig(t, fullRequired+"\nblock_ttl_s: 120\n"), nil)
 	if err != nil {
 		t.Fatalf("load explicit: %v", err)
 	}
@@ -164,7 +163,7 @@ func TestBlockTTLSExplicitAndInvalid(t *testing.T) {
 		t.Errorf("block_ttl_s = %d, want 120", cfg.BlockTTLS)
 	}
 
-	_, err = Load(writeConfig(t, fullRequired+"\nblock_ttl_s: -1\n"))
+	_, _, err = Load(writeConfig(t, fullRequired+"\nblock_ttl_s: -1\n"), nil)
 	if err == nil {
 		t.Fatal("negative block_ttl_s must be rejected")
 	}
@@ -175,7 +174,7 @@ func TestBlockTTLSExplicitAndInvalid(t *testing.T) {
 
 // TestRoleRemoteValid 覆盖合法远端角色（D281）：成员、副本数与最少确认数生效。
 func TestRoleRemoteValid(t *testing.T) {
-	cfg, err := Load(writeConfig(t, remoteRequired))
+	cfg, _, err := Load(writeConfig(t, remoteRequired), nil)
 	if err != nil {
 		t.Fatalf("load remote: %v", err)
 	}
@@ -299,7 +298,7 @@ min_ack: 3
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Load(writeConfig(t, tc.content))
+			_, _, err := Load(writeConfig(t, tc.content), nil)
 			if err == nil {
 				t.Fatalf("config should be rejected")
 			}
@@ -318,7 +317,7 @@ min_ack: 3
 func TestRDMAChannelKeysExplicitAndInvalid(t *testing.T) {
 	content := fullRequired + "\nrdma_qp_count: 4\nrdma_cq_poll_batch: 16\n" +
 		"rdma_stripe_threshold_mib: 8\nrdma_hbm_pool_mib: 128\n"
-	cfg, err := Load(writeConfig(t, content))
+	cfg, _, err := Load(writeConfig(t, content), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -349,7 +348,7 @@ func TestRDMAChannelKeysExplicitAndInvalid(t *testing.T) {
 	}
 	for _, tc := range cases {
 		line := "\n" + tc.key + ": " + tc.value + "\n"
-		_, err := Load(writeConfig(t, fullRequired+line))
+		_, _, err := Load(writeConfig(t, fullRequired+line), nil)
 		if err == nil {
 			t.Errorf("%s %s should be rejected", tc.key, tc.value)
 		} else if !strings.Contains(err.Error(), tc.key) {
@@ -361,7 +360,7 @@ func TestRDMAChannelKeysExplicitAndInvalid(t *testing.T) {
 // TestRDMAStagingPinPctExplicitAndInvalid 覆盖暂存比例键（D182）：显式取值生效，
 // 越界值拒绝，不静默兜底。
 func TestRDMAStagingPinPctExplicitAndInvalid(t *testing.T) {
-	cfg, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: 30\n"))
+	cfg, _, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: 30\n"), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -369,7 +368,7 @@ func TestRDMAStagingPinPctExplicitAndInvalid(t *testing.T) {
 		t.Errorf("rdma_staging_pin_pct = %d, want 30", cfg.RDMAStagingPinPct)
 	}
 	for _, value := range []string{"-1", "101"} {
-		_, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: "+value+"\n"))
+		_, _, err := Load(writeConfig(t, fullRequired+"\nrdma_staging_pin_pct: "+value+"\n"), nil)
 		if err == nil {
 			t.Errorf("rdma_staging_pin_pct %s should be rejected", value)
 		} else if !strings.Contains(err.Error(), "rdma_staging_pin_pct") {
@@ -382,7 +381,7 @@ func TestRDMAStagingPinPctExplicitAndInvalid(t *testing.T) {
 // 显式取值生效，0 与负值非法拒绝，不静默兜底。
 func TestEventBufferCapacityExplicitAndInvalid(t *testing.T) {
 	content := fullRequired + "\nevent_buffer_capacity: 32768\n"
-	cfg, err := Load(writeConfig(t, content))
+	cfg, _, err := Load(writeConfig(t, content), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -391,7 +390,7 @@ func TestEventBufferCapacityExplicitAndInvalid(t *testing.T) {
 	}
 	for _, value := range []string{"0", "-1"} {
 		bad := fullRequired + "\nevent_buffer_capacity: " + value + "\n"
-		_, err = Load(writeConfig(t, bad))
+		_, _, err = Load(writeConfig(t, bad), nil)
 		if err == nil {
 			t.Errorf("event_buffer_capacity %s should be rejected", value)
 		} else if !strings.Contains(err.Error(), "event_buffer_capacity") {
@@ -404,7 +403,7 @@ func TestEventBufferCapacityExplicitAndInvalid(t *testing.T) {
 // 取值越界与周期、阈值的 0 与负值拒绝，不静默兜底。
 func TestProbeKeysExplicitAndInvalid(t *testing.T) {
 	content := fullRequired + "\nprobe_mode: stat\nprobe_interval_s: 60\nprobe_fail_threshold: 5\nprobe_success_threshold: 2\n"
-	cfg, err := Load(writeConfig(t, content))
+	cfg, _, err := Load(writeConfig(t, content), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -429,7 +428,7 @@ func TestProbeKeysExplicitAndInvalid(t *testing.T) {
 		"probe_success_threshold: 0",
 		"probe_success_threshold: -3",
 	} {
-		_, err := Load(writeConfig(t, fullRequired+"\n"+bad+"\n"))
+		_, _, err := Load(writeConfig(t, fullRequired+"\n"+bad+"\n"), nil)
 		if err == nil {
 			t.Errorf("config with %q should be rejected", bad)
 		}
@@ -460,7 +459,7 @@ func TestMissingRequired(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Load(writeConfig(t, tt.content))
+			_, _, err := Load(writeConfig(t, tt.content), nil)
 			if err == nil {
 				t.Fatal("load should fail")
 			}
@@ -476,7 +475,7 @@ func TestMissingRequired(t *testing.T) {
 func TestSaveRateRatioOutOfRange(t *testing.T) {
 	for _, ratio := range []string{"-0.1", "1.1"} {
 		content := fullRequired + "\nsave_rate_ratio: " + ratio + "\n"
-		_, err := Load(writeConfig(t, content))
+		_, _, err := Load(writeConfig(t, content), nil)
 		if err == nil {
 			t.Errorf("save_rate_ratio %s should be rejected", ratio)
 		} else if !strings.Contains(err.Error(), "save_rate_ratio") {
@@ -486,7 +485,7 @@ func TestSaveRateRatioOutOfRange(t *testing.T) {
 }
 
 func TestTransferPathDefaultsToTCP(t *testing.T) {
-	cfg, err := Load(writeConfig(t, fullRequired))
+	cfg, _, err := Load(writeConfig(t, fullRequired), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -497,7 +496,7 @@ func TestTransferPathDefaultsToTCP(t *testing.T) {
 
 func TestTransferPathExplicitRDMA(t *testing.T) {
 	content := fullRequired + "\ntransfer_path: rdma\n"
-	cfg, err := Load(writeConfig(t, content))
+	cfg, _, err := Load(writeConfig(t, content), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -509,7 +508,7 @@ func TestTransferPathExplicitRDMA(t *testing.T) {
 func TestTransferPathRejectsUnknown(t *testing.T) {
 	for _, path := range []string{"udp", "TCP", "rdma ", "infiniband"} {
 		content := fullRequired + "\ntransfer_path: \"" + path + "\"\n"
-		_, err := Load(writeConfig(t, content))
+		_, _, err := Load(writeConfig(t, content), nil)
 		if err == nil {
 			t.Errorf("transfer_path %q should be rejected", path)
 		} else if !strings.Contains(err.Error(), "transfer_path") {
@@ -520,7 +519,7 @@ func TestTransferPathRejectsUnknown(t *testing.T) {
 
 func TestReadCacheBytesZero(t *testing.T) {
 	content := fullRequired + "\nread_cache_bytes: 0\n"
-	cfg, err := Load(writeConfig(t, content))
+	cfg, _, err := Load(writeConfig(t, content), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -531,7 +530,7 @@ func TestReadCacheBytesZero(t *testing.T) {
 func TestTransferListenExplicit(t *testing.T) {
 	// 双实例演练时 gRPC 与数据通道各占一个端口，两个进程配置互不冲突。
 	content := fullRequired + "\ntransfer_listen: 127.0.0.1:9201\n"
-	cfg, err := Load(writeConfig(t, content))
+	cfg, _, err := Load(writeConfig(t, content), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -542,7 +541,7 @@ func TestTransferListenExplicit(t *testing.T) {
 
 func TestRateLimitMbpsExplicitAndNegative(t *testing.T) {
 	content := fullRequired + "\nrate_limit_mbps: 200\n"
-	cfg, err := Load(writeConfig(t, content))
+	cfg, _, err := Load(writeConfig(t, content), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -551,7 +550,7 @@ func TestRateLimitMbpsExplicitAndNegative(t *testing.T) {
 	}
 
 	negative := fullRequired + "\nrate_limit_mbps: -1\n"
-	_, err = Load(writeConfig(t, negative))
+	_, _, err = Load(writeConfig(t, negative), nil)
 	if err == nil {
 		t.Error("negative rate_limit_mbps should be rejected")
 	} else if !strings.Contains(err.Error(), "rate_limit_mbps") {
@@ -600,7 +599,7 @@ func TestSaveRateMbps(t *testing.T) {
 }
 
 func TestSecurityDefaults(t *testing.T) {
-	cfg, err := Load(writeConfig(t, fullRequired))
+	cfg, _, err := Load(writeConfig(t, fullRequired), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -629,7 +628,7 @@ func TestTLSFilesMustBeConfiguredTogether(t *testing.T) {
 		{"key only", "tls_key_file: /tmp/server.key\n", []string{"tls_cert_file", "tls_ca_file"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Load(writeConfig(t, fullRequired+tc.extra))
+			_, _, err := Load(writeConfig(t, fullRequired+tc.extra), nil)
 			if err == nil {
 				t.Fatal("partial tls config accepted, want error")
 			}
@@ -655,7 +654,7 @@ func TestTLSClientFiles(t *testing.T) {
 		{"missing ca", "tls_client_cert_file: /tmp/client.crt\ntls_client_key_file: /tmp/client.key\n", "tls_ca_file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Load(writeConfig(t, fullRequired+tc.extra))
+			_, _, err := Load(writeConfig(t, fullRequired+tc.extra), nil)
 			if err == nil {
 				t.Fatal("partial client tls config accepted, want error")
 			}
@@ -665,13 +664,13 @@ func TestTLSClientFiles(t *testing.T) {
 		})
 	}
 
-	cfg, err := Load(writeConfig(t, fullRequired+`
+	cfg, _, err := Load(writeConfig(t, fullRequired+`
 tls_cert_file: /tmp/server.crt
 tls_key_file: /tmp/server.key
 tls_ca_file: /tmp/ca.crt
 tls_client_cert_file: /tmp/client.crt
 tls_client_key_file: /tmp/client.key
-`))
+`), nil)
 	if err != nil {
 		t.Fatalf("load with client certificate: %v", err)
 	}
@@ -686,11 +685,11 @@ func TestAuthTokensInlineAndFile(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte("file-token: tenant-b\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	cfg, err := Load(writeConfig(t, fullRequired+`
+	cfg, _, err := Load(writeConfig(t, fullRequired+`
 auth_required: true
 auth_tokens:
   inline-token: tenant-a
-auth_tokens_file: `+tokenFile+"\n"))
+auth_tokens_file: `+tokenFile+"\n"), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -714,10 +713,10 @@ func TestAuthTokensDuplicateAcrossInlineAndFile(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte("dup-token: tenant-b\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	_, err := Load(writeConfig(t, fullRequired+`
+	_, _, err := Load(writeConfig(t, fullRequired+`
 auth_tokens:
   dup-token: tenant-a
-auth_tokens_file: `+tokenFile+"\n"))
+auth_tokens_file: `+tokenFile+"\n"), nil)
 	if err == nil {
 		t.Fatal("duplicate token accepted, want error")
 	}
@@ -727,16 +726,16 @@ auth_tokens_file: `+tokenFile+"\n"))
 }
 
 func TestAuthTokenEmptyValuesRejected(t *testing.T) {
-	if _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  \"\": tenant-a\n")); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  \"\": tenant-a\n"), nil); err == nil {
 		t.Error("empty token accepted, want error")
 	}
-	if _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  token-a: \"\"\n")); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  token-a: \"\"\n"), nil); err == nil {
 		t.Error("empty tenant accepted, want error")
 	}
 }
 
 func TestAuthRequiredRequiresWhitelist(t *testing.T) {
-	_, err := Load(writeConfig(t, fullRequired+"auth_required: true\n"))
+	_, _, err := Load(writeConfig(t, fullRequired+"auth_required: true\n"), nil)
 	if err == nil {
 		t.Fatal("auth_required without tokens accepted, want error")
 	}
@@ -747,7 +746,7 @@ func TestAuthRequiredRequiresWhitelist(t *testing.T) {
 
 func TestAuthTokensMissingFileTolerance(t *testing.T) {
 	// 可选 Secret 缺失时挂载为空目录（D283）：不校验时按空白名单启动。
-	cfg, err := Load(writeConfig(t, fullRequired+"auth_tokens_file: /nonexistent/tokens.yaml\n"))
+	cfg, _, err := Load(writeConfig(t, fullRequired+"auth_tokens_file: /nonexistent/tokens.yaml\n"), nil)
 	if err != nil {
 		t.Fatalf("missing token file without auth_required: %v", err)
 	}
@@ -755,13 +754,13 @@ func TestAuthTokensMissingFileTolerance(t *testing.T) {
 		t.Errorf("auth_tokens = %v, want empty", cfg.AuthTokens)
 	}
 	// 开启校验后空白名单必须报错，缺文件同样报错。
-	if _, err := Load(writeConfig(t, fullRequired+"auth_required: true\nauth_tokens_file: /nonexistent/tokens.yaml\n")); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequired+"auth_required: true\nauth_tokens_file: /nonexistent/tokens.yaml\n"), nil); err == nil {
 		t.Fatal("missing token file with auth_required accepted, want error")
 	}
 }
 
 func TestTenantQuotas(t *testing.T) {
-	cfg, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: 1048576\n  tenant-b: 0\n"))
+	cfg, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: 1048576\n  tenant-b: 0\n"), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -771,10 +770,221 @@ func TestTenantQuotas(t *testing.T) {
 	if _, ok := cfg.TenantQuotas["tenant-b"]; !ok {
 		t.Error("tenant_quotas[tenant-b] missing")
 	}
-	if _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: -1\n")); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: -1\n"), nil); err == nil {
 		t.Error("negative tenant quota accepted, want error")
 	}
-	if _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  \"\": 1\n")); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  \"\": 1\n"), nil); err == nil {
 		t.Error("empty tenant quota key accepted, want error")
+	}
+}
+// TestSetOverridesHitMissAndRepeat 覆盖 --set 覆盖行为：命中键覆盖文件值，未覆盖
+// 键保持文件值，同键重复 --set 后者胜。
+func TestSetOverridesHitMissAndRepeat(t *testing.T) {
+	content := fullRequired + "\nlisten: \":9200\"\nheartbeat_interval_s: 45\n"
+	cfg, _, err := Load(writeConfig(t, content), []string{"heartbeat_interval_s=60"})
+	if err != nil {
+		t.Fatalf("load with override: %v", err)
+	}
+	if cfg.HeartbeatIntervalS != 60 {
+		t.Errorf("heartbeat_interval_s = %d, want 60 (overridden)", cfg.HeartbeatIntervalS)
+	}
+	if cfg.Listen != ":9200" {
+		t.Errorf("listen = %q, want :9200 (kept from file)", cfg.Listen)
+	}
+
+	cfg, _, err = Load(writeConfig(t, content), []string{"heartbeat_interval_s=60", "heartbeat_interval_s=90"})
+	if err != nil {
+		t.Fatalf("load with repeated override: %v", err)
+	}
+	if cfg.HeartbeatIntervalS != 90 {
+		t.Errorf("heartbeat_interval_s = %d, want 90 (last one wins)", cfg.HeartbeatIntervalS)
+	}
+}
+
+// TestSetOverridesTypeAndUnknownKey 覆盖 --set 报错路径：缺等号、类型不合法与
+// 未知键都拒绝启动；未知键报错列出全部白名单键，不含排除的凭据键。
+func TestSetOverridesTypeAndUnknownKey(t *testing.T) {
+	_, _, err := Load(writeConfig(t, fullRequired), []string{"heartbeat_interval_s=abc"})
+	if err == nil {
+		t.Fatal("non-integer heartbeat_interval_s accepted, want error")
+	}
+	if !strings.Contains(err.Error(), "parse heartbeat_interval_s") {
+		t.Errorf("error %q should name parse heartbeat_interval_s", err)
+	}
+
+	_, _, err = Load(writeConfig(t, fullRequired), []string{"no-equals-sign"})
+	if err == nil {
+		t.Fatal("override without equals accepted, want error")
+	}
+	if !strings.Contains(err.Error(), "want key=value") {
+		t.Errorf("error %q should mention want key=value", err)
+	}
+
+	_, _, err = Load(writeConfig(t, fullRequired), []string{"bogus_key=1"})
+	if err == nil {
+		t.Fatal("unknown override key accepted, want error")
+	}
+	if !strings.Contains(err.Error(), "unknown override key") {
+		t.Errorf("error %q should name unknown override key", err)
+	}
+	for _, key := range overrideKeys {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("error %q should list available key %s", err, key)
+		}
+	}
+	for _, excluded := range []string{"auth_tokens", "remote_token", "tenant_quotas"} {
+		if strings.Contains(err.Error(), excluded) {
+			t.Errorf("error %q must not offer excluded key %s", err, excluded)
+		}
+	}
+}
+
+// TestSetOverridesListAndBoolKeys 覆盖列表与布尔键的覆盖形态：逗号分隔串与
+// true/false 写法与 YAML 语义一致。
+func TestSetOverridesListAndBoolKeys(t *testing.T) {
+	cfg, _, err := Load(writeConfig(t, fullRequired), []string{"remote_entry=10.0.0.1:9100, 10.0.0.2:9100"})
+	if err != nil {
+		t.Fatalf("load with remote_entry override: %v", err)
+	}
+	if len(cfg.RemoteEntry) != 2 || cfg.RemoteEntry[0] != "10.0.0.1:9100" || cfg.RemoteEntry[1] != "10.0.0.2:9100" {
+		t.Errorf("remote_entry = %v, want two entries", cfg.RemoteEntry)
+	}
+
+	cfg, _, err = Load(writeConfig(t, fullRequired), []string{"direct_read_enabled=true"})
+	if err != nil {
+		t.Fatalf("load with direct_read_enabled override: %v", err)
+	}
+	if !cfg.DirectRead {
+		t.Error("direct_read_enabled = false, want true")
+	}
+}
+
+// TestSetOverridesRoleKeysGuarded 覆盖角色专属键的禁止校验对覆盖值同样生效：
+// 本地角色经 --set 写 members 与写 YAML 一样拒绝（D281）。
+func TestSetOverridesRoleKeysGuarded(t *testing.T) {
+	_, _, err := Load(writeConfig(t, fullRequired), []string{"members=node-1:9100"})
+	if err == nil {
+		t.Fatal("members override on local role accepted, want error")
+	}
+	if !strings.Contains(err.Error(), "members is not allowed") {
+		t.Errorf("error %q should name members violation", err)
+	}
+}
+
+// overrideSampleValues 给白名单每个键一个合法示例值，供白名单一致性测试逐键套用。
+var overrideSampleValues = map[string]string{
+	"audit_interval_s":          "600",
+	"audit_max_mbps":            "64",
+	"audit_sample_pct":          "5",
+	"auth_required":             "true",
+	"block_ttl_s":               "120",
+	"capacity_bytes":            "2147483648",
+	"decision_endpoint":         "localhost:9201",
+	"direct_read_enabled":       "true",
+
+	"engine_endpoint":           "localhost:9301",
+	"event_buffer_capacity":     "8192",
+	"heartbeat_interval_s":      "15",
+	"listen":                    ":9102",
+	"manifest_shard_blocks":     "2048",
+	"members":                   "node-1:9100",
+	"min_ack":                   "1",
+	"node_id":                   "node-2",
+	"nvme_watermark_pct":        "85",
+	"pin_grace_period":          "45s",
+	"pin_quota_bytes":           "1048576",
+	"pin_ttl_s":                 "3600",
+	"probe_fail_threshold":      "5",
+	"probe_interval_s":          "10",
+	"probe_mode":                "stat",
+	"probe_success_threshold":   "2",
+	"rate_limit_mbps":           "200",
+	"read_cache_bytes":          "1073741824",
+	"remote_entry":              "127.0.0.1:9100",
+	"replication_factor":        "1",
+	"rdma_cq_poll_batch":        "16",
+	"rdma_hbm_pool_mib":         "64",
+	"rdma_qp_count":             "2",
+	"rdma_staging_pin_pct":      "30",
+	"rdma_stripe_threshold_mib": "32",
+	"role":                      "local",
+	"rpc_max_message_mb":        "8",
+	"save_rate_ratio":           "0.3",
+	"t1_table_path":             "/tmp/t1.json",
+	"tls_ca_file":               "/tmp/ca.crt",
+	"tls_cert_file":             "/tmp/server.crt",
+	"tls_client_cert_file":      "/tmp/client.crt",
+	"tls_client_key_file":       "/tmp/client.key",
+	"tls_key_file":              "/tmp/server.key",
+	"transfer_listen":           ":9103",
+	"transfer_path":             "tcp",
+}
+
+// TestSetOverridesCoverWhitelist 覆盖白名单一致性：清单里的每个键都按示例值被
+// applyOverride 接受，键集合与 switch 分支不漂移。
+func TestSetOverridesCoverWhitelist(t *testing.T) {
+	if len(overrideSampleValues) != len(overrideKeys) {
+		t.Fatalf("sample values = %d, want %d to cover every whitelist key", len(overrideSampleValues), len(overrideKeys))
+	}
+	for _, key := range overrideKeys {
+		value, ok := overrideSampleValues[key]
+		if !ok {
+			t.Fatalf("sample value missing for key %s", key)
+		}
+		_, _, err := Load(writeConfig(t, fullRequired), []string{key + "=" + value})
+		if err != nil && strings.Contains(err.Error(), "unknown override key") {
+			t.Errorf("key %s listed in overrideKeys but rejected as unknown: %v", key, err)
+		}
+	}
+}
+
+func TestResolvedEntries(t *testing.T) {
+	path := writeConfig(t, fullRequired+"\nlisten: :9200\nauth_tokens:\n  token-a: tenant-a\n")
+	_, entries, err := Load(path, []string{"probe_interval_s=45"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	byKey := map[string]Entry{}
+	for _, e := range entries {
+		byKey[e.Key] = e
+	}
+	e := byKey["listen"]
+	if e.Layer != "L2" || e.Source != path || e.Value != ":9200" {
+		t.Errorf("listen entry = %+v, want L2 with config file path", e)
+	}
+	e = byKey["probe_interval_s"]
+	if e.Layer != "L3" || e.Source != "--set" || e.Value != 45 {
+		t.Errorf("probe_interval_s entry = %+v, want L3 with --set", e)
+	}
+
+	// Secret 类值脱敏：remote_token 输出 ***，auth_tokens 输出租户名单，
+	// token 原文不落条目。
+	e = byKey["auth_tokens"]
+	tenants, ok := e.Value.([]string)
+	if !ok || len(tenants) != 1 || tenants[0] != "tenant-a" {
+		t.Errorf("auth_tokens entry = %+v, want tenant list", e)
+	}
+	if strings.Contains(fmt.Sprint(e.Value), "token-a") {
+		t.Errorf("auth_tokens entry leaks token: %+v", e)
+	}
+	if e.Layer != "L2" || e.Source != path {
+		t.Errorf("auth_tokens entry = %+v, want L2 with config file path", e)
+	}
+	e = byKey["remote_token"]
+	if e.Value != "" {
+		t.Errorf("remote_token entry value = %v, want empty when unset", e.Value)
+	}
+}
+
+func TestCompactMasksAndJoins(t *testing.T) {
+	entries := []Entry{
+		{Key: "role", Value: "local", Layer: "L2", Source: "config.yaml"},
+		{Key: "remote_token", Value: "***", Layer: "L2", Source: "config.yaml"},
+		{Key: "tenant_quotas", Value: map[string]int64{"tenant-a": 1048576, "tenant-b": 0}, Layer: "L2", Source: "config.yaml"},
+	}
+	got := Compact(entries)
+	want := "role=local remote_token=*** tenant_quotas=tenant-a:1048576,tenant-b:0"
+	if got != want {
+		t.Errorf("Compact = %q, want %q", got, want)
 	}
 }

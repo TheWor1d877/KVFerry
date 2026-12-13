@@ -580,11 +580,11 @@ def test_judge_pressure_without_missing_keeps_existing_shape(loadgen):
 
 
 def test_engine_env_injects_request_ledger(loadgen, monkeypatch):
-    monkeypatch.delenv("KVFERRY_REQUEST_LEDGER", raising=False)
+    monkeypatch.delenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", raising=False)
     env = loadgen._engine_env("S", "kvferry", ledger_path="/tmp/ledger.jsonl")
-    assert env["KVFERRY_REQUEST_LEDGER"] == "/tmp/ledger.jsonl"
+    assert env["KVFERRY_CONNECTOR_REQUEST_LEDGER"] == "/tmp/ledger.jsonl"
     quiet = loadgen._engine_env("S", "kvferry")
-    assert "KVFERRY_REQUEST_LEDGER" not in quiet
+    assert "KVFERRY_CONNECTOR_REQUEST_LEDGER" not in quiet
 
 
 # ---- 组态名与基组名解析（D232）：查表口径统一按基组名 ----

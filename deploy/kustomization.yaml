@@ -2,21 +2,48 @@
 # 开发渲染用下面 newTag（与仓库最新 git tag 逐字一致，CLAUDE.md 版本规范）；
 # 发布渲染由 release.yml 先把 images 改写为 @sha256 digest 再输出
 # install.yaml（docs/RELEASE.md）。组件 YAML 里的镜像标签不手改。
+# 集群段五个 ConfigMap（kvferry-cluster-nodes、kvferry-cluster-storage、
+# kvferry-cluster-storage-files、kvferry-cluster-decision、
+# kvferry-cluster-gateway）由 configMapGenerator 生成，各段独立内容哈希，改一段
+# 只重启读该段的工作负载；storage 段只承载容器环境变量键，文件形态键（存储配置
+# 模板与 spec.json）在 storage-files 段经卷挂载供渲染，不让 kubelet envFrom 逐键
+# 跳过非环境变量名（D307）。站点值不写进工作负载清单，overlay 渲染时经各段的
+# overlay 文件覆盖。
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+# namespace 让 generator 产物获得 kvferry 命名空间，消费方引用经 nameReference
+# 改写为带哈希的产物名；resources 内资源已显式同命名空间，不受影响。
+namespace: kvferry
 resources:
   - storage-local-daemonset.yaml
   - storage-remote-daemonset.yaml
   - decision-deployment.yaml
-  - gateway-configmap.yaml
   - gateway-deployment.yaml
   - gateway-service.yaml
+configMapGenerator:
+  - name: kvferry-cluster-nodes
+    envs:
+      - cluster/nodes.env
+  - name: kvferry-cluster-storage
+    envs:
+      - cluster/storage/save-env.env
+  - name: kvferry-cluster-storage-files
+    files:
+      - cluster/storage/config-local.yaml
+      - cluster/storage/config-remote.yaml
+      - cluster/storage/spec.json
+  - name: kvferry-cluster-decision
+    envs:
+      - cluster/decision.env
+  - name: kvferry-cluster-gateway
+    files:
+      - cluster/gateway/config.yaml
 images:
   - name: ghcr.io/thewor1d877/kvferry/kvferry-storage
-    newTag: v0.6.1
+    newTag: v0.6.2
   - name: ghcr.io/thewor1d877/kvferry/kvferry-decision
-    newTag: v0.6.1
+    newTag: v0.6.2
   - name: ghcr.io/thewor1d877/kvferry/kvferry-gateway
-    newTag: v0.6.1
+    newTag: v0.6.2
   - name: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock
-    newTag: v0.6.1
+    newTag: v0.6.2

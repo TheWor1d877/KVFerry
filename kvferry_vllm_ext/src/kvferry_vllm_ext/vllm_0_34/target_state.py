@@ -65,6 +65,15 @@ without labels the wrappers keep deriving positions from the batch tensors.
 Both paths' first prefill steps carry scheduler labels: the async path attaches
 before the promoted step runs, and the connector hit-query wrap attaches the
 synchronous (layered-prefill) first step inside its own admission step.
+
+Worker accounting: the GPU row of ``num_computed_tokens`` advances by the
+tokens each step computes, so after a steered segment step it counts the
+borrowed prefix that the segment skipped, while the scheduler's step start is
+the frontier. The scheduler publishes each hit request's step-start value on
+``KVFerryConnectorMetadata.kvferry_num_computed`` (segment steps and the step
+that closes the request onto the native contiguous tail alike); the
+``prepare_prefill_inputs`` / ``prepare_pos_seq_lens`` wrappers reset the GPU
+row to it before the native kernel reads the row.
 """
 
 from __future__ import annotations
@@ -592,6 +601,10 @@ class _ComputedTokens:
         base = getattr(obj, "_kvferry_base_computed", 0)
         resident = sum_segment_tokens(hit.resident_segments, hit.block_size)
         m = int(getattr(obj, "_kvferry_computed_missing", 0))
+        # Value the engine read for this step, before this write lands. The
+        # worker row must start from it: after the segment steps the worker's
+        # own count is ahead by the resident tokens that follow the segment.
+        step_start = _frontier_value(obj, hit, base, resident)
         total = _num_tokens_of(obj)
         if total is None:
             obj._kvferry_computed_missing = value - base - resident
@@ -615,6 +628,10 @@ class _ComputedTokens:
         if state is not None:
             f, e, missing_before, seg_start, total_missing = state
             f_new = value - (total - e)
+            # Value this step was scheduled with, republished to the worker so
+            # its per-request count stays aligned with the scheduler's.
+            obj._kvferry_step_value = f + (total - e)
+            obj._kvferry_tail_step = False
             if f_new < seg_start:
                 # A true-value admission write lands before the segment start;
                 # the step has not advanced any missing token.
@@ -635,9 +652,22 @@ class _ComputedTokens:
             obj._kvferry_step_positions = ()
             obj._kvferry_missing_cache = None
             _flush_table_cache(obj)
+            # The write that reaches the request length covers the native
+            # contiguous tail in this same step; the worker still needs the
+            # step-start value to place those tokens.
+            if step_start < total:
+                obj._kvferry_step_value = step_start
+                obj._kvferry_tail_step = True
+            else:
+                obj._kvferry_step_value = None
+                obj._kvferry_tail_step = False
             return
+        # Every missing segment is done and the step recomputes the native
+        # contiguous tail; the worker row is the step-start value.
         obj._kvferry_computed_missing = value - base - resident
         obj._kvferry_step_positions = ()
+        obj._kvferry_step_value = value
+        obj._kvferry_tail_step = True
 
 
 def _install_accounting() -> None:
@@ -1222,18 +1252,35 @@ def _annotate_prefill_positions(scheduler: Any, output: Any) -> None:
     if not scheduled or meta is None or requests is None:
         return
     labeled: dict[str, tuple[int, ...]] = {}
+    accounting: dict[str, int] = {}
     for req_id, num_tokens in scheduled.items():
         try:
             request = requests.get(req_id)
         except AttributeError:
             continue
-        if request is None or request_hit(request) is None:
+        if request is None:
             continue
+        tail_step = bool(getattr(request, "_kvferry_tail_step", False))
+        if request_hit(request) is None and not tail_step:
+            continue
+        step_value = getattr(request, "_kvferry_step_value", None)
+        if step_value is not None:
+            accounting[req_id] = int(step_value)
+        if tail_step:
+            request._kvferry_tail_step = False
         positions = getattr(request, "_kvferry_step_positions", ())
         if positions and len(positions) == int(num_tokens):
             labeled[req_id] = tuple(positions)
             if getattr(request, _TABLE_FULL_ATTR, False):
                 _log_table_step(request, positions)
+    if accounting:
+        try:
+            meta.kvferry_num_computed = accounting
+        except Exception:
+            LOGGER.debug(
+                "kvferry accounting values rejected by connector metadata",
+                exc_info=True,
+            )
     if labeled:
         try:
             meta.kvferry_prefill_positions = labeled
@@ -1310,12 +1357,26 @@ _current_batch: tuple[Any, tuple[str, ...]] | None = None
 #: Scheduler labels for the current step: req_id -> absolute positions of the
 #: segment tokens this step recomputes (``_annotate_prefill_positions``).
 _current_prefill_positions: Mapping[str, Sequence[int]] | None = None
+#: Hit requests of the current step and the accounting value the scheduler
+#: scheduled them with (``_annotate_prefill_positions``). The worker's
+#: per-request count advances by the tokens it computed, which is ahead of the
+#: scheduler once a segment step was steered, so the worker row is reset to the
+#: scheduler's value each step.
+_current_hit_accounting: Mapping[str, int] | None = None
+#: Request ids of the current worker batch, in batch order.
+_current_batch_ids: tuple[str, ...] = ()
 
 
 def _set_current_batch(scheduler_output: Any, req_ids: Sequence[str]) -> None:
-    global _current_batch, _current_prefill_positions
+    global _current_batch, _current_prefill_positions, _current_hit_accounting
+    global _current_batch_ids
+    _current_batch_ids = tuple(req_ids)
     meta = getattr(scheduler_output, "kv_connector_metadata", None)
     loads = getattr(meta, "loads", None)
+    accounting = getattr(meta, "kvferry_num_computed", None)
+    _current_hit_accounting = (
+        accounting if isinstance(accounting, Mapping) and accounting else None
+    )
     if loads is None:
         _current_batch = None
         _current_prefill_positions = None
@@ -1326,9 +1387,12 @@ def _set_current_batch(scheduler_output: Any, req_ids: Sequence[str]) -> None:
 
 
 def _clear_current_batch() -> None:
-    global _current_batch, _current_prefill_positions
+    global _current_batch, _current_prefill_positions, _current_hit_accounting
+    global _current_batch_ids
     _current_batch = None
     _current_prefill_positions = None
+    _current_hit_accounting = None
+    _current_batch_ids = ()
 
 
 def _annotated_positions(hit: HitInfo, query_len: int) -> tuple[int, ...] | None:
@@ -1415,6 +1479,30 @@ def _int_at(tensor: Any, index: int) -> int:
     if hasattr(value, "item"):
         return int(value.item())
     return int(value)
+
+
+def _sync_worker_accounting(idx_mapping: Any, num_computed_tokens: Any) -> None:
+    """Reset each hit request's worker row to the value this step was scheduled with.
+
+    The worker advances its per-request count by the tokens the step computed.
+    A steered segment step computes only the segment while the scheduler counts
+    the borrowed prefix too, so the two rows drift apart by the resident tokens
+    that follow the segment; the native tail step and the decode steps would
+    then place tokens past the request length.
+    """
+
+    accounting = _current_hit_accounting
+    req_ids = _current_batch_ids
+    if not accounting or not req_ids:
+        return
+    for batch_index, req_id in enumerate(req_ids):
+        expected = accounting.get(req_id)
+        if expected is None:
+            continue
+        req_state = _int_at(idx_mapping, batch_index)
+        if _int_at(num_computed_tokens, req_state) == expected:
+            continue
+        num_computed_tokens[req_state] = expected
 
 
 def rewrite_prefill_inputs(
@@ -1577,6 +1665,8 @@ def _prepare_prefill_inputs_wrapper(
     num_computed_tokens: Any,
 ) -> None:
     assert _original_prepare_prefill_inputs is not None
+    if is_enabled():
+        _sync_worker_accounting(idx_mapping, num_computed_tokens)
     _original_prepare_prefill_inputs(
         input_ids,
         next_prefill_tokens,
@@ -1607,6 +1697,8 @@ def _prepare_pos_seq_lens_wrapper(
     seq_lens: Any,
 ) -> None:
     assert _original_prepare_pos_seq_lens is not None
+    if is_enabled():
+        _sync_worker_accounting(idx_mapping, num_computed_tokens)
     _original_prepare_pos_seq_lens(
         idx_mapping, query_start_loc, num_computed_tokens, pos, seq_lens
     )

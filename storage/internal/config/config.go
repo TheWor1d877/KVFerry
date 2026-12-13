@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,7 +62,7 @@ type Config struct {
 	ReadCacheBytes     int64
 	NVMEWatermarkPct   int
 	HeartbeatIntervalS int
-	DownAfterS         int
+
 	SaveRateRatio      float64
 	PinQuotaBytes      int64
 	PinTTLS            int64
@@ -158,7 +159,7 @@ type fileConfig struct {
 	ReadCacheBytes      *int64   `yaml:"read_cache_bytes"`
 	NVMEWatermarkPct    *int     `yaml:"nvme_watermark_pct"`
 	HeartbeatIntervalS  *int     `yaml:"heartbeat_interval_s"`
-	DownAfterS          *int     `yaml:"down_after_s"`
+
 	SaveRateRatio       *float64 `yaml:"save_rate_ratio"`
 	PinQuotaBytes       *int64   `yaml:"pin_quota_bytes"`
 	PinTTLS             *int64   `yaml:"pin_ttl_s"`
@@ -234,7 +235,7 @@ func defaults() Config {
 		ReadCacheBytes:     64 << 30,
 		NVMEWatermarkPct:   90,
 		HeartbeatIntervalS: 30,
-		DownAfterS:         30,
+
 		// save_rate_ratio 未配置时限速关闭（D253），取 0 表示关闭；ratio 配置正值
 		// 且 t1_table_path 未配置时限速关闭继续启动（装配打点 reason 记
 		// t1_table_path missing），写速率上限按 T1 产物写方向 p25 带宽乘比例折算。
@@ -279,16 +280,19 @@ func defaults() Config {
 	}
 }
 
-// Load 解析 YAML 配置文件，五项必填缺失时返回列出全部缺失键名的错误（D42）。
-func Load(path string) (Config, error) {
+// Load 解析 YAML 配置文件并按序套用 overrides 覆盖，返回生效配置与每个键的
+// 来源条目，五项必填缺失时返回列出全部缺失键名的错误（D42）。覆盖串形如
+// key=value，键名与 YAML 键一致，套用在文件值落位之后，同键后者胜；未知键、
+// 缺等号与类型不合法在套用处报错拒绝启动。
+func Load(path string, overrides []string) (Config, []Entry, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return Config{}, fmt.Errorf("read config: %w", err)
+		return Config{}, nil, fmt.Errorf("read config: %w", err)
 	}
 
 	var fc fileConfig
 	if err := yaml.Unmarshal(raw, &fc); err != nil {
-		return Config{}, fmt.Errorf("parse config: %w", err)
+		return Config{}, nil, fmt.Errorf("parse config: %w", err)
 	}
 	// 键出现集合用于区分「未配置」与「显式配置空值/缺省值」：本地角色禁止出现的
 	// members、replication_factor、min_ack 即便写成本身缺省值也按违规拒绝（D281）。
@@ -328,9 +332,7 @@ func Load(path string) (Config, error) {
 	if fc.HeartbeatIntervalS != nil {
 		cfg.HeartbeatIntervalS = *fc.HeartbeatIntervalS
 	}
-	if fc.DownAfterS != nil {
-		cfg.DownAfterS = *fc.DownAfterS
-	}
+
 	if fc.SaveRateRatio != nil {
 		cfg.SaveRateRatio = *fc.SaveRateRatio
 	}
@@ -419,7 +421,7 @@ func Load(path string) (Config, error) {
 	if fc.PinGracePeriod != "" {
 		d, err := time.ParseDuration(fc.PinGracePeriod)
 		if err != nil {
-			return Config{}, fmt.Errorf("pin_grace_period invalid duration %q: %w", fc.PinGracePeriod, err)
+			return Config{}, nil, fmt.Errorf("pin_grace_period invalid duration %q: %w", fc.PinGracePeriod, err)
 		}
 		cfg.PinGracePeriod = d
 	}
@@ -436,10 +438,10 @@ func Load(path string) (Config, error) {
 	}
 	for token, tenant := range fc.AuthTokens {
 		if token == "" {
-			return Config{}, fmt.Errorf("auth_tokens token must not be empty")
+			return Config{}, nil, fmt.Errorf("auth_tokens token must not be empty")
 		}
 		if tenant == "" {
-			return Config{}, fmt.Errorf("auth_tokens[%q] tenant must not be empty", token)
+			return Config{}, nil, fmt.Errorf("auth_tokens[%q] tenant must not be empty", token)
 		}
 		cfg.AuthTokens[token] = tenant
 	}
@@ -452,24 +454,37 @@ func Load(path string) (Config, error) {
 			if errors.Is(err, os.ErrNotExist) && !cfg.AuthRequired {
 				fileTokens = map[string]string{}
 			} else {
-				return Config{}, err
+				return Config{}, nil, err
 			}
 		}
 		for token, tenant := range fileTokens {
 			if _, exists := cfg.AuthTokens[token]; exists {
-				return Config{}, fmt.Errorf("auth token configured both inline and in %s", cfg.AuthTokensFile)
+				return Config{}, nil, fmt.Errorf("auth token configured both inline and in %s", cfg.AuthTokensFile)
 			}
 			cfg.AuthTokens[token] = tenant
 		}
 	}
 	for tenant, limit := range fc.TenantQuotas {
 		if tenant == "" {
-			return Config{}, fmt.Errorf("tenant_quotas tenant must not be empty")
+			return Config{}, nil, fmt.Errorf("tenant_quotas tenant must not be empty")
 		}
 		if limit < 0 {
-			return Config{}, fmt.Errorf("tenant_quotas[%q] must be non-negative, got %d", tenant, limit)
+			return Config{}, nil, fmt.Errorf("tenant_quotas[%q] must be non-negative, got %d", tenant, limit)
 		}
 		cfg.TenantQuotas[tenant] = limit
+	}
+
+	// 命中的键写入出现集合：角色专属键的禁止校验对覆盖值同样生效（D281），
+	// 与把该键写进 YAML 的口径一致；命中键同时记入覆盖集合，供来源条目标 L3。
+	overrideHit := map[string]bool{}
+	for _, ov := range overrides {
+		if err := applyOverride(&cfg, ov); err != nil {
+			return Config{}, nil, err
+		}
+		if key, _, ok := strings.Cut(ov, "="); ok {
+			presentKeys[strings.TrimSpace(key)] = struct{}{}
+			overrideHit[strings.TrimSpace(key)] = true
+		}
 	}
 
 	var missing []string
@@ -489,83 +504,83 @@ func Load(path string) (Config, error) {
 		missing = append(missing, "engine_endpoint")
 	}
 	if len(missing) > 0 {
-		return Config{}, fmt.Errorf("missing required config keys: %s", strings.Join(missing, ", "))
+		return Config{}, nil, fmt.Errorf("missing required config keys: %s", strings.Join(missing, ", "))
 	}
 
 	// 角色与角色专属键一次校验：违规项全部收集后合并报错，避免逐条试错（D281）。
 	if err := validateRole(cfg, present); err != nil {
-		return Config{}, err
+		return Config{}, nil, err
 	}
 
 	if cfg.SaveRateRatio < 0 || cfg.SaveRateRatio > 1 {
-		return Config{}, fmt.Errorf("save_rate_ratio must be in [0, 1], got %v", cfg.SaveRateRatio)
+		return Config{}, nil, fmt.Errorf("save_rate_ratio must be in [0, 1], got %v", cfg.SaveRateRatio)
 	}
 
 	// 段 pin 超期宽限必须为正时长（D254）：零与负值无意义，显式配置非法值拒绝，
 	// 不静默兜底。
 	if cfg.PinGracePeriod <= 0 {
-		return Config{}, fmt.Errorf("pin_grace_period must be positive, got %s", cfg.PinGracePeriod)
+		return Config{}, nil, fmt.Errorf("pin_grace_period must be positive, got %s", cfg.PinGracePeriod)
 	}
 
 	// 块存活期取非负整数秒（D278）：0 表示关闭 TTL 释放，负值无意义，拒绝而不是按 0 处理。
 	if cfg.BlockTTLS < 0 {
-		return Config{}, fmt.Errorf("block_ttl_s must be non-negative, got %d", cfg.BlockTTLS)
+		return Config{}, nil, fmt.Errorf("block_ttl_s must be non-negative, got %d", cfg.BlockTTLS)
 	}
 
 	// 取值只允许 tcp 或 rdma，不做大小写归一，避免配置里的笔误被悄悄接受（D60）。
 	if cfg.TransferPath != "tcp" && cfg.TransferPath != "rdma" {
-		return Config{}, fmt.Errorf("transfer_path must be tcp or rdma, got %q", cfg.TransferPath)
+		return Config{}, nil, fmt.Errorf("transfer_path must be tcp or rdma, got %q", cfg.TransferPath)
 	}
 
 	// 限速取非负整数，0 表示关闭；负值无意义，拒绝而不是按 0 处理（D60）。
 	if cfg.RateLimitMbps < 0 {
-		return Config{}, fmt.Errorf("rate_limit_mbps must be non-negative, got %d", cfg.RateLimitMbps)
+		return Config{}, nil, fmt.Errorf("rate_limit_mbps must be non-negative, got %d", cfg.RateLimitMbps)
 	}
 
 	// 事件环形缓冲容量必须为正整数（D171）：0 与负值无意义，显式配置非法值
 	// 拒绝，不静默兜底。
 	if cfg.EventBufferCapacity <= 0 {
-		return Config{}, fmt.Errorf("event_buffer_capacity must be positive, got %d", cfg.EventBufferCapacity)
+		return Config{}, nil, fmt.Errorf("event_buffer_capacity must be positive, got %d", cfg.EventBufferCapacity)
 	}
 
 	// 暂存比例取 [0, 100] 的百分数（D182）：越界拒绝，0 表示不允许暂存。
 	if cfg.RDMAStagingPinPct < 0 || cfg.RDMAStagingPinPct > 100 {
-		return Config{}, fmt.Errorf("rdma_staging_pin_pct must be in [0, 100], got %d", cfg.RDMAStagingPinPct)
+		return Config{}, nil, fmt.Errorf("rdma_staging_pin_pct must be in [0, 100], got %d", cfg.RDMAStagingPinPct)
 	}
 
 	// RDMA 数据通道三个数值键必须为正整数（D60）：0 与负值无意义，非法值拒绝
 	// 而不是静默兜底。
 	if cfg.RDMAQPCount <= 0 {
-		return Config{}, fmt.Errorf("rdma_qp_count must be positive, got %d", cfg.RDMAQPCount)
+		return Config{}, nil, fmt.Errorf("rdma_qp_count must be positive, got %d", cfg.RDMAQPCount)
 	}
 	if cfg.RDMACQPollBatch <= 0 {
-		return Config{}, fmt.Errorf("rdma_cq_poll_batch must be positive, got %d", cfg.RDMACQPollBatch)
+		return Config{}, nil, fmt.Errorf("rdma_cq_poll_batch must be positive, got %d", cfg.RDMACQPollBatch)
 	}
 	if cfg.RDMAStripeThresholdMIB <= 0 {
-		return Config{}, fmt.Errorf("rdma_stripe_threshold_mib must be positive, got %d", cfg.RDMAStripeThresholdMIB)
+		return Config{}, nil, fmt.Errorf("rdma_stripe_threshold_mib must be positive, got %d", cfg.RDMAStripeThresholdMIB)
 	}
 
 	// 直落显存中转池容量取非负整数（D60）：0 表示未配置，消费方为取回组件
 	// （R119）；负值无意义，拒绝。
 	if cfg.RDMAHBMPoolMIB < 0 {
-		return Config{}, fmt.Errorf("rdma_hbm_pool_mib must be non-negative, got %d", cfg.RDMAHBMPoolMIB)
+		return Config{}, nil, fmt.Errorf("rdma_hbm_pool_mib must be non-negative, got %d", cfg.RDMAHBMPoolMIB)
 	}
 
 	// 盘探测方式只允许 stat 或 read（D190），与 transfer_path 同口径不做大小写归一。
 	if cfg.ProbeMode != "stat" && cfg.ProbeMode != "read" {
-		return Config{}, fmt.Errorf("probe_mode must be stat or read, got %q", cfg.ProbeMode)
+		return Config{}, nil, fmt.Errorf("probe_mode must be stat or read, got %q", cfg.ProbeMode)
 	}
 
 	// 盘探测周期与两个阈值必须为正整数（D190）：0 与负值无意义，非法值拒绝
 	// 而不是静默兜底。
 	if cfg.ProbeIntervalS <= 0 {
-		return Config{}, fmt.Errorf("probe_interval_s must be positive, got %d", cfg.ProbeIntervalS)
+		return Config{}, nil, fmt.Errorf("probe_interval_s must be positive, got %d", cfg.ProbeIntervalS)
 	}
 	if cfg.ProbeFailThreshold <= 0 {
-		return Config{}, fmt.Errorf("probe_fail_threshold must be positive, got %d", cfg.ProbeFailThreshold)
+		return Config{}, nil, fmt.Errorf("probe_fail_threshold must be positive, got %d", cfg.ProbeFailThreshold)
 	}
 	if cfg.ProbeSuccessThreshold <= 0 {
-		return Config{}, fmt.Errorf("probe_success_threshold must be positive, got %d", cfg.ProbeSuccessThreshold)
+		return Config{}, nil, fmt.Errorf("probe_success_threshold must be positive, got %d", cfg.ProbeSuccessThreshold)
 	}
 
 	// TLS 三项同配或全空（D283）：部分配置无法建立 mTLS，报错列出缺项。
@@ -587,25 +602,275 @@ func Load(path string) (Config, error) {
 		tlsMissing = append(tlsMissing, "tls_ca_file")
 	}
 	if tlsSet > 0 && tlsSet < 3 {
-		return Config{}, fmt.Errorf("tls_cert_file, tls_key_file and tls_ca_file must be configured together; missing: %s", strings.Join(tlsMissing, ", "))
+		return Config{}, nil, fmt.Errorf("tls_cert_file, tls_key_file and tls_ca_file must be configured together; missing: %s", strings.Join(tlsMissing, ", "))
 	}
 
 	// 客户端证书两项同配或全空（D283）：单配无法建立 mTLS，且独立客户端证书
 	// 必须与 tls_ca_file 同配用于校验服务端。
 	if (cfg.TLSClientCertFile == "") != (cfg.TLSClientKeyFile == "") {
-		return Config{}, fmt.Errorf("tls_client_cert_file and tls_client_key_file must be configured together")
+		return Config{}, nil, fmt.Errorf("tls_client_cert_file and tls_client_key_file must be configured together")
 	}
 	if cfg.TLSClientCertFile != "" && cfg.TLSCAFile == "" {
-		return Config{}, fmt.Errorf("tls_client_cert_file requires tls_ca_file")
+		return Config{}, nil, fmt.Errorf("tls_client_cert_file requires tls_ca_file")
 	}
 
 	// auth_required 为 true 时白名单不能为空（D283）：空白名单会把全部请求
 	// 判为未认证，按启动错误处理。
 	if cfg.AuthRequired && len(cfg.AuthTokens) == 0 {
-		return Config{}, fmt.Errorf("auth_required requires at least one entry in auth_tokens or auth_tokens_file")
+		return Config{}, nil, fmt.Errorf("auth_required requires at least one entry in auth_tokens or auth_tokens_file")
 	}
 
-	return cfg, nil
+	return cfg, resolvedEntries(cfg, path, present, overrideHit), nil
+}
+
+// overrideKeys 是 --set 覆盖白名单的全集，键名与 YAML 键一致，按字母序排列；
+// auth_tokens、auth_tokens_file、remote_token 与 tenant_quotas 经配置文件与
+// Secret 管理，不在覆盖范围。未知键报错按本清单列出全部可用键。
+var overrideKeys = []string{
+	"audit_interval_s", "audit_max_mbps", "audit_sample_pct", "auth_required",
+	"block_ttl_s", "capacity_bytes", "decision_endpoint", "direct_read_enabled",
+	"engine_endpoint", "event_buffer_capacity", "heartbeat_interval_s",
+	"listen", "manifest_shard_blocks", "members", "min_ack", "node_id",
+	"nvme_watermark_pct", "pin_grace_period", "pin_quota_bytes", "pin_ttl_s",
+	"probe_fail_threshold", "probe_interval_s", "probe_mode", "probe_success_threshold",
+	"rate_limit_mbps", "read_cache_bytes", "remote_entry", "replication_factor",
+	"rdma_cq_poll_batch", "rdma_hbm_pool_mib", "rdma_qp_count", "rdma_staging_pin_pct",
+	"rdma_stripe_threshold_mib", "role", "rpc_max_message_mb", "save_rate_ratio",
+	"t1_table_path", "tls_ca_file", "tls_cert_file", "tls_client_cert_file",
+	"tls_client_key_file", "tls_key_file", "transfer_listen", "transfer_path",
+}
+
+// applyOverride 把一条 key=value 覆盖套到配置上：键名与 YAML 键一致，只收白名单
+// 内的键；值按键的类型解析，解析失败与未知键都报错拒绝启动。
+func applyOverride(cfg *Config, raw string) error {
+	key, value, ok := strings.Cut(raw, "=")
+	if !ok {
+		return fmt.Errorf("invalid override %q: want key=value", raw)
+	}
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+
+	switch key {
+	case "node_id":
+		cfg.NodeID = value
+	case "decision_endpoint":
+		cfg.DecisionEndpoint = value
+	case "data_dir":
+		cfg.DataDir = value
+	case "capacity_bytes":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse capacity_bytes: %w", err)
+		}
+		cfg.CapacityBytes = n
+	case "engine_endpoint":
+		cfg.EngineEndpoint = value
+	case "listen":
+		cfg.Listen = value
+	case "read_cache_bytes":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse read_cache_bytes: %w", err)
+		}
+		cfg.ReadCacheBytes = n
+	case "nvme_watermark_pct":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse nvme_watermark_pct: %w", err)
+		}
+		cfg.NVMEWatermarkPct = n
+	case "heartbeat_interval_s":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse heartbeat_interval_s: %w", err)
+		}
+		cfg.HeartbeatIntervalS = n
+
+	case "save_rate_ratio":
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return fmt.Errorf("parse save_rate_ratio: %w", err)
+		}
+		cfg.SaveRateRatio = f
+	case "pin_quota_bytes":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse pin_quota_bytes: %w", err)
+		}
+		cfg.PinQuotaBytes = n
+	case "pin_ttl_s":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse pin_ttl_s: %w", err)
+		}
+		cfg.PinTTLS = n
+	case "block_ttl_s":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse block_ttl_s: %w", err)
+		}
+		cfg.BlockTTLS = n
+	case "manifest_shard_blocks":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse manifest_shard_blocks: %w", err)
+		}
+		cfg.ManifestShardBlocks = n
+	case "role":
+		cfg.Role = value
+	case "remote_entry":
+		cfg.RemoteEntry = splitList(value)
+	case "members":
+		cfg.Members = splitList(value)
+	case "replication_factor":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse replication_factor: %w", err)
+		}
+		cfg.ReplicationFactor = n
+	case "min_ack":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse min_ack: %w", err)
+		}
+		cfg.MinAck = n
+	case "rpc_max_message_mb":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rpc_max_message_mb: %w", err)
+		}
+		cfg.RPCMaxMessageMB = n
+	case "audit_interval_s":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse audit_interval_s: %w", err)
+		}
+		cfg.AuditIntervalS = n
+	case "audit_sample_pct":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse audit_sample_pct: %w", err)
+		}
+		cfg.AuditSamplePct = n
+	case "audit_max_mbps":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse audit_max_mbps: %w", err)
+		}
+		cfg.AuditMaxMbps = n
+	case "event_buffer_capacity":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse event_buffer_capacity: %w", err)
+		}
+		cfg.EventBufferCapacity = n
+	case "transfer_path":
+		cfg.TransferPath = value
+	case "transfer_listen":
+		cfg.TransferListen = value
+	case "rate_limit_mbps":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rate_limit_mbps: %w", err)
+		}
+		cfg.RateLimitMbps = n
+	case "rdma_staging_pin_pct":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_staging_pin_pct: %w", err)
+		}
+		cfg.RDMAStagingPinPct = n
+	case "rdma_qp_count":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_qp_count: %w", err)
+		}
+		cfg.RDMAQPCount = n
+	case "rdma_cq_poll_batch":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_cq_poll_batch: %w", err)
+		}
+		cfg.RDMACQPollBatch = n
+	case "rdma_stripe_threshold_mib":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_stripe_threshold_mib: %w", err)
+		}
+		cfg.RDMAStripeThresholdMIB = n
+	case "rdma_hbm_pool_mib":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_hbm_pool_mib: %w", err)
+		}
+		cfg.RDMAHBMPoolMIB = n
+	case "probe_mode":
+		cfg.ProbeMode = value
+	case "probe_interval_s":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse probe_interval_s: %w", err)
+		}
+		cfg.ProbeIntervalS = n
+	case "probe_fail_threshold":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse probe_fail_threshold: %w", err)
+		}
+		cfg.ProbeFailThreshold = n
+	case "probe_success_threshold":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse probe_success_threshold: %w", err)
+		}
+		cfg.ProbeSuccessThreshold = n
+	case "direct_read_enabled":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("parse direct_read_enabled: %w", err)
+		}
+		cfg.DirectRead = b
+	case "pin_grace_period":
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return fmt.Errorf("parse pin_grace_period: %w", err)
+		}
+		cfg.PinGracePeriod = d
+	case "t1_table_path":
+		cfg.T1TablePath = value
+	case "tls_cert_file":
+		cfg.TLSCertFile = value
+	case "tls_key_file":
+		cfg.TLSKeyFile = value
+	case "tls_ca_file":
+		cfg.TLSCAFile = value
+	case "tls_client_cert_file":
+		cfg.TLSClientCertFile = value
+	case "tls_client_key_file":
+		cfg.TLSClientKeyFile = value
+	case "auth_required":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("parse auth_required: %w", err)
+		}
+		cfg.AuthRequired = b
+	default:
+		return fmt.Errorf("unknown override key %q; available keys: %s", key, strings.Join(overrideKeys, ", "))
+	}
+
+	return nil
+}
+
+// splitList 把逗号分隔的覆盖值拆成地址列表：逐项去空白，空项丢弃。
+func splitList(value string) []string {
+	parts := strings.Split(value, ",")
+	nodes := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			nodes = append(nodes, part)
+		}
+	}
+	return nodes
 }
 
 // validateRole 校验存储角色与角色专属键（D281）：违规项全部收集后合并返回。

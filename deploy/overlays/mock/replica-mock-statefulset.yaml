@@ -23,7 +23,7 @@ spec:
     spec:
       containers:
         - name: kvferry-replica-mock
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock:v0.1.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock:v0.6.2
           imagePullPolicy: IfNotPresent
           args:
             - "--config"

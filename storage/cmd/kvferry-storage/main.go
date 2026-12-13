@@ -51,8 +51,13 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("kvferry-storage", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var configPath, specPath, adminListen, metricsListen string
+	var overrides []string
 	fs.StringVar(&configPath, "config", "", "YAML 配置文件路径")
 	fs.StringVar(&specPath, "spec-file", "", "引擎 KVCacheSpec JSON 文件路径")
+	fs.Func("set", "覆盖单项配置，形如 key=value，可重复", func(value string) error {
+		overrides = append(overrides, value)
+		return nil
+	})
 	fs.StringVar(&adminListen, "admin-listen", "", "管理端点监听地址（空 = 不启用；bench 装置的存储层复位经此端点）")
 	fs.StringVar(&metricsListen, "metrics-listen", "", "指标端点监听地址（空 = 不启用；Prometheus 抓取 /metrics）")
 	if err := fs.Parse(args); err != nil {
@@ -67,7 +72,7 @@ func run(args []string) int {
 		return 1
 	}
 
-	cfg, err := config.Load(configPath)
+	cfg, entries, err := config.Load(configPath, overrides)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -184,6 +189,14 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	// spec 四项来源条目：KVCacheSpec 经 --spec-file 注入，与配置键条目同形态
+	// 进 /admin/config 与启动打点，来源层记文件层。
+	entries = append(entries,
+		config.Entry{Key: "spec.block_bytes", Value: nodeSpec.BlockBytes, Layer: config.LayerFile, Source: specPath},
+		config.Entry{Key: "spec.kv_precision", Value: nodeSpec.KVPrecision, Layer: config.LayerFile, Source: specPath},
+		config.Entry{Key: "spec.bytes_per_token", Value: nodeSpec.BytesPerToken, Layer: config.LayerFile, Source: specPath},
+		config.Entry{Key: "spec.alignment_pad", Value: nodeSpec.AlignmentPad, Layer: config.LayerFile, Source: specPath},
+	)
 
 	// pin 表构造与清单恢复（R34）：pin 清单恢复先于段头扫描，pin 的段在重建完成后
 	// 直接进入不可驱逐集合；配额回收解除标记后释放对应段（R34）。
@@ -563,6 +576,7 @@ func run(args []string) int {
 				authRequired:      cfg.AuthRequired,
 				verifier:          verifier,
 				tenants:           quotaTenantProvider(quotaTable, cfg.TenantQuotas),
+				configEntries:     entries,
 				role:              cfg.Role,
 				members:           cfg.Members,
 				replicationFactor: cfg.ReplicationFactor,
@@ -635,12 +649,15 @@ func run(args []string) int {
 	} else {
 		limiterOff = "t1_table_path missing"
 	}
-	// 装配配置打点（D252、D253、D254）：逐键记生效值与限速装载结果，装载失败已
-	// 报错退出，不进服务状态。
+	// 装配配置打点（D252、D253、D254）：config 记全部配置键 resolved 值紧凑描述
+	// （含 spec-file 四项与写方向 p25 装载读数 write_p25_gib_s、派生扫描周期
+	// ttl_s 与 interval_s），Secret 类值已在条目构造处脱敏，装载失败已报错退出，
+	// 不进服务状态。
+	configDesc := config.Compact(entries) + fmt.Sprintf(" write_p25_gib_s=%g ttl_s=%d interval_s=%d",
+		writeP25, cfg.BlockTTLS, int64(ttlInterval/time.Second))
 	log.Info("storage config loaded", telemetry.Fields{
 		NodeID: cfg.NodeID,
-		Config: fmt.Sprintf("direct_read_enabled=%t save_rate_ratio=%g pin_grace_period=%s t1_table_path=%q write_p25_gib_s=%g ttl_s=%d interval_s=%d",
-			cfg.DirectRead, cfg.SaveRateRatio, cfg.PinGracePeriod, cfg.T1TablePath, writeP25, cfg.BlockTTLS, int64(ttlInterval/time.Second)),
+		Config: configDesc,
 		Result: "loaded",
 		Reason: limiterOff,
 	})

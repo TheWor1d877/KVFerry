@@ -46,8 +46,8 @@ const (
 
 // DirectMode 是装配期直连定档的决策声明值（D248）：gds 与 compat 表示直连可用，
 // disabled 表示定档退 pinned；声明值经环境变量 KVFERRY_DECISION_DIRECT_MODE 注入，
-// 与 connector 装配档由部署清单同源下发，决策侧不做运行期校验，账目以声明值为准
-// （D248、R144）。
+// 是决策侧账目映射声明（D306），引擎侧直连装配开关独立经 kv-transfer-config 下发，
+// 运行期不联动校验，账目以声明值为准（D248、R144）。
 type DirectMode string
 
 // 直连定档三值（D248）。

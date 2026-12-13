@@ -1,23 +1,46 @@
 # 真副本 overlay 渲染入口：kubectl kustomize --load-restrictor=LoadRestrictionsNone
 # deploy/overlays/real 输出四组件加真引擎副本清单（D219）。deploy/ 为平铺结构，
 # resources 逐个引 ../../ 下五份 base 清单文件，build 时放行 root 外文件引用。
-# 真副本引擎镜像写 ghcr.io/thewor1d877/kvferry/kvferry-replica；不写私有镜像站前缀。
+# 集群段五段 ConfigMap 由本 overlay 的 configMapGenerator 生成，站点值取
+# cluster/ 下的真站点文件；storage 段的 env 键与 storage-files 段的模板、
+# spec.json 引 base 的单写点文件，引擎 kv-transfer-config.json 模板取本 overlay
+# 写点。真副本引擎镜像写 ghcr.io/thewor1d877/kvferry/kvferry-replica；不写私有
+# 镜像站前缀。
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+# namespace 让 generator 产物获得 kvferry 命名空间，消费方引用经 nameReference
+# 改写为带哈希的产物名；resources 内资源已显式同命名空间，不受影响。
+namespace: kvferry
 resources:
   - ../../storage-local-daemonset.yaml
   - ../../storage-remote-daemonset.yaml
   - ../../decision-deployment.yaml
-  - ../../gateway-configmap.yaml
   - ../../gateway-deployment.yaml
   - ../../gateway-service.yaml
   - engine-service.yaml
   - engine-statefulset.yaml
-  - engine-configmap.yaml
-  - save-env-configmap.yaml
 patches:
   - path: decision-patch.yaml
-  - path: gateway-config-patch.yaml
+  - path: storage-local-memory-patch.yaml
+configMapGenerator:
+  - name: kvferry-cluster-nodes
+    envs:
+      - cluster/nodes.env
+  - name: kvferry-cluster-storage
+    envs:
+      - cluster/storage/save-env.env
+  - name: kvferry-cluster-storage-files
+    files:
+      - ../../cluster/storage/config-local.yaml
+      - ../../cluster/storage/config-remote.yaml
+      - ../../cluster/storage/spec.json
+      - cluster/storage/kv-transfer-config.json
+  - name: kvferry-cluster-decision
+    envs:
+      - ../../cluster/decision.env
+  - name: kvferry-cluster-gateway
+    files:
+      - cluster/gateway/config.yaml
 images:
   - name: ghcr.io/thewor1d877/kvferry/kvferry-replica
-    newTag: v0.6.1
+    newTag: v0.6.2

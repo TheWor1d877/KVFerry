@@ -1,0 +1,6 @@
+# 网关配置 overlay 覆盖（D204、D21）：drill.events_path 是网关启动必填键，值取
+# 容器内可写路径；探针键不写，取代码缺省；upstreams 不在此写值，由本 overlay
+# 的 cluster/nodes.env 经 --set upstreams 注入（D211 per-Pod 地址）。
+listen: :9000
+drill:
+  events_path: /tmp/kvferry-gateway-drill-events.jsonl

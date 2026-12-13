@@ -76,8 +76,10 @@ cmd_init() {
 }
 JSON
   cat > "$dir/config.yaml" <<EOF
-# 存储节点最小示例配置（D42）：五项必填 + 常用默认。
+# 存储节点最小示例配置（D42）：角色与五项必填 + 常用默认。
 node_id: node-1
+role: remote
+members: ["127.0.0.1:9100"]
 decision_endpoint: 127.0.0.1:9200
 data_dir: $data_dir
 capacity_bytes: 10737418240
@@ -151,6 +153,8 @@ cmd_smoke() {
 JSON
   cat > "$tmp/config.yaml" <<EOF
 node_id: node-1
+role: remote
+members: ["127.0.0.1:$sto_port"]
 decision_endpoint: 127.0.0.1:$dec_port
 data_dir: $data_dir
 capacity_bytes: 10485760

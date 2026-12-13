@@ -119,9 +119,9 @@ def _is_retrieve_segment(segment: Any) -> bool:
         return False
 
 
-# 取回分段计时开关（KVFERRY_TRANSFER_TIMING=1）：每块收齐层段后记一条# INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
+# 取回分段计时开关（KVFERRY_CONNECTOR_TRANSFER_TIMING=1）：每块收齐层段后记一条# INFO，给出请求帧发完到首段装配、首段到末段、发完到末段的毫秒数，供
 # 每块耗时口径排查；缺省关闭，不改变生产日志体积与行为。
-_TRANSFER_TIMING = os.environ.get("KVFERRY_TRANSFER_TIMING", "0") not in ("", "0")
+_TRANSFER_TIMING = os.environ.get("KVFERRY_CONNECTOR_TRANSFER_TIMING", "0") not in ("", "0")
 
 
 def _monotonic_ms() -> int:

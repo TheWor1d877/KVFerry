@@ -637,7 +637,7 @@ def _ledger_records(path):
 def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
     """首帧账本（M1）：同一请求只写一次，请求终态后清理，下一段生命周期重记。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     monkeypatch.setattr(transfer_mod, "send_frame", lambda sock, frame: None)
     engine = _make_engine(num_layers=2)
     engine._offsets["h1"] = 0
@@ -679,7 +679,7 @@ def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
 def test_done_and_abort_ledger_fields(tmp_path, monkeypatch):
     """请求终态账本（M1）：done 记完成/失败/字节/耗时/结果，abort 记计数与原因。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     engine = _make_engine()
     engine._starts["r1"] = time.monotonic_ns() - 5_000_000
     engine._handle_request_done(
@@ -720,7 +720,7 @@ def test_done_and_abort_ledger_fields(tmp_path, monkeypatch):
 def test_layer_ready_ledger_via_existing_subscription(tmp_path, monkeypatch):
     """层就绪账本（M1）：层事件既有订阅回调处写 layer_ready，带层号。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     engine = _make_engine()
     engine.scheduler.layer_aggregator.register("r1", 0, 1)
     engine.scheduler.on_segment_assembled("r1", "h1", 0)

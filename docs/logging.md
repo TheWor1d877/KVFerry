@@ -12,7 +12,7 @@ log/slog 的 JSONHandler 输出到 stdout，八处打点：
 
 | 打点     | 级别  | 字段                                      |
 |----------|-------|-------------------------------------------|
-| 启动     | info  | listen、upstreams、version                |
+| 启动     | info  | listen、upstreams、config、version        |
 | 摘除     | warn  | node、failures                            |
 | 恢复     | info  | node                                      |
 | 改路     | info  | request_id、session、from、to、elapsed_ms |
@@ -21,7 +21,7 @@ log/slog 的 JSONHandler 输出到 stdout，八处打点：
 | 落盘失败 | warn  | path、error                               |
 | 停止     | error | error                                     |
 
-`request_id` 在请求未带 `X-Request-Id` 时为空串；`from` 与 `to` 是副本地址；`failures` 是触发摘除时的连续失败次数；`version` 由构建期注入，缺省 dev；`listen` 与 `upstreams` 记启动配置值；`session` 是会话标识，无会话为空串；`error` 记读体或传输错误原文；`reason` 固定取 unavailable，记健康集为空的全摘不可用响应；`path` 记演练事件落盘文件路径。
+`request_id` 在请求未带 `X-Request-Id` 时为空串；`from` 与 `to` 是副本地址；`failures` 是触发摘除时的连续失败次数；`version` 由构建期注入，缺省 dev；`listen` 与 `upstreams` 记启动配置值；`config` 记 resolved 配置键值紧凑描述（键=值空格连接），Secret 类值脱敏为 ***；`session` 是会话标识，无会话为空串；`error` 记读体或传输错误原文；`reason` 固定取 unavailable，记健康集为空的全摘不可用响应；`path` 记演练事件落盘文件路径。
 
 改路日志在 transport 层打，请求失败日志在主流程打，两处都带 request_id，演练记录对账时按 request_id 关联；摘除与恢复日志在探针回调返回后、锁外打；落盘失败日志在演练事件写入器追加写或 Sync 失败时打，事件照常进内存转发窗口，请求路径不受影响。
 
@@ -31,7 +31,7 @@ log/slog 的 JSONHandler 输出到 stdout，八处打点：
 
 签名锁定与轮内比对（D191）：负载台在 round_start 后 emit signature_locked 事件，字段 root、locked、versions、files 记表库根与锁定时的版本目录数、当前版本目录文件数；轮结束 emit signature_check 事件，字段 matched、mismatch_at 记比对结果与不一致时刻。判定不一致的轮走作废分支移进各格 quarantine/，round_end 事件的 reasons 携带表签名原因。
 
-演练记录（D209、D201、R126）：演练动作与事件对账落 KVFERRY_DRILL_RECORD_PATH 指向的 JSONL 文件，每行一条记录，四字段 ts_ms（毫秒时刻）、node（kind 节点名）、method（手段）、events（事件引用数组）。动作行由演练脚本在动作执行前追加，method 取动作名（kill-storage、kill-replica、cut-data-plane、resume-data-plane），events 记空数组；事件行由 collect 采集追加，method 取事件类型——网关事件取 action（remove、recover、reroute，D22），决策事件取 kind（enter、recover、measurement_anomaly、table_switch，D86）与 kind 记 promise_missed 的违约事件（D126）。events 元素取两形态：网关事件记 `{"source": "gateway", "event": <响应原文对象>}`，决策事件记 `{"source": "<事件表文件名>", "line": <行号>}`，决策事件行不带节点编号，node 记空串。演练编排的轮次摘要随轮写 run_meta.json：method、variant、node、手段说明、恢复窗口判定（hit_recovery）、对账结论（reconciliation）、决策日志失联四态打点计数（decision_log_counts）与传输失败违约事件计数（transport_failure_violations）。演练负载逐请求读数落轮目录 hits.jsonl（ts_ms、request_id、n_input、cached_tokens），供恢复窗口判定与事件对账复核；演练全程只读网关事件接口与决策事件表（R124），采集不改变游标与文件状态。
+演练记录（D209、D201、R126）：演练动作与事件对账落 KVFERRY_DRILL_RECORD_PATH 指向的 JSONL 文件，每行一条记录，四字段 ts_ms（毫秒时刻）、node（集群节点名）、method（手段）、events（事件引用数组）。动作行由演练脚本在动作执行前追加，method 取动作名（kill-storage、kill-replica、cut-data-plane、resume-data-plane），events 记空数组；事件行由 collect 采集追加，method 取事件类型——网关事件取 action（remove、recover、reroute，D22），决策事件取 kind（enter、recover、measurement_anomaly、table_switch，D86）与 kind 记 promise_missed 的违约事件（D126）。events 元素取两形态：网关事件记 `{"source": "gateway", "event": <响应原文对象>}`，决策事件记 `{"source": "<事件表文件名>", "line": <行号>}`，决策事件行不带节点编号，node 记空串。演练编排的轮次摘要随轮写 run_meta.json：method、variant、node、手段说明、恢复窗口判定（hit_recovery）、对账结论（reconciliation）、决策日志失联四态打点计数（decision_log_counts）与传输失败违约事件计数（transport_failure_violations）。演练负载逐请求读数落轮目录 hits.jsonl（ts_ms、request_id、n_input、cached_tokens），供恢复窗口判定与事件对账复核；演练全程只读网关事件接口与决策事件表（R124），采集不改变游标与文件状态。
 
 ## 代价表
 
@@ -93,13 +93,13 @@ nvme-direct 行测量注入与跳行（D242、D250）：定档 gds 或 compat �
 
 直读命中与段 pin 释放打点（D246）：直读定档下批量查询命中项携段文件路径与现算整块 CRC32C（segment_path、source_crc），命中段对读加 pin 防驱逐复用；直读命中打点逐请求一条，本次查询存在直读命中段才打，blocks 记本次加 pin 的命中段数，result 固定 direct_pinned；段 pin 由读后校验回执（CompleteReadRequest）、撤读（AbortReadRequest）与 pin 超期三源任一到达即释放，回执与撤读共用同一打点位置，reason 区分 read_complete 与 read_abort，超期释放由 pin 清扫输出，reason 固定 pin_expired，两类释放 result 固定 segment_pin_released；段文件路径与块字节不落日志。段 pin 超期清扫按固定周期执行，间隔取常量 10s（D254），无释放不打，有释放按段 pin 释放打点输出，过程级不带 trace_id。
 
-装配配置打点（D252、D253、D254）：装配期一条，config 记键生效值紧凑描述（direct_read_enabled、save_rate_ratio、pin_grace_period、t1_table_path 与写方向 p25 装载读数 write_p25_gib_s），result 固定 loaded；save 限速器未构造时 reason 记关闭原因（save_rate_ratio closed 或 t1_table_path missing），T1 路径配置了但装载失败时装配报错退出，不进服务状态不打本打点。
+装配配置打点（D252、D253、D254）：装配期一条，config 记全部配置键与 spec-file 四项的 resolved 值紧凑描述（键=值空格连接）及派生读数 write_p25_gib_s、ttl_s、interval_s，Secret 类值脱敏为 ***，result 固定 loaded；save 限速器未构造时 reason 记关闭原因（save_rate_ratio closed 或 t1_table_path missing），T1 路径配置了但装载失败时装配报错退出，不进服务状态不打本打点。
 
 决策服务侧打点位置与字段：
 
 | 打点               | 级别      | 字段                                                                             |
 |--------------------|-----------|----------------------------------------------------------------------------------|
-| 服务启动           | info      | node_id、result（监听地址）、version                                             |
+| 服务启动           | info      | node_id、result（监听地址）、config、version                                     |
 | 直连定档装配       | info      | node_id、result（生效定档值）                                                    |
 | 重建开始           | info      | node_id、nodes、shards、result                                                   |
 | 分片接收           | info      | trace_id、node_id、shard_index、entries、duration_ms、result                     |
@@ -130,7 +130,7 @@ nvme-direct 行测量注入与跳行（D242、D250）：定档 gds 或 compat �
 | 事件批量应用       | info      | node_id、entries、seq、duration_ms、result                                       |
 | 快照与账本清理     | info      | entries、reason、result                                                          |
 
-重建完成打点记本次重建窗口的节点数、分片数与条目数；单节点重报完成另打重报完成打点，记该节点的分片数与条目数，两类打点不复用累计值。失联四态迁移经 state_from 与 state_to 记状态前后值，duration_ms 记当前状态持续时长。决策查询打点在正常仲裁路径带当次算账档位读数 gear_blocks 与 full_blocks，旁路与占位裁决不带，超时按重算处理以超时打点代记；退回进入打点不带 duration_ms，恢复打点带窗口时长；表版本切换打点在重读成功换引用沿输出（D188），state_from 与 state_to 记切换前后版本号，切换事件落退回与降级事件表的切换行，携 from_version 与 to_version（D188），写失败打点不回错；升温派发打点带搬运估计耗时，中止打点带浪费字节与落空原因；下沉派发失败记 warn 不阻塞响应；决策记录写失败与回填请求 id 未命中打点不回错；违约事件写入器未注入时事件只打点不落盘，保留决策打点的 reason 记动作取值。完成上报、档位上报、探针偏差上报与保留查询四个入口的入参非法拒绝分支（InvalidArgument）各打一条拒收打点（D129、D130 拒绝口径），result 固定 rejected，reason 记拒绝原因；被动聚合窗口打点在关窗时输出（D167），entries 记窗口样本数，duration_ms 记窗口样本间隔均值毫秒，聚合器未装载时不打。事件批量应用打点只在多事件批输出，单事件批不打（D168），entries 记批条数，seq 记批应用后的确认位。
+重建完成打点记本次重建窗口的节点数、分片数与条目数；单节点重报完成另打重报完成打点，记该节点的分片数与条目数，两类打点不复用累计值。失联四态迁移经 state_from 与 state_to 记状态前后值，duration_ms 记当前状态持续时长。决策查询打点在正常仲裁路径带当次算账档位读数 gear_blocks 与 full_blocks，旁路与占位裁决不带，超时按重算处理以超时打点代记；退回进入打点不带 duration_ms，恢复打点带窗口时长；表版本切换打点在重读成功换引用沿输出（D188），state_from 与 state_to 记切换前后版本号，切换事件落退回与降级事件表的切换行，携 from_version 与 to_version（D188），写失败打点不回错；升温派发打点带搬运估计耗时，中止打点带浪费字节与落空原因；下沉派发失败记 warn 不阻塞响应；决策记录写失败与回填请求 id 未命中打点不回错；违约事件写入器未注入时事件只打点不落盘，保留决策打点的 reason 记动作取值。完成上报、档位上报、探针偏差上报与保留查询四个入口的入参非法拒绝分支（InvalidArgument）各打一条拒收打点（D129、D130 拒绝口径），result 固定 rejected，reason 记拒绝原因；被动聚合窗口打点在关窗时输出（D167），entries 记窗口样本数，duration_ms 记窗口样本间隔均值毫秒，聚合器未装载时不打。事件批量应用打点只在多事件批输出，单事件批不打（D168），entries 记批条数，seq 记批应用后的确认位。服务启动打点的 config 记 resolved 配置键值紧凑描述（flag 与环境变量两类来源），admin token 类值脱敏为 ***。
 
 违约事件拉取口访问打点（D206）在每次拉取请求收尾输出，entries 记本次返回的事件条数，duration_ms 记请求处理耗时，result 取 ok、invalid、error 三值（D207 计数同口径），游标非法与事件文件读取失败的 reason 记拒绝原因或错误文本；打点在拉取响应写回后输出，拉取口对事件文件只读取，打点不改变文件内容与游标（D189）。
 
@@ -159,7 +159,7 @@ RDMA 路径行选择与升温路径（D183、R117）：跨机登记块的取回�
 | staging_bytes       | 记暂存驻留字节                             |
 | staging_pct         | 记暂存占读缓存比例上限                     |
 | spec                | 记口径四项紧凑描述                         |
-| config              | 记装配键生效值紧凑描述（D252、D253、D254） |
+| config              | 记 resolved 配置键值紧凑描述，Secret 类值脱敏为 ***（D252、D253、D254） |
 | target              | 记远端目标节点                             |
 | version             | 记二进制版本                               |
 | request_id          | 记推理请求标识                             |
@@ -205,7 +205,7 @@ send done 的 layer 字段记发送介质（sendfile 或 zerocopy）；批次按
 
 ## 请求账本
 
-connector 进程可经环境变量 `KVFERRY_REQUEST_LEDGER` 指定一个 JSONL 文件，逐请求记录准入、登记、首帧、发送进度、层就绪与结束事件。变量为空时不建文件、不写行，记录函数直接返回。路径在写入时解析，路径变化后重建文件句柄；打开或写入失败只记一次告警并关闭账本，后续记录静默丢弃，业务路径不受影响。
+connector 进程可经环境变量 `KVFERRY_CONNECTOR_REQUEST_LEDGER` 指定一个 JSONL 文件，逐请求记录准入、登记、首帧、发送进度、层就绪与结束事件。变量为空时不建文件、不写行，记录函数直接返回。路径在写入时解析，路径变化后重建文件句柄；打开或写入失败只记一次告警并关闭账本，后续记录静默丢弃，业务路径不受影响。
 
 每条记录固定带 `t_ms`（单调时钟毫秒）、`event` 与事件字段。事件与字段：
 

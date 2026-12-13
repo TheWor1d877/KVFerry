@@ -1,0 +1,18 @@
+# storage-local 内存限额 overlay patch：base 清单的 1Gi 是面向通用安装的缺省，
+# 真副本口径下引擎写透的 KV 块先进本地存储进程内存再落盘，1Gi 在写透阶段被
+# OOMKill，整轮 e2e 作废，故 real 缺省抬到 16Gi（与集群节点可分配 32Gi、
+# 引擎 4Gi/16Gi 的 Burstable 形状一致）。按机器规格覆盖用
+# KVFERRY_CLUSTER_STORAGE_LOCAL_MEM（scripts/deploy.sh）。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kvferry-storage-local
+  namespace: kvferry
+spec:
+  template:
+    spec:
+      containers:
+        - name: kvferry-storage
+          resources:
+            limits:
+              memory: "16Gi"

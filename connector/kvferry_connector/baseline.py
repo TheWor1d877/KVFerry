@@ -27,8 +27,8 @@ from . import tables_local
 logger = logging.getLogger(__name__)
 
 # 表库定位环境变量：表库根必填（D36），声明版本未设置按 unknown（D30）。
-COST_TABLE_ROOT_ENV = "KVFERRY_COST_TABLE_ROOT"
-COST_TABLE_VERSION_ENV = "KVFERRY_COST_TABLE_VERSION"
+COST_TABLE_ROOT_ENV = "KVFERRY_CONNECTOR_COST_TABLE_ROOT"
+COST_TABLE_VERSION_ENV = "KVFERRY_CONNECTOR_COST_TABLE_VERSION"
 VERSION_UNKNOWN = "unknown"
 
 # 反向子表在飞块数 0 的行即基线行，行内存无干扰 decode 步时间，单位秒（D94）。
@@ -72,8 +72,8 @@ def load_static_baseline(
 ) -> float | None:
     """读 T3 反向子表 0 行该 decode 批档的静态基线，单位秒（D94、D98）。
 
-    表库根取参数或 KVFERRY_COST_TABLE_ROOT，未设置时报错拒绝启动（D36 必填
-    口径）；版本取参数或 KVFERRY_COST_TABLE_VERSION，未设置按 unknown 取最新
+    表库根取参数或 KVFERRY_CONNECTOR_COST_TABLE_ROOT，未设置时报错拒绝启动（D36 必填
+    口径）；版本取参数或 KVFERRY_CONNECTOR_COST_TABLE_VERSION，未设置按 unknown 取最新
     （D30）。加载走 calibrate.tables 的 CostTables.load，表目录缺失、文件
     不可读、版本校验不过或 0 行缺该 decode 批格时退 None 并记缺行日志（D92
     缺行口径：缺行不抛异常），基线以纯自估模式继续工作（R68：日常判定用

@@ -1,0 +1,18 @@
+{
+  "kv_connector": "KVFerryConnector",
+  "kv_connector_module_path": "kvferry_connector.upstream",
+  "kv_role": "kv_consumer",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "storage_addr": "__STORAGE_ADDR__",
+    "decision_addr": "kvferry-decision.kvferry.svc.cluster.local:9200",
+    "source_node": "__SOURCE_NODE__",
+    "replica_id": "__REPLICA_ID__",
+    "recv_buffer_mib": 2048,
+    "direct_read_enabled": false,
+    "storage_token": "",
+    "storage_tls_ca_file": "",
+    "storage_tls_cert_file": "",
+    "storage_tls_key_file": ""
+  }
+}

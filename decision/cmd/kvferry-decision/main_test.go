@@ -314,7 +314,7 @@ func TestAssemblePromiseWiresWriterAndFetcher(t *testing.T) {
 func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	ready := func() bool { return true }
 	ix := index.New()
-	without := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "")
+	without := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "", nil)
 	rec := httptest.NewRecorder()
 	without.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
 	if rec.Code != http.StatusNotFound {
@@ -322,7 +322,7 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "promise.jsonl")
 	_, fetcher := assemblePromise(path, telemetry.New(), telemetry.NewMetrics())
-	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher, ix, "")
+	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher, ix, "", nil)
 	rec = httptest.NewRecorder()
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
 	if rec.Code != http.StatusOK {
@@ -348,7 +348,7 @@ func TestAdminMuxRequiresBearerToken(t *testing.T) {
 	ready := func() bool { return true }
 	ix := index.New()
 	ix.Insert("node-1", "hash-a", index.Record{})
-	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret")
+	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -410,5 +410,92 @@ func TestServerKeepaliveParamsFollowFlags(t *testing.T) {
 func TestNewDecisionGRPCServerBuildsServer(t *testing.T) {
 	if gsrv := newDecisionGRPCServer(15*time.Second, 10*time.Second); gsrv == nil {
 		t.Fatal("server = nil, want built with keepalive params（D227）")
+	}
+}
+
+// TestBuildConfigEntriesSources 覆盖配置来源条目判定：flag 显式传值记 L1，
+// 环境变量设置记 L3，未配置记 L0 代码缺省；admin token 值脱敏为 ***。
+func TestBuildConfigEntriesSources(t *testing.T) {
+	visited := map[string]bool{"listen": true, "admin-token": true}
+	env := map[string]string{
+		envDecisionRecordPath: "/var/lib/kvferry/record.jsonl",
+		envWarmupEnabled:      "false",
+	}
+	entries := buildConfigEntries(visited, decisionFlagValues{
+		listen:         ":9300",
+		adminListen:    ":19300",
+		adminToken:     "secret-token",
+		nodes:          "node-1",
+		sinkAddr:       "",
+		queryTimeoutMs: 100,
+		keepaliveTimeS: 15,
+	}, "secret-token", func(key string) string { return env[key] })
+
+	byKey := map[string]configEntry{}
+	for _, e := range entries {
+		byKey[e.Key] = e
+	}
+	e := byKey["listen"]
+	if e.Layer != "L1" || e.Source != "命令行 flag" || e.Value != ":9300" {
+		t.Errorf("listen entry = %+v, want L1 with flag source", e)
+	}
+	e = byKey["nodes"]
+	if e.Layer != "L0" || e.Source != "代码缺省" {
+		t.Errorf("nodes entry = %+v, want L0 default", e)
+	}
+	e = byKey["admin-token"]
+	if e.Value != "***" || e.Layer != "L1" {
+		t.Errorf("admin-token entry = %+v, want masked L1", e)
+	}
+	if strings.Contains(e.Value, "secret-token") {
+		t.Errorf("admin-token entry leaks token: %+v", e)
+	}
+	e = byKey[envDecisionRecordPath]
+	if e.Layer != "L3" || e.Source != envDecisionRecordPath || e.Value != "/var/lib/kvferry/record.jsonl" {
+		t.Errorf("record path entry = %+v, want L3 with env source", e)
+	}
+	e = byKey[envWarmupEnabled]
+	if e.Value != "false" || e.Layer != "L3" {
+		t.Errorf("warmup enabled entry = %+v, want L3", e)
+	}
+	e = byKey[envDecisionTransferPath]
+	if e.Layer != "L0" || e.Value != "" {
+		t.Errorf("transfer path entry = %+v, want L0 empty", e)
+	}
+	if compactConfigEntries(entries) == "" {
+		t.Error("compact entries = empty, want key=value list")
+	}
+}
+
+// TestAdminConfigEndpointAuth 覆盖 /admin/config 的鉴权与输出（D286）：配置
+// token 后未认证回 401，正确 token 输出 entries；空 token 时不校验。
+func TestAdminConfigEndpointAuth(t *testing.T) {
+	ready := func() bool { return true }
+	ix := index.New()
+	entries := []configEntry{{Key: "listen", Value: ":9200", Layer: "L0", Source: "代码缺省"}}
+	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", entries)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/config", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated status = %d body = %q, want 200", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"layer":"L0"`) || !strings.Contains(rec.Body.String(), `"key":"listen"`) {
+		t.Errorf("body = %q, want key and layer fields", rec.Body.String())
+	}
+
+	open := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "", entries)
+	rec = httptest.NewRecorder()
+	open.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/config", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("open admin status = %d, want 200 without token", rec.Code)
 	}
 }
