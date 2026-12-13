@@ -13,7 +13,6 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
-	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
@@ -61,12 +60,6 @@ type Deps struct {
 	// Metrics 是 Prometheus 指标集合（D153），nil 时打点跳过。
 	Metrics *telemetry.StorageMetrics
 	Log     *telemetry.Logger
-	// Quota 是按租户的驻留字节账本（D284），nil 时不校验配额。
-	Quota *quota.Table
-	// TenantQuotas 是租户到字节上限的映射（D284）；租户不在映射内时不限配额。
-	TenantQuotas map[string]int64
-	// PersistQuota 在账本变化后落盘快照（D285），nil 时跳过。
-	PersistQuota func()
 }
 
 // Server 实现 kvferry.storage.v1.BlockStore 两个方法（D40）。
@@ -154,43 +147,6 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 		return nil, status.Error(block.MapError(err), err.Error())
 	}
 
-	// 按租户驻留字节配额（D284）：认证开启时拦截器写入租户，配置了该租户上限
-	// 才校验；超限不落盘，返回 ResourceExhausted。auth_required=false 时租户为空，
-	// 不校验配额。
-	tenant := TenantFromContext(ctx)
-	reserved := false
-	if tenant != "" && s.deps.Quota != nil {
-		if limit, ok := s.deps.TenantQuotas[tenant]; ok && limit > 0 {
-			added, qerr := s.deps.Quota.Reserve(tenant, hash, int64(len(data)), limit)
-			switch {
-			case errors.Is(qerr, quota.ErrQuotaExceeded):
-				s.log.Warn("quota rejected", telemetry.Fields{
-					TraceID:   traceID,
-					NodeID:    s.deps.NodeID,
-					BlockHash: hash,
-					Tenant:    tenant,
-					Limit:     limit,
-					Used:      s.deps.Quota.Used(tenant),
-					Bytes:     int64(len(data)),
-					Result:    "rejected",
-					Reason:    quota.ErrQuotaExceeded.Error(),
-					Layer:     "local",
-				})
-				s.deps.Metrics.IncQuotaRejected(tenant)
-				s.deps.Metrics.IncPut("rejected")
-				return nil, status.Error(codes.ResourceExhausted, quota.ErrQuotaExceeded.Error())
-			case qerr != nil:
-				s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), qerr.Error(), traceID))
-				s.deps.Metrics.IncPut("rejected")
-				return nil, status.Error(codes.Internal, qerr.Error())
-			}
-			reserved = added
-			if added && s.deps.PersistQuota != nil {
-				s.deps.PersistQuota()
-			}
-		}
-	}
-
 	// 写入限速（R33）：save 写速率按比例口径受限，取令牌在校验之后落盘之前，
 	// 校验失败的块不占限速配额；限速器未注入或关闭时写入按盘能力执行。
 	if s.deps.SaveLimiter != nil {
@@ -199,12 +155,6 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 
 	seq, isNew, err := s.deps.Store.Put(hash, data)
 	if err != nil {
-		if reserved {
-			s.deps.Quota.Rollback(tenant, hash)
-			if s.deps.PersistQuota != nil {
-				s.deps.PersistQuota()
-			}
-		}
 		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), err.Error(), traceID))
 		s.deps.Metrics.IncPut("rejected")
 		return nil, status.Error(block.MapError(err), err.Error())

@@ -23,41 +23,29 @@ import (
 
 // TokenVerifier 按 token 的 SHA-256 摘要比对静态白名单（D283）。
 type TokenVerifier struct {
-	hashes  [][32]byte
-	tenants []string
+	hashes [][32]byte
 }
 
-// NewTokenVerifier 由 token 到租户的映射建立校验器。
-func NewTokenVerifier(tokens map[string]string) *TokenVerifier {
-	v := &TokenVerifier{hashes: make([][32]byte, 0, len(tokens)), tenants: make([]string, 0, len(tokens))}
-	for token, tenant := range tokens {
+// NewTokenVerifier 由 token 列表建立校验器。
+func NewTokenVerifier(tokens []string) *TokenVerifier {
+	v := &TokenVerifier{hashes: make([][32]byte, 0, len(tokens))}
+	for _, token := range tokens {
 		v.hashes = append(v.hashes, sha256.Sum256([]byte(token)))
-		v.tenants = append(v.tenants, tenant)
 	}
 	return v
 }
 
-// Verify 返回 token 对应的租户；未命中返回 false。比对遍历全部条目并使用
-// 常量时间比较，耗时与命中位置无关。
-func (v *TokenVerifier) Verify(token string) (string, bool) {
+// Verify 报告 token 是否在白名单内。比对遍历全部条目并使用常量时间比较，
+// 耗时与命中位置无关。
+func (v *TokenVerifier) Verify(token string) bool {
 	hash := sha256.Sum256([]byte(token))
-	tenant := ""
 	matched := 0
-	for i, candidate := range v.hashes {
+	for _, candidate := range v.hashes {
 		if subtle.ConstantTimeCompare(hash[:], candidate[:]) == 1 {
 			matched = 1
-			tenant = v.tenants[i]
 		}
 	}
-	return tenant, matched == 1
-}
-
-type tenantContextKey struct{}
-
-// TenantFromContext 返回拦截器写入的租户；未认证时为空串。
-func TenantFromContext(ctx context.Context) string {
-	tenant, _ := ctx.Value(tenantContextKey{}).(string)
-	return tenant
+	return matched == 1
 }
 
 // ParseBearerToken 从 Authorization 头取 Bearer 之后的 token，格式不符返回空串。
@@ -69,8 +57,8 @@ func ParseBearerToken(header string) string {
 	return strings.TrimSpace(strings.TrimPrefix(header, prefix))
 }
 
-// UnaryAuthInterceptor 在 required 为 true 时校验 Bearer token（D283），通过后把
-// 租户写入 context；required 为 false 时放行且不写入租户。
+// UnaryAuthInterceptor 在 required 为 true 时校验 Bearer token（D283），通过后
+// 原样放行；required 为 false 时直接放行。
 func UnaryAuthInterceptor(required bool, verifier *TokenVerifier) grpc.UnaryServerInterceptor {
 	return unaryAuthInterceptor(required, verifier, "", nil)
 }
@@ -91,8 +79,7 @@ func unaryAuthInterceptor(required bool, verifier *TokenVerifier, nodeID string,
 		if values := md.Get("authorization"); len(values) > 0 {
 			token = ParseBearerToken(values[0])
 		}
-		tenant, ok := verifier.Verify(token)
-		if !ok {
+		if !verifier.Verify(token) {
 			if log != nil {
 				reason := "unknown_token"
 				if token == "" {
@@ -106,7 +93,7 @@ func unaryAuthInterceptor(required bool, verifier *TokenVerifier, nodeID string,
 			}
 			return nil, status.Error(codes.Unauthenticated, "unauthenticated")
 		}
-		return handler(context.WithValue(ctx, tenantContextKey{}, tenant), req)
+		return handler(ctx, req)
 	}
 }
 

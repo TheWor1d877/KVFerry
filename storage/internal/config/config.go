@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,9 +64,9 @@ type Config struct {
 	NVMEWatermarkPct   int
 	HeartbeatIntervalS int
 
-	SaveRateRatio      float64
-	PinQuotaBytes      int64
-	PinTTLS            int64
+	SaveRateRatio float64
+	PinQuotaBytes int64
+	PinTTLS       int64
 	// BlockTTLS 是块写入后的存活时长（D278），秒；0 关闭 TTL 释放，负数拒绝。
 	BlockTTLS           int64
 	ManifestShardBlocks int
@@ -141,24 +142,22 @@ type Config struct {
 	TLSClientKeyFile  string
 	// AuthRequired 为 true 时 gRPC 与管理面校验 Bearer token（D283），缺省 false。
 	AuthRequired bool
-	// AuthTokens 是静态 token 到租户的映射（D283），内联键与文件合并后的结果。
-	AuthTokens map[string]string
-	// AuthTokensFile 是 token 映射文件路径（D283），可选。
+	// AuthTokens 是静态 Bearer token 白名单（D283），内联列表与文件合并后的结果。
+	AuthTokens []string
+	// AuthTokensFile 是 token 列表文件路径（D283），可选。
 	AuthTokensFile string
-	// TenantQuotas 是租户到驻留字节上限的映射（D284），非负数。
-	TenantQuotas map[string]int64
 }
 
 type fileConfig struct {
-	NodeID              string   `yaml:"node_id"`
-	DecisionEndpoint    string   `yaml:"decision_endpoint"`
-	DataDir             string   `yaml:"data_dir"`
-	CapacityBytes       *int64   `yaml:"capacity_bytes"`
-	EngineEndpoint      string   `yaml:"engine_endpoint"`
-	Listen              string   `yaml:"listen"`
-	ReadCacheBytes      *int64   `yaml:"read_cache_bytes"`
-	NVMEWatermarkPct    *int     `yaml:"nvme_watermark_pct"`
-	HeartbeatIntervalS  *int     `yaml:"heartbeat_interval_s"`
+	NodeID             string `yaml:"node_id"`
+	DecisionEndpoint   string `yaml:"decision_endpoint"`
+	DataDir            string `yaml:"data_dir"`
+	CapacityBytes      *int64 `yaml:"capacity_bytes"`
+	EngineEndpoint     string `yaml:"engine_endpoint"`
+	Listen             string `yaml:"listen"`
+	ReadCacheBytes     *int64 `yaml:"read_cache_bytes"`
+	NVMEWatermarkPct   *int   `yaml:"nvme_watermark_pct"`
+	HeartbeatIntervalS *int   `yaml:"heartbeat_interval_s"`
 
 	SaveRateRatio       *float64 `yaml:"save_rate_ratio"`
 	PinQuotaBytes       *int64   `yaml:"pin_quota_bytes"`
@@ -221,12 +220,10 @@ type fileConfig struct {
 	TLSClientKeyFile  string `yaml:"tls_client_key_file"`
 	// 未配置取 false；开启后缺 token 或 token 不在白名单一律 Unauthenticated（D283）。
 	AuthRequired *bool `yaml:"auth_required"`
-	// 静态 token 到租户的映射，空映射合法但 auth_required 为 true 时拒绝装载（D283）。
-	AuthTokens map[string]string `yaml:"auth_tokens"`
-	// 可选；YAML 映射文件，与内联 auth_tokens 合并，重复 token 报错（D283）。
+	// 静态 token 列表，空列表合法但 auth_required 为 true 时拒绝装载（D283）。
+	AuthTokens []string `yaml:"auth_tokens"`
+	// 可选；YAML 列表文件，与内联 auth_tokens 合并，重复 token 报错（D283）。
 	AuthTokensFile string `yaml:"auth_tokens_file"`
-	// 租户到驻留字节上限的映射，非负数；负数按键名报错（D284）。
-	TenantQuotas map[string]int64 `yaml:"tenant_quotas"`
 }
 
 func defaults() Config {
@@ -275,8 +272,7 @@ func defaults() Config {
 		ProbeIntervalS:        DefaultProbeIntervalS,
 		ProbeFailThreshold:    DefaultProbeFailThreshold,
 		ProbeSuccessThreshold: DefaultProbeSuccessThreshold,
-		AuthTokens:            map[string]string{},
-		TenantQuotas:          map[string]int64{},
+		AuthTokens:            []string{},
 	}
 }
 
@@ -436,14 +432,11 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	if fc.AuthRequired != nil {
 		cfg.AuthRequired = *fc.AuthRequired
 	}
-	for token, tenant := range fc.AuthTokens {
+	for _, token := range fc.AuthTokens {
 		if token == "" {
 			return Config{}, nil, fmt.Errorf("auth_tokens token must not be empty")
 		}
-		if tenant == "" {
-			return Config{}, nil, fmt.Errorf("auth_tokens[%q] tenant must not be empty", token)
-		}
-		cfg.AuthTokens[token] = tenant
+		cfg.AuthTokens = append(cfg.AuthTokens, token)
 	}
 	cfg.AuthTokensFile = fc.AuthTokensFile
 	if cfg.AuthTokensFile != "" {
@@ -452,26 +445,17 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 			// 部署清单把可选 Secret 挂到固定路径（D283）：Secret 缺失时
 			// auth_required=false 按空白名单继续启动，开启校验时仍报错。
 			if errors.Is(err, os.ErrNotExist) && !cfg.AuthRequired {
-				fileTokens = map[string]string{}
+				fileTokens = nil
 			} else {
 				return Config{}, nil, err
 			}
 		}
-		for token, tenant := range fileTokens {
-			if _, exists := cfg.AuthTokens[token]; exists {
+		for _, token := range fileTokens {
+			if slices.Contains(cfg.AuthTokens, token) {
 				return Config{}, nil, fmt.Errorf("auth token configured both inline and in %s", cfg.AuthTokensFile)
 			}
-			cfg.AuthTokens[token] = tenant
+			cfg.AuthTokens = append(cfg.AuthTokens, token)
 		}
-	}
-	for tenant, limit := range fc.TenantQuotas {
-		if tenant == "" {
-			return Config{}, nil, fmt.Errorf("tenant_quotas tenant must not be empty")
-		}
-		if limit < 0 {
-			return Config{}, nil, fmt.Errorf("tenant_quotas[%q] must be non-negative, got %d", tenant, limit)
-		}
-		cfg.TenantQuotas[tenant] = limit
 	}
 
 	// 命中的键写入出现集合：角色专属键的禁止校验对覆盖值同样生效（D281），
@@ -624,8 +608,8 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 }
 
 // overrideKeys 是 --set 覆盖白名单的全集，键名与 YAML 键一致，按字母序排列；
-// auth_tokens、auth_tokens_file、remote_token 与 tenant_quotas 经配置文件与
-// Secret 管理，不在覆盖范围。未知键报错按本清单列出全部可用键。
+// auth_tokens、auth_tokens_file 与 remote_token 经配置文件与 Secret 管理，
+// 不在覆盖范围。未知键报错按本清单列出全部可用键。
 var overrideKeys = []string{
 	"audit_interval_s", "audit_max_mbps", "audit_sample_pct", "auth_required",
 	"block_ttl_s", "capacity_bytes", "decision_endpoint", "direct_read_enabled",
@@ -945,23 +929,25 @@ func memberIsSelf(cfg Config, member string) bool {
 	return err == nil && listenHost != "" && host == listenHost
 }
 
-// loadTokenFile 读取 token 到租户的 YAML 映射文件（D283），空键或空租户报错。
-func loadTokenFile(path string) (map[string]string, error) {
+// loadTokenFile 读取 token 列表文件（D283），空 token 报错。
+func loadTokenFile(path string) ([]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read auth_tokens_file: %w", err)
 	}
-	tokens := map[string]string{}
+	var tokens []string
 	if err := yaml.Unmarshal(raw, &tokens); err != nil {
 		return nil, fmt.Errorf("parse auth_tokens_file: %w", err)
 	}
-	for token, tenant := range tokens {
+	seen := make(map[string]bool, len(tokens))
+	for _, token := range tokens {
 		if token == "" {
 			return nil, fmt.Errorf("auth_tokens_file %s has an empty token", path)
 		}
-		if tenant == "" {
-			return nil, fmt.Errorf("auth_tokens_file %s token %q has an empty tenant", path, token)
+		if seen[token] {
+			return nil, fmt.Errorf("auth_tokens_file %s has a duplicate token", path)
 		}
+		seen[token] = true
 	}
 	return tokens, nil
 }

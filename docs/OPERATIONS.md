@@ -22,7 +22,7 @@ kvferry-storage --config PATH --spec-file PATH [--set key=value]... [--admin-lis
 |---|---|---|
 | `--config` | 无，必填 | YAML 配置文件路径，缺失打印 `--config is required` 退 1 |
 | `--spec-file` | 无，必填 | 引擎 KVCacheSpec JSON 文件路径 |
-| `--set` | 空，不覆盖 | 单键覆盖，形如 `key=value`，键名与 YAML 键一致，可重复；按出现顺序叠加在配置文件之后，同键后者胜；未知键与类型不合法拒绝启动（退 1）并列出全部可用键；`auth_tokens`、`auth_tokens_file`、`remote_token` 与 `tenant_quotas` 不在覆盖范围 |
+| `--set` | 空，不覆盖 | 单键覆盖，形如 `key=value`，键名与 YAML 键一致，可重复；按出现顺序叠加在配置文件之后，同键后者胜；未知键与类型不合法拒绝启动（退 1）并列出全部可用键；`auth_tokens`、`auth_tokens_file` 与 `remote_token` 不在覆盖范围 |
 | `--admin-listen` | 空，不启用 | 管理端点监听地址，挂块列表、字节读写、强制下沉、环参数、统计与复位；缺省端口 `:9102` |
 | `--metrics-listen` | 空，不启用 | 指标端点监听地址，独立 HTTP 监听挂 /metrics，Prometheus 文本格式（D154） |
 
@@ -100,7 +100,7 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 
 配置键来自文件与 `--set`，端点的 `layer` 取 `L0`、`L2`、`L3` 三种。
 
-`remote_token` 非空时输出 `***`；`auth_tokens` 的 token 原文输出 `***`，租户名单照常输出，`source` 内联写值时为配置文件路径，仅经 token 文件配置时为 `auth_tokens_file` 的路径。响应摘录：
+`remote_token` 非空时输出 `***`；`auth_tokens` 输出与 token 数等长、每项为 `***` 的列表，token 原文不落输出，`source` 内联写值时为配置文件路径，仅经 token 文件配置时为 `auth_tokens_file` 的路径。响应摘录：
 
 ```json
 {"entries":[{"key":"capacity_bytes","value":107374182400,"layer":"L2","source":"/etc/kvferry/config.yaml"},{"key":"remote_entry","value":["kvferry-dev-control-plane:9100","kvferry-dev-worker2:9100"],"layer":"L3","source":"--set"},{"key":"remote_token","value":"","layer":"L2","source":"/etc/kvferry/config.yaml"},{"key":"spec.block_bytes","value":7340032,"layer":"L2","source":"/etc/kvferry/spec.json"}]}
@@ -375,7 +375,7 @@ bash scripts/deploy.sh real   # 真副本集群：vLLM 引擎副本
 
 ### L3 入口分工
 
-storage 与 gateway 用 `--set key=value`，可重复，键名与 YAML 键一致。storage 的覆盖叠加在 `--config` 指向的 `config.yaml` 与 `--spec-file` 之后，同键后写者获胜；未知键、缺等号、类型不合法都拒绝启动退 1，未知键的报错列出全部可用键；`auth_tokens`、`auth_tokens_file`、`remote_token`、`tenant_quotas` 不接受覆盖。gateway 的覆盖同样在配置文件之后生效，未知键报错退 1，`upstreams` 写逗号分隔串。
+storage 与 gateway 用 `--set key=value`，可重复，键名与 YAML 键一致。storage 的覆盖叠加在 `--config` 指向的 `config.yaml` 与 `--spec-file` 之后，同键后写者获胜；未知键、缺等号、类型不合法都拒绝启动退 1，未知键的报错列出全部可用键；`auth_tokens`、`auth_tokens_file`、`remote_token` 不接受覆盖。gateway 的覆盖同样在配置文件之后生效，未知键报错退 1，`upstreams` 写逗号分隔串。
 
 decision 与 connector 用环境变量：decision 读 `KVFERRY_DECISION_*`、`KVFERRY_COST_TABLE_*` 与 `KVFERRY_OVERHEAD_FLOOR_MS`，connector 读 `KVFERRY_PUT_KV_*` 与 `KVFERRY_KV_SPEC_*`。
 
@@ -419,7 +419,6 @@ decision 与 connector 用环境变量：decision 读 `KVFERRY_DECISION_*`、`KV
 | `probe_success_threshold` | storage-files | deploy/cluster/storage/config-local.yaml:21、deploy/cluster/storage/config-remote.yaml:23 |
 | `t1_table_path` | storage-files | deploy/cluster/storage/config-local.yaml:23、deploy/cluster/storage/config-remote.yaml:25 |
 | `auth_required` | storage-files | deploy/cluster/storage/config-local.yaml:27、deploy/cluster/storage/config-remote.yaml:29 |
-| `tenant_quotas` | storage-files | deploy/cluster/storage/config-local.yaml:33、deploy/cluster/storage/config-remote.yaml:35 |
 | `decision_addr` | storage-files | deploy/overlays/real/cluster/storage/kv-transfer-config.json:19 |
 | `recv_buffer_mib` | storage-files | deploy/overlays/real/cluster/storage/kv-transfer-config.json:22 |
 | `direct_read_enabled` | storage-files | deploy/overlays/real/cluster/storage/kv-transfer-config.json:23 |

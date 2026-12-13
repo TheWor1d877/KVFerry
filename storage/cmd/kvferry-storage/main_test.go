@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +16,6 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
-	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/server"
@@ -590,7 +588,7 @@ func TestAdminAuthMiddleware(t *testing.T) {
 	s := openAdminStore(t)
 	handler := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
 		authRequired: true,
-		verifier:     server.NewTokenVerifier(map[string]string{"token-a": "tenant-a"}),
+		verifier:     server.NewTokenVerifier([]string{"token-a"}),
 	})
 
 	rec := httptest.NewRecorder()
@@ -605,44 +603,6 @@ func TestAdminAuthMiddleware(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Errorf("stats with token = %d, want 200", rec.Code)
-	}
-}
-
-// TestAdminStatsTenantsGroup 覆盖 /admin/stats 的租户配额行（D285）：账本用量与
-// 配置上限合并，按租户升序输出。
-func TestAdminStatsTenantsGroup(t *testing.T) {
-	s := openAdminStore(t)
-	table := quota.New()
-	if _, err := table.Reserve("tenant-b", "hash-b", 20, 100); err != nil {
-		t.Fatalf("reserve tenant-b: %v", err)
-	}
-	if _, err := table.Reserve("tenant-a", "hash-a", 10, 50); err != nil {
-		t.Fatalf("reserve tenant-a: %v", err)
-	}
-	handler := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
-		tenants: quotaTenantProvider(table, map[string]int64{"tenant-a": 50, "tenant-b": 100, "tenant-c": 0}),
-	})
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("stats status = %d, want 200", rec.Code)
-	}
-	var got adminStats
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode stats: %v", err)
-	}
-	want := []adminTenantUsage{
-		{Tenant: "tenant-a", UsedBytes: 10, LimitBytes: 50},
-		{Tenant: "tenant-b", UsedBytes: 20, LimitBytes: 100},
-		{Tenant: "tenant-c", UsedBytes: 0, LimitBytes: 0},
-	}
-	if len(got.Tenants) != len(want) {
-		t.Fatalf("tenants = %+v, want %+v", got.Tenants, want)
-	}
-	for i := range want {
-		if got.Tenants[i] != want[i] {
-			t.Errorf("tenants[%d] = %+v, want %+v", i, got.Tenants[i], want[i])
-		}
 	}
 }
 

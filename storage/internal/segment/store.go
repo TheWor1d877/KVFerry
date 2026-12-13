@@ -131,9 +131,6 @@ type Options struct {
 	Now func() time.Time
 	// BlockTTL 是块写入后的存活时长（D278），0 关闭 TTL 释放。
 	BlockTTL time.Duration
-	// OnDrop 在块真正消失后调用（D284）：DropBlock、LRU 驱逐与 Reset 三条路径
-	// 在段锁释放后逐个回调，供装配方释放租户配额。
-	OnDrop func(hash string)
 }
 
 // Store 是数据大文件与段层管理器（D43）。
@@ -165,8 +162,6 @@ type Store struct {
 	now func() time.Time
 	// blockTTL 是块存活时长（D278），0 关闭 TTL 释放。
 	blockTTL time.Duration
-	// onDrop 在块真正消失后回调（D284），可为 nil。
-	onDrop func(hash string)
 	// statsMu 保护 counters，与 mu 分开避免读路径持锁递增计数。
 	statsMu  sync.Mutex
 	counters Counters
@@ -259,7 +254,6 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		writtenAt:     make(map[string]time.Time),
 		now:           opts.Now,
 		blockTTL:      opts.BlockTTL,
-		onDrop:        opts.OnDrop,
 		counters:      Counters{EvictByReason: make(map[string]int64)},
 		metrics:       opts.Metrics,
 	}
@@ -708,10 +702,7 @@ func (s *Store) evictOldest(reason string) bool {
 	s.waitInflight(cnt)
 
 	s.mu.Lock()
-	defer func() {
-		s.mu.Unlock()
-		s.notifyDrop(hash)
-	}()
+	defer s.mu.Unlock()
 	if s.emit != nil {
 		s.emit(Event{
 			Kind:       "evict",
@@ -772,10 +763,7 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 	s.waitInflight(cnt)
 
 	s.mu.Lock()
-	defer func() {
-		s.mu.Unlock()
-		s.notifyDrop(blockHash)
-	}()
+	defer s.mu.Unlock()
 	if s.emit != nil {
 		s.emit(Event{
 			Kind:       "evict",
@@ -844,10 +832,6 @@ func (s *Store) Reset() error {
 		// 摘键窗口拒绝对账采纳，与驱逐摘键同口径（D54）。
 		s.evicting[seq] = true
 	}
-	hashes := make([]string, 0, len(s.index))
-	for hash := range s.index {
-		hashes = append(hashes, hash)
-	}
 	s.index = make(map[string]int64)
 	s.access = make(map[string]int64)
 	s.writtenAt = make(map[string]time.Time)
@@ -876,22 +860,12 @@ func (s *Store) Reset() error {
 	}
 	s.bm.RecomputeHighWater()
 	s.mu.Unlock()
-	for _, hash := range hashes {
-		s.notifyDrop(hash)
-	}
 	s.log.Info("storage reset", telemetry.Fields{
 		NodeID:  s.nodeID,
 		Result:  "reset",
 		Entries: int64(len(occupied)),
 	})
 	return nil
-}
-
-// notifyDrop 在段锁释放后回调块消失通知（D284），避免装配方在锁内再次进入段层。
-func (s *Store) notifyDrop(hash string) {
-	if s.onDrop != nil {
-		s.onDrop(hash)
-	}
 }
 
 // waitInflight 在锁外等在途读计数归零，避免与读方互相持锁死锁（D43）。
@@ -995,17 +969,8 @@ func (s *Store) ReleaseCorrupt(seq int64) string {
 	if removed != "" {
 		// 损坏段释放走同一条驱逐计数口径（D157、D279）。
 		s.incEvict(ReasonAuditHash)
-		s.notifyDrop(removed)
 	}
 	return removed
-}
-
-// HasBlock 报告块哈希是否在内存映射中（D285），供启动配额对账。
-func (s *Store) HasBlock(blockHash string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.index[blockHash]
-	return ok
 }
 
 // RegisteredHashes 返回内存映射全部块哈希快照，抽读候选与清单如实上报共用（D54）。

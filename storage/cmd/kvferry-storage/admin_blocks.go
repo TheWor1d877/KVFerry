@@ -5,13 +5,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
-	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/server"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
@@ -66,22 +64,11 @@ type adminMigrationCounters struct {
 // migrationProvider 返回当前迁移统计快照（D282），由装配方注入。
 type migrationProvider func() adminMigrationCounters
 
-// adminTenantUsage 是 GET /admin/stats 的租户配额行（D285）。
-type adminTenantUsage struct {
-	Tenant     string `json:"tenant"`
-	UsedBytes  int64  `json:"used_bytes"`
-	LimitBytes int64  `json:"limit_bytes"`
-}
-
-// tenantUsageProvider 返回按租户升序的配额行（D285）。
-type tenantUsageProvider func() []adminTenantUsage
-
 // adminOptions 是管理端点路由的可选装配项。
 type adminOptions struct {
 	migration    migrationProvider
 	authRequired bool
 	verifier     *server.TokenVerifier
-	tenants      tenantUsageProvider
 	// configEntries 是 GET /admin/config 输出的配置来源条目，装配方在启动期
 	// 构造，Secret 类值已在构造处脱敏。
 	configEntries []config.Entry
@@ -107,7 +94,6 @@ type adminStats struct {
 	Counters         adminCounters          `json:"counters"`
 	EvictByReason    map[string]int64       `json:"evict_by_reason"`
 	Migration        adminMigrationCounters `json:"migration"`
-	Tenants          []adminTenantUsage     `json:"tenants"`
 }
 
 // adminVerify 是 GET /admin/verify 的响应体（D276）。
@@ -150,7 +136,7 @@ func adminMuxWithMigration(store *segment.Store, nodeID string, log *telemetry.L
 }
 
 // adminMuxWithOptions 装配管理端点路由（D276）：authRequired 为 true 时校验
-// Bearer token（D283），tenants 提供 /admin/stats 的租户配额行（D285）。
+// Bearer token（D283）。
 func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Logger, opts adminOptions) http.Handler {
 	reset := adminResetHandler(store, nodeID, log)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +164,7 @@ func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Log
 			if !allowMethod(w, r, http.MethodGet) {
 				return
 			}
-			handleAdminStats(w, store, opts.migration, opts.tenants)
+			handleAdminStats(w, store, opts.migration)
 		case r.URL.Path == "/admin/config":
 			if !allowMethod(w, r, http.MethodGet) {
 				return
@@ -204,7 +190,7 @@ func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Log
 func adminAuthMiddleware(next http.Handler, verifier *server.TokenVerifier) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := server.ParseBearerToken(r.Header.Get("Authorization"))
-		if _, ok := verifier.Verify(token); !ok {
+		if !verifier.Verify(token) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 			return
 		}
@@ -391,20 +377,13 @@ func handleAdminDelete(w http.ResponseWriter, r *http.Request, store *segment.St
 }
 
 // handleAdminStats 返回容量、登记统计与进程内计数（D276、D279），并带迁移分组
-// （D282）与租户配额行（D285）。
-func handleAdminStats(w http.ResponseWriter, store *segment.Store, migration migrationProvider, tenants tenantUsageProvider) {
+// （D282）。
+func handleAdminStats(w http.ResponseWriter, store *segment.Store, migration migrationProvider) {
 	s := store.Stats()
 	c := store.Snapshot()
 	var mig adminMigrationCounters
 	if migration != nil {
 		mig = migration()
-	}
-	var rows []adminTenantUsage
-	if tenants != nil {
-		rows = tenants()
-	}
-	if rows == nil {
-		rows = []adminTenantUsage{}
 	}
 	writeJSON(w, http.StatusOK, adminStats{
 		CapacityBytes:    s.CapacityBytes,
@@ -421,37 +400,7 @@ func handleAdminStats(w http.ResponseWriter, store *segment.Store, migration mig
 		},
 		EvictByReason: c.EvictByReason,
 		Migration:     mig,
-		Tenants:       rows,
 	})
-}
-
-// quotaTenantProvider 合并账本用量与配置上限，按租户升序输出（D285）。
-func quotaTenantProvider(table *quota.Table, limits map[string]int64) tenantUsageProvider {
-	return func() []adminTenantUsage {
-		used := map[string]int64{}
-		if table != nil {
-			for _, entry := range table.Snapshot().Tenants {
-				used[entry.Tenant] = entry.UsedBytes
-			}
-		}
-		names := make([]string, 0, len(used)+len(limits))
-		seen := map[string]bool{}
-		for tenant := range used {
-			names = append(names, tenant)
-			seen[tenant] = true
-		}
-		for tenant := range limits {
-			if !seen[tenant] {
-				names = append(names, tenant)
-			}
-		}
-		sort.Strings(names)
-		rows := make([]adminTenantUsage, 0, len(names))
-		for _, tenant := range names {
-			rows = append(rows, adminTenantUsage{Tenant: tenant, UsedBytes: used[tenant], LimitBytes: limits[tenant]})
-		}
-		return rows
-	}
 }
 
 // handleAdminVerify 逐块校验并返回状态（D276）。

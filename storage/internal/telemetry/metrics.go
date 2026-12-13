@@ -62,8 +62,6 @@ type StorageMetrics struct {
 	// MigrationTotal 是环成员变化后的迁移块计数（D282），result 取 pushed、
 	// retained、failed、skipped。
 	MigrationTotal *prometheus.CounterVec
-	// QuotaRejectedTotal 是按租户的配额拒收计数（D285），标签 tenant。
-	QuotaRejectedTotal *prometheus.CounterVec
 }
 
 // NewStorageMetrics 建立指标集合（D153）：独立 Registry，counter 名加 kferry_storage_
@@ -86,7 +84,6 @@ func NewStorageMetrics(nodeID string) *StorageMetrics {
 	m.VerifyTotal = counter("verify_total", "逐块校验计数。", "result")
 	m.ProbeTotal = counter("probe_total", "盘路径探测计数。", "result")
 	m.MigrationTotal = counter("migration_total", "环成员变化后的迁移块计数。", "result")
-	m.QuotaRejectedTotal = counter("quota_rejected_total", "按租户的配额拒收计数。", "tenant")
 	reg.MustRegister(m)
 	return m
 }
@@ -148,14 +145,6 @@ func (m *StorageMetrics) IncProbe(result string) {
 // IncMigration 记迁移块计数（D282），result 取 pushed、retained、failed、skipped。
 func (m *StorageMetrics) IncMigration(result string) {
 	m.AddMigration(result, 1)
-}
-
-// IncQuotaRejected 记按租户的配额拒收计数（D285）。
-func (m *StorageMetrics) IncQuotaRejected(tenant string) {
-	if m == nil {
-		return
-	}
-	m.QuotaRejectedTotal.WithLabelValues(tenant).Inc()
 }
 
 // AddMigration 按块数累加迁移块计数（D282），供一次迁移结束后按统计快照累加。

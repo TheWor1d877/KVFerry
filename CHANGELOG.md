@@ -4,6 +4,10 @@
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
+## 未发布
+
+- 存储节点删除租户与配额半成品：移除 `tenant_quotas` 配置键、token 到租户的映射、PutBlock 配额预留与回滚、`tenants.snapshot` 快照、`quota_rejected_total{tenant}` 指标与 `/admin/stats` 的 `tenants` 分组，token 只做鉴权；`auth_tokens` 与 `auth_tokens_file` 改为 token 列表（D283），空 token 与重复 token 仍装载报错
+
 ## [v0.6.2] - 2026-12-13
 
 - 配置面产品化：配置载体收敛为五段集群段（`kvferry-cluster-nodes`、`-storage`、`-storage-files`、`-decision`、`-gateway`），由 `deploy/kustomization.yaml` 的 configMapGenerator 生成，各段独立内容哈希，改一段只重启读该段的负载；同一参数只在一个层写值

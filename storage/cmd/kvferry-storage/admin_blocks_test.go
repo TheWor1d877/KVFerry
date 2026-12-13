@@ -67,8 +67,12 @@ func TestAdminPutBlockOpaqueHash(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("opaque hash status = %d, want 200", rec.Code)
 	}
-	if !s.HasBlock(opaqueHash) {
-		t.Errorf("block %s not persisted", opaqueHash)
+	got, _, err := s.Get(opaqueHash)
+	if err != nil {
+		t.Fatalf("get persisted block %s: %v", opaqueHash, err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Errorf("persisted block %s bytes = %d, want %d", opaqueHash, len(got), len(data))
 	}
 
 	short := bytes.Repeat([]byte{0x33}, 32)
@@ -274,7 +278,7 @@ func TestAdminConfigEndpoint(t *testing.T) {
 	}
 	handler := adminMuxWithOptions(nil, "node-1", adminQuietLogger(), adminOptions{
 		authRequired:  true,
-		verifier:      server.NewTokenVerifier(map[string]string{"secret-token": "tenant-a"}),
+		verifier:      server.NewTokenVerifier([]string{"secret-token"}),
 		configEntries: entries,
 	})
 

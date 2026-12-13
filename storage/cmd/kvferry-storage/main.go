@@ -3,13 +3,11 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,7 +25,6 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
-	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/server"
@@ -80,69 +77,6 @@ func run(args []string) int {
 
 	log := telemetry.New()
 
-	// 租户配额账本（D285）：启动读 data_dir/tenants.snapshot，段层恢复后用
-	// store.HasBlock 对账，去掉盘上已不存在的块；账本变化原子写回同路径。
-	quotaTable := quota.New()
-	quotaSnapshotPath := filepath.Join(cfg.DataDir, "tenants.snapshot")
-	if raw, err := os.ReadFile(quotaSnapshotPath); err == nil {
-		var snapshot quota.Snapshot
-		if err := json.Unmarshal(raw, &snapshot); err != nil {
-			log.Warn("quota snapshot load failed", telemetry.Fields{
-				Result: "failed",
-				Reason: err.Error(),
-			})
-		} else {
-			quotaTable.Load(snapshot)
-		}
-	} else if !os.IsNotExist(err) {
-		log.Warn("quota snapshot load failed", telemetry.Fields{
-			Result: "failed",
-			Reason: err.Error(),
-		})
-	}
-	writeQuotaSnapshot := func() {
-		if err := quotaTable.Persist(quotaSnapshotPath); err != nil {
-			log.Warn("quota snapshot persist failed", telemetry.Fields{
-				Result: "failed",
-				Reason: err.Error(),
-			})
-		}
-	}
-	// 账本变化合并后落盘（D285）：高频写入与批量驱逐不逐次写快照，脏位每 200ms
-	// 合并一次；进程退出前再落一次，崩溃时最多丢 200ms 的记账，重启对账按盘上
-	// 块剪除多余项，漏记的块在后续写入或驱逐时补齐。
-	var quotaDirty atomic.Bool
-	persistQuota := func() { quotaDirty.Store(true) }
-	quotaCtx, cancelQuota := context.WithCancel(context.Background())
-	var quotaWG sync.WaitGroup
-	quotaWG.Add(1)
-	go func() {
-		defer quotaWG.Done()
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-quotaCtx.Done():
-				if quotaDirty.Swap(false) {
-					writeQuotaSnapshot()
-				}
-				return
-			case <-ticker.C:
-				if quotaDirty.Swap(false) {
-					writeQuotaSnapshot()
-				}
-			}
-		}
-	}()
-	defer func() {
-		cancelQuota()
-		quotaWG.Wait()
-	}()
-	onDrop := func(hash string) {
-		if affected := quotaTable.Release(hash); len(affected) > 0 {
-			persistQuota()
-		}
-	}
 	verifier := server.NewTokenVerifier(cfg.AuthTokens)
 
 	// 数据通道路径装配（D60、D121）：启动最早期调用路径选择；rdma 在此建立 verbs
@@ -258,15 +192,12 @@ func run(args []string) int {
 		WatermarkPct: cfg.NVMEWatermarkPct,
 		Metrics:      metrics,
 		BlockTTL:     blockTTL,
-		OnDrop:       onDrop,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer store.Close()
-	quotaTable.Reconcile(store.HasBlock)
-	writeQuotaSnapshot()
 
 	// 块 TTL 扫描（D278）：block_ttl_s 大于 0 时起周期执行体，周期取 ttl/4 与 60s
 	// 较小值且不小于 1s；ctx 取消退出，ttl 为 0 不起执行体。
@@ -575,7 +506,6 @@ func run(args []string) int {
 			migration := adminOptions{
 				authRequired:      cfg.AuthRequired,
 				verifier:          verifier,
-				tenants:           quotaTenantProvider(quotaTable, cfg.TenantQuotas),
 				configEntries:     entries,
 				role:              cfg.Role,
 				members:           cfg.Members,
@@ -678,7 +608,7 @@ func run(args []string) int {
 	go probe.Run(probeCtx)
 
 	// gRPC 服务端（D283）：配置证书时用 mTLS 并要求客户端证书，三项全空保持明文；
-	// auth_required=true 时拦截器校验 Bearer token 并把租户写入 context。
+	// auth_required=true 时拦截器校验 Bearer token。
 	tlsOption, err := server.ServerTLSOption(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSCAFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("load storage server tls: %w", err))
@@ -713,9 +643,6 @@ func run(args []string) int {
 		Staging:         path == transfer.PathRDMA,
 		Metrics:         metrics,
 		Log:             log,
-		Quota:           quotaTable,
-		TenantQuotas:    cfg.TenantQuotas,
-		PersistQuota:    persistQuota,
 	}))
 	// 标准健康检查（grpc.health.v1，TODO B 类条目一）：与业务 gRPC 同端口，
 	// 消费方连接前探活复用此端点；就绪状态与 BlockStore 的 Ready 同源（D46），

@@ -35,7 +35,7 @@ log/slog 的 JSONHandler 输出到 stdout，八处打点：
 
 ## 代价表
 
-事件日志按 D35 输出：stdout JSON 行，component 固定取 cost，无级别字段，按 event 字段区分 expire、recalibrate、degrade 三类。打点三处：探针进程判定路径行过期时打 expire 与 degrade start；重标执行器打 recalibrate start 与 end，end 带 result（success 或 fail）；被动统计聚合器判定长度档过期时打 expire 与 degrade start。degrade end 在重标成功落盘后随 recalibrate end 打，重标失败时降级窗口保持开启、不补 degrade end。公共字段 ts_ms、source、table、target；recalibrate 与 degrade 另带 phase（start 或 end）；expire 另带 expected、observed、deviation_pct，分别记表值、实测值与偏差百分比（取绝对值）。事件不含请求正文、token 内容与租户信息，路径名与长度档为非敏感字段，无需脱敏。
+事件日志按 D35 输出：stdout JSON 行，component 固定取 cost，无级别字段，按 event 字段区分 expire、recalibrate、degrade 三类。打点三处：探针进程判定路径行过期时打 expire 与 degrade start；重标执行器打 recalibrate start 与 end，end 带 result（success 或 fail）；被动统计聚合器判定长度档过期时打 expire 与 degrade start。degrade end 在重标成功落盘后随 recalibrate end 打，重标失败时降级窗口保持开启、不补 degrade end。公共字段 ts_ms、source、table、target；recalibrate 与 degrade 另带 phase（start 或 end）；expire 另带 expected、observed、deviation_pct，分别记表值、实测值与偏差百分比（取绝对值）。事件不含请求正文与 token 内容，路径名与长度档为非敏感字段，无需脱敏。
 
 事件输出集中在 calibrate/events.py，打点不改变任何业务状态；探针与被动聚合器所在进程内其余输出一律走 stderr，事件流保持纯 JSON 行。标定命令的进度与失败原因写 stderr，不进事件流；探针偏差上报走决策服务一元方法（D130、D131），不进事件流，上报失败记 warning 走 stderr，决策侧受理打点见存储节点节决策侧表。日志组件按 stdout JSON 行对接事件流。
 

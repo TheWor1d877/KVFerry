@@ -23,32 +23,32 @@ import (
 )
 
 func TestTokenVerifier(t *testing.T) {
-	verifier := NewTokenVerifier(map[string]string{"token-a": "tenant-a", "token-b": "tenant-b"})
-	if tenant, ok := verifier.Verify("token-a"); !ok || tenant != "tenant-a" {
-		t.Fatalf("Verify(token-a) = %q, %v; want tenant-a, true", tenant, ok)
+	verifier := NewTokenVerifier([]string{"token-a", "token-b"})
+	if !verifier.Verify("token-a") {
+		t.Fatal("Verify(token-a) = false, want true")
 	}
-	if _, ok := verifier.Verify("unknown"); ok {
+	if verifier.Verify("unknown") {
 		t.Error("Verify(unknown) = true, want false")
 	}
-	if _, ok := verifier.Verify(""); ok {
+	if verifier.Verify("") {
 		t.Error("Verify(empty) = true, want false")
 	}
 }
 
 func TestUnaryAuthInterceptor(t *testing.T) {
-	verifier := NewTokenVerifier(map[string]string{"token-a": "tenant-a"})
+	verifier := NewTokenVerifier([]string{"token-a"})
 	interceptor := UnaryAuthInterceptor(true, verifier)
 
 	handler := func(ctx context.Context, req any) (any, error) {
-		return TenantFromContext(ctx), nil
+		return "ok", nil
 	}
 	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer token-a"))
 	got, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{}, handler)
 	if err != nil {
 		t.Fatalf("interceptor: %v", err)
 	}
-	if got != "tenant-a" {
-		t.Errorf("tenant = %v, want tenant-a", got)
+	if got != "ok" {
+		t.Errorf("handler result = %v, want ok", got)
 	}
 
 	if _, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{}, handler); status.Code(err) != codes.Unauthenticated {
@@ -61,16 +61,16 @@ func TestUnaryAuthInterceptor(t *testing.T) {
 }
 
 func TestUnaryAuthInterceptorDisabled(t *testing.T) {
-	interceptor := UnaryAuthInterceptor(false, NewTokenVerifier(map[string]string{"token-a": "tenant-a"}))
+	interceptor := UnaryAuthInterceptor(false, NewTokenVerifier([]string{"token-a"}))
 	handler := func(ctx context.Context, req any) (any, error) {
-		return TenantFromContext(ctx), nil
+		return "ok", nil
 	}
 	got, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{}, handler)
 	if err != nil {
 		t.Fatalf("interceptor: %v", err)
 	}
-	if got != "" {
-		t.Errorf("tenant = %v, want empty", got)
+	if got != "ok" {
+		t.Errorf("handler result = %v, want ok", got)
 	}
 }
 

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -609,9 +608,6 @@ func TestSecurityDefaults(t *testing.T) {
 	if len(cfg.AuthTokens) != 0 {
 		t.Errorf("auth_tokens default = %v, want empty", cfg.AuthTokens)
 	}
-	if len(cfg.TenantQuotas) != 0 {
-		t.Errorf("tenant_quotas default = %v, want empty", cfg.TenantQuotas)
-	}
 	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" || cfg.TLSCAFile != "" {
 		t.Errorf("tls defaults = %q %q %q, want empty", cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSCAFile)
 	}
@@ -682,13 +678,13 @@ tls_client_key_file: /tmp/client.key
 func TestAuthTokensInlineAndFile(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "tokens.yaml")
-	if err := os.WriteFile(tokenFile, []byte("file-token: tenant-b\n"), 0o644); err != nil {
+	if err := os.WriteFile(tokenFile, []byte("- file-token\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
 	cfg, _, err := Load(writeConfig(t, fullRequired+`
 auth_required: true
 auth_tokens:
-  inline-token: tenant-a
+  - inline-token
 auth_tokens_file: `+tokenFile+"\n"), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -696,13 +692,13 @@ auth_tokens_file: `+tokenFile+"\n"), nil)
 	if !cfg.AuthRequired {
 		t.Error("auth_required = false, want true")
 	}
-	want := map[string]string{"inline-token": "tenant-a", "file-token": "tenant-b"}
+	want := []string{"inline-token", "file-token"}
 	if len(cfg.AuthTokens) != len(want) {
 		t.Fatalf("auth_tokens = %v, want %v", cfg.AuthTokens, want)
 	}
-	for token, tenant := range want {
-		if cfg.AuthTokens[token] != tenant {
-			t.Errorf("auth_tokens[%q] = %q, want %q", token, cfg.AuthTokens[token], tenant)
+	for i, token := range want {
+		if cfg.AuthTokens[i] != token {
+			t.Errorf("auth_tokens[%d] = %q, want %q", i, cfg.AuthTokens[i], token)
 		}
 	}
 }
@@ -710,12 +706,12 @@ auth_tokens_file: `+tokenFile+"\n"), nil)
 func TestAuthTokensDuplicateAcrossInlineAndFile(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "tokens.yaml")
-	if err := os.WriteFile(tokenFile, []byte("dup-token: tenant-b\n"), 0o644); err != nil {
+	if err := os.WriteFile(tokenFile, []byte("- dup-token\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
 	_, _, err := Load(writeConfig(t, fullRequired+`
 auth_tokens:
-  dup-token: tenant-a
+  - dup-token
 auth_tokens_file: `+tokenFile+"\n"), nil)
 	if err == nil {
 		t.Fatal("duplicate token accepted, want error")
@@ -726,11 +722,8 @@ auth_tokens_file: `+tokenFile+"\n"), nil)
 }
 
 func TestAuthTokenEmptyValuesRejected(t *testing.T) {
-	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  \"\": tenant-a\n"), nil); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  - \"\"\n"), nil); err == nil {
 		t.Error("empty token accepted, want error")
-	}
-	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  token-a: \"\"\n"), nil); err == nil {
-		t.Error("empty tenant accepted, want error")
 	}
 }
 
@@ -759,24 +752,6 @@ func TestAuthTokensMissingFileTolerance(t *testing.T) {
 	}
 }
 
-func TestTenantQuotas(t *testing.T) {
-	cfg, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: 1048576\n  tenant-b: 0\n"), nil)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if cfg.TenantQuotas["tenant-a"] != 1048576 {
-		t.Errorf("tenant_quotas[tenant-a] = %d, want 1048576", cfg.TenantQuotas["tenant-a"])
-	}
-	if _, ok := cfg.TenantQuotas["tenant-b"]; !ok {
-		t.Error("tenant_quotas[tenant-b] missing")
-	}
-	if _, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: -1\n"), nil); err == nil {
-		t.Error("negative tenant quota accepted, want error")
-	}
-	if _, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  \"\": 1\n"), nil); err == nil {
-		t.Error("empty tenant quota key accepted, want error")
-	}
-}
 // TestSetOverridesHitMissAndRepeat 覆盖 --set 覆盖行为：命中键覆盖文件值，未覆盖
 // 键保持文件值，同键重复 --set 后者胜。
 func TestSetOverridesHitMissAndRepeat(t *testing.T) {
@@ -832,7 +807,7 @@ func TestSetOverridesTypeAndUnknownKey(t *testing.T) {
 			t.Errorf("error %q should list available key %s", err, key)
 		}
 	}
-	for _, excluded := range []string{"auth_tokens", "remote_token", "tenant_quotas"} {
+	for _, excluded := range []string{"auth_tokens", "remote_token"} {
 		if strings.Contains(err.Error(), excluded) {
 			t.Errorf("error %q must not offer excluded key %s", err, excluded)
 		}
@@ -873,14 +848,14 @@ func TestSetOverridesRoleKeysGuarded(t *testing.T) {
 
 // overrideSampleValues 给白名单每个键一个合法示例值，供白名单一致性测试逐键套用。
 var overrideSampleValues = map[string]string{
-	"audit_interval_s":          "600",
-	"audit_max_mbps":            "64",
-	"audit_sample_pct":          "5",
-	"auth_required":             "true",
-	"block_ttl_s":               "120",
-	"capacity_bytes":            "2147483648",
-	"decision_endpoint":         "localhost:9201",
-	"direct_read_enabled":       "true",
+	"audit_interval_s":    "600",
+	"audit_max_mbps":      "64",
+	"audit_sample_pct":    "5",
+	"auth_required":       "true",
+	"block_ttl_s":         "120",
+	"capacity_bytes":      "2147483648",
+	"decision_endpoint":   "localhost:9201",
+	"direct_read_enabled": "true",
 
 	"engine_endpoint":           "localhost:9301",
 	"event_buffer_capacity":     "8192",
@@ -939,7 +914,7 @@ func TestSetOverridesCoverWhitelist(t *testing.T) {
 }
 
 func TestResolvedEntries(t *testing.T) {
-	path := writeConfig(t, fullRequired+"\nlisten: :9200\nauth_tokens:\n  token-a: tenant-a\n")
+	path := writeConfig(t, fullRequired+"\nlisten: :9200\nauth_tokens:\n  - token-a\n")
 	_, entries, err := Load(path, []string{"probe_interval_s=45"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -957,15 +932,12 @@ func TestResolvedEntries(t *testing.T) {
 		t.Errorf("probe_interval_s entry = %+v, want L3 with --set", e)
 	}
 
-	// Secret 类值脱敏：remote_token 输出 ***，auth_tokens 输出租户名单，
-	// token 原文不落条目。
+	// Secret 类值脱敏：remote_token 输出 ***；auth_tokens 输出等长列表，逐项
+	// 脱敏为 ***，token 原文不落条目。
 	e = byKey["auth_tokens"]
-	tenants, ok := e.Value.([]string)
-	if !ok || len(tenants) != 1 || tenants[0] != "tenant-a" {
-		t.Errorf("auth_tokens entry = %+v, want tenant list", e)
-	}
-	if strings.Contains(fmt.Sprint(e.Value), "token-a") {
-		t.Errorf("auth_tokens entry leaks token: %+v", e)
+	tokens, ok := e.Value.([]string)
+	if !ok || len(tokens) != 1 || tokens[0] != "***" {
+		t.Errorf("auth_tokens entry = %+v, want masked token list", e)
 	}
 	if e.Layer != "L2" || e.Source != path {
 		t.Errorf("auth_tokens entry = %+v, want L2 with config file path", e)
@@ -976,14 +948,41 @@ func TestResolvedEntries(t *testing.T) {
 	}
 }
 
+// TestResolvedEntriesAuthTokensFileOnly 仅经 token 文件配置 auth_tokens 时，条目
+// 来源记 L2 且 source 指向 token 文件，而非代码缺省。
+func TestResolvedEntriesAuthTokensFileOnly(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "tokens.yaml")
+	if err := os.WriteFile(tokenFile, []byte("- file-token\n"), 0o644); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	path := writeConfig(t, fullRequired+"auth_tokens_file: "+tokenFile+"\n")
+	_, entries, err := Load(path, nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	byKey := map[string]Entry{}
+	for _, e := range entries {
+		byKey[e.Key] = e
+	}
+	e := byKey["auth_tokens"]
+	tokens, ok := e.Value.([]string)
+	if !ok || len(tokens) != 1 || tokens[0] != "***" {
+		t.Errorf("auth_tokens entry = %+v, want masked token list", e)
+	}
+	if e.Layer != "L2" || e.Source != tokenFile {
+		t.Errorf("auth_tokens entry = %+v, want L2 with token file path %q", e, tokenFile)
+	}
+}
+
 func TestCompactMasksAndJoins(t *testing.T) {
 	entries := []Entry{
 		{Key: "role", Value: "local", Layer: "L2", Source: "config.yaml"},
 		{Key: "remote_token", Value: "***", Layer: "L2", Source: "config.yaml"},
-		{Key: "tenant_quotas", Value: map[string]int64{"tenant-a": 1048576, "tenant-b": 0}, Layer: "L2", Source: "config.yaml"},
+		{Key: "auth_tokens", Value: []string{"***", "***"}, Layer: "L2", Source: "config.yaml"},
 	}
 	got := Compact(entries)
-	want := "role=local remote_token=*** tenant_quotas=tenant-a:1048576,tenant-b:0"
+	want := "role=local remote_token=*** auth_tokens=***,***"
 	if got != want {
 		t.Errorf("Compact = %q, want %q", got, want)
 	}
