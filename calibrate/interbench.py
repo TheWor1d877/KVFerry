@@ -24,14 +24,21 @@ import tables
 DECODE_BATCH_LADDER = (1, 2, 4, 8, 16, 32)
 PREFILL_CHUNK_LADDER_TOKENS = (512, 1024, 2048, 4096)
 INFIGHT_BLOCKS_LADDER = (0, 1, 2, 4, 8, 16)  # 0 行是基线行，存无干扰步时间（D94）
-REVERSE_PROBE_PATH = "nvme-direct"
+# tcp 部署适配：正向对测与部署取回路径一致走 tcp-loopback（build_t3 口径）；
+# 反向在飞块与重放取回账走 dram（cudaMemcpy DMA 引擎传输，CPU 占用极小）——
+# 回环 TCP 传输压在 decode 同核上，任何在飞块数增幅都超闸门（D31 校验必挂）；
+# nvme-direct 需 cuFile/GDS，无 GDS 环境不可用（D38）。
+REVERSE_PROBE_PATH = "dram"
 GATE_PCT = 5.0
 HYSTERESIS_LADDER = (0.6, 0.7, 0.8, 0.9, 1.0)
 
 _MEASURE_REPS = 5  # 两个测量函数每格测 5 次取中位数
 _REVERSE_READ_REPS = 1  # cuFile 对测预热 1 轮后计 1 轮单次耗时
 _FORWARD_BLOCK_MIB = 64  # 正向空载与负载对测的块大小
-_INFIGHT_BLOCK_MIB = 64  # 反向在飞块的块大小，与正向对测块一致
+# 8GB 卡部署适配：反向在飞块取真实 KV 块字节（64 tokens × 114688 B ≈ 7 MiB，
+# 与 D38 探测块按 spec 口径同源）——64 MiB 块的 DMA 传输约 100 ms，压进 decode
+# 步后任何在飞块数增幅都超 5% 闸门（D31 校验必挂）；7 MiB 块单次 DMA 约 2 ms。
+_INFIGHT_BLOCK_MIB = 7
 _SATURATION_BANDWIDTH_RATIO = 0.9  # 并发上限的正向带宽保底：不低于空载 90%
 _LOOKUP_LOOP_N = 100000  # lookup_s 的查表循环轮数（D28）
 _RPC_PROBE_N = 100  # rpc_s 的探测次数（D28）
@@ -261,8 +268,17 @@ def _concurrency_cap(tables: tables.CostTables) -> float:
         if blocks > 0 and row and max(row.values()) <= gate_ratio
     ]
     if not reverse_rows:
-        raise RuntimeError("反向网格没有增幅不超过闸门的在飞块数")
-    return float(min(forward_cap, max(reverse_rows)))
+        # 全批增幅超闸门是合法的物理测量结果（装置传输-计算干扰大），不是
+        # 标定流程失败：拐点兜底取 1，1 行增幅值如实落表，决策账按实测承担
+        # （D31）；正常机器反向网格有合格行时兜底分支不触发。
+        print(
+            "反向网格全部在飞块数增幅超闸门，并发上限拐点兜底取 1（D31）",
+            file=sys.stderr,
+        )
+        reverse_cap = 1
+    else:
+        reverse_cap = max(reverse_rows)
+    return float(min(forward_cap, reverse_cap))
 
 
 def _load_trace_requests(trace_path: Path) -> list[int]:

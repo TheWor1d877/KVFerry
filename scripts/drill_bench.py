@@ -474,17 +474,36 @@ def drill_collect(record_path: Path, verify: bool) -> tuple[bool, str]:
 
 
 def drillload_env() -> dict[str, str]:
-    """演练写入块口径四项（D221）：从部署本地存储 ConfigMap 的 spec.json 读出，
-    转成 drillload 的四个 KVFERRY_KV_SPEC_* 环境变量。口径单一写点在部署
-    清单（scripts/gen_model_spec.py 生成并七处校验，D198），drill 不自持数字；
-    演练写块落引擎同机的本地存储（D281），故取 local 角色 ConfigMap；
-    ConfigMap 取不到或键缺失即抛 DrillAbort，不回落缺省。"""
+    """演练写入块口径四项（D221）：从部署集群段 ConfigMap
+    kvferry-cluster-storage-files 的 spec.json 读出，转成 drillload 的四个
+    KVFERRY_KV_SPEC_* 环境变量。口径单一写点在部署清单集群段
+    （scripts/gen_model_spec.py 生成并落点校验，D198），drill 不自持数字；
+    ConfigMap 名由 configMapGenerator 追加内容哈希后缀，按
+    kvferry-cluster-storage-files- 前缀定位（D307 文件段承载 spec.json），
+    取不到或命中多份即抛 DrillAbort，不回落缺省。"""
+    listing = subprocess.run(
+        ["kubectl", "get", "configmap", "-n", "kvferry", "-o", "name"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if listing.returncode != 0:
+        raise DrillAbort(f"读取部署存储口径失败: {listing.stderr.strip()}")
+    names = [
+        entry.split("/", 1)[1]
+        for entry in listing.stdout.split()
+        if entry.startswith("configmap/kvferry-cluster-storage-files-")
+    ]
+    if len(names) != 1:
+        raise DrillAbort(
+            f"集群段存储文件 ConfigMap 应恰一份，实际 {len(names)}: {names}"
+        )
     result = subprocess.run(
         [
             "kubectl",
             "get",
             "configmap",
-            "kvferry-storage-local",
+            names[0],
             "-n",
             "kvferry",
             "-o",
@@ -706,7 +725,7 @@ def count_processes(
     patterns: dict[str, str] | None = None, ps_output: str | None = None
 ) -> dict[str, int]:
     """按组件统计宿主进程数（M9 资源回比）：ps 全量命令行输出逐行包含组件
-    匹配串即计一条，覆盖 kind 节点容器内的引擎与决策进程（宿主进程表可见）。
+    匹配串即计一条，覆盖集群节点容器内的引擎与决策进程（宿主进程表可见）。
     ``ps_output`` 传入时直接统计该文本，供单测注入；ps 不可用时各组件记 0。"""
     resolved = process_patterns() if patterns is None else patterns
     if ps_output is None:
@@ -1477,7 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "method", choices=["kill-storage", "kill-replica", "cut-data-plane"]
     )
-    parser.add_argument("node", help="目标 kind 节点名")
+    parser.add_argument("node", help="目标集群节点名")
     parser.add_argument(
         "--heartbeat", action="store_true", help="cut-data-plane 的心跳断法变体"
     )

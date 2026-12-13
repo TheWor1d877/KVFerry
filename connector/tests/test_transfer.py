@@ -637,7 +637,7 @@ def _ledger_records(path):
 def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
     """首帧账本（M1）：同一请求只写一次，请求终态后清理，下一段生命周期重记。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     monkeypatch.setattr(transfer_mod, "send_frame", lambda sock, frame: None)
     engine = _make_engine(num_layers=2)
     engine._offsets["h1"] = 0
@@ -679,7 +679,7 @@ def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
 def test_done_and_abort_ledger_fields(tmp_path, monkeypatch):
     """请求终态账本（M1）：done 记完成/失败/字节/耗时/结果，abort 记计数与原因。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     engine = _make_engine()
     engine._starts["r1"] = time.monotonic_ns() - 5_000_000
     engine._handle_request_done(
@@ -720,7 +720,7 @@ def test_done_and_abort_ledger_fields(tmp_path, monkeypatch):
 def test_layer_ready_ledger_via_existing_subscription(tmp_path, monkeypatch):
     """层就绪账本（M1）：层事件既有订阅回调处写 layer_ready，带层号。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
-    monkeypatch.setenv("KVFERRY_REQUEST_LEDGER", str(ledger_path))
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     engine = _make_engine()
     engine.scheduler.layer_aggregator.register("r1", 0, 1)
     engine.scheduler.on_segment_assembled("r1", "h1", 0)
@@ -831,6 +831,209 @@ def test_register_segments_fetches_only_retrieve_and_emits_segment_done(caplog):
     assert "start_block=4" in segment_logs[1]
     assert "failed=1" in segment_logs[1]
     assert "result=partial" in segment_logs[1]
+
+
+def test_register_segments_refetches_missing_blocks_via_datapath():
+    """跨机段块本机无段时经数据面回源再登记（D303）：回源成功后重新查询命中，
+    登记与帧面走既有通路；回源后仍 miss 或无回源能力按既有口径拒绝。"""
+    looked_up: list[list[str]] = []
+
+    def lookup(hashes):
+        looked_up.append(list(hashes))
+        if len(looked_up) == 1:
+            # 首查：h1 本机无段（sink 下沉远端，本机 miss）。
+            return [
+                SimpleNamespace(
+                    found=index == 0,
+                    block_bytes=0,
+                    segment_offset=0,
+                    segment_path="",
+                    source_crc=None,
+                )
+                for index, _ in enumerate(hashes)
+            ]
+        # 回源后重查：全部命中，偏移按序回填。
+        return [
+            SimpleNamespace(
+                found=True,
+                block_bytes=BLOCK_BYTES,
+                segment_offset=index,
+                segment_path="",
+                source_crc=None,
+            )
+            for index, _ in enumerate(hashes)
+        ]
+
+    refetched: list[list[str]] = []
+
+    class _DataPath:
+        def refetch_all(self, hashes):
+            refetched.append(list(hashes))
+            return True
+
+    engine = _make_engine(num_layers=1)
+    engine._lookup = SimpleNamespace(lookup=lookup)
+    engine._datapath = _DataPath()
+    sched = _SegmentScheduler()
+    engine._scheduler = sched
+    hashes = ["h0", "h1"]
+    binding = SimpleNamespace(
+        request_id="r",
+        start_block=0,
+        matched_blocks=2,
+        block_hashes=hashes,
+        block_deadlines=[1000] * 2,
+        block_nodes=["nodeA"] * 2,
+        source_node="nodeA",
+        deadline_ms=1000,
+        segments=[
+            {"start_block": 0, "block_count": 2, "action": "retrieve", "deadline_ms": 900},
+        ],
+    )
+    engine.register(binding)
+    # 只回源首查 miss 的块（h1），本机有段的 h0 不回源。
+    assert refetched == [["h1"]]
+    assert len(looked_up) == 2
+    assert engine._offsets["h0"] == 0
+    assert engine._offsets["h1"] == 1
+
+
+def test_register_segments_refetch_still_missed_fails():
+    """回源后仍 miss（远端也无块）按既有登记失败口径拒绝（D303）。"""
+
+    def lookup(hashes):
+        return [
+            SimpleNamespace(
+                found=False,
+                block_bytes=0,
+                segment_offset=0,
+                segment_path="",
+                source_crc=None,
+            )
+            for _ in hashes
+        ]
+
+    class _DataPath:
+        def refetch_all(self, hashes):
+            return True
+
+    engine = _make_engine(num_layers=1)
+    engine._lookup = SimpleNamespace(lookup=lookup)
+    engine._datapath = _DataPath()
+    engine._scheduler = _SegmentScheduler()
+    binding = SimpleNamespace(
+        request_id="r",
+        start_block=0,
+        matched_blocks=1,
+        block_hashes=["h0"],
+        block_deadlines=[1000],
+        block_nodes=["nodeA"],
+        source_node="nodeA",
+        deadline_ms=1000,
+        segments=[
+            {"start_block": 0, "block_count": 1, "action": "retrieve", "deadline_ms": 900},
+        ],
+    )
+    with pytest.raises(RuntimeError, match="not found on storage"):
+        engine.register(binding)
+
+
+def test_register_segments_refetch_shifts_segment_deadlines():
+    """回源耗时补偿进段期限（D303）：回源成功后入队块的期限按实测回源
+    耗时平移，避免回源先吃掉期限预算导致装配被期限撤读。"""
+
+    def lookup(hashes):
+        looked_up.append(list(hashes))
+        if len(looked_up) == 1:
+            return [
+                SimpleNamespace(
+                    found=False,
+                    block_bytes=0,
+                    segment_offset=0,
+                    segment_path="",
+                    source_crc=None,
+                )
+                for _ in hashes
+            ]
+        return [
+            SimpleNamespace(
+                found=True,
+                block_bytes=BLOCK_BYTES,
+                segment_offset=index,
+                segment_path="",
+                source_crc=None,
+            )
+            for index, _ in enumerate(hashes)
+        ]
+
+    looked_up: list[list[str]] = []
+
+    class _DataPath:
+        def refetch_all(self, hashes):
+            # 制造至少 5ms 的实测回源耗时，保证平移量大于零。
+            time.sleep(0.005)
+            return True
+
+    engine = _make_engine(num_layers=1)
+    engine._lookup = SimpleNamespace(lookup=lookup)
+    engine._datapath = _DataPath()
+    sched = _SegmentScheduler()
+    engine._scheduler = sched
+    binding = SimpleNamespace(
+        request_id="r",
+        start_block=0,
+        matched_blocks=1,
+        block_hashes=["h0"],
+        block_deadlines=[1000],
+        block_nodes=["nodeA"],
+        source_node="nodeA",
+        deadline_ms=1000,
+        segments=[
+            {"start_block": 0, "block_count": 1, "action": "retrieve", "deadline_ms": 900},
+        ],
+    )
+    engine.register(binding)
+    assert sched.enqueued, "回源成功后应正常入队"
+    enqueued_blocks = sched.enqueued[0][1]
+    assert enqueued_blocks, "入队块非空"
+    enqueued_deadlines = [item[2] if len(item) > 2 else item[-1] for item in enqueued_blocks]
+    # 平移后的期限应超过原段期限 900（回源耗时至少 5ms）。
+    assert all(deadline > 900 for deadline in enqueued_deadlines), enqueued_deadlines
+    reserved_segments = sched.reservations[0][1]
+    reserved_deadline = reserved_segments[0]["deadline_ms"]
+    assert reserved_deadline > 900
+    """未注入数据面回源时本机无段块按既有登记失败口径拒绝（D303 现行为保护）。"""
+
+    def lookup(hashes):
+        return [
+            SimpleNamespace(
+                found=False,
+                block_bytes=0,
+                segment_offset=0,
+                segment_path="",
+                source_crc=None,
+            )
+            for _ in hashes
+        ]
+
+    engine = _make_engine(num_layers=1)
+    engine._lookup = SimpleNamespace(lookup=lookup)
+    engine._scheduler = _SegmentScheduler()
+    binding = SimpleNamespace(
+        request_id="r",
+        start_block=0,
+        matched_blocks=1,
+        block_hashes=["h0"],
+        block_deadlines=[1000],
+        block_nodes=["nodeA"],
+        source_node="nodeA",
+        deadline_ms=1000,
+        segments=[
+            {"start_block": 0, "block_count": 1, "action": "retrieve", "deadline_ms": 900},
+        ],
+    )
+    with pytest.raises(RuntimeError, match="not found on storage"):
+        engine.register(binding)
 
 
 def test_register_segments_pairs_scheduler_reservation_and_release():

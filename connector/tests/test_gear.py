@@ -236,12 +236,12 @@ def test_static_baseline_matches_table_value(tmp_path):
 
 def test_static_baseline_reads_version_env(tmp_path, monkeypatch):
     root, dirname = _write_table_root(tmp_path)
-    monkeypatch.setenv("KVFERRY_COST_TABLE_VERSION", dirname)
+    monkeypatch.setenv("KVFERRY_CONNECTOR_COST_TABLE_VERSION", dirname)
     assert load_static_baseline(table_root=str(root)) == 0.010
 
 
 def test_static_baseline_requires_root_env(monkeypatch):
-    monkeypatch.delenv("KVFERRY_COST_TABLE_ROOT", raising=False)
+    monkeypatch.delenv("KVFERRY_CONNECTOR_COST_TABLE_ROOT", raising=False)
     with pytest.raises(RuntimeError):
         load_static_baseline(table_root=None)
 

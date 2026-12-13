@@ -20,6 +20,8 @@
 | reset_engine 复用登记命令重启引擎             | recheck 编排 rep 在外层、组在内层，rep 2 起登记命令是上一组装配，kvferry 与 fetch-all 跑成 recompute-all 装配（决策行标 bypass、reason 空），三遍组对照失效 | reset_engine 按当组调 build_vllm_command 重建命令，不复用登记命令 |
 | engine 与 decision 日志跨轮追加或多轮同文件   | 按文件 grep 计数把历史轮算进本轮，闭环证据误判         | 统计前按时间戳窗口过滤，先按时段分桶再计数；作废哨兵等自动装置按启动时刻记日志字节基线，只读增量 |
 | /tmp 下装置目录被系统清理                     | 二进制、storage 与 gateway 配置、副本登记全失，复跑直接失败；装置脚本（run_bench.sh、哨兵）与 /tmp 下的实验归档连带丢失 | 装置重建按装置口径：go build 三二进制，spec 与配置按引擎口径重写，副本登记从上轮 run_meta 取 kv_pool_gib、replicas、base_port；装置脚本与实验归档不落 /tmp，归档落数据根 archive/ 并登记用途 |
+| 不带 TMPDIR 跑镜像导入                  | 宿主机 /tmp 是 systemd tmp.mount 的 tmpfs，缺省 size=50% 物理内存（本机 30 GiB 内存对应 15.3 GiB），vLLM 底座 25.9 GiB 的镜像 tar 写不下，导入阶段直接失败 | 不改系统 /tmp 尺寸：scripts/cluster.sh 把 TMPDIR 指向 /var/tmp/kind-load（持久盘），需要换目录用 KVFERRY_CLUSTER_TMPDIR 覆盖 |
+| 真副本 e2e 沿用 base 清单的 storage-local 1Gi 限额 | 引擎写透的 KV 块先进本地存储进程内存，1Gi 被 OOMKill，整轮 e2e 作废；每次 kustomize apply 都会把限额拉回清单值，手工 patch 只在当轮有效 | 限额走清单：deploy/overlays/real/storage-local-memory-patch.yaml 给 real 缺省 16Gi，一次 apply 到位；按机器规格覆盖用 KVFERRY_CLUSTER_STORAGE_LOCAL_MEM（scripts/deploy.sh），不在 apply 之后再手工 patch |
 | 哨兵把编排正常停引擎的停机竞态报错判为致命    | layered_check 每轮收尾正常停引擎时 APIServer output_handler 打 EngineDeadError 栈（引擎被 SIGTERM 前一毫秒仍在正常 put block），哨兵按 Traceback 关键词判致命误杀编排，整轮作废重跑（误杀轮） | 引擎日志致命判据只认 EngineCore 进程行并排除停机噪音（async_llm.py、EngineDeadError、[shutdown]）；bench console 的 Traceback 仍判致命；杀 bench 后补清 vLLM 与决策孤儿（按 ss/ps 查 pid） |
 | 手动拉起验证进程后只 kill 后台包装 shell      | 预检带 env 验证决策无拒载，kill $! 杀的是后台包装进程，decision 孙进程残留占 :9200，bench 起跑按地雷秒退 | 验证用进程经 setsid 直接起拿真 pid 再 kill；清理后 ss 核对目标端口已释放才继续；后台起装置脚本用绝对路径与显式 cwd，不依赖当前 shell 环境 |
 | 新增 bench 组只改 config 三处，漏改 loadgen 的 KVFERRY_CONNECTOR_GROUPS 分组元组 | 引擎裸跑：无 KVFerryConnector、无 lookup、无决策查询，轮照常完成且判定可能通过，对照静默失效，数字全作废 | 加组同步四处：config 的 GROUPS、GROUP_SPEC、GROUP_DEPENDENCIES 加 loadgen 的 KVFERRY_CONNECTOR_GROUPS；单测走 _group_transfer_config 分组路径断言装配非 None（直调 _kvferry_connector_transfer 绕过分组判断测不出）；识别特征：轮内引擎日志无 lookup 行、decision.jsonl 空表 |
@@ -131,5 +133,5 @@
 
 | 陷阱 | 后果 | 预防 |
 |------|------|------|
-| kind 集群未配 nvidia device plugin 或漏 rslave 挂载传播 | GPU 副本 Pending 或起不来，演练做不了 | 按顺序配：节点容器挂 /dev/nvidia* 与驱动库，装 nvidia device plugin，副本 Pod 声明 nvidia.com/gpu 资源，节点挂载传播用 rslave；四步缺一即复现 |
+| 集群未配 nvidia device plugin 或漏 rslave 挂载传播 | GPU 副本 Pending 或起不来，演练做不了 | 按顺序配：节点容器挂 /dev/nvidia* 与驱动库，装 nvidia device plugin，副本 Pod 声明 nvidia.com/gpu 资源，节点挂载传播用 rslave；四步缺一即复现 |
 | 演练采集接口做成拉取即清空 | 没人按时拉，故障期间事件堆在内存里丢，演练记录缺事件 | 事件落盘追加，采集接口只读取增量，不消费事件 |

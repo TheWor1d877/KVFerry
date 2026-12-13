@@ -1147,7 +1147,7 @@ def _round_ledger_path(run_dir: Path) -> Path:
     """本轮 connector 账本路径：轮目录内按轮文件优先，其次取引擎同名环境变量。
 
     layered_check 在引擎装配时把账本注入 ``run_dir/connector_ledger.jsonl``；
-    run.py 等外部拉起引擎的跑法把路径放在 ``KVFERRY_REQUEST_LEDGER``，账本
+    run.py 等外部拉起引擎的跑法把路径放在 ``KVFERRY_CONNECTOR_REQUEST_LEDGER``，账本
     可能落在轮目录外（如 smoke/a1/）。两处都按同一份账本格式读取。
     """
     candidate = run_dir / "connector_ledger.jsonl"

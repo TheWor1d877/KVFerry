@@ -140,6 +140,62 @@ func TestArbiterServicePathRowsFollowTransferPath(t *testing.T) {
 	}
 }
 
+// TestArbiterServicePathRowsFollowReplicaNode 覆盖跨机判定按登记节点身份（D300、
+// D301）：storage 各节点 manifest 登记层位恒为同主机，跨机块靠登记节点与查询方
+// 引擎节点（replica_id，与 storage 登记同节点名命名空间）区分——同节点按同主机
+// 直连定档映射（缺省 tcp-loopback，D249），异节点按装配期路径选跨机行（缺省
+// tcp-remote，D183）；层位本身跨机仍按跨机选路；replica_id 为空保持按登记层位
+// 判定（D116 缺省口径），不误判。
+func TestArbiterServicePathRowsFollowReplicaNode(t *testing.T) {
+	q := index.NewQuerier(index.New(), index.BuildForm(arbForm()), func() bool { return false }, nil)
+	s := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}))
+	resident := index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Node: "node-1"}
+	remote := index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Node: "node-2"}
+	cases := []struct {
+		name      string
+		rec       index.Record
+		replicaID string
+		want      arbitrate.Path
+	}{
+		{"同节点同主机登记", resident, "node-1", arbitrate.PathTCPLoopback},
+		{"异节点同主机登记", resident, "node-2", arbitrate.PathTCPRemote},
+		{"replica_id 为空同主机登记", resident, "", arbitrate.PathTCPLoopback},
+		{"异节点跨机层位", remote, "node-1", arbitrate.PathTCPRemote},
+		{"同节点跨机层位", remote, "node-2", arbitrate.PathTCPRemote},
+		{"replica_id 为空跨机层位", remote, "", arbitrate.PathTCPRemote},
+	}
+	for _, c := range cases {
+		if got := s.pathOfLayerFor(c.rec, c.replicaID); got != c.want {
+			t.Errorf("%s: path = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestArbiterServiceLocateMapsReplicaLayerByNode 覆盖 locate 块候选组装走节点
+// 身份判定（D300）：同节点登记块在仲裁输入里映射 tcp-loopback 行，异节点登记块
+// （replica_id 非空）映射 tcp-remote 行，登记节点名随候选透传。
+func TestArbiterServiceLocateMapsReplicaLayerByNode(t *testing.T) {
+	ix := index.New()
+	ix.Insert("kvferry-dev-worker", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("kvferry-dev-worker2", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 8, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	req := arbReq("hash-a", "hash-b")
+	req.ReplicaId = "kvferry-dev-worker"
+	in := s.locate(req)
+	if len(in.Blocks) != 2 {
+		t.Fatalf("blocks = %d, want 2", len(in.Blocks))
+	}
+	if got := in.Blocks[0].Replicas[0].Layer; got != arbitrate.PathTCPLoopback {
+		t.Errorf("resident replica layer = %q, want tcp-loopback", got)
+	}
+	if got := in.Blocks[1].Replicas[0].Layer; got != arbitrate.PathTCPRemote {
+		t.Errorf("cross-node replica layer = %q, want tcp-remote", got)
+	}
+	if in.Blocks[1].Replicas[0].Node != "kvferry-dev-worker2" {
+		t.Errorf("cross-node replica node = %q, want kvferry-dev-worker2", in.Blocks[1].Replicas[0].Node)
+	}
+}
+
 // TestArbiterServiceDirectModeSelectsLocalRow 覆盖装配期直连定档注入的映射口径
 // （D248、D249）：注入 gds 与 compat 时同主机登记块取 nvme-direct 行，disabled
 // 注入与未注入（缺省 disabled）取 tcp-loopback 行；跨机登记块映射不变，rdma 装
@@ -595,5 +651,137 @@ func TestArbiterServiceEmptyBitmapKeepsContinuous(t *testing.T) {
 	}
 	if len(resp.GetLayerBlocks()) == 0 {
 		t.Errorf("layer_blocks empty, want continuous block list")
+	}
+}
+// TestArbiterServiceSegmentsAdmitRemoteMissedBlocks 覆盖位图缺失块的跨机候选进
+// 段裁决（D303）：块被 sink 下沉远端后本机副本已驱逐，位图 miss、索引登记只剩
+// 远端节点，replica_id 非空时跨机候选进段裁决并按 tcp-remote 账，段输出取回与
+// remote 层，命中数含跨机块。
+func TestArbiterServiceSegmentsAdmitRemoteMissedBlocks(t *testing.T) {
+	ix := index.New()
+	for _, hash := range []string{"h0", "h1"} {
+		ix.Insert("node-2", hash, index.Record{
+			Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64,
+		})
+	}
+	s := newArbiterServiceWith(t, ix)
+	req := &api.DecisionQueryRequest{
+		PrefixHashes:  []string{"h0", "h1"},
+		ReplicaId:     "node-1",
+		HitBitmap:     []byte{0x00}, // 两块本机位图 miss（本机副本已驱逐）
+		BitmapBlocks:  2,
+		BitmapVersion: 7,
+		Segments:      []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+	}
+	resp := s.Decide(context.Background(), req)
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v, want retrieve", resp.GetAction())
+	}
+	if len(resp.GetSegments()) != 1 {
+		t.Fatalf("segments = %+v, want remote miss segment 0+2", resp.GetSegments())
+	}
+	seg := resp.GetSegments()[0]
+	if seg.GetStartBlock() != 0 || seg.GetBlockCount() != 2 {
+		t.Errorf("segment = %d+%d, want 0+2", seg.GetStartBlock(), seg.GetBlockCount())
+	}
+	if seg.GetAction() != api.SegmentAction_SEGMENT_ACTION_RETRIEVE {
+		t.Errorf("action = %v, want retrieve", seg.GetAction())
+	}
+	if seg.GetLayer() != "remote" {
+		t.Errorf("layer = %q, want remote", seg.GetLayer())
+	}
+	if seg.GetDeadlineMs() <= 0 {
+		t.Errorf("deadline = %d, want positive absolute ms", seg.GetDeadlineMs())
+	}
+	if resp.GetHitDepth() != 2 {
+		t.Errorf("hit_depth = %d, want 2", resp.GetHitDepth())
+	}
+}
+
+// TestArbiterServiceSegmentsMixedResidentAndRemoteMiss 覆盖混合段的驻留判定放宽
+// （D303）：段内本机置位块与位图 miss 跨机块并存，segmentResident 放行，段输出
+// 取回，来源层取首组本机路径标签。
+func TestArbiterServiceSegmentsMixedResidentAndRemoteMiss(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	req := &api.DecisionQueryRequest{
+		PrefixHashes:  []string{"h0", "h1"},
+		ReplicaId:     "node-1",
+		HitBitmap:     []byte{0x01}, // 块 0 驻留，块 1 位图 miss（sink 远端）
+		BitmapBlocks:  2,
+		BitmapVersion: 3,
+		Segments:      []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+	}
+	resp := s.Decide(context.Background(), req)
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v, want retrieve", resp.GetAction())
+	}
+	if len(resp.GetSegments()) != 1 {
+		t.Fatalf("segments = %+v, want mixed segment 0+2", resp.GetSegments())
+	}
+	seg := resp.GetSegments()[0]
+	if seg.GetAction() != api.SegmentAction_SEGMENT_ACTION_RETRIEVE {
+		t.Errorf("action = %v, want retrieve", seg.GetAction())
+	}
+	if seg.GetLayer() != "local" {
+		t.Errorf("layer = %q, want local", seg.GetLayer())
+	}
+	if seg.GetDeadlineMs() <= 0 {
+		t.Errorf("deadline = %d, want positive absolute ms", seg.GetDeadlineMs())
+	}
+	if resp.GetHitDepth() != 2 {
+		t.Errorf("hit_depth = %d, want 2", resp.GetHitDepth())
+	}
+}
+
+// TestArbiterServiceSegmentsDropStaleLocalMisses 覆盖索引过期保护（D303）：位图
+// miss 块索引只剩本机登记（本机实际已驱逐），不进候选，段按缺失段丢弃，整批
+// 输出重算。
+func TestArbiterServiceSegmentsDropStaleLocalMisses(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	req := &api.DecisionQueryRequest{
+		PrefixHashes:  []string{"h0", "h1"},
+		ReplicaId:     "node-1",
+		HitBitmap:     []byte{0x01}, // 块 1 位图 miss 且索引只剩本机登记
+		BitmapBlocks:  2,
+		BitmapVersion: 3,
+		Segments:      []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+	}
+	resp := s.Decide(context.Background(), req)
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Fatalf("action = %v, want recompute", resp.GetAction())
+	}
+	if len(resp.GetSegments()) != 0 {
+		t.Errorf("segments = %+v, want none", resp.GetSegments())
+	}
+
+}
+
+// TestArbiterServiceSegmentsMissedBlocksNeedReplicaID 覆盖缺 replica_id 部署的
+// 误判保护（D303）：replica_id 为空时位图 miss 块不进候选（维持位图缺失不进
+// 候选的现状口径），段按缺失段丢弃。
+func TestArbiterServiceSegmentsMissedBlocksNeedReplicaID(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	req := &api.DecisionQueryRequest{
+		PrefixHashes:  []string{"h0", "h1"},
+		HitBitmap:     []byte{0x01}, // 块 1 位图 miss，无 replica_id
+		BitmapBlocks:  2,
+		BitmapVersion: 3,
+		Segments:      []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+	}
+	resp := s.Decide(context.Background(), req)
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+		t.Fatalf("action = %v, want recompute", resp.GetAction())
+	}
+	if len(resp.GetSegments()) != 0 {
+		t.Errorf("segments = %+v, want none", resp.GetSegments())
 	}
 }

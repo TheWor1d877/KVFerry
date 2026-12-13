@@ -246,17 +246,12 @@ def test_cli_model_and_manual_mutually_exclusive(capsys):
     )
 
 
-# ---- configmap 形态与仓库 save-env 清单的一致性校验 ----
-
-
-_REPO_CONFIGMAP = (
-    _REPO_ROOT / "deploy" / "overlays" / "real" / "save-env-configmap.yaml"
-)
+# ---- configmap 形态输出 ----
 
 
 def test_render_configmap_shape():
     text = gen.render_configmap(_S_SPEC, "kvferry-replica-save-env", "kvferry")
-    # 注释头声明生成命令、口径四项与部署前校验命令，仓库文件整体由生成器产出。
+    # 注释头声明生成命令、口径四项与部署前校验命令，configmap 形态整体由生成器产出。
     assert "本文件是生成物，生成命令：" in text
     assert (
         "python3 scripts/gen_model_spec.py --verify-deploy 校验仓库清单口径一致" in text
@@ -271,67 +266,60 @@ def test_render_configmap_shape():
         assert f'  {key}: "{value}"' in text
 
 
-def test_repo_configmap_matches_generator_output():
-    # 仓库清单整体（注释头加 data 段）等于生成器按部署模型（Qwen3-1.7B，S 档）
-    # 的输出；两侧任一侧改动本测试即红，口径漂移在提交前暴露。
-    assert _REPO_CONFIGMAP.read_text(encoding="utf-8") == gen.render_configmap(
-        _S_SPEC, "kvferry-replica-save-env", "kvferry"
-    )
-
-
 # ---- 部署清单一致性校验（--verify-deploy）：正常一致与人为不一致各一 ----
 
 
 def _write_deploy_tree(base: Path, block_bytes: int) -> Path:
-    """按 S 档口径造五处校验落点，block_bytes 用于注入人为不一致。"""
+    """按 S 档口径造 14 处校验落点，block_bytes 用于注入人为不一致。"""
     deploy_dir = base / "deploy"
-    (deploy_dir / "overlays" / "real").mkdir(parents=True)
-    (deploy_dir / "overlays" / "mock").mkdir(parents=True)
-    # 存储 local 与 remote 两份清单各持一份内嵌 spec.json（M5 角色拆分）。
-    for name in ("storage-local-daemonset.yaml", "storage-remote-daemonset.yaml"):
-        storage = deploy_dir / name
-        storage.write_text(
-            "data:\n"
-            "  spec.json: |\n"
-            "    {\n"
-            f'      "block_bytes": {block_bytes},\n'
-            '      "kv_precision": "fp16",\n'
-            '      "bytes_per_token": 114688,\n'
-            '      "alignment_pad": 0\n'
-            "    }\n",
-            encoding="utf-8",
+    (deploy_dir / "cluster" / "storage").mkdir(parents=True)
+    (deploy_dir / "cluster" / "gateway").mkdir(parents=True)
+    (deploy_dir / "overlays" / "real" / "cluster" / "storage").mkdir(parents=True)
+    (deploy_dir / "overlays" / "real" / "cluster" / "gateway").mkdir(parents=True)
+    (deploy_dir / "overlays" / "mock" / "cluster" / "gateway").mkdir(parents=True)
+    spec_json = deploy_dir / "cluster" / "storage" / "spec.json"
+    spec_json.write_text(
+        "{\n"
+        f'  "block_bytes": {block_bytes},\n'
+        '  "kv_precision": "fp16",\n'
+        '  "bytes_per_token": 114688,\n'
+        '  "alignment_pad": 0\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    # base 与 real 两份写块通路键文件按 S 档口径写死，不随 block_bytes 参数
+    # 漂移；real 追加引擎表库根，与决策段基准同值；口径漂移的差异集只含旧口径
+    # 文件。
+    for rel in (
+        ("cluster", "storage", "save-env.env"),
+        ("overlays", "real", "cluster", "storage", "save-env.env"),
+    ):
+        save_env = deploy_dir.joinpath(*rel)
+        lines = (
+            "KVFERRY_KV_SPEC_BLOCK_BYTES=7340032\n"
+            "KVFERRY_KV_SPEC_PRECISION=fp16\n"
+            "KVFERRY_KV_SPEC_BYTES_PER_TOKEN=114688\n"
+            "KVFERRY_KV_SPEC_ALIGNMENT_PAD=0\n"
+            "KVFERRY_PUT_KV_TIMEOUT_MS=5000\n"
         )
-    patch = deploy_dir / "overlays" / "real" / "decision-patch.yaml"
-    patch.write_text(
-        "spec:\n"
-        "  template:\n"
-        "    spec:\n"
-        "      containers:\n"
-        "        - env:\n"
-        "            - name: KVFERRY_DECISION_FORM_BLOCK_BYTES\n"
-        f'              value: "{block_bytes}"\n'
-        "            - name: KVFERRY_DECISION_FORM_BYTES_PER_TOKEN\n"
-        '              value: "114688"\n'
-        "            - name: KVFERRY_DECISION_FORM_KV_PRECISION\n"
-        "              value: fp16\n"
-        "            - name: KVFERRY_DECISION_FORM_ALIGNMENT_PAD\n"
-        '              value: "0"\n',
-        encoding="utf-8",
+        if "overlays" in rel:
+            lines += "KVFERRY_CONNECTOR_COST_TABLE_ROOT=/var/lib/kvferry/tables\n"
+        save_env.write_text(lines, encoding="utf-8")
+    form_lines = (
+        f"KVFERRY_DECISION_FORM_BLOCK_BYTES={block_bytes}\n"
+        "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN=114688\n"
+        "KVFERRY_DECISION_FORM_KV_PRECISION=fp16\n"
+        "KVFERRY_DECISION_FORM_ALIGNMENT_PAD=0\n"
+        "KVFERRY_COST_TABLE_ROOT=/var/lib/kvferry/tables\n"
+        "KVFERRY_DECISION_RECORD_PATH=/tmp/kvferry-decision-records.jsonl\n"
+        "KVFERRY_DECISION_FALLBACK_EVENT_PATH=/tmp/kvferry-decision-fallback-events.jsonl\n"
+        "KVFERRY_DECISION_PROMISE_EVENT_PATH=/tmp/kvferry-decision-promise-events.jsonl\n"
+        "KVFERRY_DECISION_RETENTION_EVENT_PATH=\n"
+        "KVFERRY_DECISION_DIRECT_MODE=disabled\n"
     )
-    save_env = deploy_dir / "overlays" / "real" / "save-env-configmap.yaml"
-    save_env.write_text(
-        gen.render_configmap(_S_SPEC, "kvferry-replica-save-env", "kvferry"),
-        encoding="utf-8",
-    )
-    engine = deploy_dir / "overlays" / "real" / "engine-configmap.yaml"
-    engine.write_text(
-        "data:\n"
-        "  config.yaml: |\n"
-        "    kv_pool_gib: 2\n"
-        f"    block_bytes: {block_bytes}\n"
-        "    transfer_path: tcp\n",
-        encoding="utf-8",
-    )
+    for rel in (("cluster", "decision.env"), ("overlays", "mock", "cluster", "decision.env")):
+        decision_env = deploy_dir.joinpath(*rel)
+        decision_env.write_text(form_lines, encoding="utf-8")
     mock_config = deploy_dir / "overlays" / "mock" / "replica-mock-configmap.yaml"
     mock_config.write_text(
         "data:\n"
@@ -341,23 +329,56 @@ def _write_deploy_tree(base: Path, block_bytes: int) -> Path:
         "    transfer_path: tcp\n",
         encoding="utf-8",
     )
-    mock_patch = deploy_dir / "overlays" / "mock" / "decision-patch.yaml"
-    mock_patch.write_text(
+    gateway_lines = (
+        "listen: :9000\n"
+        "drill:\n"
+        "  events_path: /tmp/kvferry-gateway-drill-events.jsonl\n"
+    )
+    for rel in (
+        ("cluster", "gateway", "config.yaml"),
+        ("overlays", "mock", "cluster", "gateway", "config.yaml"),
+        ("overlays", "real", "cluster", "gateway", "config.yaml"),
+    ):
+        gateway = deploy_dir.joinpath(*rel)
+        gateway.write_text(gateway_lines, encoding="utf-8")
+    for name in ("config-local.yaml", "config-remote.yaml"):
+        template = deploy_dir / "cluster" / "storage" / name
+        template.write_text(
+            "role: local\n"
+            "auth_required: false\n"
+            "auth_tokens_file: /etc/kvferry-auth/tokens.yaml\n",
+            encoding="utf-8",
+        )
+    transfer = (
+        deploy_dir / "overlays" / "real" / "cluster" / "storage" / "kv-transfer-config.json"
+    )
+    transfer.write_text(
+        "{\n"
+        '  "kv_connector_extra_config": {\n'
+        '    "storage_addr": "__STORAGE_ADDR__",\n'
+        '    "direct_read_enabled": false,\n'
+        '    "storage_token": ""\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    patch_lines = (
+        "apiVersion: apps/v1\n"
+        "kind: Deployment\n"
         "spec:\n"
         "  template:\n"
         "    spec:\n"
         "      containers:\n"
         "        - env:\n"
-        "            - name: KVFERRY_DECISION_FORM_BLOCK_BYTES\n"
-        f'              value: "{block_bytes}"\n'
-        "            - name: KVFERRY_DECISION_FORM_BYTES_PER_TOKEN\n"
-        '              value: "114688"\n'
-        "            - name: KVFERRY_DECISION_FORM_KV_PRECISION\n"
-        "              value: fp16\n"
-        "            - name: KVFERRY_DECISION_FORM_ALIGNMENT_PAD\n"
-        '              value: "0"\n',
-        encoding="utf-8",
+        "            - name: KVFERRY_DECISION_ADMIN_TOKEN\n"
+        "              valueFrom:\n"
+        "                secretKeyRef:\n"
+        "                  name: kvferry-decision-admin\n"
+        "                  key: token\n"
     )
+    for target in ("mock", "real"):
+        patch = deploy_dir / "overlays" / target / "decision-patch.yaml"
+        patch.write_text(patch_lines, encoding="utf-8")
     return deploy_dir
 
 
@@ -367,23 +388,111 @@ def test_verify_deploy_values_consistent(tmp_path):
 
 
 def test_verify_deploy_values_detects_drift(tmp_path):
-    # 四处落点的人为不一致逐个检出；save-env 落点由 _S_SPEC 生成，口径未漂移
-    # 不报差异，差异集只含旧口径文件。
+    # 口径落点的人为不一致逐个检出；写块通路键两份文件按 S 档口径写死，
+    # 口径未漂移不报差异，差异集只含旧口径文件。
     deploy_dir = _write_deploy_tree(tmp_path, 1048576)
     diffs = gen.verify_deploy_values(_S_SPEC, deploy_dir)
     joined = "\n".join(diffs)
-    assert "spec.json 的 block_bytes 为 1048576，期望 7340032" in joined
+    assert "cluster/storage/spec.json: spec.json 的 block_bytes 为 1048576，期望 7340032" in joined
     assert "KVFERRY_DECISION_FORM_BLOCK_BYTES 为 1048576，期望 7340032" in joined
-    assert "overlays/real/engine-configmap.yaml" in joined
     assert "overlays/mock/replica-mock-configmap.yaml" in joined
-    assert "overlays/mock/decision-patch.yaml" in joined
-    assert not any("save-env-configmap" in diff for diff in diffs)
+    assert not any("save-env.env" in diff for diff in diffs)
+
+
+def test_verify_deploy_values_detects_site_drift(tmp_path):
+    # 站点键一致性落点的人为不一致逐个检出：表库根两侧不同值、决策段两份文件
+    # 同键不同值、直连定档声明偏离 disabled、引擎直连开关写 true、auth 文件路径
+    # 两侧不同值、管理端点 Secret 名两侧不同。
+    deploy_dir = _write_deploy_tree(tmp_path, 7340032)
+    real_save_env = (
+        deploy_dir / "overlays" / "real" / "cluster" / "storage" / "save-env.env"
+    )
+    real_save_env.write_text(
+        "KVFERRY_KV_SPEC_BLOCK_BYTES=7340032\n"
+        "KVFERRY_KV_SPEC_PRECISION=fp16\n"
+        "KVFERRY_KV_SPEC_BYTES_PER_TOKEN=114688\n"
+        "KVFERRY_KV_SPEC_ALIGNMENT_PAD=0\n"
+        "KVFERRY_PUT_KV_TIMEOUT_MS=5000\n"
+        "KVFERRY_CONNECTOR_COST_TABLE_ROOT=/var/lib/kvferry/other\n",
+        encoding="utf-8",
+    )
+    mock_decision = deploy_dir / "overlays" / "mock" / "cluster" / "decision.env"
+    mock_decision.write_text(
+        "KVFERRY_DECISION_FORM_BLOCK_BYTES=7340032\n"
+        "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN=114688\n"
+        "KVFERRY_DECISION_FORM_KV_PRECISION=fp16\n"
+        "KVFERRY_DECISION_FORM_ALIGNMENT_PAD=0\n"
+        "KVFERRY_COST_TABLE_ROOT=/var/lib/kvferry/tables\n"
+        "KVFERRY_DECISION_RECORD_PATH=/tmp/other-records.jsonl\n"
+        "KVFERRY_DECISION_FALLBACK_EVENT_PATH=/tmp/kvferry-decision-fallback-events.jsonl\n"
+        "KVFERRY_DECISION_PROMISE_EVENT_PATH=/tmp/kvferry-decision-promise-events.jsonl\n"
+        "KVFERRY_DECISION_RETENTION_EVENT_PATH=\n"
+        "KVFERRY_DECISION_DIRECT_MODE=disabled\n",
+        encoding="utf-8",
+    )
+    base_decision = deploy_dir / "cluster" / "decision.env"
+    base_decision.write_text(
+        "KVFERRY_DECISION_FORM_BLOCK_BYTES=7340032\n"
+        "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN=114688\n"
+        "KVFERRY_DECISION_FORM_KV_PRECISION=fp16\n"
+        "KVFERRY_DECISION_FORM_ALIGNMENT_PAD=0\n"
+        "KVFERRY_COST_TABLE_ROOT=/var/lib/kvferry/tables\n"
+        "KVFERRY_DECISION_RECORD_PATH=/tmp/kvferry-decision-records.jsonl\n"
+        "KVFERRY_DECISION_FALLBACK_EVENT_PATH=/tmp/kvferry-decision-fallback-events.jsonl\n"
+        "KVFERRY_DECISION_PROMISE_EVENT_PATH=/tmp/kvferry-decision-promise-events.jsonl\n"
+        "KVFERRY_DECISION_RETENTION_EVENT_PATH=\n"
+        "KVFERRY_DECISION_DIRECT_MODE=gds\n",
+        encoding="utf-8",
+    )
+    transfer = (
+        deploy_dir / "overlays" / "real" / "cluster" / "storage" / "kv-transfer-config.json"
+    )
+    transfer.write_text(
+        "{\n"
+        '  "kv_connector_extra_config": {\n'
+        '    "direct_read_enabled": true,\n'
+        '    "storage_token": ""\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    remote = deploy_dir / "cluster" / "storage" / "config-remote.yaml"
+    remote.write_text(
+        "role: remote\n"
+        "auth_required: false\n"
+        "auth_tokens_file: /etc/kvferry-auth/other-tokens.yaml\n",
+        encoding="utf-8",
+    )
+    real_patch = deploy_dir / "overlays" / "real" / "decision-patch.yaml"
+    real_patch.write_text(
+        "apiVersion: apps/v1\n"
+        "kind: Deployment\n"
+        "spec:\n"
+        "  template:\n"
+        "    spec:\n"
+        "      containers:\n"
+        "        - env:\n"
+        "            - name: KVFERRY_DECISION_ADMIN_TOKEN\n"
+        "              valueFrom:\n"
+        "                secretKeyRef:\n"
+        "                  name: kvferry-decision-admin-other\n"
+        "                  key: token\n",
+        encoding="utf-8",
+    )
+    diffs = gen.verify_deploy_values(_S_SPEC, deploy_dir)
+    joined = "\n".join(diffs)
+    assert "KVFERRY_CONNECTOR_COST_TABLE_ROOT 为 /var/lib/kvferry/other，期望 /var/lib/kvferry/tables" in joined
+    assert "KVFERRY_DECISION_RECORD_PATH 为 /tmp/other-records.jsonl，期望 /tmp/kvferry-decision-records.jsonl" in joined
+    assert "KVFERRY_DECISION_DIRECT_MODE 为 gds，期望 disabled" in joined
+    assert "direct_read_enabled 为 true，期望 false" in joined
+    assert "auth_tokens_file 为 /etc/kvferry-auth/other-tokens.yaml，期望 /etc/kvferry-auth/tokens.yaml" in joined
+    assert "secretKeyRef name 为 kvferry-decision-admin-other，期望 kvferry-decision-admin" in joined
 
 
 def test_verify_deploy_values_missing_files(tmp_path):
-    # 七处落点文件缺失逐个记差异，不静默跳过。
+    # 14 处落点文件缺失逐个记差异，不静默跳过。
     diffs = gen.verify_deploy_values(_S_SPEC, tmp_path / "empty")
-    assert len(diffs) == 7
+    assert len(diffs) == 14
     assert all("文件缺失" in diff for diff in diffs)
 
 
@@ -405,7 +514,7 @@ def test_cli_verify_deploy_pass_and_fail(tmp_path, capsys):
         )
         == 0
     )
-    assert "7 处落点比对通过" in capsys.readouterr().out
+    assert "14 处落点比对通过" in capsys.readouterr().out
     bad_dir = _write_deploy_tree(tmp_path / "bad", 1048576)
     assert (
         gen.main(

@@ -7,7 +7,7 @@
 # IP，跨节点访问必经该节点容器 INPUT），并在目标节点补 FORWARD 与 OUTPUT 覆盖
 # 本节点内经转发与本节点内探测流量；--heartbeat 变体在目标节点 OUTPUT 链丢弃
 # 存储 Pod 出向到决策服务 :9200 的心跳流量；--all 同断。演练规则带 kvferry-drill
-# 注释，resume-data-plane 遍历全部 kind 节点按注释清除演练规则。
+# 注释，resume-data-plane 遍历全部集群节点按注释清除演练规则。
 # restart-loop 按次数反复重启目标节点上指定组件的 Pod 并等待重新 Ready（M9
 # 生命周期彩排），每次间隔与 Ready 超时可经 env 调整。退出码：0 成功，1 目标
 # 节点不存在或动作失败或 Pod 未回 Ready，2 参数非法（含
@@ -60,7 +60,7 @@ append_action_line() { # append_action_line <节点名> <method>
     "$ts_ms" "$node" "$method" >> "$KVFERRY_DRILL_RECORD_PATH"
 }
 
-# check_node 校验目标节点属于目标 kind 集群（D199）：不存在以退出码 1 结束。
+# check_node 校验目标节点属于目标集群（D199）：不存在以退出码 1 结束。
 check_node() { # check_node <节点名>
   local node="$1"
   if ! kind get nodes --name "$CLUSTER_NAME" 2>/dev/null | grep -qx "$node"; then
@@ -253,7 +253,7 @@ EOF
   fi
 }
 
-# resume_data_plane 清除全部 kind 节点上的演练规则（D199）：规则节点集合跨
+# resume_data_plane 清除全部集群节点上的演练规则（D199）：规则节点集合跨
 # drill_bench 的多次调用进程不可见，恢复与兜底一律按 kvferry-drill 注释遍历
 # 全部节点反解删除，FORWARD、INPUT 与 OUTPUT 链都清理；无规则的节点跳过。
 resume_data_plane() { # resume_data_plane <节点名>（参数保留兼容调用方，实际全节点清理）

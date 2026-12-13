@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
+	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/server"
@@ -81,6 +82,9 @@ type adminOptions struct {
 	authRequired bool
 	verifier     *server.TokenVerifier
 	tenants      tenantUsageProvider
+	// configEntries 是 GET /admin/config 输出的配置来源条目，装配方在启动期
+	// 构造，Secret 类值已在构造处脱敏。
+	configEntries []config.Entry
 	// role 与环参数供 GET /admin/ring 输出（M4）。
 	role              string
 	members           []string
@@ -175,6 +179,11 @@ func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Log
 				return
 			}
 			handleAdminStats(w, store, opts.migration, opts.tenants)
+		case r.URL.Path == "/admin/config":
+			if !allowMethod(w, r, http.MethodGet) {
+				return
+			}
+			handleAdminConfig(w, opts.configEntries)
 		case r.URL.Path == "/admin/verify":
 			if !allowMethod(w, r, http.MethodGet) {
 				return
@@ -454,6 +463,15 @@ func handleAdminVerify(w http.ResponseWriter, r *http.Request, store *segment.St
 	}
 	res := store.VerifyBlock(hash)
 	writeJSON(w, http.StatusOK, adminVerify{BlockHash: res.BlockHash, Status: res.Status})
+}
+
+// handleAdminConfig 返回配置键生效值与来源条目：entries 由装配方在启动期构造
+// （配置文件、--set 覆盖与 spec-file 三类来源），Secret 类值已在构造处脱敏。
+func handleAdminConfig(w http.ResponseWriter, entries []config.Entry) {
+	if entries == nil {
+		entries = []config.Entry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
 // writeJSON 写 JSON 响应体（D276）。

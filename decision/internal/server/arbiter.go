@@ -120,7 +120,8 @@ func (s *ArbiterService) decideSegments(req *api.DecisionQueryRequest) *api.Deci
 }
 
 // locateSegments 把请求转成段级裁决输入（D264）：块候选按前缀块号占位，索引
-// 未登记或位图缺失的块留空，缺失块不进候选；段范围按请求顺序透传。
+// 未登记的块留空；位图置位块照旧收全部候选，位图缺失块仍查索引、只收跨机候选
+// 进段裁决（D303，本机副本被 sink 驱逐后登记只剩远端）；段范围按请求顺序透传。
 func (s *ArbiterService) locateSegments(req *api.DecisionQueryRequest) arbitrate.SegmentInput {
 	in := arbitrate.SegmentInput{
 		Snapshot:           SnapshotFromRequest(req),
@@ -134,21 +135,17 @@ func (s *ArbiterService) locateSegments(req *api.DecisionQueryRequest) arbitrate
 	}
 	in.Blocks = make([]arbitrate.HitBlock, len(req.GetPrefixHashes()))
 	for index, hash := range req.GetPrefixHashes() {
-		// 位图缺失块不进候选（D262、D264）：保留占位索引供段按绝对块号定位。
+		// 位图范围外的块不在驻留口径内，不进候选（D262、D264）。
 		if len(req.GetHitBitmap()) > 0 && index >= int(req.GetBitmapBlocks()) {
 			continue
 		}
-		if len(req.GetHitBitmap()) > 0 &&
-			req.GetHitBitmap()[index/8]&(1<<uint(index%8)) == 0 {
+		// 位图缺失块收跨机候选（D303）：replica_id 为空或索引只剩本机登记
+		// （索引过期）时不进候选，保留占位索引供段按绝对块号定位。
+		resident := len(req.GetHitBitmap()) == 0 ||
+			req.GetHitBitmap()[index/8]&(1<<uint(index%8)) != 0
+		b, ok := s.blockCandidates(hash, req.GetReplicaId(), resident)
+		if !ok {
 			continue
-		}
-		records := s.querier.Hits(hash, s.form.Spec)
-		if len(records) == 0 {
-			continue
-		}
-		b := arbitrate.HitBlock{Hash: hash, Bytes: s.form.Spec.BlockBytes}
-		for _, rec := range records {
-			b.Replicas = append(b.Replicas, arbitrate.Replica{Layer: s.pathOfLayer(rec.Layer), Node: rec.Node})
 		}
 		in.Blocks[index] = b
 	}
@@ -200,10 +197,11 @@ func (s *ArbiterService) EnumerateRetrieve(_ context.Context, req *api.DecisionQ
 // locate 把决策查询请求转成仲裁输入（D67、D89）：逐块查块索引定位命中块，同块
 // 多份登记全部进来源层选路候选，索引未登记的哈希不进账；排队延迟与在飞块数不
 // 随请求携带，快照对应项为零值；在途占用比例随请求携带（inflight_bytes_per_ms，
-// D88 快照随查询携带），经仲裁按表行带宽换算填进快照（D173）；登记层位到表行
-// 路径的映射经 pathOfLayer 按装配期路径、拓扑与直连定档执行——同主机登记按装
-// 配期直连定档映射 nvme-direct 或 tcp-loopback（D249），跨机登记按装配期
-// transfer_path 选 rdma-hbm、rdma-pinned 或 tcp-remote（D183）。
+// D88 快照随查询携带），经仲裁按表行带宽换算填进快照（D173）；登记块到表行
+// 路径的映射经 pathOfLayerFor 按装配期路径、拓扑与直连定档执行（D300）——登记
+// 节点等于引擎节点（同主机）按装配期直连定档映射 nvme-direct 或 tcp-loopback
+// （D249），登记节点不等于引擎节点或层位跨机按装配期 transfer_path 选
+// rdma-hbm、rdma-pinned 或 tcp-remote（D183）。
 // 正常仲裁与旁路枚举共用本定位，两条路径的索引查找口径一致（D125）。
 func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 	in := arbitrate.Input{
@@ -215,17 +213,41 @@ func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 		InflightBytesPerMs: req.GetInflightBytesPerMs(),
 	}
 	for _, hash := range req.GetPrefixHashes() {
-		records := s.querier.Hits(hash, s.form.Spec)
-		if len(records) == 0 {
+		// 非段路径不做位图过滤，全部块按驻留口径收全部候选（D125 同一索引
+		// 查找口径）；候选组装与段路径共用 blockCandidates（D303）。
+		b, ok := s.blockCandidates(hash, req.GetReplicaId(), true)
+		if !ok {
 			continue
-		}
-		b := arbitrate.HitBlock{Hash: hash, Bytes: s.form.Spec.BlockBytes}
-		for _, rec := range records {
-			b.Replicas = append(b.Replicas, arbitrate.Replica{Layer: s.pathOfLayer(rec.Layer), Node: rec.Node})
 		}
 		in.Blocks = append(in.Blocks, b)
 	}
 	return in
+}
+
+// blockCandidates 查索引组装一个块的候选（D303）：驻留块收全部登记（本机与
+// 跨机），位图缺失块只收跨机登记——登记节点不等于查询方 replica_id（replica_id
+// 非空，D301）；replica_id 为空不收（缺 replica_id 部署维持位图缺失不进候选的
+// 现状口径，不误判），索引只剩本机登记说明索引过期（本机实际已驱逐）同样不收。
+// 无任何候选返回 false（缺行口径，D92），由调用方按重算处理。
+func (s *ArbiterService) blockCandidates(hash, replicaID string, resident bool) (arbitrate.HitBlock, bool) {
+	records := s.querier.Hits(hash, s.form.Spec)
+	if len(records) == 0 {
+		return arbitrate.HitBlock{}, false
+	}
+	b := arbitrate.HitBlock{Hash: hash, Bytes: s.form.Spec.BlockBytes}
+	for _, rec := range records {
+		if !resident && (replicaID == "" || rec.Node == replicaID) {
+			continue
+		}
+		b.Replicas = append(b.Replicas, arbitrate.Replica{
+			Layer: s.pathOfLayerFor(rec, replicaID),
+			Node:  rec.Node,
+		})
+	}
+	if len(b.Replicas) == 0 {
+		return arbitrate.HitBlock{}, false
+	}
+	return b, true
 }
 
 // LastGear 返回最近一次算账用的档位读数（D116），透传仲裁读数出口。
@@ -233,14 +255,26 @@ func (s *ArbiterService) LastGear() (gearBlocks, fullBlocks int64) {
 	return s.arb.LastGear()
 }
 
-// pathOfLayer 把登记层位映射成表行路径（D91、D183、D249）：同主机登记块按装配
-// 期直连定档映射——gds 与 compat 取 nvme-direct 行（同主机块的取回经存储节点段
-// 文件直读通道，账目按实际路径的标定行估，D249），disabled 取 tcp-loopback 行；
-// 跨机登记按装配期 transfer_path 选行——rdma 按装配期拓扑取 rdma-hbm 或
-// rdma-pinned，tcp 取 tcp-remote（D183）。映射随装配期确定，决策查询期间不重读
-// 配置（D183、D249）。
+// pathOfLayer 把层位映射成表行路径（D91、D183、D249）：同主机层按装配期直连
+// 定档映射——gds 与 compat 取 nvme-direct 行（同主机块的取回经存储节点段文件
+// 直读通道，账目按实际路径的标定行估，D249），disabled 取 tcp-loopback 行；跨机
+// 层按装配期 transfer_path 选行——rdma 按装配期拓扑取 rdma-hbm 或 rdma-pinned，
+// tcp 取 tcp-remote（D183）。响应层位到表行键的逆映射（PathRowOf）经本函数取
+// 值；登记块到表行路径的判定经 pathOfLayerFor 按登记节点身份执行（D300）。映射
+// 随装配期确定，决策查询期间不重读配置（D183、D249）。
 func (s *ArbiterService) pathOfLayer(l storageapi.BlockLayer) arbitrate.Path {
 	return arbitrate.PathOfLayer(l == storageapi.BlockLayer_BLOCK_LAYER_REMOTE, s.tp, s.topo, s.direct)
+}
+
+// pathOfLayerFor 把登记块映射成表行路径（D300）：storage 各节点的 manifest 登记
+// 层位恒为同主机，跨机块只能靠节点身份区分——登记节点不等于查询方引擎节点
+// （replica_id 非空，与 storage 登记同为节点名命名空间，D301）或登记层位本身
+// 跨机，都按跨机选路（D183）；登记节点等于引擎节点按同主机直连定档映射
+// （D249）；replica_id 为空保持按登记层位判定（D116 缺省口径），不误判。
+func (s *ArbiterService) pathOfLayerFor(rec index.Record, replicaID string) arbitrate.Path {
+	remote := rec.Layer == storageapi.BlockLayer_BLOCK_LAYER_REMOTE ||
+		(replicaID != "" && rec.Node != replicaID)
+	return arbitrate.PathOfLayer(remote, s.tp, s.topo, s.direct)
 }
 
 // PathRowOf 把响应来源层位映射成表行路径键（D84、D183、D249）：决策记录行的 path_row

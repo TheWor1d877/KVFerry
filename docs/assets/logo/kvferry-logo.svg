@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 120" width="440" height="120" role="img" aria-label="KVFerry">
+  <style>
+    :root{--tile:#EAF2FC;--near:#0F2E4C;--far:#1E6FD9;--route:#29C7E8;--block:#29C7E8;--slot:#7FB8D8;--word:#13294B}
+    @media (prefers-color-scheme: dark){:root{--tile:#0E1B2E;--near:#7FBBF2;--far:#2E7FD0;--route:#35D0EA;--block:#35D0EA;--slot:#8FC6E8;--word:#DCE8F5}}
+    .tile{fill:var(--tile)} .near{fill:var(--near)} .far{fill:var(--far)} .route{stroke:var(--route)} .block{fill:var(--block)} .slot{stroke:var(--slot)}
+    .word{fill:var(--word);font-family:Inter,'Noto Sans','Noto Sans Display','Helvetica Neue',Arial,sans-serif;font-weight:600;font-size:56px;letter-spacing:-0.5px}
+  </style>
+  <rect class="tile" width="120" height="120" rx="26" fill="#EAF2FC"/>
+  <rect class="near" x="20" y="18" width="80" height="12" rx="6" fill="#0F2E4C"/>
+  <rect class="far" x="20" y="90" width="80" height="12" rx="6" fill="#1E6FD9"/>
+  <path class="route" d="M46 50 L72 76" stroke-width="5" fill="none" stroke-linecap="round" stroke="#29C7E8"/>
+  <rect class="block" x="34" y="38" width="24" height="24" rx="5" fill="#29C7E8"/>
+  <rect class="slot" x="60" y="64" width="24" height="24" rx="5" fill="none" stroke-width="3.5" stroke="#7FB8D8"/>
+  <text class="word" x="146" y="60" dominant-baseline="middle" font-family="Inter, 'Noto Sans', 'Noto Sans Display', 'Helvetica Neue', Arial, sans-serif" font-weight="600" font-size="56" letter-spacing="-0.5" fill="#13294B">KVFerry</text>
+</svg>

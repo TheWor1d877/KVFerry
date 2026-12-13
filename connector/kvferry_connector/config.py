@@ -200,7 +200,9 @@ STORAGE_SECURITY_CFG_KEYS: tuple[str, ...] = (
     "storage_token",
 )
 
-# 存储 gRPC 单条消息上限，与存储服务端 rpc_max_message_mb 缺省口径一致。
+# 存储 gRPC 单条消息上限（D144）：64 MiB 是发送端约定值。存储服务端接收上限
+# 由其 rpc_max_message_mb 推导（缺省 10，加 1 MiB 余量），两侧口径不联动，
+# 块字节超过服务端接收上限时调大存储侧该键。
 STORAGE_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
 

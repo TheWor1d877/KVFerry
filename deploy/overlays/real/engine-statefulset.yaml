@@ -2,9 +2,11 @@
 # GET /health；headless Service 与控制器配合产生 per-Pod DNS 地址，网关
 # upstreams 逐 Pod 寻址（D211）。source_node 由向下 API 的 Pod 名渲染，
 # 每副本唯一，保存块的节点标识不与其他副本冲突（D47）。GPU 声明
-# nvidia.com/gpu，仅发版验收口径的 kind 集群带设备插件（R125）。replicas 取
+# nvidia.com/gpu，仅发版验收口径的集群带设备插件（R125）。replicas 取
 # 1，按单卡宿主机显存约束（D222），加卡后改回双副本。模型目录经
-# hostPath 只读挂载，kind 节点内路径由集群 extraMounts 提供（D219）。
+# hostPath 只读挂载，集群节点内路径由集群 extraMounts 提供（D219）；
+# 模型目录与引擎缓存字节的值取集群段 storage ConfigMap，卷挂载点由清单
+# 声明固定，改值时与挂载点保持一致。
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -29,28 +31,38 @@ spec:
       nodeSelector:
         kvferry.io/storage: local
       initContainers:
-        # 模型目录检查（D219）：cluster.sh 创建集群时把宿主机模型目录经
+        # 模型目录检查（D219）：一键拉起脚本创建集群时把宿主机模型目录经
         # extraMounts 只读挂进节点；目录缺失或为空时在此显式失败，不留
-        # 主容器在加载期反复重启。
+        # 主容器在加载期反复重启。模型目录值取集群段 storage ConfigMap，
+        # 与清单卷挂载点保持一致。
         - name: check-model
           image: vllm/vllm-openai:v0.34.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
-            - 'test -f /models/qwen3-1.7b/config.json || { echo "模型目录 /models/qwen3-1.7b 缺少 config.json，按 D219 部署前置条件预置模型" >&2; exit 1; }'
+            - 'test -f $(KVFERRY_ENGINE_MODEL_DIR)/config.json || { echo "模型目录 $(KVFERRY_ENGINE_MODEL_DIR) 缺少 config.json，按 D219 部署前置条件预置模型" >&2; exit 1; }'
+          env:
+            - name: KVFERRY_ENGINE_MODEL_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-cluster-storage
+                  key: KVFERRY_ENGINE_MODEL_DIR
           volumeMounts:
             - name: model
               mountPath: /models/qwen3-1.7b
               readOnly: true
         # 配置渲染（D220）：source_node 占位符替换为 Pod 名，storage_addr 的
         # 占位符替换为 Pod 所在节点地址拼 9100（存储 DaemonSet 以 hostNetwork
-        # 监听节点地址），产物供主容器读入 --kv-transfer-config。
+        # 监听节点地址），replica_id 占位符替换为 Pod 所在节点名（向下 API
+        # spec.nodeName，与 storage 登记节点标识同命名空间，D301），产物供主
+        # 容器读入 --kv-transfer-config。模板由集群段 storage-files ConfigMap
+        # （kvferry-cluster-storage-files，D307）提供。
         - name: render-config
           image: vllm/vllm-openai:v0.34.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
-            - 'sed -e "s/__SOURCE_NODE__/${POD_NAME}/" -e "s/__STORAGE_ADDR__/${NODE_IP}:9100/" /config-src/kv-transfer-config.json > /config-out/kv-transfer-config.json'
+            - 'sed -e "s/__SOURCE_NODE__/${POD_NAME}/" -e "s/__STORAGE_ADDR__/${NODE_IP}:9100/" -e "s/__REPLICA_ID__/${KVFERRY_NODE_NAME}/" /config-src/kv-transfer-config.json > /config-out/kv-transfer-config.json'
           env:
             - name: POD_NAME
               valueFrom:
@@ -60,6 +72,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            # 引擎 Pod 所在节点名（D301）：replica_id 与 storage 登记节点标识
+            # 同命名空间，跨机判定按它对账。
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           volumeMounts:
             - name: config-src
               mountPath: /config-src
@@ -68,24 +86,41 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-replica
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.1
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
-            - 'exec vllm serve /models/qwen3-1.7b --served-model-name Qwen/Qwen3-1.7B --host 0.0.0.0 --port 8000 --max-model-len 16384 --kv-cache-memory-bytes 2147483648 --no-enable-prefix-caching --kv-transfer-config "$(cat /config-out/kv-transfer-config.json)"'
+            - 'exec vllm serve $(KVFERRY_ENGINE_MODEL_DIR) --served-model-name Qwen/Qwen3-1.7B --host 0.0.0.0 --port 8000 --max-model-len 16384 --kv-cache-memory-bytes $(KVFERRY_ENGINE_KV_CACHE_MEMORY_BYTES) --no-enable-prefix-caching --kv-transfer-config "$(cat /config-out/kv-transfer-config.json)"'
           envFrom:
+            # 集群段 storage ConfigMap（D143、D221、D307）：段内只承载容器环境
+            # 变量键（写块通路五键与表库根、引擎缓存字节、模型目录），文件形态
+            # 键在 kvferry-cluster-storage-files 段经 config-src 卷供 initContainer
+            # 渲染，envFrom 不含非环境变量名，kubelet 不产生 Skipping 事件。
             - configMapRef:
-                name: kvferry-replica-save-env
+                name: kvferry-cluster-storage
           env:
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 准入静态能力（P13、D27）：与决策服务同源读节点表库的 T1 路径
-            # 带宽，准入排空时间与决策期限用同一份能力；表库根未设置或表缺失
-            # 时 connector 退回运行时窗口与低端兜底（不挡引擎加载）。
-            - name: KVFERRY_COST_TABLE_ROOT
-              value: /var/lib/kvferry/tables
+            # 模型目录与引擎缓存字节（D219、D222）：值取集群段 storage
+            # ConfigMap，command 的 $(VAR) 展开引用本 env。
+            - name: KVFERRY_ENGINE_MODEL_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-cluster-storage
+                  key: KVFERRY_ENGINE_MODEL_DIR
+            - name: KVFERRY_ENGINE_KV_CACHE_MEMORY_BYTES
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-cluster-storage
+                  key: KVFERRY_ENGINE_KV_CACHE_MEMORY_BYTES
+            # 引擎 Pod 所在节点名（D301）：与 kv_connector_extra_config 的
+            # replica_id 同值，跨机判定按节点身份对账。
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             # CRC32C 实现强制 C 扩展：缺扩展在装配期报错，不静默回退纯 Python
             # （纯 Python 实现把取回吞吐压到约 12MB/s，等于关闭取回能力）
             - name: KVFERRY_CONNECTOR_CRC_IMPL
@@ -128,12 +163,13 @@ spec:
               mountPath: /models/qwen3-1.7b
               readOnly: true
             # 可选存储安全 Secret（D283）：缺失时挂载为空目录，不阻塞启动；
-            # 部署方把 storage_token 与三项文件路径填进引擎 ConfigMap。
+            # 部署方把 storage_token 与三项文件路径填进集群段引擎模板。
             - name: storage-auth
               mountPath: /etc/kvferry/storage-auth
               readOnly: true
             # 表库（P13）：节点上由一键拉起脚本复制最新表版本（D208），与
-            # 决策服务的 hostPath 同源；只读挂载供准入读取 T1 带宽。
+            # 决策服务的 hostPath 同源；只读挂载供准入读取 T1 带宽，表库根
+            # 值由集群段 storage ConfigMap 注入。
             - name: cost-tables
               mountPath: /var/lib/kvferry/tables
               readOnly: true
@@ -146,7 +182,7 @@ spec:
             sizeLimit: 4Gi
         - name: config-src
           configMap:
-            name: kvferry-replica-engine-config
+            name: kvferry-cluster-storage-files
         - name: config-out
           emptyDir: {}
         - name: model

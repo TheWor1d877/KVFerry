@@ -307,14 +307,14 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 		t.Fatal("hit for suspect node, want miss")
 	}
 
-	// 从断连到判死：疑似持续 down_after_s 判死，时长落在阈值上。
+	// 从断连到判死：疑似持续判死时长（D305）判死，时长落在阈值上。
 	nowNS.Store(time.Unix(0, 0).Add(downAfter - time.Second).UnixNano())
 	if got := tracker.State(testNodeID); got != health.StateSuspect {
-		t.Fatalf("state at down_after-1s = %s, want suspect", got)
+		t.Fatalf("state at deadline-1s = %s, want suspect", got)
 	}
 	nowNS.Store(time.Unix(0, 0).Add(downAfter).UnixNano())
 	if got := tracker.State(testNodeID); got != health.StateDead {
-		t.Fatalf("state at down_after = %s, want dead", got)
+		t.Fatalf("state at deadline = %s, want dead", got)
 	}
 
 	// 重连：进滞回，仍在调度池外；滞回期满恢复，时长落在阈值上。

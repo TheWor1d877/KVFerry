@@ -499,6 +499,10 @@ def test_frontier_advances_one_segment_per_step():
     # Converged: the contiguous tail [192,200) runs natively.
     assert request.num_computed_tokens == 192
     request.num_computed_tokens = 200
+    # The write that closes the request covers the tail in this step, so the
+    # step's start value is published to the worker instead of its own count.
+    assert request._kvferry_tail_step is True
+    assert request._kvferry_step_value == 192
     assert ts.request_hit(request) is None
     assert request.num_computed_tokens == 200
 

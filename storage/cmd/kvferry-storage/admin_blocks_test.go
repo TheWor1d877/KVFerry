@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
+	"github.com/TheWor1d877/KVFerry/storage/internal/config"
+	"github.com/TheWor1d877/KVFerry/storage/internal/server"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
 
@@ -259,5 +261,63 @@ func TestAdminPutLogsDebugMarker(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("log messages = %v, want one with debug=true", messages)
+	}
+}
+
+// TestAdminConfigEndpoint 覆盖 GET /admin/config：authRequired 开启时校验
+// Bearer token（D283），未认证回 401，认证后输出配置来源条目，Secret 类值以
+// 脱敏形态返回。
+func TestAdminConfigEndpoint(t *testing.T) {
+	entries := []config.Entry{
+		{Key: "role", Value: "local", Layer: "L2", Source: "config.yaml"},
+		{Key: "remote_token", Value: "***", Layer: "L2", Source: "config.yaml"},
+	}
+	handler := adminMuxWithOptions(nil, "node-1", adminQuietLogger(), adminOptions{
+		authRequired:  true,
+		verifier:      server.NewTokenVerifier(map[string]string{"secret-token": "tenant-a"}),
+		configEntries: entries,
+	})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/config", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated status = %d body = %q, want 200", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Entries []config.Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(resp.Entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(resp.Entries))
+	}
+	if resp.Entries[0].Key != "role" || resp.Entries[0].Layer != "L2" || resp.Entries[0].Source != "config.yaml" {
+		t.Errorf("entry[0] = %+v, want role with L2 and config file source", resp.Entries[0])
+	}
+	if resp.Entries[1].Value != "***" {
+		t.Errorf("entry[1] value = %v, want masked", resp.Entries[1].Value)
+	}
+}
+
+// TestAdminConfigMethodNotAllowed 覆盖 /admin/config 的方法校验：非 GET 回 405
+// 并带 Allow 头（D276）。
+func TestAdminConfigMethodNotAllowed(t *testing.T) {
+	handler := adminMuxWithOptions(nil, "node-1", adminQuietLogger(), adminOptions{})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/config", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", rec.Code)
+	}
+	if allow := rec.Header().Get("Allow"); allow != http.MethodGet {
+		t.Errorf("allow = %q, want GET", allow)
 	}
 }

@@ -1,6 +1,6 @@
 """每请求观测账本（M1）：环境变量注入路径，追加写 JSONL。
 
-账本只做旁路观测，不参与控制判定。KVFERRY_REQUEST_LEDGER 未设置时返回
+账本只做旁路观测，不参与控制判定。KVFERRY_CONNECTOR_REQUEST_LEDGER 未设置时返回
 无操作单例，主链路零开销；设置时为进程内单例，按行追加写账本文件，线程
 安全。写失败只告警一次并降级为无操作，不影响取回主链路。
 """
@@ -16,7 +16,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-ENV_REQUEST_LEDGER = "KVFERRY_REQUEST_LEDGER"
+ENV_REQUEST_LEDGER = "KVFERRY_CONNECTOR_REQUEST_LEDGER"
 
 _init_lock = threading.Lock()
 _ledger: Ledger | _NoOpLedger | None = None
