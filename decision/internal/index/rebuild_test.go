@@ -28,8 +28,8 @@ func baseFormConfig() FormConfig {
 func TestInsertDeleteLookup(t *testing.T) {
 	ix := New()
 	rec := Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}
-	ix.Insert("node-1", "hash-a", rec)
-	got, ok := ix.Lookup("node-1", "hash-a")
+	ix.Insert("node-1", testKey("hash-a"), rec)
+	got, ok := ix.Lookup("node-1", testKey("hash-a"))
 	if !ok {
 		t.Fatal("lookup after insert = not found")
 	}
@@ -41,19 +41,19 @@ func TestInsertDeleteLookup(t *testing.T) {
 	}
 
 	// 跨节点同键多份各记各的：另一节点的同键登记独立存在。
-	ix.Insert("node-2", "hash-a", Record{Layer: api.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 999, Length: 64})
-	if got, ok := ix.Lookup("node-1", "hash-a"); !ok || got.Offset != 71 {
+	ix.Insert("node-2", testKey("hash-a"), Record{Layer: api.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 999, Length: 64})
+	if got, ok := ix.Lookup("node-1", testKey("hash-a")); !ok || got.Offset != 71 {
 		t.Errorf("node-1 record = %+v ok=%v, want offset 71", got, ok)
 	}
-	if got, ok := ix.Lookup("node-2", "hash-a"); !ok || got.Offset != 999 {
+	if got, ok := ix.Lookup("node-2", testKey("hash-a")); !ok || got.Offset != 999 {
 		t.Errorf("node-2 record = %+v ok=%v, want offset 999", got, ok)
 	}
 
-	ix.Delete("node-1", "hash-a")
-	if _, ok := ix.Lookup("node-1", "hash-a"); ok {
+	ix.Delete("node-1", testKey("hash-a"))
+	if _, ok := ix.Lookup("node-1", testKey("hash-a")); ok {
 		t.Error("lookup after delete = found, want miss")
 	}
-	if _, ok := ix.Lookup("node-2", "hash-a"); !ok {
+	if _, ok := ix.Lookup("node-2", testKey("hash-a")); !ok {
 		t.Error("node-2 record must survive node-1 delete")
 	}
 	if ix.Count("node-1") != 0 {
@@ -64,14 +64,14 @@ func TestInsertDeleteLookup(t *testing.T) {
 // TestReplaceReplacesNodeShard 覆盖按节点整体替换登记（D49）。
 func TestReplaceReplacesNodeShard(t *testing.T) {
 	ix := New()
-	ix.Insert("node-1", "hash-old", Record{Offset: 1, Length: 64})
-	ix.Replace("node-1", map[string]Record{
-		"hash-new": {Offset: 71, Length: 64},
+	ix.Insert("node-1", testKey("hash-old"), Record{Offset: 1, Length: 64})
+	ix.Replace("node-1", map[Key]Record{
+		testKey("hash-new"): {Offset: 71, Length: 64},
 	})
-	if _, ok := ix.Lookup("node-1", "hash-old"); ok {
+	if _, ok := ix.Lookup("node-1", testKey("hash-old")); ok {
 		t.Error("old record must be gone after replace")
 	}
-	if _, ok := ix.Lookup("node-1", "hash-new"); !ok {
+	if _, ok := ix.Lookup("node-1", testKey("hash-new")); !ok {
 		t.Error("new record missing after replace")
 	}
 }
@@ -109,11 +109,11 @@ func TestShardRebuild(t *testing.T) {
 	}
 
 	// node-1 片 1 先到（乱序），窗口仍开，登记未替换。
-	err := rb.Shard("node-1", 1, 2, map[string]Record{"hash-b": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 227, Length: 64}})
+	err := rb.Shard("node-1", 1, 2, map[Key]Record{testKey("hash-b"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 227, Length: 64}})
 	if err != nil {
 		t.Fatalf("shard 1: %v", err)
 	}
-	if _, ok := ix.Lookup("node-1", "hash-b"); ok {
+	if _, ok := ix.Lookup("node-1", testKey("hash-b")); ok {
 		t.Error("single out-of-order shard must not replace registration yet")
 	}
 	if !rb.Open() {
@@ -121,11 +121,11 @@ func TestShardRebuild(t *testing.T) {
 	}
 
 	// node-1 片 0 到达，收齐后替换该节点登记，窗口仍开（node-2 未收齐）。
-	err = rb.Shard("node-1", 0, 2, map[string]Record{"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}})
+	err = rb.Shard("node-1", 0, 2, map[Key]Record{testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}})
 	if err != nil {
 		t.Fatalf("shard 0: %v", err)
 	}
-	if got, ok := ix.Lookup("node-1", "hash-a"); !ok || got.Offset != 71 {
+	if got, ok := ix.Lookup("node-1", testKey("hash-a")); !ok || got.Offset != 71 {
 		t.Errorf("node-1 record after complete = %+v ok=%v, want offset 71", got, ok)
 	}
 	if !rb.Open() {
@@ -133,7 +133,7 @@ func TestShardRebuild(t *testing.T) {
 	}
 
 	// node-2 单片到齐，全部节点收齐后窗口才关闭。
-	err = rb.Shard("node-2", 0, 1, map[string]Record{})
+	err = rb.Shard("node-2", 0, 1, map[Key]Record{})
 	if err != nil {
 		t.Fatalf("node-2 shard: %v", err)
 	}
@@ -163,16 +163,16 @@ func TestShardRebuildErrors(t *testing.T) {
 // TestRebuildWindowLookupMiss 覆盖重建窗口内命中查询一律未命中（D53、R32）。
 func TestRebuildWindowLookupMiss(t *testing.T) {
 	ix := New()
-	ix.Insert("node-1", "hash-a", Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64})
 	rb := StartRebuild(ix, []string{"node-1"})
 	q := NewQuerier(ix, BuildForm(baseFormConfig()), rb.Open, nil)
-	if _, ok := q.Hit("hash-a", baseSpec()); ok {
+	if _, ok := q.Hit(testKey("hash-a"), baseSpec()); ok {
 		t.Error("hit inside rebuild window, want miss")
 	}
-	if err := rb.Shard("node-1", 0, 1, map[string]Record{"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
+	if err := rb.Shard("node-1", 0, 1, map[Key]Record{testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
 		t.Fatalf("shard: %v", err)
 	}
-	if _, ok := q.Hit("hash-a", baseSpec()); !ok {
+	if _, ok := q.Hit(testKey("hash-a"), baseSpec()); !ok {
 		t.Error("hit after window closed, want hit")
 	}
 }
@@ -181,35 +181,35 @@ func TestRebuildWindowLookupMiss(t *testing.T) {
 // 节点集合与重报清单一致、旧登记被清掉（D49、D280）。
 func TestRebuildWindowSetConsistency(t *testing.T) {
 	ix := New()
-	ix.Insert("node-1", "hash-old", Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 1, Length: 64})
+	ix.Insert("node-1", testKey("hash-old"), Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 1, Length: 64})
 	rb := StartRebuild(ix, []string{"node-1"})
 	q := NewQuerier(ix, BuildForm(baseFormConfig()), rb.Open, nil)
 
 	// 部分分片未收齐：已到片的哈希不进索引，命中查询未命中，旧登记暂留。
-	if err := rb.Shard("node-1", 0, 2, map[string]Record{"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
+	if err := rb.Shard("node-1", 0, 2, map[Key]Record{testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
 		t.Fatalf("shard 0: %v", err)
 	}
-	if _, ok := ix.Lookup("node-1", "hash-a"); ok {
+	if _, ok := ix.Lookup("node-1", testKey("hash-a")); ok {
 		t.Fatal("hash-a must not be registered before every shard arrives")
 	}
-	if _, ok := q.Hit("hash-a", baseSpec()); ok {
+	if _, ok := q.Hit(testKey("hash-a"), baseSpec()); ok {
 		t.Fatal("hit on partial shard, want miss")
 	}
 
 	// 收齐关窗：集合等于重报清单，旧登记与未重报哈希清掉。
-	if err := rb.Shard("node-1", 1, 2, map[string]Record{"hash-b": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, Length: 64}}); err != nil {
+	if err := rb.Shard("node-1", 1, 2, map[Key]Record{testKey("hash-b"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, Length: 64}}); err != nil {
 		t.Fatalf("shard 1: %v", err)
 	}
 	if rb.Open() {
 		t.Fatal("window must close after the only node completes")
 	}
-	if got, want := ix.Hashes("node-1"), []string{"hash-a", "hash-b"}; !reflect.DeepEqual(got, want) {
+	if got, want := ix.Keys("node-1"), []Key{testKey("hash-a"), testKey("hash-b")}; !reflect.DeepEqual(got, want) {
 		t.Errorf("hashes = %v, want %v", got, want)
 	}
-	if _, ok := ix.Lookup("node-1", "hash-old"); ok {
+	if _, ok := ix.Lookup("node-1", testKey("hash-old")); ok {
 		t.Error("hash-old must be cleared by full rereport")
 	}
-	if _, ok := q.Hit("hash-a", baseSpec()); !ok {
+	if _, ok := q.Hit(testKey("hash-a"), baseSpec()); !ok {
 		t.Error("hit after window closed, want hit")
 	}
 }
@@ -221,10 +221,10 @@ func TestRebuildThroughputTenThousandEntries(t *testing.T) {
 	rb := StartRebuild(ix, []string{"node-1"})
 	const total = 10000
 	const perShard = 4096
-	shardOf := func(idx int64) map[string]Record {
-		records := make(map[string]Record, perShard)
+	shardOf := func(idx int64) map[Key]Record {
+		records := make(map[Key]Record, perShard)
 		for i := idx*perShard + 1; i <= (idx+1)*perShard && i <= total; i++ {
-			records[fmt.Sprintf("hash-%d", i)] = Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71 + int64(i), Length: 64}
+			records[testKey(fmt.Sprintf("hash-%d", i))] = Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71 + int64(i), Length: 64}
 		}
 		return records
 	}
@@ -247,12 +247,63 @@ func TestRebuildThroughputTenThousandEntries(t *testing.T) {
 	}
 }
 
+// TestShardAcceptsConfiguredRereportAfterWindowClosed 覆盖窗口关闭后配置名单内节点
+// 启动重报按单节点重报接纳（D320、D49）：逐片收齐替换登记并触发节点完成回调，
+// 窗口保持关闭。
+func TestShardAcceptsConfiguredRereportAfterWindowClosed(t *testing.T) {
+	ix := New()
+	rb := StartRebuild(ix, []string{"node-1", "node-2"})
+	// 关闭窗口：两个初始节点各报空清单。
+	for _, node := range []string{"node-1", "node-2"} {
+		if err := rb.Shard(node, 0, 1, map[Key]Record{}); err != nil {
+			t.Fatalf("close window via %s: %v", node, err)
+		}
+	}
+	if rb.Open() {
+		t.Fatal("window must be closed before startup rereport")
+	}
+	completed := ""
+	rb.SetNodeComplete(func(node string) { completed = node })
+	// 名单内节点未 Enqueue，直接重报：按单节点重报接纳。
+	if err := rb.Shard("node-1", 0, 1, map[Key]Record{testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
+		t.Fatalf("startup rereport from configured node: %v", err)
+	}
+	if completed != "node-1" {
+		t.Fatalf("node complete callback = %q, want node-1", completed)
+	}
+	if _, ok := ix.Lookup("node-1", testKey("hash-a")); !ok {
+		t.Fatal("registration must be replaced after startup rereport")
+	}
+	if rb.Open() {
+		t.Fatal("window must stay closed after single-node rereport")
+	}
+}
+
+// TestShardRejectsUnknownRereportAfterWindowClosed 覆盖窗口关闭后名单外节点仍按
+// 未登记节点拒绝（D320、D49），不放宽为接受任意节点。
+func TestShardRejectsUnknownRereportAfterWindowClosed(t *testing.T) {
+	ix := New()
+	rb := StartRebuild(ix, []string{"node-1"})
+	if err := rb.Shard("node-1", 0, 1, map[Key]Record{}); err != nil {
+		t.Fatalf("close window: %v", err)
+	}
+	if rb.Open() {
+		t.Fatal("window must be closed")
+	}
+	if err := rb.Shard("node-x", 0, 1, map[Key]Record{}); !errors.Is(err, ErrUnknownNode) {
+		t.Fatalf("unknown node after close err = %v, want ErrUnknownNode", err)
+	}
+	if _, ok := ix.Lookup("node-x", testKey("hash-a")); ok {
+		t.Error("unknown node must not enter the index")
+	}
+}
+
 // TestEnqueueAcceptsResyncRereport 覆盖 resync 触发的单节点重报：窗口关闭后经 Enqueue
 // 纳入接收集合，逐片收齐替换登记并触发节点完成回调（D47、D49）。
 func TestEnqueueAcceptsResyncRereport(t *testing.T) {
 	ix := New()
 	rb := StartRebuild(ix, []string{"node-0"})
-	if err := rb.Shard("node-0", 0, 1, map[string]Record{}); err != nil {
+	if err := rb.Shard("node-0", 0, 1, map[Key]Record{}); err != nil {
 		t.Fatalf("close window: %v", err)
 	}
 	if rb.Open() {
@@ -261,13 +312,13 @@ func TestEnqueueAcceptsResyncRereport(t *testing.T) {
 	completed := ""
 	rb.SetNodeComplete(func(node string) { completed = node })
 	rb.Enqueue("node-1")
-	if err := rb.Shard("node-1", 0, 1, map[string]Record{"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
+	if err := rb.Shard("node-1", 0, 1, map[Key]Record{testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
 		t.Fatalf("shard after enqueue: %v", err)
 	}
 	if completed != "node-1" {
 		t.Fatalf("node complete callback = %q, want node-1", completed)
 	}
-	if _, ok := ix.Lookup("node-1", "hash-a"); !ok {
+	if _, ok := ix.Lookup("node-1", testKey("hash-a")); !ok {
 		t.Fatal("registration must be replaced after resync rereport")
 	}
 }

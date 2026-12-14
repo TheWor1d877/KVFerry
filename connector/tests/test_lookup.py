@@ -1,12 +1,17 @@
 import grpc
+import pytest
 
 from kvferry_connector import storage_pb2
+from kvferry_connector.layout import BlockKeyScope, LayoutError, LayoutMismatchError
 from kvferry_connector.lookup import (
     GrpcLookupClient,
     LookupClient,
     LookupResult,
     apply_results,
 )
+
+# 块键两段（D312）：查询、回源与回写的请求都按它展开三段键。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 2))
 
 
 class _DeadlineExceeded(grpc.RpcError):
@@ -122,7 +127,7 @@ def test_grpc_lookup_reads_source_crc_from_entry():
     response = storage_pb2.LookupBlocksResponse(
         entries=[
             storage_pb2.LookupEntry(
-                block_hash="a",
+                block_key=SCOPE.key("a").to_proto(),
                 found=True,
                 segment_offset=64,
                 block_bytes=256,
@@ -130,10 +135,10 @@ def test_grpc_lookup_reads_source_crc_from_entry():
                 rkey=9,
                 source_crc=0x1A2B3C4D,
             ),
-            storage_pb2.LookupEntry(block_hash="b"),
+            storage_pb2.LookupEntry(block_key=SCOPE.key("b").to_proto()),
         ]
     )
-    results = GrpcLookupClient(_FakeChannel(response)).lookup(["a", "b"])
+    results = GrpcLookupClient(_FakeChannel(response), scope=SCOPE).lookup(["a", "b"])
 
     assert results[0].found
     assert results[0].mem_addr == 0x2000 and results[0].rkey == 9
@@ -148,17 +153,17 @@ def test_grpc_lookup_reads_segment_path_from_entry():
     response = storage_pb2.LookupBlocksResponse(
         entries=[
             storage_pb2.LookupEntry(
-                block_hash="a",
+                block_key=SCOPE.key("a").to_proto(),
                 found=True,
                 segment_offset=64,
                 block_bytes=256,
                 source_crc=0x1A2B3C4D,
                 segment_path="/data/segments/seg-7.bin",
             ),
-            storage_pb2.LookupEntry(block_hash="b"),
+            storage_pb2.LookupEntry(block_key=SCOPE.key("b").to_proto()),
         ]
     )
-    results = GrpcLookupClient(_FakeChannel(response)).lookup(["a", "b"])
+    results = GrpcLookupClient(_FakeChannel(response), scope=SCOPE).lookup(["a", "b"])
 
     assert results[0].segment_path == "/data/segments/seg-7.bin"
     assert results[0].source_crc == 0x1A2B3C4D
@@ -197,14 +202,93 @@ class _RecordingChannel:
 def test_grpc_lookup_attaches_token_metadata():
     """存储查询附 token metadata（D283）：有 token 带 Bearer 头，无 token 不带。"""
     response = storage_pb2.LookupBlocksResponse(
-        entries=[storage_pb2.LookupEntry(block_hash="a", found=True)]
+        entries=[storage_pb2.LookupEntry(block_key=SCOPE.key("a").to_proto(), found=True)]
     )
     calls = []
     GrpcLookupClient(
         _RecordingChannel(response, calls),
         metadata=(("authorization", "Bearer token-a"),),
+        scope=SCOPE,
     ).lookup(["a"])
     assert calls[-1] == (("authorization", "Bearer token-a"),)
 
-    GrpcLookupClient(_RecordingChannel(response, calls)).lookup(["a"])
+    GrpcLookupClient(_RecordingChannel(response, calls), scope=SCOPE).lookup(["a"])
     assert calls[-1] is None
+
+
+class _RequestRecordingChannel:
+    """记录请求消息的 channel 桩（D312 三段键断言用）。"""
+
+    def __init__(self, response) -> None:
+        self._response = response
+        self.requests: list = []
+
+    def unary_unary(self, method, request_serializer=None, response_deserializer=None):
+        requests = self.requests
+        response = self._response
+
+        class _Stub:
+            def __call__(self, request, timeout=None, metadata=None):
+                requests.append(request)
+                return response
+
+        return _Stub()
+
+
+def test_lookup_request_carries_only_block_keys():
+    """查询请求的块标识只有三段键一条来源（D312），按块数逐块展开。"""
+    channel = _RequestRecordingChannel(storage_pb2.LookupBlocksResponse())
+    GrpcLookupClient(channel, scope=SCOPE).lookup(["a", "b"])
+
+    request = channel.requests[-1]
+    assert len(request.block_keys) == 2
+    assert [
+        (key.layout_id, key.shard_id.pp_rank, key.shard_id.dcp_rank,
+         key.shard_id.tp_rank, key.block_hash)
+        for key in request.block_keys
+    ] == [
+        (SCOPE.layout_id, 0, 0, 2, "a"),
+        (SCOPE.layout_id, 0, 0, 2, "b"),
+    ]
+
+
+def test_lookup_rejects_request_without_layout():
+    """布局未推导时缺三段键，查询拒绝出网，不回退裸哈希（D312）。"""
+    channel = _RequestRecordingChannel(storage_pb2.LookupBlocksResponse())
+
+    with pytest.raises(LayoutError):
+        GrpcLookupClient(channel).lookup(["a"])
+    assert channel.requests == []
+
+
+def test_lookup_response_with_foreign_layout_is_rejected():
+    """响应块键布局与本实例不一致按错误拒绝，不静默跳过（D312）。"""
+    foreign = storage_pb2.BlockKey(
+        layout_id="ffffffffffffffff",
+        shard_id=storage_pb2.ShardId(pp_rank=0, dcp_rank=0, tp_rank=2),
+        block_hash="a",
+    )
+    response = storage_pb2.LookupBlocksResponse(
+        entries=[
+            storage_pb2.LookupEntry(block_key=foreign, found=True)
+        ]
+    )
+
+    with pytest.raises(LayoutMismatchError):
+        GrpcLookupClient(_FakeChannel(response), scope=SCOPE).lookup(["a"])
+
+
+def test_put_block_request_carries_only_block_key():
+    """回写请求的块标识只有三段键一条来源（D312），不再发裸哈希字段。"""
+    channel = _RequestRecordingChannel(storage_pb2.PutBlockResponse())
+    client = GrpcLookupClient(channel, scope=SCOPE)
+
+    assert client.put_block(
+        "node-1", "a", b"payload", storage_pb2.KVSpec(block_bytes=64)
+    )
+    request = channel.requests[-1]
+    assert "block_hash" not in {field.name for field in request.DESCRIPTOR.fields}
+    assert request.node_id == "node-1"
+    assert request.block_key.block_hash == "a"
+    assert request.block_key.layout_id == SCOPE.layout_id
+    assert request.block_key.shard_id.tp_rank == 2

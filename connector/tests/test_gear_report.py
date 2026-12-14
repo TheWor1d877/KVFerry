@@ -327,15 +327,27 @@ class _RecordingGearChannel:
     def __init__(self) -> None:
         self.methods: list[str] = []
         self.calls: list[tuple] = []
+        self.metadatas: list = []
 
     def unary_unary(self, method, request_serializer=None, response_deserializer=None):
         self.methods.append(method)
 
-        def invoke(request, timeout=None):
+        def invoke(request, timeout=None, metadata=None):
             self.calls.append((request, timeout))
+            self.metadatas.append(metadata)
             return decision_pb2.ReportGearResponse(accepted=True)
 
         return invoke
+
+
+def test_grpc_transport_carries_token():
+    """档位上报附 Bearer metadata（D315）。"""
+    channel = _RecordingGearChannel()
+    transport = GrpcGearReportTransport(channel, token="rpc-token")
+
+    transport.send(GearReportMessage("replica-0", 6, 8, True, 1000))
+
+    assert channel.metadatas[0] == (("authorization", "Bearer rpc-token"),)
 
 
 def test_grpc_transport_sends_via_unary_stub():

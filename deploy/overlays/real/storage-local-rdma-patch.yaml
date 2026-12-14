@@ -1,0 +1,29 @@
+# storage-local RDMA overlay patch：真副本部署的设备节点与锁页权限。
+# 挂载与权限项从 base 拔到本 overlay（D185）：base 两份 storage DaemonSet 被 mock
+# overlay 复用，kind 节点无设备目录，hostPath type=Directory 会让 Pod 起不来，
+# 纯 TCP 部署也不该要锁页权限；只有真副本部署需要 verbs 设备与 IPC_LOCK。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kvferry-storage-local
+  namespace: kvferry
+spec:
+  template:
+    spec:
+      containers:
+        - name: kvferry-storage
+          # 注册暂存 MR 与收发完成需要锁页内存（D185）：IPC_LOCK 允许进程
+          # 对暂存区做 mlock，缺该权限时 MR 注册失败、装配期退出。
+          securityContext:
+            capabilities:
+              add: ["IPC_LOCK"]
+          volumeMounts:
+            - name: infiniband
+              mountPath: /dev/infiniband
+      volumes:
+        # 由节点上的驱动创建，Pod 不能自行生成，类型取 Directory，节点无设备时
+        # 显式失败而不是静默走空目录。
+        - name: infiniband
+          hostPath:
+            path: /dev/infiniband
+            type: Directory

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""演练产物验收（M7）：run_meta 与轮目录产物字段齐全、数值合理、读数自洽才判合格。
+"""演练产物验收：run_meta 与轮目录产物字段齐全、数值合理、读数自洽才判合格。
 
 验收对象是 drill_bench.py 产出的演练轮目录（run_meta.json 与 hits.jsonl），
 按 run_meta 实际写入键检查三类：
 
 1. 必填键非空：kind、method、variant、stage、node、started_at、finished_at、
    hit_recovery_params、hit_recovery、metrics、reconciliation；条件必填：
-   seed_hashes 非空时 probe_verification 必填且 ok 为真（M5 比对判过才进
+   seed_hashes 非空时 probe_verification 必填且 ok 为真（探针比对判过才进
    验收），--heartbeat 变体 decision_log_counts 必填且计数值非负，
    kill-replica 场景 reroute_corrected 必填。
 2. 数值区间：started_at 与 finished_at 为可解析 ISO 时刻且 finished_at 不早于
@@ -17,7 +17,7 @@
    transport_failure_violations 的事件数与请求数非负。
 3. 读数自洽（对 hits.jsonl 行数口径）：总请求数取行数，命中数（ok 为真且
    cached_tokens 大于零）+ 失败数（ok 为假）= 总请求数，计数取
-   drill_collect.count_hit_fail（等式断言与 M6 交叉对账同一算法）；对账结论
+   drill_collect.count_hit_fail（等式断言与交叉对账同一算法）；对账结论
    reconciliation.verify_ok 为真。
 
 问题逐条列进 problems，缺项、空值或区间不自洽即验收不通过。退出码：0 验收

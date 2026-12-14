@@ -27,12 +27,12 @@ type StorageEvent struct {
 	Kind          string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
 	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	SegmentSeq    int64                  `protobuf:"varint,3,opt,name=segment_seq,json=segmentSeq,proto3" json:"segment_seq,omitempty"`
-	BlockHash     string                 `protobuf:"bytes,4,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
 	Layer         BlockLayer             `protobuf:"varint,5,opt,name=layer,proto3,enum=kvferry.storage.v1.BlockLayer" json:"layer,omitempty"`
 	Reason        string                 `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
 	Seq           int64                  `protobuf:"varint,7,opt,name=seq,proto3" json:"seq,omitempty"`
 	TsMs          int64                  `protobuf:"varint,8,opt,name=ts_ms,json=tsMs,proto3" json:"ts_ms,omitempty"`
 	Resync        bool                   `protobuf:"varint,9,opt,name=resync,proto3" json:"resync,omitempty"`
+	BlockKey      *BlockKey              `protobuf:"bytes,10,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -88,13 +88,6 @@ func (x *StorageEvent) GetSegmentSeq() int64 {
 	return 0
 }
 
-func (x *StorageEvent) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
-}
-
 func (x *StorageEvent) GetLayer() BlockLayer {
 	if x != nil {
 		return x.Layer
@@ -128,6 +121,13 @@ func (x *StorageEvent) GetResync() bool {
 		return x.Resync
 	}
 	return false
+}
+
+func (x *StorageEvent) GetBlockKey() *BlockKey {
+	if x != nil {
+		return x.BlockKey
+	}
+	return nil
 }
 
 // D41：事件确认，决策回最高连续确认序号。
@@ -178,10 +178,10 @@ func (x *EventAck) GetLastConfirmedSeq() int64 {
 // D48：清单块条目。
 type ManifestEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
 	Layer         BlockLayer             `protobuf:"varint,2,opt,name=layer,proto3,enum=kvferry.storage.v1.BlockLayer" json:"layer,omitempty"`
 	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
 	BlockBytes    int64                  `protobuf:"varint,4,opt,name=block_bytes,json=blockBytes,proto3" json:"block_bytes,omitempty"`
+	BlockKey      *BlockKey              `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -216,13 +216,6 @@ func (*ManifestEntry) Descriptor() ([]byte, []int) {
 	return file_reporter_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *ManifestEntry) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
-}
-
 func (x *ManifestEntry) GetLayer() BlockLayer {
 	if x != nil {
 		return x.Layer
@@ -242,6 +235,13 @@ func (x *ManifestEntry) GetBlockBytes() int64 {
 		return x.BlockBytes
 	}
 	return 0
+}
+
+func (x *ManifestEntry) GetBlockKey() *BlockKey {
+	if x != nil {
+		return x.BlockKey
+	}
+	return nil
 }
 
 // D41、D48：心跳请求，节点报节点编号、容量水位、清单片与分片信息。
@@ -324,9 +324,9 @@ func (x *HeartbeatRequest) GetShardTotal() int64 {
 // D41：pin 变更，决策在心跳响应里下发（R25）。
 type PinChange struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
 	Pinned        bool                   `protobuf:"varint,2,opt,name=pinned,proto3" json:"pinned,omitempty"`
 	PinTtlS       int64                  `protobuf:"varint,3,opt,name=pin_ttl_s,json=pinTtlS,proto3" json:"pin_ttl_s,omitempty"`
+	BlockKey      *BlockKey              `protobuf:"bytes,4,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -361,13 +361,6 @@ func (*PinChange) Descriptor() ([]byte, []int) {
 	return file_reporter_proto_rawDescGZIP(), []int{4}
 }
 
-func (x *PinChange) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
-}
-
 func (x *PinChange) GetPinned() bool {
 	if x != nil {
 		return x.Pinned
@@ -380,6 +373,13 @@ func (x *PinChange) GetPinTtlS() int64 {
 		return x.PinTtlS
 	}
 	return 0
+}
+
+func (x *PinChange) GetBlockKey() *BlockKey {
+	if x != nil {
+		return x.BlockKey
+	}
+	return nil
 }
 
 // D41：心跳响应，回 pin 变更与全量重报请求。
@@ -553,28 +553,29 @@ var File_reporter_proto protoreflect.FileDescriptor
 
 const file_reporter_proto_rawDesc = "" +
 	"\n" +
-	"\x0ereporter.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\x88\x02\n" +
+	"\x0ereporter.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\xb6\x02\n" +
 	"\fStorageEvent\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vsegment_seq\x18\x03 \x01(\x03R\n" +
-	"segmentSeq\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x04 \x01(\tR\tblockHash\x124\n" +
+	"segmentSeq\x124\n" +
 	"\x05layer\x18\x05 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x12\x16\n" +
 	"\x06reason\x18\x06 \x01(\tR\x06reason\x12\x10\n" +
 	"\x03seq\x18\a \x01(\x03R\x03seq\x12\x13\n" +
 	"\x05ts_ms\x18\b \x01(\x03R\x04tsMs\x12\x16\n" +
-	"\x06resync\x18\t \x01(\bR\x06resync\"8\n" +
+	"\x06resync\x18\t \x01(\bR\x06resync\x129\n" +
+	"\tblock_key\x18\n" +
+	" \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x04\x10\x05R\n" +
+	"block_hash\"8\n" +
 	"\bEventAck\x12,\n" +
-	"\x12last_confirmed_seq\x18\x01 \x01(\x03R\x10lastConfirmedSeq\"\x9d\x01\n" +
-	"\rManifestEntry\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x124\n" +
+	"\x12last_confirmed_seq\x18\x01 \x01(\x03R\x10lastConfirmedSeq\"\xcb\x01\n" +
+	"\rManifestEntry\x124\n" +
 	"\x05layer\x18\x02 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x1f\n" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
-	"blockBytes\"\xda\x01\n" +
+	"blockBytes\x129\n" +
+	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"\xda\x01\n" +
 	"\x10HeartbeatRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12-\n" +
 	"\x12capacity_watermark\x18\x02 \x01(\x01R\x11capacityWatermark\x12<\n" +
@@ -582,12 +583,12 @@ const file_reporter_proto_rawDesc = "" +
 	"\vshard_index\x18\x04 \x01(\x03R\n" +
 	"shardIndex\x12\x1f\n" +
 	"\vshard_total\x18\x05 \x01(\x03R\n" +
-	"shardTotal\"^\n" +
-	"\tPinChange\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x12\x16\n" +
+	"shardTotal\"\x8c\x01\n" +
+	"\tPinChange\x12\x16\n" +
 	"\x06pinned\x18\x02 \x01(\bR\x06pinned\x12\x1a\n" +
-	"\tpin_ttl_s\x18\x03 \x01(\x03R\apinTtlS\"y\n" +
+	"\tpin_ttl_s\x18\x03 \x01(\x03R\apinTtlS\x129\n" +
+	"\tblock_key\x18\x04 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"y\n" +
 	"\x11HeartbeatResponse\x12?\n" +
 	"\vpin_changes\x18\x01 \x03(\v2\x1e.kvferry.decision.v1.PinChangeR\n" +
 	"pinChanges\x12#\n" +
@@ -629,24 +630,28 @@ var file_reporter_proto_goTypes = []any{
 	(*ReportManifestRequest)(nil),  // 6: kvferry.decision.v1.ReportManifestRequest
 	(*ReportManifestResponse)(nil), // 7: kvferry.decision.v1.ReportManifestResponse
 	(BlockLayer)(0),                // 8: kvferry.storage.v1.BlockLayer
+	(*BlockKey)(nil),               // 9: kvferry.storage.v1.BlockKey
 }
 var file_reporter_proto_depIdxs = []int32{
-	8, // 0: kvferry.decision.v1.StorageEvent.layer:type_name -> kvferry.storage.v1.BlockLayer
-	8, // 1: kvferry.decision.v1.ManifestEntry.layer:type_name -> kvferry.storage.v1.BlockLayer
-	2, // 2: kvferry.decision.v1.HeartbeatRequest.entries:type_name -> kvferry.decision.v1.ManifestEntry
-	4, // 3: kvferry.decision.v1.HeartbeatResponse.pin_changes:type_name -> kvferry.decision.v1.PinChange
-	2, // 4: kvferry.decision.v1.ReportManifestRequest.entries:type_name -> kvferry.decision.v1.ManifestEntry
-	0, // 5: kvferry.decision.v1.StorageReporter.StreamEvents:input_type -> kvferry.decision.v1.StorageEvent
-	3, // 6: kvferry.decision.v1.StorageReporter.Heartbeat:input_type -> kvferry.decision.v1.HeartbeatRequest
-	6, // 7: kvferry.decision.v1.StorageReporter.ReportManifest:input_type -> kvferry.decision.v1.ReportManifestRequest
-	1, // 8: kvferry.decision.v1.StorageReporter.StreamEvents:output_type -> kvferry.decision.v1.EventAck
-	5, // 9: kvferry.decision.v1.StorageReporter.Heartbeat:output_type -> kvferry.decision.v1.HeartbeatResponse
-	7, // 10: kvferry.decision.v1.StorageReporter.ReportManifest:output_type -> kvferry.decision.v1.ReportManifestResponse
-	8, // [8:11] is the sub-list for method output_type
-	5, // [5:8] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	8,  // 0: kvferry.decision.v1.StorageEvent.layer:type_name -> kvferry.storage.v1.BlockLayer
+	9,  // 1: kvferry.decision.v1.StorageEvent.block_key:type_name -> kvferry.storage.v1.BlockKey
+	8,  // 2: kvferry.decision.v1.ManifestEntry.layer:type_name -> kvferry.storage.v1.BlockLayer
+	9,  // 3: kvferry.decision.v1.ManifestEntry.block_key:type_name -> kvferry.storage.v1.BlockKey
+	2,  // 4: kvferry.decision.v1.HeartbeatRequest.entries:type_name -> kvferry.decision.v1.ManifestEntry
+	9,  // 5: kvferry.decision.v1.PinChange.block_key:type_name -> kvferry.storage.v1.BlockKey
+	4,  // 6: kvferry.decision.v1.HeartbeatResponse.pin_changes:type_name -> kvferry.decision.v1.PinChange
+	2,  // 7: kvferry.decision.v1.ReportManifestRequest.entries:type_name -> kvferry.decision.v1.ManifestEntry
+	0,  // 8: kvferry.decision.v1.StorageReporter.StreamEvents:input_type -> kvferry.decision.v1.StorageEvent
+	3,  // 9: kvferry.decision.v1.StorageReporter.Heartbeat:input_type -> kvferry.decision.v1.HeartbeatRequest
+	6,  // 10: kvferry.decision.v1.StorageReporter.ReportManifest:input_type -> kvferry.decision.v1.ReportManifestRequest
+	1,  // 11: kvferry.decision.v1.StorageReporter.StreamEvents:output_type -> kvferry.decision.v1.EventAck
+	5,  // 12: kvferry.decision.v1.StorageReporter.Heartbeat:output_type -> kvferry.decision.v1.HeartbeatResponse
+	7,  // 13: kvferry.decision.v1.StorageReporter.ReportManifest:output_type -> kvferry.decision.v1.ReportManifestResponse
+	11, // [11:14] is the sub-list for method output_type
+	8,  // [8:11] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_reporter_proto_init() }

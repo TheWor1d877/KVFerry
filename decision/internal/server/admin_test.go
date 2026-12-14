@@ -14,7 +14,7 @@ import (
 func TestIndexAdminHandlerExportsSortedHashes(t *testing.T) {
 	ix := index.New()
 	for _, hash := range []string{"ff02", "00aa", "00bb", "01cc"} {
-		ix.Insert("node-1", hash, index.Record{})
+		ix.Insert("node-1", index.Key{LayoutID: testLayout, BlockHash: hash}, index.Record{})
 	}
 	h := IndexAdminHandler(ix)
 
@@ -59,7 +59,7 @@ func TestIndexAdminHandlerExportsSortedHashes(t *testing.T) {
 // count 为零。
 func TestIndexAdminHandlerEmptyPrefixMatch(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "aabb", index.Record{})
+	ix.Insert("node-1", index.Key{LayoutID: testLayout, BlockHash: "aabb"}, index.Record{})
 	rec := httptest.NewRecorder()
 	IndexAdminHandler(ix).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/index?node=node-1&prefix=ff", nil))
 	if rec.Code != http.StatusOK {

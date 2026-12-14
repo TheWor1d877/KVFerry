@@ -27,7 +27,7 @@ type adminStub struct {
 	reqBody     []byte
 }
 
-// stubRequest 是 stub 收到的一次请求快照（M4）。
+// stubRequest 是 stub 收到的一次请求快照。
 type stubRequest struct {
 	method      string
 	path        string
@@ -67,6 +67,11 @@ func newStubServer(t *testing.T, stub *adminStub) string {
 	return strings.TrimPrefix(srv.URL, "http://")
 }
 
+// testKey 拼出三段键规范形态（D312）：布局固定 16 位、分片全零、哈希取重复字符。
+func testKey(hashChar string) string {
+	return "0123456789abcdef-0.0.0-" + strings.Repeat(hashChar, 64)
+}
+
 // TestRequestTLSWithCA 覆盖 --ca 分支（D283）：用 CA 校验证书后走 HTTPS。
 func TestRequestTLSWithCA(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,43 +94,51 @@ func TestRequestTLSWithCA(t *testing.T) {
 	}
 }
 
-// TestRunList 覆盖 list 子命令成功路径（D276）：前缀、条数与令牌进请求，JSON
-// 响应原样写 stdout。
+// TestRunList 覆盖 list 子命令成功路径（D276）：前缀、条数、布局与分片过滤进
+// 请求，JSON 响应原样写 stdout；分片号为零时不写查询参数（D312）。
 func TestRunList(t *testing.T) {
-	stub := &adminStub{body: `{"blocks":[{"block_hash":"aa01","segment_seq":0,"block_bytes":64}],"count":1}` + "\n"}
+	stub := &adminStub{body: `{"blocks":[{"block_key":"0123456789abcdef-0.0.1-aa01","segment_seq":0,"block_bytes":64}],"count":1}` + "\n"}
 	addr := newStubServer(t, stub)
 	var stdout, stderr bytes.Buffer
+	prefix := "0123456789abcdef-0.0.0-"
 
-	code := run([]string{"list", "--addr", addr, "--token", "secret", "--prefix", "aa", "--limit", "5"}, &stdout, &stderr)
+	code := run([]string{"list", "--addr", addr, "--token", "secret", "--prefix", prefix, "--limit", "5",
+		"--layout-id", "0123456789abcdef", "--pp-rank", "0", "--tp-rank", "1"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
 	if stub.method != http.MethodGet || stub.path != "/admin/blocks" {
 		t.Errorf("request = %s %s, want GET /admin/blocks", stub.method, stub.path)
 	}
-	if !strings.Contains(stub.query, "prefix=aa") || !strings.Contains(stub.query, "limit=5") {
-		t.Errorf("query = %s, want prefix and limit", stub.query)
+	for _, want := range []string{"prefix=" + prefix, "limit=5", "layout_id=0123456789abcdef", "tp_rank=1"} {
+		if !strings.Contains(stub.query, want) {
+			t.Errorf("query = %s, want %s", stub.query, want)
+		}
+	}
+	if strings.Contains(stub.query, "pp_rank=") || strings.Contains(stub.query, "dcp_rank=") {
+		t.Errorf("query = %s, zero ranks should be omitted", stub.query)
 	}
 	if stub.auth != "Bearer secret" {
 		t.Errorf("authorization = %q, want Bearer secret", stub.auth)
 	}
-	if !strings.Contains(stdout.String(), "\"block_hash\":\"aa01\"") {
+	if !strings.Contains(stdout.String(), "\"block_key\":\"0123456789abcdef-0.0.1-aa01\"") {
 		t.Errorf("stdout = %q, want block payload", stdout.String())
 	}
 }
 
-// TestRunDelete 覆盖 delete 子命令成功路径（D276）：块哈希进路径。
+// TestRunDelete 覆盖 delete 子命令成功路径（D276）：三段键进路径。
 func TestRunDelete(t *testing.T) {
 	stub := &adminStub{body: `{"deleted":true,"segment_seq":2}` + "\n"}
 	addr := newStubServer(t, stub)
 	var stdout, stderr bytes.Buffer
+	key := testKey("a")
 
-	code := run([]string{"delete", "--addr", addr, "--block", "aa01"}, &stdout, &stderr)
+	code := run([]string{"delete", "--addr", addr, "--block", key}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if stub.method != http.MethodDelete || stub.path != "/admin/blocks/aa01" {
-		t.Errorf("request = %s %s, want DELETE /admin/blocks/aa01", stub.method, stub.path)
+	if stub.method != http.MethodDelete || stub.path != "/admin/blocks/"+key {
+		t.Errorf("request = %s %s, want DELETE /admin/blocks/%s", stub.method, stub.path, key)
 	}
 	if !strings.Contains(stdout.String(), "\"deleted\":true") {
 		t.Errorf("stdout = %q, want deleted true", stdout.String())
@@ -150,21 +163,25 @@ func TestRunStats(t *testing.T) {
 	}
 }
 
-// TestRunVerify 覆盖 verify 子命令成功路径（D276）：块哈希进查询参数。
+// TestRunVerify 覆盖 verify 子命令成功路径（D276）：三段键进 block_key 查询参数（D312）。
 func TestRunVerify(t *testing.T) {
-	stub := &adminStub{body: `{"block_hash":"aa01","status":"ok"}` + "\n"}
+	stub := &adminStub{body: `{"block_key":"0123456789abcdef-0.0.0-aa01","status":"ok"}` + "\n"}
 	addr := newStubServer(t, stub)
 	var stdout, stderr bytes.Buffer
+	key := testKey("a")
 
-	code := run([]string{"verify", "--addr", addr, "--block", "aa01"}, &stdout, &stderr)
+	code := run([]string{"verify", "--addr", addr, "--block", key}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
 	if stub.method != http.MethodGet || stub.path != "/admin/verify" {
 		t.Errorf("request = %s %s, want GET /admin/verify", stub.method, stub.path)
 	}
-	if !strings.Contains(stub.query, "block_hash=aa01") {
-		t.Errorf("query = %s, want block_hash=aa01", stub.query)
+	if !strings.Contains(stub.query, "block_key="+key) {
+		t.Errorf("query = %s, want block_key=%s", stub.query, key)
+	}
+	if strings.Contains(stub.query, "block_hash=") {
+		t.Errorf("query = %s, block_hash must not be sent", stub.query)
 	}
 	if !strings.Contains(stdout.String(), "\"status\":\"ok\"") {
 		t.Errorf("stdout = %q, want ok status", stdout.String())
@@ -185,7 +202,7 @@ func TestRunHTTPErrorExitsOne(t *testing.T) {
 	}
 }
 
-// TestRunGet 覆盖 get 子命令（M4）：GET /admin/blocks/{hash}/bytes 的原始字节
+// TestRunGet 覆盖 get 子命令：GET /admin/blocks/{hash}/bytes 的原始字节
 // 写到 --out 文件。
 func TestRunGet(t *testing.T) {
 	stub := &adminStub{body: "raw-bytes"}
@@ -193,12 +210,13 @@ func TestRunGet(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "block.bin")
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"get", "--addr", addr, "--hash", "aa01", "--out", out}, &stdout, &stderr)
+	key := testKey("a")
+	code := run([]string{"get", "--addr", addr, "--hash", key, "--out", out}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if stub.method != http.MethodGet || stub.path != "/admin/blocks/aa01/bytes" {
-		t.Errorf("request = %s %s, want GET /admin/blocks/aa01/bytes", stub.method, stub.path)
+	if stub.method != http.MethodGet || stub.path != "/admin/blocks/"+key+"/bytes" {
+		t.Errorf("request = %s %s, want GET /admin/blocks/%s/bytes", stub.method, stub.path, key)
 	}
 	data, err := os.ReadFile(out)
 	if err != nil {
@@ -212,10 +230,10 @@ func TestRunGet(t *testing.T) {
 	}
 }
 
-// TestRunPut 覆盖 put 子命令（M4）：文件字节作为 PUT 请求体，Content-Type 为
+// TestRunPut 覆盖 put 子命令：文件字节作为 PUT 请求体，Content-Type 为
 // application/octet-stream。
 func TestRunPut(t *testing.T) {
-	stub := &adminStub{body: `{"block_hash":"aa01","segment_seq":0,"block_bytes":4}` + "\n"}
+	stub := &adminStub{body: `{"block_key":"0123456789abcdef-0.0.0-aa01","segment_seq":0,"block_bytes":4}` + "\n"}
 	addr := newStubServer(t, stub)
 	file := filepath.Join(t.TempDir(), "block.bin")
 	if err := os.WriteFile(file, []byte("data"), 0o644); err != nil {
@@ -223,12 +241,13 @@ func TestRunPut(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"put", "--addr", addr, "--hash", "aa01", "--file", file}, &stdout, &stderr)
+	key := testKey("a")
+	code := run([]string{"put", "--addr", addr, "--hash", key, "--file", file}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if stub.method != http.MethodPut || stub.path != "/admin/blocks/aa01" {
-		t.Errorf("request = %s %s, want PUT /admin/blocks/aa01", stub.method, stub.path)
+	if stub.method != http.MethodPut || stub.path != "/admin/blocks/"+key {
+		t.Errorf("request = %s %s, want PUT /admin/blocks/%s", stub.method, stub.path, key)
 	}
 	if stub.contentType != "application/octet-stream" {
 		t.Errorf("content type = %q, want application/octet-stream", stub.contentType)
@@ -236,12 +255,12 @@ func TestRunPut(t *testing.T) {
 	if string(stub.reqBody) != "data" {
 		t.Errorf("request body = %q, want data", stub.reqBody)
 	}
-	if !strings.Contains(stdout.String(), "\"block_hash\":\"aa01\"") {
+	if !strings.Contains(stdout.String(), "\"block_key\":\"0123456789abcdef-0.0.0-aa01\"") {
 		t.Errorf("stdout = %q, want put payload", stdout.String())
 	}
 }
 
-// TestRunCopy 覆盖 copy 子命令（M4）：先从源读原始字节，再按同一哈希写到目标。
+// TestRunCopy 覆盖 copy 子命令：先从源读原始字节，再按同一哈希写到目标。
 func TestRunCopy(t *testing.T) {
 	src := &adminStub{body: "payload"}
 	dst := &adminStub{body: `{"block_hash":"aa01"}` + "\n"}
@@ -249,14 +268,15 @@ func TestRunCopy(t *testing.T) {
 	dstAddr := newStubServer(t, dst)
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"copy", "--hash", "aa01", "--from", srcAddr, "--to", dstAddr}, &stdout, &stderr)
+	key := testKey("a")
+	code := run([]string{"copy", "--hash", key, "--from", srcAddr, "--to", dstAddr}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if src.method != http.MethodGet || src.path != "/admin/blocks/aa01/bytes" {
+	if src.method != http.MethodGet || src.path != "/admin/blocks/"+key+"/bytes" {
 		t.Errorf("source request = %s %s, want GET bytes", src.method, src.path)
 	}
-	if dst.method != http.MethodPut || dst.path != "/admin/blocks/aa01" {
+	if dst.method != http.MethodPut || dst.path != "/admin/blocks/"+key {
 		t.Errorf("target request = %s %s, want PUT block", dst.method, dst.path)
 	}
 	if string(dst.reqBody) != "payload" {
@@ -265,46 +285,98 @@ func TestRunCopy(t *testing.T) {
 }
 
 // TestRunSinkMultiple 覆盖 sink 子命令（M4）：每个 --hash 发一次 POST
-// /admin/sink?block_hash=。
+// /admin/sink?block_key=（D312）。
 func TestRunSinkMultiple(t *testing.T) {
-	stub := &adminStub{body: `{"block_hash":"aa01","result":"accepted"}` + "\n"}
+	stub := &adminStub{body: `{"block_key":"0123456789abcdef-0.0.0-aa01","result":"accepted"}` + "\n"}
 	addr := newStubServer(t, stub)
 	var stdout, stderr bytes.Buffer
+	keys := []string{testKey("a"), testKey("b")}
 
-	code := run([]string{"sink", "--addr", addr, "--hash", "aa01", "--hash", "aa02"}, &stdout, &stderr)
+	code := run([]string{"sink", "--addr", addr, "--hash", keys[0], "--hash", keys[1]}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
 	if len(stub.requests) != 2 {
 		t.Fatalf("requests = %d, want 2", len(stub.requests))
 	}
-	for i, want := range []string{"aa01", "aa02"} {
+	for i, want := range keys {
 		req := stub.requests[i]
 		if req.method != http.MethodPost || req.path != "/admin/sink" {
 			t.Errorf("request %d = %s %s, want POST /admin/sink", i, req.method, req.path)
 		}
-		if !strings.Contains(req.query, "block_hash="+want) {
-			t.Errorf("request %d query = %s, want block_hash=%s", i, req.query, want)
+		if !strings.Contains(req.query, "block_key="+want) {
+			t.Errorf("request %d query = %s, want block_key=%s", i, req.query, want)
+		}
+		if strings.Contains(req.query, "block_hash=") {
+			t.Errorf("request %d query = %s, block_hash must not be sent", i, req.query)
 		}
 	}
 }
 
-// TestRunDeleteMultiple 覆盖 delete 子命令的多哈希与 --hash-file（M4）：重复
+// TestRunKeyParamContract 对照服务端只读 block_key 的口径（D312）：sink、verify、
+// where 三条路径在缺少 block_key 或带 block_hash 时服务端回 400，用例必须全部成功。
+func TestRunKeyParamContract(t *testing.T) {
+	key := testKey("a")
+	strict := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin/ring":
+			_, _ = w.Write([]byte(`{"role":"local"}` + "\n"))
+			return
+		case "/admin/sink", "/admin/verify":
+			q := r.URL.Query()
+			if q.Get("block_key") != key || q.Get("block_hash") != "" {
+				http.Error(w, "only block_key accepted", http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"block_key":"` + key + `","status":"ok"}` + "\n"))
+			return
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(strict.Close)
+	addr := strings.TrimPrefix(strict.URL, "http://")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sink", "--addr", addr, "--hash", key}, &stdout, &stderr); code != 0 {
+		t.Errorf("sink exit = %d, stderr = %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", "--addr", addr, "--block", key}, &stdout, &stderr); code != 0 {
+		t.Errorf("verify exit = %d, stderr = %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"where", "--hash", key, "--addr", addr}, &stdout, &stderr); code != 0 {
+		t.Errorf("where exit = %d, stderr = %s", code, stderr.String())
+	}
+}
+
+// TestRunDeleteMultiple 覆盖 delete 子命令的多哈希与 --hash-file：重复
 // --hash、位置参数与文件行都各发一次 DELETE。
 func TestRunDeleteMultiple(t *testing.T) {
 	stub := &adminStub{body: `{"deleted":true,"segment_seq":1}` + "\n"}
 	addr := newStubServer(t, stub)
 	hashFile := filepath.Join(t.TempDir(), "hashes.txt")
-	if err := os.WriteFile(hashFile, []byte("aa03\n\naa04\n"), 0o644); err != nil {
+	keyFileA, keyFileB := testKey("c"), testKey("d")
+	if err := os.WriteFile(hashFile, []byte(keyFileA+"\n\n"+keyFileB+"\n"), 0o644); err != nil {
 		t.Fatalf("write hash file: %v", err)
 	}
 	var stdout, stderr bytes.Buffer
+	keys := []string{testKey("a"), testKey("b"), testKey("e")}
 
-	code := run([]string{"delete", "--addr", addr, "--hash", "aa01", "--hash", "aa02", "--hash-file", hashFile, "aa05"}, &stdout, &stderr)
+	code := run([]string{"delete", "--addr", addr, "--hash", keys[0], "--hash", keys[1], "--hash-file", hashFile, keys[2]}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	want := []string{"/admin/blocks/aa01", "/admin/blocks/aa02", "/admin/blocks/aa05", "/admin/blocks/aa03", "/admin/blocks/aa04"}
+	want := []string{
+		"/admin/blocks/" + keys[0],
+		"/admin/blocks/" + keys[1],
+		"/admin/blocks/" + keys[2],
+		"/admin/blocks/" + keyFileA,
+		"/admin/blocks/" + keyFileB,
+	}
 	if len(stub.requests) != len(want) {
 		t.Fatalf("requests = %d, want %d", len(stub.requests), len(want))
 	}
@@ -316,14 +388,19 @@ func TestRunDeleteMultiple(t *testing.T) {
 	}
 }
 
-// TestRunWhere 覆盖 where 子命令（M4）：逐节点查角色与块状态，按 JSON 行输出。
+// TestRunWhere 覆盖 where 子命令（M4）：逐节点查角色与块状态，校验走 block_key（D312）。
 func TestRunWhere(t *testing.T) {
+	key := testKey("a")
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/admin/ring":
 			_, _ = w.Write([]byte(`{"role":"remote","members":["n1","n2"],"replication_factor":2,"min_ack":1,"remote_entry_count":0}` + "\n"))
 		case "/admin/verify":
-			_, _ = w.Write([]byte(`{"block_hash":"aa01","status":"ok"}` + "\n"))
+			if r.URL.Query().Get("block_key") != key {
+				http.Error(w, "missing block_key", http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"block_key":"` + key + `","status":"ok"}` + "\n"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -334,7 +411,11 @@ func TestRunWhere(t *testing.T) {
 		case "/admin/ring":
 			_, _ = w.Write([]byte(`{"role":"local","members":[],"replication_factor":0,"min_ack":0,"remote_entry_count":1}` + "\n"))
 		case "/admin/verify":
-			_, _ = w.Write([]byte(`{"block_hash":"aa01","status":"missing"}` + "\n"))
+			if r.URL.Query().Get("block_key") != key {
+				http.Error(w, "missing block_key", http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"block_key":"` + key + `","status":"missing"}` + "\n"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -344,7 +425,7 @@ func TestRunWhere(t *testing.T) {
 	localAddr := strings.TrimPrefix(local.URL, "http://")
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"where", "--hash", "aa01", "--addr", remoteAddr, "--addr", localAddr}, &stdout, &stderr)
+	code := run([]string{"where", "--hash", key, "--addr", remoteAddr, "--addr", localAddr}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
@@ -367,7 +448,7 @@ func TestRunWhere(t *testing.T) {
 	}
 }
 
-// TestRunRing 覆盖 ring 子命令（M4）：GET /admin/ring 的 JSON 原样写到 stdout。
+// TestRunRing 覆盖 ring 子命令：GET /admin/ring 的 JSON 原样写到 stdout。
 func TestRunRing(t *testing.T) {
 	stub := &adminStub{body: `{"role":"local","members":[],"replication_factor":0,"min_ack":0,"remote_entry_count":1}` + "\n"}
 	addr := newStubServer(t, stub)
@@ -385,7 +466,7 @@ func TestRunRing(t *testing.T) {
 	}
 }
 
-// TestRunNewCommandsMissingArgs 覆盖新子命令的参数校验退出码 2（M4）。
+// TestRunNewCommandsMissingArgs 覆盖新子命令的参数校验退出码 2。
 func TestRunNewCommandsMissingArgs(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cases := [][]string{

@@ -15,6 +15,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 )
 
 // minSamples 是分布可用与高档判据的样本下限（D77、D78）。
@@ -102,10 +104,11 @@ func (a Action) String() string {
 }
 
 // Decision 是保留决策输出（D76）：动作、层级与置信档三项供驱逐事件表记账（D86），
-// 写入方为记录链路；丢弃输出不落层级。
+// 写入方为记录链路；丢弃输出不落层级。块定位取三段键（布局，分片，块哈希），
+// 保留与下沉判定不跨布局、不跨分片。
 type Decision struct {
 	Session    string
-	BlockHash  string
+	Key        index.Key
 	Action     Action
 	Layer      string
 	Confidence Confidence
@@ -180,10 +183,10 @@ func percentile(sorted []time.Duration, p float64) time.Duration {
 	return sorted[idx-1]
 }
 
-// Request 是一次保留决策输入（D76）：会话编号与块哈希。
+// Request 是一次保留决策输入（D76）：会话编号与块三段键。
 type Request struct {
-	Session   string
-	BlockHash string
+	Session string
+	Key     index.Key
 }
 
 // DecideFunc 是保留决策函数注入点（D76）：输入该会话间隔分布与近层当前占用
@@ -203,7 +206,7 @@ func DefaultPolicy(nearLimit float64) DecideFunc {
 		tier := classify(stats)
 		d := Decision{
 			Session:    req.Session,
-			BlockHash:  req.BlockHash,
+			Key:        req.Key,
 			Confidence: tier,
 		}
 		if tier == ConfidenceLow || nearUsage >= nearLimit {
@@ -316,7 +319,7 @@ func (d *Decider) decideOnce(req Request, usage float64) Decision {
 		// （D78）。
 		res.decision = Decision{
 			Session:    req.Session,
-			BlockHash:  req.BlockHash,
+			Key:        req.Key,
 			Action:     ActionSink,
 			Layer:      LayerRemote,
 			Confidence: ConfidenceLow,

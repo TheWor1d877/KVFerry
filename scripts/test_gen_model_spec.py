@@ -355,6 +355,7 @@ def _write_deploy_tree(base: Path, block_bytes: int) -> Path:
     transfer.write_text(
         "{\n"
         '  "kv_connector_extra_config": {\n'
+        '    "model_identity": "Qwen/Qwen3-1.7B@r20261213",\n'
         '    "storage_addr": "__STORAGE_ADDR__",\n'
         '    "direct_read_enabled": false,\n'
         '    "storage_token": ""\n'
@@ -362,7 +363,7 @@ def _write_deploy_tree(base: Path, block_bytes: int) -> Path:
         "}\n",
         encoding="utf-8",
     )
-    patch_lines = (
+    deployment_lines = (
         "apiVersion: apps/v1\n"
         "kind: Deployment\n"
         "spec:\n"
@@ -373,12 +374,12 @@ def _write_deploy_tree(base: Path, block_bytes: int) -> Path:
         "            - name: KVFERRY_DECISION_ADMIN_TOKEN\n"
         "              valueFrom:\n"
         "                secretKeyRef:\n"
-        "                  name: kvferry-decision-admin\n"
-        "                  key: token\n"
+        "                  name: kvferry-decision-rpc\n"
+        "                  key: admin-token\n"
     )
-    for target in ("mock", "real"):
-        patch = deploy_dir / "overlays" / target / "decision-patch.yaml"
-        patch.write_text(patch_lines, encoding="utf-8")
+    (deploy_dir / "decision-deployment.yaml").write_text(
+        deployment_lines, encoding="utf-8"
+    )
     return deploy_dir
 
 
@@ -402,7 +403,7 @@ def test_verify_deploy_values_detects_drift(tmp_path):
 def test_verify_deploy_values_detects_site_drift(tmp_path):
     # 站点键一致性落点的人为不一致逐个检出：表库根两侧不同值、决策段两份文件
     # 同键不同值、直连定档声明偏离 disabled、引擎直连开关写 true、auth 文件路径
-    # 两侧不同值、管理端点 Secret 名两侧不同。
+    # 两侧不同值、管理端点 Secret 名偏离 kvferry-decision-rpc。
     deploy_dir = _write_deploy_tree(tmp_path, 7340032)
     real_save_env = (
         deploy_dir / "overlays" / "real" / "cluster" / "storage" / "save-env.env"
@@ -450,6 +451,7 @@ def test_verify_deploy_values_detects_site_drift(tmp_path):
     transfer.write_text(
         "{\n"
         '  "kv_connector_extra_config": {\n'
+        '    "model_identity": "Qwen/Qwen3-1.7B@r20261213",\n'
         '    "direct_read_enabled": true,\n'
         '    "storage_token": ""\n'
         "  }\n"
@@ -463,8 +465,8 @@ def test_verify_deploy_values_detects_site_drift(tmp_path):
         "auth_tokens_file: /etc/kvferry-auth/other-tokens.yaml\n",
         encoding="utf-8",
     )
-    real_patch = deploy_dir / "overlays" / "real" / "decision-patch.yaml"
-    real_patch.write_text(
+    deployment = deploy_dir / "decision-deployment.yaml"
+    deployment.write_text(
         "apiVersion: apps/v1\n"
         "kind: Deployment\n"
         "spec:\n"
@@ -475,8 +477,8 @@ def test_verify_deploy_values_detects_site_drift(tmp_path):
         "            - name: KVFERRY_DECISION_ADMIN_TOKEN\n"
         "              valueFrom:\n"
         "                secretKeyRef:\n"
-        "                  name: kvferry-decision-admin-other\n"
-        "                  key: token\n",
+        "                  name: kvferry-decision-rpc-other\n"
+        "                  key: admin-token\n",
         encoding="utf-8",
     )
     diffs = gen.verify_deploy_values(_S_SPEC, deploy_dir)
@@ -486,14 +488,44 @@ def test_verify_deploy_values_detects_site_drift(tmp_path):
     assert "KVFERRY_DECISION_DIRECT_MODE 为 gds，期望 disabled" in joined
     assert "direct_read_enabled 为 true，期望 false" in joined
     assert "auth_tokens_file 为 /etc/kvferry-auth/other-tokens.yaml，期望 /etc/kvferry-auth/tokens.yaml" in joined
-    assert "secretKeyRef name 为 kvferry-decision-admin-other，期望 kvferry-decision-admin" in joined
+    assert "secretKeyRef name 为 kvferry-decision-rpc-other，期望 kvferry-decision-rpc" in joined
 
 
 def test_verify_deploy_values_missing_files(tmp_path):
-    # 14 处落点文件缺失逐个记差异，不静默跳过。
+    # 13 份落点文件缺失逐个记差异，不静默跳过。
     diffs = gen.verify_deploy_values(_S_SPEC, tmp_path / "empty")
-    assert len(diffs) == 14
+    assert len(diffs) == 13
     assert all("文件缺失" in diff for diff in diffs)
+
+
+@pytest.mark.parametrize(
+    ("identity", "expected"),
+    [
+        ('"direct_read_enabled": false', "缺少键 model_identity"),
+        ('"model_identity": "Qwen/Qwen3-1.7B"', "期望 name@revision 形式"),
+        ('"model_identity": "Qwen/Qwen3-4B@r20261213"', "名字为 Qwen/Qwen3-4B"),
+        ('"model_identity": "Qwen/Qwen3-1.7B@"', "修订号为空"),
+    ],
+)
+def test_verify_deploy_values_model_identity(
+    tmp_path, identity: str, expected: str
+) -> None:
+    deploy_dir = _write_deploy_tree(tmp_path, 7340032)
+    transfer = (
+        deploy_dir / "overlays" / "real" / "cluster" / "storage" / "kv-transfer-config.json"
+    )
+    text = transfer.read_text(encoding="utf-8")
+    if "model_identity" in identity:
+        text = text.replace(
+            '"model_identity": "Qwen/Qwen3-1.7B@r20261213",', f"{identity},", 1
+        )
+    else:
+        text = text.replace(
+            '"model_identity": "Qwen/Qwen3-1.7B@r20261213",\n', "", 1
+        )
+    transfer.write_text(text, encoding="utf-8")
+    joined = "\n".join(gen.verify_deploy_values(_S_SPEC, deploy_dir))
+    assert expected in joined
 
 
 def test_cli_verify_deploy_pass_and_fail(tmp_path, capsys):
@@ -514,7 +546,7 @@ def test_cli_verify_deploy_pass_and_fail(tmp_path, capsys):
         )
         == 0
     )
-    assert "14 处落点比对通过" in capsys.readouterr().out
+    assert "16 处落点比对通过" in capsys.readouterr().out
     bad_dir = _write_deploy_tree(tmp_path / "bad", 1048576)
     assert (
         gen.main(

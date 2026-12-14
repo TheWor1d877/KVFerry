@@ -13,6 +13,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
@@ -24,13 +26,15 @@ import (
 func (f *fakePeer) LookupBlocks(ctx context.Context, in *api.LookupBlocksRequest, opts ...grpc.CallOption) (*api.LookupBlocksResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	entries := make([]*api.LookupEntry, 0, len(in.GetBlockHashes()))
-	for _, h := range in.GetBlockHashes() {
+	keys := in.GetBlockKeys()
+	entries := make([]*api.LookupEntry, 0, len(keys))
+	for _, bk := range keys {
+		h := peerKey(bk)
 		if data, ok := f.data[h]; ok {
-			entries = append(entries, &api.LookupEntry{BlockHash: h, Found: true, BlockBytes: int64(len(data))})
+			entries = append(entries, &api.LookupEntry{BlockKey: bk, Found: true, BlockBytes: int64(len(data))})
 			continue
 		}
-		entries = append(entries, &api.LookupEntry{BlockHash: h})
+		entries = append(entries, &api.LookupEntry{BlockKey: bk})
 	}
 	return &api.LookupBlocksResponse{Entries: entries}, nil
 }
@@ -62,14 +66,41 @@ func putLookupBlock(t *testing.T, store *segment.Store, hash string) {
 	}
 }
 
+// lookupReq 按三段键规范形态构造批量查询请求（D312）：块标识只带 block_keys。
+func lookupReq(keys ...string) *api.LookupBlocksRequest {
+	req := &api.LookupBlocksRequest{}
+	for _, key := range keys {
+		req.BlockKeys = append(req.BlockKeys, keyProtoOf(key))
+	}
+	return req
+}
+
+// completeReadReq 按三段键构造读完成回执（D312）：块标识只带 block_keys。
+func completeReadReq(requestID string, keys ...string) *api.CompleteReadRequest {
+	req := &api.CompleteReadRequest{RequestId: requestID, Status: "ok"}
+	for _, key := range keys {
+		req.BlockKeys = append(req.BlockKeys, keyProtoOf(key))
+	}
+	return req
+}
+
+// abortReadReq 按三段键构造撤读通知（D312）：块标识只带 block_keys。
+func abortReadReq(requestID string, keys ...string) *api.AbortReadRequest {
+	req := &api.AbortReadRequest{RequestId: requestID}
+	for _, key := range keys {
+		req.BlockKeys = append(req.BlockKeys, keyProtoOf(key))
+	}
+	return req
+}
+
 // TestLookupBlocksAllHit 覆盖全部命中：条目数与请求同序，偏移与长度非零。
 func TestLookupBlocksAllHit(t *testing.T) {
 	srv, store, logs := newLookupServer(t, true)
-	putLookupBlock(t, store, "hash-a")
-	putLookupBlock(t, store, "hash-b")
+	putLookupBlock(t, store, blocktest.Key("hash-a"))
+	putLookupBlock(t, store, blocktest.Key("hash-b"))
 
-	want := []string{"hash-b", "hash-a", "hash-b"}
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: want})
+	want := []string{blocktest.Key("hash-b"), blocktest.Key("hash-a"), blocktest.Key("hash-b")}
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(want...))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -78,8 +109,9 @@ func TestLookupBlocksAllHit(t *testing.T) {
 	}
 	for i, h := range want {
 		e := resp.Entries[i]
-		if e.BlockHash != h || !e.Found {
-			t.Errorf("entry %d = %+v, want hash %s found", i, e, h)
+		key, err := block.KeyFromProto(e.GetBlockKey())
+		if err != nil || key.Canonical() != h || !e.Found {
+			t.Errorf("entry %d = %+v, want key %s found", i, e, h)
 		}
 		if e.SegmentOffset == 0 || e.BlockBytes != baseSpec().BlockBytes {
 			t.Errorf("entry %d offset/bytes = %d/%d, want non-zero offset and %d bytes", i, e.SegmentOffset, e.BlockBytes, baseSpec().BlockBytes)
@@ -101,12 +133,11 @@ func TestLookupBlocksAllHit(t *testing.T) {
 // TestLookupBlocksPartialHit 覆盖部分命中：命中项带偏移，未命中项 found=false 且偏移长度为零。
 func TestLookupBlocksPartialHit(t *testing.T) {
 	srv, store, logs := newLookupServer(t, true)
-	putLookupBlock(t, store, "hash-a")
-	putLookupBlock(t, store, "hash-b")
+	putLookupBlock(t, store, blocktest.Key("hash-a"))
+	putLookupBlock(t, store, blocktest.Key("hash-b"))
 
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
-		BlockHashes: []string{"hash-a", "missing", "hash-b"},
-	})
+	missKey := blocktest.Key("missing")
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-a"), missKey, blocktest.Key("hash-b")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -116,7 +147,7 @@ func TestLookupBlocksPartialHit(t *testing.T) {
 	if e := resp.Entries[0]; !e.Found || e.SegmentOffset == 0 || e.BlockBytes == 0 {
 		t.Errorf("hit entry = %+v, want found with non-zero offset and bytes", e)
 	}
-	if e := resp.Entries[1]; e.BlockHash != "missing" || e.Found || e.SegmentOffset != 0 || e.BlockBytes != 0 {
+	if e := resp.Entries[1]; blocktest.Canonical(e.GetBlockKey()) != missKey || e.Found || e.SegmentOffset != 0 || e.BlockBytes != 0 {
 		t.Errorf("miss entry = %+v, want missing with zero offset and bytes", e)
 	}
 	if e := resp.Entries[2]; !e.Found || e.SegmentOffset == 0 || e.BlockBytes == 0 {
@@ -134,18 +165,16 @@ func TestLookupBlocksPartialHit(t *testing.T) {
 // TestLookupBlocksAllMiss 覆盖全未命中。
 func TestLookupBlocksAllMiss(t *testing.T) {
 	srv, _, logs := newLookupServer(t, true)
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
-		BlockHashes: []string{"nope-1", "nope-2"},
-	})
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("nope-1"), blocktest.Key("nope-2")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
 	if len(resp.Entries) != 2 {
 		t.Fatalf("entries = %d, want 2", len(resp.Entries))
 	}
-	for i, h := range []string{"nope-1", "nope-2"} {
+	for i, h := range []string{blocktest.Key("nope-1"), blocktest.Key("nope-2")} {
 		e := resp.Entries[i]
-		if e.BlockHash != h || e.Found || e.SegmentOffset != 0 || e.BlockBytes != 0 {
+		if blocktest.Canonical(e.GetBlockKey()) != h || e.Found || e.SegmentOffset != 0 || e.BlockBytes != 0 {
 			t.Errorf("entry %d = %+v, want %s not found with zero offset and bytes", i, e, h)
 		}
 	}
@@ -158,9 +187,7 @@ func TestLookupBlocksAllMiss(t *testing.T) {
 // TestLookupBlocksUnavailable 覆盖未就绪：按 Unavailable 拒绝，与 GetBlock 一致。
 func TestLookupBlocksUnavailable(t *testing.T) {
 	srv, _, _ := newLookupServer(t, false)
-	_, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
-		BlockHashes: []string{"hash-a"},
-	})
+	_, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-a")))
 	if status.Code(err) != codes.Unavailable {
 		t.Errorf("lookup not ready = %v, want Unavailable", err)
 	}
@@ -230,9 +257,9 @@ func newStagingLookupServer(t *testing.T, cacheBytes int64, pct int, hashes ...s
 // TestLookupBlocksRDMAStagesBeforeAddress 覆盖命中先暂存、暂存完成才回地址（D184）：
 // 响应带注册地址与 rkey，暂存块被 pin 住。
 func TestLookupBlocksRDMAStagesBeforeAddress(t *testing.T) {
-	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a")
+	srv, _, lru := newStagingLookupServer(t, 256, 50, blocktest.Key("hash-a"))
 
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-a"}})
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-a")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -247,7 +274,7 @@ func TestLookupBlocksRDMAStagesBeforeAddress(t *testing.T) {
 		t.Fatalf("entry offset/bytes = %d/%d, want non-zero offset and %d bytes",
 			e.SegmentOffset, e.BlockBytes, baseSpec().BlockBytes)
 	}
-	if rc := lru.RefCount("hash-a"); rc != 1 {
+	if rc := lru.RefCount(blocktest.Key("hash-a")); rc != 1 {
 		t.Fatalf("refcount = %d, want 1 after staging", rc)
 	}
 	if bytes_, blocks, _ := lru.StagingStats(); bytes_ != baseSpec().BlockBytes || blocks != 1 {
@@ -258,11 +285,9 @@ func TestLookupBlocksRDMAStagesBeforeAddress(t *testing.T) {
 // TestLookupBlocksRDMAStagingLimitDefersAddress 覆盖比例上限时延迟回地址（D182、D184）：
 // 到上限的块按未命中返回且不带地址，释放后下一次可回地址。
 func TestLookupBlocksRDMAStagingLimitDefersAddress(t *testing.T) {
-	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a", "hash-b", "hash-c")
+	srv, _, lru := newStagingLookupServer(t, 256, 50, blocktest.Key("hash-a"), blocktest.Key("hash-b"), blocktest.Key("hash-c"))
 
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
-		BlockHashes: []string{"hash-a", "hash-b", "hash-c"},
-	})
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-a"), blocktest.Key("hash-b"), blocktest.Key("hash-c")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -278,10 +303,10 @@ func TestLookupBlocksRDMAStagingLimitDefersAddress(t *testing.T) {
 		t.Fatalf("entry over limit = %+v, want not found without address", e)
 	}
 
-	if _, err := srv.AbortRead(context.Background(), &api.AbortReadRequest{RequestId: "r1", BlockIds: []string{"hash-a", "hash-b"}}); err != nil {
+	if _, err := srv.AbortRead(context.Background(), abortReadReq("r1", blocktest.Key("hash-a"), blocktest.Key("hash-b"))); err != nil {
 		t.Fatalf("abort: %v", err)
 	}
-	resp, err = srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-c"}})
+	resp, err = srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-c")))
 	if err != nil {
 		t.Fatalf("lookup after release: %v", err)
 	}
@@ -299,13 +324,11 @@ func TestLookupBlocksRDMAEntryCarriesSourceCRC(t *testing.T) {
 	srv, store, _ := newStagingLookupServer(t, 256, 50)
 	nodeSpec := baseSpec()
 	data := bytes.Repeat([]byte{0x5A}, int(nodeSpec.BlockBytes))
-	if _, _, err := store.Put("hash-crc", data); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-crc"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{
-		BlockHashes: []string{"hash-crc", "missing"},
-	})
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-crc"), blocktest.Key("missing")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -325,7 +348,7 @@ func TestLookupBlocksRDMAEntryCarriesSourceCRC(t *testing.T) {
 	}
 
 	// 同一块重复查询（重复暂存）：CRC 稳定不变。
-	resp, err = srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-crc"}})
+	resp, err = srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-crc")))
 	if err != nil {
 		t.Fatalf("lookup restage: %v", err)
 	}
@@ -336,16 +359,14 @@ func TestLookupBlocksRDMAEntryCarriesSourceCRC(t *testing.T) {
 
 // TestCompleteReadUnpinsStaging 覆盖读完成回执解 pin（D184）。
 func TestCompleteReadUnpinsStaging(t *testing.T) {
-	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a")
-	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-a"}}); err != nil {
+	srv, _, lru := newStagingLookupServer(t, 256, 50, blocktest.Key("hash-a"))
+	if _, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
-	if _, err := srv.CompleteRead(context.Background(), &api.CompleteReadRequest{
-		RequestId: "r1", BlockIds: []string{"hash-a"}, Status: "ok",
-	}); err != nil {
+	if _, err := srv.CompleteRead(context.Background(), completeReadReq("r1", blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("complete read: %v", err)
 	}
-	if rc := lru.RefCount("hash-a"); rc != 0 {
+	if rc := lru.RefCount(blocktest.Key("hash-a")); rc != 0 {
 		t.Fatalf("refcount after ack = %d, want 0", rc)
 	}
 	if bytes_, blocks, _ := lru.StagingStats(); bytes_ != 0 || blocks != 0 {
@@ -355,18 +376,16 @@ func TestCompleteReadUnpinsStaging(t *testing.T) {
 
 // TestAbortReadUnpinsStaging 覆盖撤读通知解 pin（D184），重复撤读幂等。
 func TestAbortReadUnpinsStaging(t *testing.T) {
-	srv, _, lru := newStagingLookupServer(t, 256, 50, "hash-a")
-	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-a"}}); err != nil {
+	srv, _, lru := newStagingLookupServer(t, 256, 50, blocktest.Key("hash-a"))
+	if _, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
 	for i := 0; i < 2; i++ {
-		if _, err := srv.AbortRead(context.Background(), &api.AbortReadRequest{
-			RequestId: "r1", BlockIds: []string{"hash-a"},
-		}); err != nil {
+		if _, err := srv.AbortRead(context.Background(), abortReadReq("r1", blocktest.Key("hash-a"))); err != nil {
 			t.Fatalf("abort %d: %v", i, err)
 		}
 	}
-	if rc := lru.RefCount("hash-a"); rc != 0 {
+	if rc := lru.RefCount(blocktest.Key("hash-a")); rc != 0 {
 		t.Fatalf("refcount after abort = %d, want 0", rc)
 	}
 }
@@ -428,11 +447,11 @@ func newDirectLookupServer(t *testing.T, direct bool, quotaBytes int64, clock pi
 func TestLookupBlocksDirectCarriesSegmentPathAndCRC(t *testing.T) {
 	srv, store, pins, logs := newDirectLookupServer(t, true, 0, newFakeLookupClock())
 	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
-	if _, _, err := store.Put("hash-direct", data); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-direct"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}})
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-direct")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -450,7 +469,7 @@ func TestLookupBlocksDirectCarriesSegmentPathAndCRC(t *testing.T) {
 	if e.SourceCrc != want {
 		t.Errorf("source_crc = %d, want %d", e.SourceCrc, want)
 	}
-	if !pins.Pinned("hash-direct") {
+	if !pins.Pinned(blocktest.Key("hash-direct")) {
 		t.Error("direct hit segment must be pinned")
 	}
 	got := logs.byMsg("direct lookup pinned")
@@ -464,21 +483,19 @@ func TestLookupBlocksDirectCarriesSegmentPathAndCRC(t *testing.T) {
 func TestLookupBlocksDirectCompleteReadReleasesPin(t *testing.T) {
 	srv, store, pins, logs := newDirectLookupServer(t, true, 0, newFakeLookupClock())
 	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
-	if _, _, err := store.Put("hash-direct", data); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-direct"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}}); err != nil {
+	if _, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-direct"))); err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
-	if !pins.Pinned("hash-direct") {
+	if !pins.Pinned(blocktest.Key("hash-direct")) {
 		t.Fatal("segment must be pinned before receipt")
 	}
-	if _, err := srv.CompleteRead(context.Background(), &api.CompleteReadRequest{
-		RequestId: "r1", BlockIds: []string{"hash-direct"}, Status: "ok",
-	}); err != nil {
+	if _, err := srv.CompleteRead(context.Background(), completeReadReq("r1", blocktest.Key("hash-direct"))); err != nil {
 		t.Fatalf("complete read: %v", err)
 	}
-	if pins.Pinned("hash-direct") {
+	if pins.Pinned(blocktest.Key("hash-direct")) {
 		t.Error("pin must be released after read complete receipt")
 	}
 	got := logs.byMsg("segment pin released")
@@ -491,20 +508,18 @@ func TestLookupBlocksDirectCompleteReadReleasesPin(t *testing.T) {
 func TestLookupBlocksDirectAbortReadReleasesPin(t *testing.T) {
 	srv, store, pins, logs := newDirectLookupServer(t, true, 0, newFakeLookupClock())
 	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
-	if _, _, err := store.Put("hash-direct", data); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-direct"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}}); err != nil {
+	if _, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-direct"))); err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
 	for i := 0; i < 2; i++ {
-		if _, err := srv.AbortRead(context.Background(), &api.AbortReadRequest{
-			RequestId: "r1", BlockIds: []string{"hash-direct"},
-		}); err != nil {
+		if _, err := srv.AbortRead(context.Background(), abortReadReq("r1", blocktest.Key("hash-direct"))); err != nil {
 			t.Fatalf("abort %d: %v", i, err)
 		}
 	}
-	if pins.Pinned("hash-direct") {
+	if pins.Pinned(blocktest.Key("hash-direct")) {
 		t.Error("pin must be released after abort")
 	}
 	// 每次撤读通知各打一条释放打点，重复撤读按幂等空操作照常打（与暂存释放打点
@@ -524,17 +539,17 @@ func TestLookupBlocksDirectExpiredPinSwept(t *testing.T) {
 	clk := newFakeLookupClock()
 	srv, store, pins, _ := newDirectLookupServer(t, true, 0, clk)
 	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
-	if _, _, err := store.Put("hash-direct", data); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-direct"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if _, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}}); err != nil {
+	if _, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-direct"))); err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
 	clk.Advance(3 * time.Second)
-	if pins.Pinned("hash-direct") {
+	if pins.Pinned(blocktest.Key("hash-direct")) {
 		t.Error("expired pin must report unpinned before sweep")
 	}
-	if released := pins.Sweep(); len(released) != 1 || released[0] != "hash-direct" {
+	if released := pins.Sweep(); len(released) != 1 || released[0] != blocktest.Key("hash-direct") {
 		t.Errorf("sweep released = %v, want [hash-direct]", released)
 	}
 }
@@ -544,11 +559,11 @@ func TestLookupBlocksDirectExpiredPinSwept(t *testing.T) {
 func TestLookupBlocksDirectDisabledOmitsFields(t *testing.T) {
 	srv, store, pins, logs := newDirectLookupServer(t, false, 0, newFakeLookupClock())
 	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
-	if _, _, err := store.Put("hash-direct", data); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-direct"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}})
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-direct")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -556,7 +571,7 @@ func TestLookupBlocksDirectDisabledOmitsFields(t *testing.T) {
 	if !e.Found || e.SegmentPath != "" || e.SourceCrc != 0 {
 		t.Errorf("entry = %+v, want found without segment_path and source_crc", e)
 	}
-	if pins.Pinned("hash-direct") {
+	if pins.Pinned(blocktest.Key("hash-direct")) {
 		t.Error("segment must not be pinned with direct disabled")
 	}
 	if got := logs.byMsg("direct lookup pinned"); len(got) != 0 {
@@ -569,11 +584,11 @@ func TestLookupBlocksDirectDisabledOmitsFields(t *testing.T) {
 func TestLookupBlocksDirectPinQuotaFallsBackToMiss(t *testing.T) {
 	srv, store, pins, _ := newDirectLookupServer(t, true, baseSpec().BlockBytes-1, newFakeLookupClock())
 	data := bytes.Repeat([]byte{0x5A}, int(baseSpec().BlockBytes))
-	if _, _, err := store.Put("hash-direct", data); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-direct"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
-	resp, err := srv.LookupBlocks(context.Background(), &api.LookupBlocksRequest{BlockHashes: []string{"hash-direct"}})
+	resp, err := srv.LookupBlocks(context.Background(), lookupReq(blocktest.Key("hash-direct")))
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
@@ -581,7 +596,7 @@ func TestLookupBlocksDirectPinQuotaFallsBackToMiss(t *testing.T) {
 	if e.Found || e.SegmentPath != "" || e.SourceCrc != 0 {
 		t.Errorf("entry = %+v, want not found without direct fields", e)
 	}
-	if pins.Pinned("hash-direct") {
+	if pins.Pinned(blocktest.Key("hash-direct")) {
 		t.Error("segment must not be pinned when quota exceeded")
 	}
 }

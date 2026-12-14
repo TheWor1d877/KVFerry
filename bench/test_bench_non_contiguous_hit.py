@@ -1,4 +1,4 @@
-"""非连续命中的报表列自测（M6）：首 token P99、取回字节与重算 token。
+"""非连续命中的报表列自测：首 token P99、取回字节与重算 token。
 
 模块加载口径同 test_bench_loadgen.py：config/record/overlap_groups 以别名进
 sys.modules，运行阶段临时覆盖原名，fixture 退出即还原。

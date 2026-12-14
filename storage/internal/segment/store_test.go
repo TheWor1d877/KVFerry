@@ -76,7 +76,7 @@ func TestPutGetByOffset(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i)
 	}
-	seq, isNew, err := s.Put("hash-a", data)
+	seq, isNew, err := s.Put(testKeyStr("hash-a"), data)
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestPutGetByOffset(t *testing.T) {
 		t.Errorf("first segment offset = %d, want %d", wantOffset, FileHeaderSize)
 	}
 
-	got, gseq, err := s.Get("hash-a")
+	got, gseq, err := s.Get(testKeyStr("hash-a"))
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestPutGetByOffset(t *testing.T) {
 	}
 
 	// 同键覆写复用原段号，位图不变。
-	seq2, isNew2, err := s.Put("hash-a", data)
+	seq2, isNew2, err := s.Put(testKeyStr("hash-a"), data)
 	if err != nil || seq2 != seq || isNew2 {
 		t.Errorf("overwrite = seq %d isNew %v err %v, want same seq false nil", seq2, isNew2, err)
 	}
@@ -116,7 +116,7 @@ func TestPutGetByOffset(t *testing.T) {
 		t.Fatalf("read header: %v", err)
 	}
 	h, err := Decode(hbuf)
-	if err != nil || h.State != StateWritten || h.Hash != "hash-a" {
+	if err != nil || h.State != StateWritten || h.Key.Canonical() != testKeyStr("hash-a") {
 		t.Errorf("header at offset = %+v err %v", h, err)
 	}
 }
@@ -125,7 +125,7 @@ func TestPutGetRejectsTamperedData(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256*4, nil)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-a", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	off := int64(FileHeaderSize + HeaderSize)
@@ -140,7 +140,7 @@ func TestPutGetRejectsTamperedData(t *testing.T) {
 	if _, err := f.WriteAt([]byte{0xFF}, off); err != nil {
 		t.Fatalf("tamper: %v", err)
 	}
-	_, _, err = s.Get("hash-a")
+	_, _, err = s.Get(testKeyStr("hash-a"))
 	if !errors.Is(err, ErrCRCMismatch) {
 		t.Errorf("tampered read = %v, want DataLoss", err)
 	}
@@ -151,7 +151,7 @@ func TestFsyncBeforeEvent(t *testing.T) {
 	rec := &recorder{}
 	s := openTestStore(t, dir, 256*4, rec)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-a", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	if len(rec.events) != 2 {
@@ -166,7 +166,7 @@ func TestTornWriteRecovery(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256*4, nil)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-a", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	s.Close()
@@ -176,7 +176,7 @@ func TestTornWriteRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	torn := Header{Hash: "hash-a", SegmentSeq: 0, BlockBytes: 64, State: StateWriting, DataCRC: 0}
+	torn := Header{Key: testKey("hash-a"), SegmentSeq: 0, BlockBytes: 64, State: StateWriting, DataCRC: 0}
 	buf := make([]byte, HeaderSize)
 	if err := torn.Encode(buf); err != nil {
 		t.Fatalf("encode: %v", err)
@@ -191,7 +191,7 @@ func TestTornWriteRecovery(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer s2.Close()
-	if _, _, err := s2.Get("hash-a"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s2.Get(testKeyStr("hash-a")); !errors.Is(err, ErrNotFound) {
 		t.Errorf("torn block should be absent from index, got %v", err)
 	}
 	seq, ok := s2.bm.Allocate()
@@ -204,10 +204,10 @@ func TestReconcileBitmapHeaderAuthority(t *testing.T) {
 	bm := NewBitmap(4)
 	bm.Mark(1)
 	heads := []Header{
-		{Hash: "hash-a", State: StateWritten},
-		{Hash: "hash-b", State: StateEmpty},
-		{Hash: "hash-c", State: StateWritten},
-		{Hash: "", State: StateEmpty},
+		{Key: testKey("hash-a"), State: StateWritten},
+		{Key: testKey("hash-b"), State: StateEmpty},
+		{Key: testKey("hash-c"), State: StateWritten},
+		{Key: testKey(""), State: StateEmpty},
 	}
 	bad := []bool{false, false, true, false}
 	index := ReconcileBitmap(bm, heads, bad)
@@ -220,10 +220,10 @@ func TestReconcileBitmapHeaderAuthority(t *testing.T) {
 	if bm.IsOccupied(2) {
 		t.Error("bad segment should be released")
 	}
-	if _, ok := index["hash-a"]; !ok {
+	if _, ok := index[testKeyStr("hash-a")]; !ok {
 		t.Error("written segment should be indexed")
 	}
-	if _, ok := index["hash-b"]; ok {
+	if _, ok := index[testKeyStr("hash-b")]; ok {
 		t.Error("empty segment should not be indexed")
 	}
 	if len(index) != 1 {
@@ -233,7 +233,7 @@ func TestReconcileBitmapHeaderAuthority(t *testing.T) {
 	// 撕裂写状态按损坏处理。
 	bm2 := NewBitmap(2)
 	bm2.Mark(0)
-	heads2 := []Header{{Hash: "hash-t", State: StateWriting}, {}}
+	heads2 := []Header{{Key: testKey("hash-t"), State: StateWriting}, {}}
 	bad2 := []bool{false, false}
 	ReconcileBitmap(bm2, heads2, bad2)
 	if bm2.IsOccupied(0) {
@@ -247,10 +247,10 @@ func TestReopenRebuildsIndex(t *testing.T) {
 	a := make([]byte, 64)
 	b := make([]byte, 64)
 	b[0] = 1
-	if _, _, err := s.Put("hash-a", a); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), a); err != nil {
 		t.Fatalf("put a: %v", err)
 	}
-	if _, _, err := s.Put("hash-b", b); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-b"), b); err != nil {
 		t.Fatalf("put b: %v", err)
 	}
 	s.Close()
@@ -260,11 +260,11 @@ func TestReopenRebuildsIndex(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer s2.Close()
-	gotA, _, err := s2.Get("hash-a")
+	gotA, _, err := s2.Get(testKeyStr("hash-a"))
 	if err != nil || !bytes.Equal(gotA, a) {
 		t.Errorf("get a after reopen = %v err %v", gotA, err)
 	}
-	gotB, _, err := s2.Get("hash-b")
+	gotB, _, err := s2.Get(testKeyStr("hash-b"))
 	if err != nil || !bytes.Equal(gotB, b) {
 		t.Errorf("get b after reopen = %v err %v", gotB, err)
 	}
@@ -277,15 +277,15 @@ func TestNoFreeSegment(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256, nil)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-a", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	_, _, err := s.Put("hash-b", data)
+	_, _, err := s.Put(testKeyStr("hash-b"), data)
 	if !errors.Is(err, ErrNoFreeSegment) {
 		t.Errorf("put on full store = %v, want ErrNoFreeSegment", err)
 	}
 	// 被拒的块不占段：原块仍可读。
-	if _, _, err := s.Get("hash-a"); err != nil {
+	if _, _, err := s.Get(testKeyStr("hash-a")); err != nil {
 		t.Errorf("existing block should survive, err %v", err)
 	}
 }
@@ -293,7 +293,7 @@ func TestNoFreeSegment(t *testing.T) {
 func TestPutLengthGuard(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256*4, nil)
-	if _, _, err := s.Put("hash-a", make([]byte, 32)); !errors.Is(err, ErrBadPutLength) {
+	if _, _, err := s.Put(testKeyStr("hash-a"), make([]byte, 32)); !errors.Is(err, ErrBadPutLength) {
 		t.Errorf("half block put = %v, want ErrBadPutLength", err)
 	}
 	if _, _, err := s.Put("", make([]byte, 64)); !errors.Is(err, ErrBadPutLength) {
@@ -415,7 +415,7 @@ func TestWatermarkEvictionFillsAndDrains(t *testing.T) {
 	}
 
 	data := make([]byte, 64)
-	for _, h := range []string{"hash-a", "hash-b", "hash-c", "hash-d"} {
+	for _, h := range []string{testKeyStr("hash-a"), testKeyStr("hash-b"), testKeyStr("hash-c"), testKeyStr("hash-d")} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
@@ -424,12 +424,12 @@ func TestWatermarkEvictionFillsAndDrains(t *testing.T) {
 	if got := s.UsedSegments(); got != 2 {
 		t.Errorf("used segments = %d, want 2 after eviction to watermark", got)
 	}
-	for _, h := range []string{"hash-a", "hash-b"} {
+	for _, h := range []string{testKeyStr("hash-a"), testKeyStr("hash-b")} {
 		if _, _, err := s.Get(h); !errors.Is(err, ErrNotFound) {
 			t.Errorf("evicted %s = %v, want NotFound", h, err)
 		}
 	}
-	for _, h := range []string{"hash-c", "hash-d"} {
+	for _, h := range []string{testKeyStr("hash-c"), testKeyStr("hash-d")} {
 		if _, _, err := s.Get(h); err != nil {
 			t.Errorf("kept %s = %v, want readable", h, err)
 		}
@@ -451,10 +451,10 @@ func TestWatermarkEvictionSkipsPinned(t *testing.T) {
 	dir := t.TempDir()
 	rec := &evRec{}
 	logs := &logRec{}
-	s := openStoreFull(t, dir, 256*4, 50, staticPins{"hash-a": true}, rec, logs)
+	s := openStoreFull(t, dir, 256*4, 50, staticPins{testKeyStr("hash-a"): true}, rec, logs)
 
 	data := make([]byte, 64)
-	for _, h := range []string{"hash-a", "hash-b", "hash-c", "hash-d"} {
+	for _, h := range []string{testKeyStr("hash-a"), testKeyStr("hash-b"), testKeyStr("hash-c"), testKeyStr("hash-d")} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
@@ -463,19 +463,19 @@ func TestWatermarkEvictionSkipsPinned(t *testing.T) {
 	if got := s.UsedSegments(); got != 2 {
 		t.Errorf("used segments = %d, want 2", got)
 	}
-	if _, _, err := s.Get("hash-a"); err != nil {
-		t.Errorf("pinned %s = %v, want readable", "hash-a", err)
+	if _, _, err := s.Get(testKeyStr("hash-a")); err != nil {
+		t.Errorf("pinned %s = %v, want readable", testKeyStr("hash-a"), err)
 	}
-	for _, h := range []string{"hash-b", "hash-c"} {
+	for _, h := range []string{testKeyStr("hash-b"), testKeyStr("hash-c")} {
 		if _, _, err := s.Get(h); !errors.Is(err, ErrNotFound) {
 			t.Errorf("evicted %s = %v, want NotFound", h, err)
 		}
 	}
-	if _, _, err := s.Get("hash-d"); err != nil {
-		t.Errorf("kept %s = %v, want readable", "hash-d", err)
+	if _, _, err := s.Get(testKeyStr("hash-d")); err != nil {
+		t.Errorf("kept %s = %v, want readable", testKeyStr("hash-d"), err)
 	}
 	for _, e := range rec.snapshot() {
-		if e.Kind == "evict" && e.BlockHash == "hash-a" {
+		if e.Kind == "evict" && e.BlockHash == testKeyStr("hash-a") {
 			t.Error("pinned block must never be evicted")
 		}
 	}
@@ -487,15 +487,15 @@ func TestDropBlockPinReclaimed(t *testing.T) {
 	logs := &logRec{}
 	s := openStoreFull(t, dir, 256*4, 0, nil, rec, logs)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-a", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
-	seq, ok := s.DropBlock("hash-a", ReasonPinQuota)
+	seq, ok := s.DropBlock(testKeyStr("hash-a"), ReasonPinQuota)
 	if !ok || seq != 0 {
 		t.Fatalf("drop = seq %d ok %v, want 0 true", seq, ok)
 	}
-	if _, _, err := s.Get("hash-a"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.Get(testKeyStr("hash-a")); !errors.Is(err, ErrNotFound) {
 		t.Errorf("dropped read = %v, want NotFound", err)
 	}
 	if got := s.UsedSegments(); got != 0 {
@@ -515,7 +515,7 @@ func TestDropBlockPinReclaimed(t *testing.T) {
 	if got := logs.count("pin reclaimed"); got != 1 {
 		t.Errorf("pin reclaim logs = %d, want 1", got)
 	}
-	if _, ok := s.DropBlock("hash-missing", ReasonPinQuota); ok {
+	if _, ok := s.DropBlock(testKeyStr("hash-missing"), ReasonPinQuota); ok {
 		t.Error("drop of unknown key must report false")
 	}
 }
@@ -527,13 +527,13 @@ func TestReopenPinRecoveredGuardsEviction(t *testing.T) {
 	logs := &logRec{}
 	s1 := openStoreFull(t, dir, 256*4, 0, nil, nil, logs)
 	data := make([]byte, 64)
-	if _, _, err := s1.Put("hash-a", data); err != nil {
+	if _, _, err := s1.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put a: %v", err)
 	}
-	if _, _, err := s1.Put("hash-b", data); err != nil {
+	if _, _, err := s1.Put(testKeyStr("hash-b"), data); err != nil {
 		t.Fatalf("put b: %v", err)
 	}
-	if err := tab.Add("hash-a", time.Hour); err != nil {
+	if err := tab.Add(testKeyStr("hash-a"), time.Hour); err != nil {
 		t.Fatalf("pin a: %v", err)
 	}
 	s1.Close()
@@ -543,27 +543,27 @@ func TestReopenPinRecoveredGuardsEviction(t *testing.T) {
 	if err := tab2.Load(); err != nil {
 		t.Fatalf("load pin manifest: %v", err)
 	}
-	if !tab2.Pinned("hash-a") {
+	if !tab2.Pinned(testKeyStr("hash-a")) {
 		t.Fatal("pin must be restored before segment scan rebuild")
 	}
 	rec := &evRec{}
 	logs2 := &logRec{}
 	s2 := openStoreFull(t, dir, 256*4, 50, tab2, rec, logs2)
-	if _, _, err := s2.Put("hash-c", data); err != nil {
+	if _, _, err := s2.Put(testKeyStr("hash-c"), data); err != nil {
 		t.Fatalf("put c: %v", err)
 	}
 	// 水位驱逐跳过 pin 的 hash-a，驱最旧未 pin 的 hash-b。
-	if _, _, err := s2.Get("hash-a"); err != nil {
+	if _, _, err := s2.Get(testKeyStr("hash-a")); err != nil {
 		t.Errorf("pinned block after reopen = %v, want readable", err)
 	}
-	if _, _, err := s2.Get("hash-b"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s2.Get(testKeyStr("hash-b")); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unpinned oldest = %v, want evicted", err)
 	}
-	if _, _, err := s2.Get("hash-c"); err != nil {
+	if _, _, err := s2.Get(testKeyStr("hash-c")); err != nil {
 		t.Errorf("newest block = %v, want readable", err)
 	}
 	for _, e := range rec.snapshot() {
-		if e.Kind == "evict" && e.BlockHash == "hash-a" {
+		if e.Kind == "evict" && e.BlockHash == testKeyStr("hash-a") {
 			t.Error("restored pin must guard its segment from eviction")
 		}
 	}
@@ -576,10 +576,10 @@ func TestExpiredPinReleasedThenNotFound(t *testing.T) {
 	logs := &logRec{}
 	s1 := openStoreFull(t, dir, 256*2, 0, nil, nil, logs)
 	data := make([]byte, 64)
-	if _, _, err := s1.Put("hash-a", data); err != nil {
+	if _, _, err := s1.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put a: %v", err)
 	}
-	if err := tab.Add("hash-a", 1*time.Second); err != nil {
+	if err := tab.Add(testKeyStr("hash-a"), 1*time.Second); err != nil {
 		t.Fatalf("pin a: %v", err)
 	}
 	s1.Close()
@@ -596,18 +596,18 @@ func TestExpiredPinReleasedThenNotFound(t *testing.T) {
 	rec := &evRec{}
 	logs2 := &logRec{}
 	s2 := openStoreFull(t, dir, 256*2, 50, tab2, rec, logs2)
-	if _, _, err := s2.Put("hash-b", data); err != nil {
+	if _, _, err := s2.Put(testKeyStr("hash-b"), data); err != nil {
 		t.Fatalf("put b: %v", err)
 	}
-	if _, _, err := s2.Get("hash-a"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s2.Get(testKeyStr("hash-a")); !errors.Is(err, ErrNotFound) {
 		t.Errorf("expired block read = %v, want NotFound", err)
 	}
-	if _, _, err := s2.Get("hash-b"); err != nil {
+	if _, _, err := s2.Get(testKeyStr("hash-b")); err != nil {
 		t.Errorf("new block read = %v, want readable", err)
 	}
 	found := false
 	for _, e := range rec.snapshot() {
-		if e.Kind == "evict" && e.BlockHash == "hash-a" {
+		if e.Kind == "evict" && e.BlockHash == testKeyStr("hash-a") {
 			found = true
 		}
 	}
@@ -623,14 +623,14 @@ func TestSegmentBlockHash(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256*4, nil)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-a", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	seq, _, _, ok := s.Lookup("hash-a")
+	seq, _, _, ok := s.Lookup(testKeyStr("hash-a"))
 	if !ok {
 		t.Fatalf("lookup after put")
 	}
-	if h, ok := s.SegmentBlockHash(seq); !ok || h != "hash-a" {
+	if h, ok := s.SegmentBlockHash(seq); !ok || h != testKeyStr("hash-a") {
 		t.Fatalf("SegmentBlockHash(%d) = %q, %v, want hash-a, true", seq, h, ok)
 	}
 
@@ -644,7 +644,7 @@ func TestSegmentBlockHash(t *testing.T) {
 		t.Fatal("SegmentBlockHash(total) should be false")
 	}
 
-	if _, ok := s.DropBlock("hash-a", "test"); !ok {
+	if _, ok := s.DropBlock(testKeyStr("hash-a"), "test"); !ok {
 		t.Fatal("drop block")
 	}
 	if h, ok := s.SegmentBlockHash(seq); ok {
@@ -661,7 +661,7 @@ func TestResetClearsIndexBitmapAndDisk(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i)
 	}
-	for _, h := range []string{"hash-a", "hash-b", "hash-c"} {
+	for _, h := range []string{testKeyStr("hash-a"), testKeyStr("hash-b"), testKeyStr("hash-c")} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
@@ -673,7 +673,7 @@ func TestResetClearsIndexBitmapAndDisk(t *testing.T) {
 	if err := s.Reset(); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
-	for _, h := range []string{"hash-a", "hash-b", "hash-c"} {
+	for _, h := range []string{testKeyStr("hash-a"), testKeyStr("hash-b"), testKeyStr("hash-c")} {
 		if _, _, _, ok := s.Lookup(h); ok {
 			t.Errorf("lookup %s after reset = hit, want miss", h)
 		}
@@ -686,11 +686,11 @@ func TestResetClearsIndexBitmapAndDisk(t *testing.T) {
 	}
 
 	// 复位后可重新写入，段号从最低空闲位重新分配。
-	seq, isNew, err := s.Put("hash-d", data)
+	seq, isNew, err := s.Put(testKeyStr("hash-d"), data)
 	if err != nil || seq != 0 || !isNew {
 		t.Errorf("put after reset = seq %d isNew %v err %v, want 0 true nil", seq, isNew, err)
 	}
-	got, _, err := s.Get("hash-d")
+	got, _, err := s.Get(testKeyStr("hash-d"))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Errorf("get after reset = %v, %v, want intact data", got, err)
 	}
@@ -702,13 +702,13 @@ func TestResetPersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256*4, nil)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-a", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), data); err != nil {
 		t.Fatalf("put a: %v", err)
 	}
 	if err := s.Reset(); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
-	if _, _, err := s.Put("hash-b", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-b"), data); err != nil {
 		t.Fatalf("put b after reset: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -720,13 +720,13 @@ func TestResetPersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("reopen after reset: %v", err)
 	}
 	defer s2.Close()
-	if _, _, _, ok := s2.Lookup("hash-a"); ok {
+	if _, _, _, ok := s2.Lookup(testKeyStr("hash-a")); ok {
 		t.Error("cleared block must not be re-registered after reopen")
 	}
 	if got := s2.UsedSegments(); got != 1 {
 		t.Errorf("used after reopen = %d, want 1 (reset-then-put block only)", got)
 	}
-	if _, _, _, ok := s2.Lookup("hash-b"); !ok {
+	if _, _, _, ok := s2.Lookup(testKeyStr("hash-b")); !ok {
 		t.Error("block written after reset must survive reopen")
 	}
 }
@@ -741,7 +741,7 @@ func TestResetDuringConcurrentGet(t *testing.T) {
 	for i := range want {
 		want[i] = byte(i)
 	}
-	if _, _, err := s.Put("hash-a", want); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-a"), want); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
@@ -756,7 +756,7 @@ func TestResetDuringConcurrentGet(t *testing.T) {
 				return
 			default:
 			}
-			got, _, err := s.Get("hash-a")
+			got, _, err := s.Get(testKeyStr("hash-a"))
 			if err == nil && !bytes.Equal(got, want) {
 				t.Errorf("concurrent get returned corrupted data")
 				return
@@ -771,7 +771,7 @@ func TestResetDuringConcurrentGet(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	if _, _, _, ok := s.Lookup("hash-a"); ok {
+	if _, _, _, ok := s.Lookup(testKeyStr("hash-a")); ok {
 		t.Error("lookup after reset = hit, want miss")
 	}
 }
@@ -783,22 +783,31 @@ func TestResetDuringConcurrentPut(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir, 256*4, nil)
 	data := make([]byte, 64)
-	if _, _, err := s.Put("hash-live", data); err != nil {
+	if _, _, err := s.Put(testKeyStr("hash-live"), data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
 	stop := make(chan struct{})
+	// done 标记复位返回后那次写入已完成：main 等它再断言，确保复位返回后
+	// 确有一次 Put 完成，而不是最后一轮写入被复位清掉后 goroutine 直接退出。
+	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(done)
 		for {
 			select {
 			case <-stop:
+				// stop 在 Reset 返回后才关闭，这次写入必然发生在复位返回之后，
+				// 其登记结果由 main 的 Lookup/Get 断言。
+				if _, _, err := s.Put(testKeyStr("hash-live"), data); err != nil {
+					t.Errorf("put after reset: %v", err)
+				}
 				return
 			default:
 			}
-			if _, _, err := s.Put("hash-live", data); err != nil {
+			if _, _, err := s.Put(testKeyStr("hash-live"), data); err != nil {
 				t.Errorf("concurrent put: %v", err)
 				return
 			}
@@ -810,13 +819,14 @@ func TestResetDuringConcurrentPut(t *testing.T) {
 		t.Fatalf("reset: %v", err)
 	}
 	close(stop)
+	<-done
 	wg.Wait()
 
 	// 复位返回后的写入必须可查可读（CRC 一致）。
-	if _, _, _, ok := s.Lookup("hash-live"); !ok {
+	if _, _, _, ok := s.Lookup(testKeyStr("hash-live")); !ok {
 		t.Fatal("put completed after reset must be registered")
 	}
-	got, _, err := s.Get("hash-live")
+	got, _, err := s.Get(testKeyStr("hash-live"))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Errorf("get after reset = %v, %v, want intact data", got, err)
 	}

@@ -25,12 +25,12 @@
 | 哨兵把编排正常停引擎的停机竞态报错判为致命    | layered_check 每轮收尾正常停引擎时 APIServer output_handler 打 EngineDeadError 栈（引擎被 SIGTERM 前一毫秒仍在正常 put block），哨兵按 Traceback 关键词判致命误杀编排，整轮作废重跑（误杀轮） | 引擎日志致命判据只认 EngineCore 进程行并排除停机噪音（async_llm.py、EngineDeadError、[shutdown]）；bench console 的 Traceback 仍判致命；杀 bench 后补清 vLLM 与决策孤儿（按 ss/ps 查 pid） |
 | 手动拉起验证进程后只 kill 后台包装 shell      | 预检带 env 验证决策无拒载，kill $! 杀的是后台包装进程，decision 孙进程残留占 :9200，bench 起跑按地雷秒退 | 验证用进程经 setsid 直接起拿真 pid 再 kill；清理后 ss 核对目标端口已释放才继续；后台起装置脚本用绝对路径与显式 cwd，不依赖当前 shell 环境 |
 | 新增 bench 组只改 config 三处，漏改 loadgen 的 KVFERRY_CONNECTOR_GROUPS 分组元组 | 引擎裸跑：无 KVFerryConnector、无 lookup、无决策查询，轮照常完成且判定可能通过，对照静默失效，数字全作废 | 加组同步四处：config 的 GROUPS、GROUP_SPEC、GROUP_DEPENDENCIES 加 loadgen 的 KVFERRY_CONNECTOR_GROUPS；单测走 _group_transfer_config 分组路径断言装配非 None（直调 _kvferry_connector_transfer 绕过分组判断测不出）；识别特征：轮内引擎日志无 lookup 行、decision.jsonl 空表 |
-| 新对照编排入口给轮加「判定必须有效」断言 | 起跑第一轮即终止：低压档压力判定（队列非空占比阈值）在 S 档是常态不过，M0 起全部轮落 quarantine，误判装置故障 | 轮判定沿 recheck 口径：quarantine 轮照样进对照，组间完成数一致与轨迹指纹一致兜底；新编排动笔前先核对既有编排对轮 valid 的处理 |
+| 新对照编排入口给轮加「判定必须有效」断言 | 起跑第一轮即终止：低压档压力判定（队列非空占比阈值）在 S 档是常态不过，加该断言后全部轮落 quarantine，误判装置故障 | 轮判定沿 recheck 口径：quarantine 轮照样进对照，组间完成数一致与轨迹指纹一致兜底；新编排动笔前先核对既有编排对轮 valid 的处理 |
 | 外部终止 bench 驱动进程（kill、工具中断），finally 不执行 | 按轮启动的决策服务残留占 :9200，下次起跑显式报端口占用即停；vLLM 同理残留占显存 | 外部终止后重跑前按 pid 清理决策服务与 vLLM 残留（ss/ps 查 pid，禁 pkill -f）；正常结束的残留清理见坑「recheck 结束后 vLLM 残留」 |
 | 只验证过一条放行口径的真实命中就开跑两态对照 | 主干形态（层间流水开关关，命中回 async 门禁）装配失败触发重算回滚时 EngineCore 调度断言崩溃，整轮作废且对照不成立；同步口径（层间流水开）同负载稳定 | 两条放行口径各自经真实命中验证后再开对照（冒烟实测：同步口径 30/30 稳定，async 口径必现崩溃）；对照编排的组间完成数一致性断言兜住该崩溃，不静默产坏报告 |
 | warmup 与紧随其后的对照轮共用引擎、零间隔开轮 | warmup 尾批写块的决策清单还在传播，立即开轮命中未就绪块装配失败 | warmup 后留清单同步窗（config.WARMUP_SETTLE_S，5 秒）；recheck 组间引擎重启间隔（约 5 分钟）自然覆盖该窗口，共用引擎的编排必须显式等待 |
 | 跨组件日志对照按同一时间戳模式过滤 | engine-8000.log 用 `12-02 HH:MM` 简式、storage.log 用 ISO 8601，按一种格式 grep 另一侧得零行，误判「该窗口无活动」致归因走偏（如误判发送未发生，实际已发送） | 跨组件对照前先看各文件首尾行确认时间格式，按各自格式分别过滤再对账 |
-| 单机 rxe0 跑 RDMA 标定按五档全量产表 | rxe 内核单 MR 注册上限约 1 GiB（rxe_reg_user_mr 返回 -12，memlock unlimited 也拦不住），2048 与 4096 MiB 档注册失败，build_t1_with_mr 整轮失败退出不落表，单机产不出完整 T1 | 单机联调降档：sink 用 --mem-mib（如 8 或 1024）、探针用 --blocks 只跑 8/64/256/1024 MiB 档；完整五档标定在真实 RoCE 网卡环境执行 |
+| 标定档位超过设备单 MR 注册上限 | 超上限档位注册失败（返回 -12，memlock unlimited 也拦不住），build_t1_with_mr 整轮失败退出不落表 | 按设备单 MR 注册上限裁剪档位：sink 用 --mem-mib、探针用 --blocks 只跑不超过上限的档位；完整档位在单 MR 注册上限足够的设备执行 |
 | layered_check 传单格 ID 起跑 | 早期工具校验硬性要求短/长队列两档（low/high 各一），单格抛 ValueError 即停，等到超时才发现根本没跑 | 冒烟切片轨迹允许单格（临时开关）；两档仍是短/长队列对照的缺省口径，跑正式对照前先对照工具校验 |
 | 上轮编排残留引擎不清直接跑下轮 | 残留引擎占显存与 :8000 端口，下轮拉起可能 OOM 或请求打到旧引擎，现象与代码缺陷混淆不可归因 | 冒烟起跑前 `pgrep -af 'vllm serve|EngineCore'` 查残留，按 pid kill 后 `nvidia-smi` 确认归零再跑 |
 | 自建表版本只改数据文件的带宽值 | D30 拒载：文件内 version、manifest 条目 version、manifest 顶层 version 仍是旧号，决策起不来，bench 在决策健康检查处反复秒退 | 复制表目录后四处同步：各 json 文件内 version、manifest 每个 files 条目的 version 与 sha256、manifest 顶层 version；起跑前手动带 env 拉一次决策确认无「拒绝加载」 |

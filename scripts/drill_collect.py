@@ -9,7 +9,7 @@ BACK_EVENT_PATH、KVFERRY_DECISION_PROMISE_EVENT_PATH 注入路径，D124、D126
 ``{"source": "gateway", "event": <响应原文对象>}``，决策事件记
 ``{"source": "<事件表文件名>", "line": <行号>}``。两路数据源全程只读（R124）。
 
-对账模式（--verify）做负载读数与事件数交叉对账（M6）：三量为负载读数（轮
+对账模式（--verify）做负载读数与事件数交叉对账：三量为负载读数（轮
 目录 hits.jsonl 的总请求数与命中、失败计数，命中限 ok 为真且 cached_tokens
 大于零）、网关 /drill-events 事件数、决策事件表事件数；读数按命中数加失败
 数对总请求数核对（等式断言口径，计数唯一写点 count_hit_fail），网关与决策
@@ -58,6 +58,7 @@ def load_env() -> dict[str, str | int]:
     return {
         "record_path": record_path,
         "gateway_addr": os.environ.get("KVFERRY_GATEWAY_ADDR", GATEWAY_ADDR_DEFAULT),
+        "gateway_token": os.environ.get("KVFERRY_GATEWAY_TOKEN", "").strip(),
         "namespace": os.environ.get("KVFERRY_NAMESPACE", NAMESPACE_DEFAULT),
         "decision_files": os.environ.get(
             DRILL_DECISION_PATH_ENV, DECISION_FILES_DEFAULT
@@ -66,15 +67,18 @@ def load_env() -> dict[str, str | int]:
     }
 
 
-def fetch_gateway_events(gateway_addr: str) -> list[dict]:
-    """按游标逐批拉网关事件到空数组（D22）：每批携带 cursor 查询参数，新游标取
-    X-Drill-Cursor 响应头，重复批次内容一致（R124 只读）。"""
+def fetch_gateway_events(gateway_addr: str, token: str = "") -> list[dict]:
+    """按游标逐批拉网关事件到空数组（D22、D314）：每批携带 cursor 查询参数，
+    token 非空时带 Bearer 头，新游标取 X-Drill-Cursor 响应头，重复批次内容
+    一致（R124 只读）。"""
     events: list[dict] = []
     cursor = 0
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     while True:
         url = gateway_addr.rstrip("/") + f"/drill-events?cursor={cursor}"
+        request = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(url, timeout=10) as resp:
+            with urllib.request.urlopen(request, timeout=10) as resp:
                 next_cursor = int(resp.headers.get("X-Drill-Cursor", cursor))
                 batch = json.load(resp)
         except (urllib.error.URLError, ValueError, json.JSONDecodeError) as exc:
@@ -210,7 +214,7 @@ def append_rows(record_path: str, rows: list[dict]) -> int:
 
 
 def read_hits(hits_path: str | Path) -> list[dict]:
-    """读负载逐请求读数 JSONL：文件缺失按空列表，逐行 JSON（M6 交叉对账读
+    """读负载逐请求读数 JSONL：文件缺失按空列表，逐行 JSON（交叉对账读
     数量，drill_bench 同一读法）。"""
     path = Path(hits_path)
     if not path.is_file():
@@ -227,7 +231,7 @@ def count_hit_fail(hits: list[dict]) -> dict[str, int]:
     """负载读数命中失败计数（等式断言口径唯一写点）：命中数取 ok 为真且
     cached_tokens 大于零的行数，失败数取 ok 为假的行数，旁路数取 ok 为真且
     cached_tokens 等于零的行数（kill-replica 改路修正置零的请求，不计命中
-    也不计失败）；drill_bench 的等式断言与 M6 交叉对账共用同一算法，等式为
+    也不计失败）；drill_bench 的等式断言与交叉对账共用同一算法，等式为
     命中数 + 失败数 + 旁路数 = 总请求数。"""
     return {
         "hit": sum(
@@ -251,7 +255,7 @@ def verify_with_sources(
     hits: list[dict] | None = None,
     tolerance: int = 0,
 ) -> dict:
-    """负载读数与事件数交叉对账（M6，R126）：三量为负载读数（总请求数与命中、
+    """负载读数与事件数交叉对账（R126）：三量为负载读数（总请求数与命中、
     失败计数）、网关 /drill-events 事件数、决策事件表事件数，各自与演练记录
     文件核对——读数按命中数加失败数对总请求数（count_hit_fail 同一算法），
     网关与决策源事件按记录文件已引用的范围截断（跨轮共享事件表）后对记录引
@@ -333,7 +337,7 @@ def verify_with_sources(
 
 
 def format_reconciliation(report: dict) -> str:
-    """交叉对账结论行（M6）：三量读数与差异条数一行汇总。"""
+    """交叉对账结论行：三量读数与差异条数一行汇总。"""
     readings = report["readings"]
     return (
         f"负载读数 总请求数 {readings['total']}，命中 {readings['hit']}，"
@@ -355,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     env = load_env()
-    gateway_events = fetch_gateway_events(env["gateway_addr"])
+    gateway_events = fetch_gateway_events(env["gateway_addr"], env["gateway_token"])
     decision_events = read_decision_events(env["namespace"], env["decision_files"])
     if args.verify:
         hits = read_hits(Path(env["record_path"]).parent / "hits.jsonl")

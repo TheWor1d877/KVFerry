@@ -3,6 +3,7 @@ package transfer
 import (
 	"errors"
 	"fmt"
+	"net"
 
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
@@ -111,6 +112,25 @@ func (c *RDMAChannel) Close() error {
 		return nil
 	}
 	return c.verbs.Close()
+}
+
+// ExchangeServer 是 RDMA 通道的被动方地址交换入口（D184）：真实 verbs 暂存
+// 通道实现该方法，数据通道在 peek 命中交换魔数时把连接转交过来。
+type ExchangeServer interface {
+	ServeExchange(net.Conn) error
+}
+
+// ServeExchange 把连接转交底层 verbs 暂存通道执行地址交换（D184）：底层未
+// 实现交换入口时按装配失败返回，不退化成 TCP。
+func (c *RDMAChannel) ServeExchange(conn net.Conn) error {
+	if c.verbs == nil {
+		return fmt.Errorf("%w: exchange", ErrRDMAUnavailable)
+	}
+	server, ok := c.verbs.(ExchangeServer)
+	if !ok {
+		return fmt.Errorf("%w: exchange unsupported", ErrRDMAUnavailable)
+	}
+	return server.ServeExchange(conn)
 }
 
 // Send 固定返回 ErrRDMAUnavailable：RDMA 数据面用 RDMA READ 直读远端注册内存，

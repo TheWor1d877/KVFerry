@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""三类故障演练编排（docs/12.4 演练里程碑）。
+"""三类故障演练编排（演练轮编排、对账与产物验收）。
 
 对每类演练完成一条完整链路：环境就绪检查、按 stage 分根建演练轮目录
 （数据根 drills/prod 或 drills/smoke 下，--stage 选用，缺省 prod）、写
 KVFERRY_DRILL_RECORD_PATH、拉起演练负载（scripts/drillload 编译产物）、按
 时间线执行 drill_run.sh 动作、采集网关与决策事件进演练记录（D209、D201）、
-负载读数与事件数交叉对账（M6，R126）、已知答案探针读回比对（M5）、按 D192
+负载读数与事件数交叉对账（R126）、已知答案探针读回比对、按 D192
 恢复窗口参数判定命中率回落与恢复，经 bench 的 record.update_run_meta 把判
 定写回当轮 run_meta.json。
 
@@ -25,23 +25,26 @@ KVFERRY_DRILL_RECORD_PATH、拉起演练负载（scripts/drillload 编译产物�
     cut-data-plane          fetch 口径：副本所在节点容器内 TCP 探测存储 :9100，
                             探测失败经 must_fetch 查询与回填报传输失败，违约
                             事件由传输失败触发；心跳失联事件按决策日志核对为零。
-    cut-data-plane --heartbeat   healthz 口径：决策 /healthz 翻转（D87 判据含
-                            失联节点，与命中查询的调度池摘除同源 D51），辅以
-                            must_fetch 决策查询，核对失联四态跳过命中查询路径。
+    cut-data-plane --heartbeat   decision 口径：目标节点存储 Pod seed 演练块后，
+                            负载按 seed 哈希周期发决策查询，hit_depth 为命中
+                            读数（失联摘出调度池后回零、恢复后回升）；决策
+                            日志核对 node disconnected 与 node recovered 迁移
+                            打点作为断联生效与恢复闭环判据（D51、D228）。
 
 等式断言口径（对 hits.jsonl 行数）：总请求数取行数，命中数取 ok 为真且
 cached_tokens 大于零的行数，失败数取 ok 为假的行数，旁路数取 ok 为真且
 cached_tokens 等于零的行数（kill-replica 改路修正置零的请求，不计命中也
 不计失败），三量满足命中数 + 失败数 + 旁路数 = 总请求数。计数唯一写点在
-drill_collect.count_hit_fail，等式断言与 M6 交叉对账共用同一算法。
+drill_collect.count_hit_fail，等式断言与交叉对账共用同一算法。
 
-已知答案探针（M5）：seed 块内容可预知（第 i 块整块字节为 i），kill-storage
-场景 seed 后把哈希清单写进 run_meta 的 seed_hashes，verify 通路经 drillload
+已知答案探针：seed 块内容可预知（第 i 块整块字节为 i），kill-storage
+与 cut-data-plane --heartbeat 场景 seed 后把哈希清单写进 run_meta 的
+seed_hashes，verify 通路经 drillload
 verify-read 对抽样块（首块、末块、随机若干，PROBE_SAMPLE_BLOCKS 可调）走
 GetBlock 读回与期望字节逐字节比对，结果落 run_meta 的 probe_verification，
 比对不一致进 blockers 非零退出。
 
-产物验收与跑后清理（M7、M8）：对账与探针通路结束后对轮产物跑验收
+产物验收与跑后清理：对账与探针通路结束后对轮产物跑验收
 （scripts/accept_drill_run.py 的 accept_run，检查必填键、数值区间与读数自
 洽），结论落 run_meta 的 acceptance 段并打印，验收不通过写 blockers 整轮非
 零退出。收尾统一清理：终止 port-forward 进程、关闭负载日志句柄、unlink
@@ -50,14 +53,14 @@ archive/<轮目录名>/（同名加序号后缀避让）并在 archive/registry.
 用途。SIGTERM 经 handler 转 SystemExit 走同一清理与归档通路，SIGKILL 无
 处理通路。
 
-生命周期彩排与资源回比（M9）：--lifecycle-rehearsal 开关下，起跑负载前采集
+生命周期彩排与资源回比：--lifecycle-rehearsal 开关下，起跑负载前采集
 显存与各组件进程数写 run_meta 的 resource_baseline 段；演练主线与采集对账完
 成、blockers 收口后经 drill_run.sh restart-loop 按次数重启目标组件（每次等
 Pod 回 Ready），再采一轮读数与跑前快照比对，落 run_meta 的 resource_reconcile
 段，偏离超容差（显存 ±512 MiB、组件进程数 ±1，env 可调）即终止整轮，不再跑
 产物验收；回比与归档先后衔接（回比在 finally 归档前）。
 
-作废哨兵（M4）：起跑负载前旁起 scripts/sentinel.py 常驻轮询（观测模式
+作废哨兵：起跑负载前旁起 scripts/sentinel.py 常驻轮询（观测模式
 --no-kill，间隔用哨兵缺省 60s，启动宽限 600s 覆盖主线与彩排时长），监控轮产
 物与 bench console（drill_bench 日志同步落 run_dir/bench_console.log）。演练
 引擎不经宿主暴露 vLLM /metrics，metrics-url 显式置空（哨兵跳过 token 与
@@ -82,8 +85,6 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -91,7 +92,7 @@ BENCH_DIR = SCRIPTS_DIR.parent / "bench"
 sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import accept_drill_run  # noqa: E402  scripts/accept_drill_run.py（M7 产物验收）
+import accept_drill_run  # noqa: E402  scripts/accept_drill_run.py（产物验收）
 import config  # noqa: E402  bench/config.py（D192 参数与数据根）
 import drill_collect as collect  # noqa: E402  scripts/drill_collect.py（等式计数与读数读法共用写点）
 import hit_recovery  # noqa: E402  bench/hit_recovery.py（D192 判定）
@@ -101,7 +102,7 @@ DRILLLOAD_BIN = Path("/tmp/drillload")
 DRILLLOAD_SRC = SCRIPTS_DIR / "drillload"
 SENTINEL_PATH = SCRIPTS_DIR / "sentinel.py"
 NAMESPACE = "kvferry"
-PF_GW_PORT, PF_DEC_PORT, PF_ADMIN_PORT = 19000, 19200, 19201
+PF_GW_PORT, PF_DEC_PORT = 19000, 19200
 FETCH_DURATION_S = 160
 HEARTBEAT_DURATION_S = 180
 REPLICA_DURATION_S = 150
@@ -213,7 +214,7 @@ def fail(run_dir: Path, message: str) -> int:
 
 
 def build_run_dir(stage: str, method: str, variant: str, node: str) -> Path:
-    """按 stage 分根建演练轮目录（M2）：数据根 drills/<stage>/ 下以时刻、
+    """按 stage 分根建演练轮目录：数据根 drills/<stage>/ 下以时刻、
     方法变体与节点命名，冒烟与正式演练产物各落各根。"""
     run_dir = config.drill_root(stage) / (
         f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{method}{variant}-{node}"
@@ -226,7 +227,7 @@ def assert_hit_equation(hits: list[dict]) -> None:
     """等式断言（1.4/1.8 类，对 hits.jsonl 行数口径）：命中数（ok 为真且
     cached_tokens 大于零的行数）+ 失败数（ok 为假的行数）+ 旁路数（ok 为真
     且 cached_tokens 等于零的行数，改路修正置零）= 总请求数（行数），
-    计数取 drill_collect.count_hit_fail（M6 交叉对账同一算法），不成立即终止
+    计数取 drill_collect.count_hit_fail（交叉对账同一算法），不成立即终止
     整轮并列出三量。"""
     total = len(hits)
     readings = collect.count_hit_fail(hits)
@@ -351,14 +352,6 @@ def ensure_port_forward(
     log(f"port-forward {target} 端口 {local_port} 未在 15s 内就绪，详见 {err_path}")
     proc.terminate()
     return None
-
-
-def http_ok(url: str, timeout: float = 5.0) -> bool:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.status == 200
-    except (urllib.error.URLError, OSError):
-        return False
 
 
 def pod_ips(label: str) -> list[str]:
@@ -531,13 +524,21 @@ def drillload_env() -> dict[str, str]:
     }
 
 
+def storage_pod_ip_on_node(node: str) -> str:
+    """按节点角色取存储 Pod IP：节点按角色运行本地或远端存储 DaemonSet 之一，
+    本地角色优先、远端兜底。"""
+    return pod_ip_on_node("kvferry-storage-local", node) or pod_ip_on_node(
+        "kvferry-storage-remote", node
+    )
+
+
 def verify_seed_blocks(run_dir: Path, hashes: str) -> tuple[bool, str]:
-    """已知答案探针读回比对（M5）：对 seed 块按首块、末块与其余随机抽样经
+    """已知答案探针读回比对：对 seed 块按首块、末块与其余随机抽样经
     drillload verify-read 走 GetBlock 读回，与期望字节逐字节比对，返回比对
     是否一致与探针输出；目标存储节点 IP 按演练节点重新解析（动作重启后
     Pod IP 可能变化）。"""
     node = str(record.read_run_meta(run_dir).get("node") or "")
-    storage_ip = pod_ip_on_node("kvferry-storage-local", node)
+    storage_ip = storage_pod_ip_on_node(node)
     if not storage_ip:
         return False, f"节点 {node} 上没有存储 Pod IP"
     result = subprocess.run(
@@ -580,7 +581,7 @@ def start_load(args: list[str], out_path: Path) -> subprocess.Popen:
 
 
 def stop_child(proc) -> None:
-    """子进程按 pid 清理（M4、pitfalls 23）：terminate → wait 5 秒，超时
+    """子进程按 pid 清理（pitfalls 23）：terminate → wait 5 秒，超时
     kill 再 wait；不按模式串 pkill。无 terminate 接口的替身对象跳过。"""
     terminate = getattr(proc, "terminate", None)
     if terminate is None:
@@ -607,7 +608,7 @@ def stop_child(proc) -> None:
 
 
 def start_sentinel(run_dir: Path) -> subprocess.Popen | None:
-    """旁起作废哨兵（M4）：常驻轮询（间隔用哨兵缺省 60s），观测模式
+    """旁起作废哨兵：常驻轮询（间隔用哨兵缺省 60s），观测模式
     --no-kill，命中作废条件时以退出码 2 退出，由编排检查点 poll 到后按
     DrillAbort 口径终止整轮。run_pid 指向编排进程，编排退出后哨兵随之退出。
     演练引擎不经宿主暴露 vLLM /metrics，metrics-url 显式置空；引擎日志在
@@ -642,7 +643,7 @@ def start_sentinel(run_dir: Path) -> subprocess.Popen | None:
 
 
 def check_sentinel_once(blockers: list[str]) -> None:
-    """哨兵检查点（M4）：哨兵命中作废条件退出（退出码 2）按 DrillAbort 终止
+    """哨兵检查点：哨兵命中作废条件退出（退出码 2）按 DrillAbort 终止
     整轮；哨兵自身异常退出（非 0 非 2，含提前退出 0）记 blocker 不终止编排
     （哨兵故障不误杀 run）。哨兵仍在轮询（poll 返回 None）时无事。"""
     if not _SENTINEL_PROC:
@@ -657,7 +658,7 @@ def check_sentinel_once(blockers: list[str]) -> None:
 
 
 def cleanup_run_artifacts(forwards: list | None = None) -> None:
-    """跑后清理（M8、M4）：终止 port-forward、哨兵与负载子进程（按 pid
+    """跑后清理：终止 port-forward、哨兵与负载子进程（按 pid
     terminate → wait，超时 kill）、关闭负载日志句柄、unlink port-forward 诊
     断日志、删除 /tmp/drillload 构建产物。幂等，供 main 的 finally 与外部终
     止通路共用。"""
@@ -676,7 +677,7 @@ def cleanup_run_artifacts(forwards: list | None = None) -> None:
         except OSError:
             pass
     _LOAD_LOG_HANDLES.clear()
-    for port in (PF_GW_PORT, PF_DEC_PORT, PF_ADMIN_PORT):
+    for port in (PF_GW_PORT, PF_DEC_PORT):
         Path(f"/tmp/kvferry-pf-{port}.log").unlink(missing_ok=True)
     try:
         DRILLLOAD_BIN.unlink(missing_ok=True)
@@ -685,7 +686,7 @@ def cleanup_run_artifacts(forwards: list | None = None) -> None:
 
 
 def read_gpu_memory(output: str | None = None, nvidia_smi: str = "nvidia-smi") -> dict:
-    """显存读数（M9 资源回比）：nvidia-smi 逐卡 used/total 求和。GPU 不可用
+    """显存读数（资源回比）：nvidia-smi 逐卡 used/total 求和。GPU 不可用
     （命令失败或输出无有效卡值）时 used 与 total 记 0、available 为 False，
     字段无空值。``output`` 传入时直接解析该文本，供单测注入。"""
     if output is None:
@@ -724,7 +725,7 @@ def read_gpu_memory(output: str | None = None, nvidia_smi: str = "nvidia-smi") -
 def count_processes(
     patterns: dict[str, str] | None = None, ps_output: str | None = None
 ) -> dict[str, int]:
-    """按组件统计宿主进程数（M9 资源回比）：ps 全量命令行输出逐行包含组件
+    """按组件统计宿主进程数（资源回比）：ps 全量命令行输出逐行包含组件
     匹配串即计一条，覆盖集群节点容器内的引擎与决策进程（宿主进程表可见）。
     ``ps_output`` 传入时直接统计该文本，供单测注入；ps 不可用时各组件记 0。"""
     resolved = process_patterns() if patterns is None else patterns
@@ -750,7 +751,7 @@ def count_processes(
 def take_resource_snapshot(
     gpu_output: str | None = None, ps_output: str | None = None
 ) -> dict:
-    """跑前资源快照（M9）：显存读数与各组件进程数，落 run_meta 的
+    """跑前资源快照：显存读数与各组件进程数，落 run_meta 的
     resource_baseline 段；字段无空值，采集不到的读数记 0。"""
     gpu = read_gpu_memory(output=gpu_output)
     return {
@@ -763,7 +764,7 @@ def take_resource_snapshot(
 
 
 def reconciliation_tolerances() -> tuple[int, int]:
-    """资源回比容差（M9）：显存 ±512 MiB、组件进程数 ±1，env 显式覆盖。"""
+    """资源回比容差：显存 ±512 MiB、组件进程数 ±1，env 显式覆盖。"""
     vram_raw = os.environ.get(ENV_VRAM_TOLERANCE_MIB, "").strip()
     vram = int(vram_raw) if vram_raw.isdigit() else VRAM_TOLERANCE_MIB_DEFAULT
     proc_raw = os.environ.get(ENV_PROC_TOLERANCE, "").strip()
@@ -774,7 +775,7 @@ def reconciliation_tolerances() -> tuple[int, int]:
 def compare_resource_snapshots(
     baseline: dict, current: dict, vram_tol_mib: int, proc_tol: int
 ) -> tuple[bool, list[str]]:
-    """资源回比比对（M9）：显存仅在两侧 GPU 读数都可用时比对，可用性翻转或
+    """资源回比比对：显存仅在两侧 GPU 读数都可用时比对，可用性翻转或
     偏离超容差即差异；各组件进程数偏离超容差即差异。返回是否全部在容差内与
     差异清单。"""
     diffs: list[str] = []
@@ -808,7 +809,7 @@ def compare_resource_snapshots(
 def run_lifecycle_rehearsal(
     run_dir: Path, node: str, record_path: Path, component: str, times: int
 ) -> None:
-    """生命周期彩排（M9）：经 drill_run.sh restart-loop 按次数重启目标组件
+    """生命周期彩排：经 drill_run.sh restart-loop 按次数重启目标组件
     （每次等 Pod 回 Ready），随后采集显存与各组件进程数，与跑前
     resource_baseline 比对，超容差即 DrillAbort 终止整轮。restart-loop 动作
     退出码非零时先尽力等待组件回 Ready 恢复现场再终止。"""
@@ -840,7 +841,7 @@ def run_lifecycle_rehearsal(
 
 
 def archive_run_dir(run_dir: Path, argv: list[str]) -> Path:
-    """轮目录归档（M8）：跑完移入数据根 archive/<轮目录名>/，同名轮目录加
+    """轮目录归档：跑完移入数据根 archive/<轮目录名>/，同名轮目录加
     序号后缀避让，并在 archive/registry.jsonl 追加一行用途登记（场景与跑法）。"""
     meta = record.read_run_meta(run_dir)
     archive_root = config.data_root() / "archive"
@@ -1312,7 +1313,7 @@ def run_cut_data_plane(
     )
     # 三段时间线：基线段（数据面连通）、断窗段（规则生效、探测全失败）、
     # 恢复段（resume 后连通），读数追加进同一文件形成连续命中率序列；
-    # 每段结束做命中断言（M3），断言不达即终止整轮，后续段不执行。
+    # 每段结束做命中断言，断言不达即终止整轮，后续段不执行。
     run_fetch_segment(
         run_dir,
         node,
@@ -1383,51 +1384,43 @@ def run_cut_data_plane(
     return verdict, blockers
 
 
-def wait_decision_healthy(timeout_s: int = 90) -> None:
-    """heartbeat 轮前置（D87）：决策 /healthz 必须就绪（重建窗口关闭且无失联
-    节点）。前一轮演练的失联滞回未消时 healthz 返回 503，heartbeat 基线段必然
-    不达；轮询到 200 为止，超时即终止整轮并列出前置原因。"""
-    deadline = time.time() + timeout_s
-    url = f"http://127.0.0.1:{PF_ADMIN_PORT}/healthz"
-    while True:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                if resp.status == 200:
-                    return
-        except (OSError, urllib.error.URLError):
-            pass
-        if time.time() >= deadline:
-            raise DrillAbort(
-                f"heartbeat 前置不满足: 决策 /healthz 在 {timeout_s}s 内未就绪"
-                "（D87：存在失联节点），上一轮演练的失联滞回未消或节点真实失联"
-            )
-        time.sleep(3)
+def seed_heartbeat_blocks(run_dir: Path, node: str) -> str:
+    """heartbeat 轮 seed（D228）：对目标节点存储 Pod 写演练块，返回哈希清单并
+    写进 run_meta 的 seed_hashes（探针读回比对同用），决策负载携带该清单查询
+    hit_depth，节点被摘出调度池时命中回零。"""
+    storage_ip = storage_pod_ip_on_node(node)
+    if not storage_ip:
+        raise DrillAbort(f"节点 {node} 上没有存储 Pod IP")
+    seed = subprocess.run(
+        [
+            str(DRILLLOAD_BIN),
+            "seed",
+            "-target",
+            f"{storage_ip}:9100",
+            "-n",
+            str(SEED_BLOCKS),
+            "-node-id",
+            node,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=dict(os.environ, **drillload_env()),
+    )
+    if seed.returncode != 0:
+        raise DrillAbort(f"seed 写块失败: {seed.stderr.strip()}")
+    hashes = seed.stdout.strip()
+    record.update_run_meta(run_dir, {"seed_hashes": hashes})
+    return hashes
 
 
 def run_cut_heartbeat(
     run_dir: Path, node: str, record_path: Path, start_iso: str
 ) -> tuple[dict, list[str]]:
     blockers: list[str] = []
-    wait_decision_healthy()
+    hashes = seed_heartbeat_blocks(run_dir, node)
 
     hits_path = run_dir / "hits.jsonl"
-    dec_path = run_dir / "decision_hits.jsonl"
-    healthz_load = start_load(
-        [
-            "load",
-            "-mode",
-            "healthz",
-            "-target",
-            f"http://127.0.0.1:{PF_ADMIN_PORT}/healthz",
-            "-out",
-            str(hits_path),
-            "-interval-ms",
-            str(INTERVAL_MS),
-            "-duration-s",
-            str(HEARTBEAT_DURATION_S),
-        ],
-        run_dir / "healthz_load.log",
-    )
     decision_load = start_load(
         [
             "load",
@@ -1436,11 +1429,11 @@ def run_cut_heartbeat(
             "-target",
             f"127.0.0.1:{PF_DEC_PORT}",
             "-hash",
-            "drill-cut",
+            hashes,
             "-out",
-            str(dec_path),
+            str(hits_path),
             "-interval-ms",
-            "1000",
+            str(INTERVAL_MS),
             "-duration-s",
             str(HEARTBEAT_DURATION_S),
         ],
@@ -1454,18 +1447,17 @@ def run_cut_heartbeat(
     rc = drill_run(["resume-data-plane", node], record_path)
     if rc != 0:
         raise DrillAbort(f"resume-data-plane 动作退出码 {rc}")
-    healthz_load.wait(timeout=HEARTBEAT_DURATION_S + 60)
     decision_load.wait(timeout=HEARTBEAT_DURATION_S + 60)
     hits = collect.read_hits(hits_path)
     action_ts = read_action_ts_all(record_path)
     cut_ts = action_ts[0] if action_ts else 0
     cut_index = align_upgrade_index(hits, cut_ts)
     resume_index = align_upgrade_index(hits, action_ts[-1]) if len(action_ts) > 1 else 0
-    # 断窗生效判定一（D228）：healthz 读数按 cut 与 resume 两动作时刻切段，
-    # 基线取 cut 前段，断窗段命中率跌破基线阈值才判故障生效；healthz 读数
-    # 行自带 n_input 与 cached_tokens（成功满命中、失败置零），按 token 加权
-    # 口径与数据面路径同一断言写点。基线与断窗断言任一不达即终止整轮，此时
-    # cut 动作已执行、心跳规则仍在，先尽力恢复现场。
+    # 断窗生效判定一（D228）：决策查询命中读数按 cut 与 resume 两动作时刻切段，
+    # 基线取 cut 前段，断窗段命中率跌破基线阈值才判故障生效；命中读数行自带
+    # n_input 与 cached_tokens（决策查询 hit_depth，节点摘出调度池后归零），
+    # 按 token 加权口径与数据面路径同一断言写点。基线与断窗断言任一不达即终止
+    # 整轮，此时 cut 动作已执行、心跳规则仍在，先尽力恢复现场。
     try:
         baseline_rate = assert_baseline_ready(hits[:cut_index])
         assert_segment_cut_effective(
@@ -1484,6 +1476,13 @@ def run_cut_heartbeat(
         raise DrillAbort(
             f"决策日志无失联打点: disconnected 计数 {counts['disconnected']}，"
             f"故障未生效"
+        )
+    # 恢复闭环判定（D228）：resume 后失联四态从滞回回正常，决策日志必有
+    # node recovered 打点；计数为零说明恢复未在决策侧闭环。
+    if counts["recovered"] < 1:
+        raise DrillAbort(
+            f"决策日志无恢复打点: recovered 计数 {counts['recovered']}，"
+            f"恢复未闭环"
         )
     return verdict, blockers
 
@@ -1504,12 +1503,12 @@ def main(argv: list[str] | None = None) -> int:
         "--stage",
         default=config.DEFAULT_RECHECK_STAGE,
         choices=(config.RECHECK_STAGE_SMOKE, config.RECHECK_STAGE_PROD),
-        help="演练产物分根（M2）：smoke/prod 各落各根，缺省 prod",
+        help="演练产物分根：smoke/prod 各落各根，缺省 prod",
     )
     parser.add_argument(
         "--lifecycle-rehearsal",
         action="store_true",
-        help="生命周期彩排（M9）：跑前采资源快照，主线完成后按次数重启目标组件并回比资源回落，超容差即终止",
+        help="生命周期彩排：跑前采资源快照，主线完成后按次数重启目标组件并回比资源回落，超容差即终止",
     )
     parser.add_argument(
         "--rehearsal-component",
@@ -1551,7 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         if args.lifecycle_rehearsal:
-            # 跑前资源快照（M9）：起跑负载前采集，写 run_meta 的
+            # 跑前资源快照：起跑负载前采集，写 run_meta 的
             # resource_baseline 段，供重启循环后的资源回比。
             record.update_run_meta(
                 run_dir, {"resource_baseline": take_resource_snapshot()}
@@ -1562,9 +1561,8 @@ def main(argv: list[str] | None = None) -> int:
         forwards = [
             ensure_port_forward(PF_GW_PORT, "svc/kvferry-gateway", 9000),
             ensure_port_forward(PF_DEC_PORT, "svc/kvferry-decision", 9200),
-            ensure_port_forward(PF_ADMIN_PORT, "deploy/kvferry-decision", 9201),
         ]
-        # 作废哨兵旁起（M4）：起跑负载前常驻轮询，观测模式，命中退出码 2
+        # 作废哨兵旁起：起跑负载前常驻轮询，观测模式，命中退出码 2
         # 由编排检查点接手。
         start_sentinel(run_dir)
         try:
@@ -1584,13 +1582,13 @@ def main(argv: list[str] | None = None) -> int:
                         else run_cut_data_plane(run_dir, args.node, record_path)
                     )
             except DrillAbort as exc:
-                # 当段即停（M3）：动作失败或命中断言不达，不继续后续编排与
+                # 当段即停：动作失败或命中断言不达，不继续后续编排与
                 # 采集，写 blockers 非零退出。
                 return fail(run_dir, str(exc))
             except Exception as exc:  # noqa: BLE001
                 return fail(run_dir, f"{type(exc).__name__}: {exc}")
 
-            # 哨兵检查点（M4）：主线结束即查哨兵退出码，命中作废条件不再采集。
+            # 哨兵检查点：主线结束即查哨兵退出码，命中作废条件不再采集。
             check_sentinel_once(blockers)
 
             # 采集与对账仍在转发进程存活期内：port-forward 覆盖场景、采集与对账
@@ -1642,7 +1640,7 @@ def main(argv: list[str] | None = None) -> int:
             if blockers:
                 record.update_run_meta(run_dir, {"blockers": blockers})
                 return 1
-            # 生命周期彩排（M9）：blockers 收口后、验收前重启目标组件并回比
+            # 生命周期彩排：blockers 收口后、验收前重启目标组件并回比
             # 资源回落，超容差即终止整轮（不再跑产物验收）；回比在归档前。
             if args.lifecycle_rehearsal:
                 run_lifecycle_rehearsal(
@@ -1652,9 +1650,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.rehearsal_component,
                     args.rehearsal_times,
                 )
-            # 哨兵检查点（M4）：彩排后、验收前再查哨兵退出码。
+            # 哨兵检查点：彩排后、验收前再查哨兵退出码。
             check_sentinel_once(blockers)
-            # 产物验收（M7）：verify 通路收尾自动跑，结论落 run_meta 的
+            # 产物验收：verify 通路收尾自动跑，结论落 run_meta 的
             # acceptance 段，验收不通过写 blockers 整轮非零退出。
             acceptance = accept_drill_run.accept_run(run_dir)
             record.update_run_meta(run_dir, {"acceptance": acceptance})
@@ -1674,7 +1672,7 @@ def main(argv: list[str] | None = None) -> int:
         except DrillAbort as exc:
             return fail(run_dir, str(exc))
     finally:
-        # 跑后清理与归档（M8）：SIGTERM 经 handler 转 SystemExit 也走本通路；
+        # 跑后清理与归档：SIGTERM 经 handler 转 SystemExit 也走本通路；
         # 归档失败只记日志，不掩盖原返回值。
         cleanup_run_artifacts(forwards)
         _CONSOLE_PATH = None

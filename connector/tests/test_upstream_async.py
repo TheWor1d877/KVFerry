@@ -121,6 +121,7 @@ def _worker_connector(
                 kv_connector_extra_config={
                     "block_size": BLOCK_SIZE,
                     "layered_prefill_enabled": False,
+                    "model_identity": "Qwen/Qwen3-1.7B@r20261213",
                 },
             ),
             cache_config=SimpleNamespace(block_size=BLOCK_SIZE),

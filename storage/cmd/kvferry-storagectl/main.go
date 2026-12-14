@@ -19,19 +19,20 @@ import (
 )
 
 const usageText = `用法: kvferry-storagectl <list|get|put|copy|delete|sink|where|stats|verify|ring> [选项]
-  list    --addr <地址> [--token <令牌>] [--ca <证书>] [--prefix <前缀>] [--after <游标>] [--limit <条数>]
-  get     --addr <地址> [--token <令牌>] [--ca <证书>] --hash <块哈希> --out <文件>
-  put     --addr <地址> [--token <令牌>] [--ca <证书>] --hash <块哈希> --file <文件>
-  copy    --hash <块哈希> --from <源地址> --to <目标地址> [--token <令牌>] [--ca <证书>]
-  delete  --addr <地址> [--token <令牌>] [--ca <证书>] (--hash <块哈希> ... | --block <块哈希> ... | --hash-file <文件> | <块哈希> ...)
-  sink    --addr <地址> [--token <令牌>] [--ca <证书>] --hash <块哈希> [--hash <块哈希> ...]
-  where   --hash <块哈希> --addr <地址> [--addr <地址> ...] [--token <令牌>] [--ca <证书>]
+  块标识一律用三段键规范形态 layout-pp.dcp.tp-hash，例如 0123456789abcdef-0.0.0-<64 位哈希>。
+  list    --addr <地址> [--token <令牌>] [--ca <证书>] [--prefix <三段键前缀>] [--after <三段键游标>] [--limit <条数>] [--layout-id <布局>] [--pp-rank <号>] [--dcp-rank <号>] [--tp-rank <号>]
+  get     --addr <地址> [--token <令牌>] [--ca <证书>] --hash <三段键> --out <文件>
+  put     --addr <地址> [--token <令牌>] [--ca <证书>] --hash <三段键> --file <文件>
+  copy    --hash <三段键> --from <源地址> --to <目标地址> [--token <令牌>] [--ca <证书>]
+  delete  --addr <地址> [--token <令牌>] [--ca <证书>] (--hash <三段键> ... | --block <三段键> ... | --hash-file <文件> | <三段键> ...)
+  sink    --addr <地址> [--token <令牌>] [--ca <证书>] --hash <三段键> [--hash <三段键> ...]
+  where   --hash <三段键> --addr <地址> [--addr <地址> ...] [--token <令牌>] [--ca <证书>]
   stats   --addr <地址> [--token <令牌>] [--ca <证书>]
-  verify  --addr <地址> [--token <令牌>] [--ca <证书>] --block <块哈希>
+  verify  --addr <地址> [--token <令牌>] [--ca <证书>] --block <三段键>
   ring    --addr <地址> [--token <令牌>] [--ca <证书>]
 `
 
-// stringList 是可重复参数，收集每次 --hash 或 --addr 的取值（M4）。
+// stringList 是可重复参数，收集每次 --hash 或 --addr 的取值。
 type stringList []string
 
 func (s *stringList) String() string { return strings.Join(*s, ",") }
@@ -90,12 +91,16 @@ func commonFlags(name string, stderr io.Writer) (*flag.FlagSet, *string, *string
 	return fs, addr, token, ca
 }
 
-// runList 调 GET /admin/blocks（D276）。
+// runList 调 GET /admin/blocks（D276）；layout_id 与分片号非零才写入查询参数（D312）。
 func runList(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("list", stderr)
-	prefix := fs.String("prefix", "", "块哈希前缀，按小写十六进制过滤")
-	after := fs.String("after", "", "排他游标，从该哈希之后开始")
+	prefix := fs.String("prefix", "", "三段键前缀，按规范形态逐字符过滤")
+	after := fs.String("after", "", "排他游标，从该三段键之后开始")
 	limit := fs.Int("limit", 0, "返回条数，缺省 1000，上限 10000")
+	layoutID := fs.String("layout-id", "", "布局标识，非空时按布局过滤")
+	ppRank := fs.Uint("pp-rank", 0, "PP 分片号，非零时按该分片过滤")
+	dcpRank := fs.Uint("dcp-rank", 0, "DCP 分片号，非零时按该分片过滤")
+	tpRank := fs.Uint("tp-rank", 0, "TP 分片号，非零时按该分片过滤")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -106,6 +111,18 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	q := url.Values{}
 	q.Set("prefix", *prefix)
 	q.Set("after", *after)
+	if *layoutID != "" {
+		q.Set("layout_id", *layoutID)
+	}
+	if *ppRank != 0 {
+		q.Set("pp_rank", strconv.FormatUint(uint64(*ppRank), 10))
+	}
+	if *dcpRank != 0 {
+		q.Set("dcp_rank", strconv.FormatUint(uint64(*dcpRank), 10))
+	}
+	if *tpRank != 0 {
+		q.Set("tp_rank", strconv.FormatUint(uint64(*tpRank), 10))
+	}
 	set := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "limit" {
@@ -118,10 +135,10 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	return request(http.MethodGet, *addr, *token, *ca, "/admin/blocks?"+q.Encode(), stdout, stderr)
 }
 
-// runGet 调 GET /admin/blocks/{hash}/bytes 并把原始字节写到文件（M4）。
+// runGet 调 GET /admin/blocks/{hash}/bytes 并把原始字节写到文件。
 func runGet(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("get", stderr)
-	hash := fs.String("hash", "", "要导出的块哈希")
+	hash := fs.String("hash", "", "要导出的块三段键规范形态 layout-pp.dcp.tp-hash")
 	out := fs.String("out", "", "输出文件路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -151,13 +168,13 @@ func runGet(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	return writeJSONLine(stdout, stderr, map[string]any{"block_hash": *hash, "bytes": len(body), "out": *out})
+	return writeJSONLine(stdout, stderr, map[string]any{"block_key": *hash, "bytes": len(body), "out": *out})
 }
 
-// runPut 读文件后调 PUT /admin/blocks/{hash}，请求体为原始块字节（M4）。
+// runPut 读文件后调 PUT /admin/blocks/{hash}，请求体为原始块字节。
 func runPut(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("put", stderr)
-	hash := fs.String("hash", "", "要导入的块哈希")
+	hash := fs.String("hash", "", "要导入的块三段键规范形态 layout-pp.dcp.tp-hash")
 	file := fs.String("file", "", "块字节文件路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -182,11 +199,11 @@ func runPut(args []string, stdout, stderr io.Writer) int {
 	return requestBody(http.MethodPut, *addr, *token, *ca, "/admin/blocks/"+url.PathEscape(*hash), data, "application/octet-stream", stdout, stderr)
 }
 
-// runCopy 从源管理面读取块字节后写到目标管理面（M4），等价 get 后 put。
+// runCopy 从源管理面读取块字节后写到目标管理面，等价 get 后 put。
 func runCopy(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("copy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	hash := fs.String("hash", "", "要复制的块哈希")
+	hash := fs.String("hash", "", "要复制的块三段键规范形态 layout-pp.dcp.tp-hash")
 	from := fs.String("from", "", "源管理端点地址")
 	to := fs.String("to", "", "目标管理端点地址")
 	token := fs.String("token", "", "Bearer 令牌，非空时附 Authorization 头")
@@ -218,11 +235,11 @@ func runCopy(args []string, stdout, stderr io.Writer) int {
 	return requestBody(http.MethodPut, *to, *token, *ca, "/admin/blocks/"+url.PathEscape(*hash), data, "application/octet-stream", stdout, stderr)
 }
 
-// runSink 对每个块调 POST /admin/sink?block_hash=（M4）。
+// runSink 对每个块调 POST /admin/sink?block_key=（M4）：服务端只读三段键参数（D312）。
 func runSink(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("sink", stderr)
 	var hashes stringList
-	fs.Var(&hashes, "hash", "要下沉的块哈希，可重复")
+	fs.Var(&hashes, "hash", "要下沉的块三段键规范形态 layout-pp.dcp.tp-hash，可重复")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -237,7 +254,7 @@ func runSink(args []string, stdout, stderr io.Writer) int {
 	code := 0
 	for _, hash := range hashes {
 		q := url.Values{}
-		q.Set("block_hash", hash)
+		q.Set("block_key", hash)
 		if rc := request(http.MethodPost, *addr, *token, *ca, "/admin/sink?"+q.Encode(), stdout, stderr); rc != 0 {
 			code = 1
 		}
@@ -245,21 +262,21 @@ func runSink(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
-// whereItem 是 where 子命令的单节点输出（M4）。
+// whereItem 是 where 子命令的单节点输出（M4、D312）：块标识只给三段键规范形态。
 type whereItem struct {
-	Addr      string `json:"addr"`
-	Layer     string `json:"layer"`
-	BlockHash string `json:"block_hash"`
-	Present   bool   `json:"present"`
-	Status    string `json:"status"`
-	Error     string `json:"error,omitempty"`
+	Addr     string `json:"addr"`
+	Layer    string `json:"layer"`
+	BlockKey string `json:"block_key"`
+	Present  bool   `json:"present"`
+	Status   string `json:"status"`
+	Error    string `json:"error,omitempty"`
 }
 
-// runWhere 逐个查询管理面的角色与块校验状态，打印每层每节点是否存在（M4）。
+// runWhere 逐个查询管理面的角色与块校验状态，打印每层每节点是否存在。
 func runWhere(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("where", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	hash := fs.String("hash", "", "要查询的块哈希")
+	hash := fs.String("hash", "", "要查询的块三段键规范形态 layout-pp.dcp.tp-hash")
 	var addrs stringList
 	fs.Var(&addrs, "addr", "管理端点地址，可重复")
 	token := fs.String("token", "", "Bearer 令牌，非空时附 Authorization 头")
@@ -277,7 +294,7 @@ func runWhere(args []string, stdout, stderr io.Writer) int {
 	}
 	code := 0
 	for _, addr := range addrs {
-		item := whereItem{Addr: addr, Layer: "unknown", BlockHash: *hash}
+		item := whereItem{Addr: addr, Layer: "unknown", BlockKey: *hash}
 		status, body, err := doRaw(http.MethodGet, addr, *token, *ca, "/admin/ring", nil, "")
 		if err != nil {
 			item.Error = err.Error()
@@ -298,7 +315,7 @@ func runWhere(args []string, stdout, stderr io.Writer) int {
 		}
 		if item.Error == "" {
 			q := url.Values{}
-			q.Set("block_hash", *hash)
+			q.Set("block_key", *hash)
 			status, body, err = doRaw(http.MethodGet, addr, *token, *ca, "/admin/verify?"+q.Encode(), nil, "")
 			if err != nil {
 				item.Error = err.Error()
@@ -327,7 +344,7 @@ func runWhere(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
-// runRing 调 GET /admin/ring，输出角色与环参数（M4）。
+// runRing 调 GET /admin/ring，输出角色与环参数。
 func runRing(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("ring", stderr)
 	if err := fs.Parse(args); err != nil {
@@ -340,13 +357,13 @@ func runRing(args []string, stdout, stderr io.Writer) int {
 	return request(http.MethodGet, *addr, *token, *ca, "/admin/ring", stdout, stderr)
 }
 
-// runDelete 调 DELETE /admin/blocks/{hash}（D276），支持多个哈希与哈希文件（M4）。
+// runDelete 调 DELETE /admin/blocks/{hash}（D276），支持多个哈希与哈希文件。
 func runDelete(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("delete", stderr)
 	var hashes, blocks stringList
-	fs.Var(&hashes, "hash", "要释放的块哈希，可重复")
-	fs.Var(&blocks, "block", "要释放的块哈希，兼容旧参数，可重复")
-	hashFile := fs.String("hash-file", "", "每行一个块哈希的文件")
+	fs.Var(&hashes, "hash", "要释放的块三段键规范形态 layout-pp.dcp.tp-hash，可重复")
+	fs.Var(&blocks, "block", "要释放的块三段键规范形态，兼容旧参数名，可重复")
+	hashFile := fs.String("hash-file", "", "每行一个三段键规范形态的文件")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -397,7 +414,7 @@ func runStats(args []string, stdout, stderr io.Writer) int {
 // runVerify 调 GET /admin/verify（D276）。
 func runVerify(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("verify", stderr)
-	block := fs.String("block", "", "要校验的块哈希")
+	block := fs.String("block", "", "要校验的块三段键规范形态 layout-pp.dcp.tp-hash")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -410,7 +427,7 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	q := url.Values{}
-	q.Set("block_hash", *block)
+	q.Set("block_key", *block)
 	return request(http.MethodGet, *addr, *token, *ca, "/admin/verify?"+q.Encode(), stdout, stderr)
 }
 
@@ -420,7 +437,7 @@ func request(method, addr, token, caFile, path string, stdout, stderr io.Writer)
 	return requestBody(method, addr, token, caFile, path, nil, "", stdout, stderr)
 }
 
-// requestBody 发出带可选请求体的管理请求并把成功响应体写到 stdout（M4）。
+// requestBody 发出带可选请求体的管理请求并把成功响应体写到 stdout。
 func requestBody(method, addr, token, caFile, path string, body []byte, contentType string, stdout, stderr io.Writer) int {
 	code, respBody, err := doRaw(method, addr, token, caFile, path, body, contentType)
 	if err != nil {
@@ -442,7 +459,7 @@ func requestBody(method, addr, token, caFile, path string, body []byte, contentT
 	return 0
 }
 
-// doRaw 发出管理请求并返回状态码与响应体（M4）；传输错误原样返回。
+// doRaw 发出管理请求并返回状态码与响应体；传输错误原样返回。
 func doRaw(method, addr, token, caFile, path string, body []byte, contentType string) (int, []byte, error) {
 	client, scheme, err := adminClient(caFile)
 	if err != nil {
@@ -474,7 +491,7 @@ func doRaw(method, addr, token, caFile, path string, body []byte, contentType st
 	return resp.StatusCode, respBody, nil
 }
 
-// writeJSONLine 把单条结果按 JSON 行写到 stdout（M4）。
+// writeJSONLine 把单条结果按 JSON 行写到 stdout。
 func writeJSONLine(stdout, stderr io.Writer, v any) int {
 	if err := json.NewEncoder(stdout).Encode(v); err != nil {
 		fmt.Fprintln(stderr, err)

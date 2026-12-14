@@ -5,7 +5,24 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 )
+
+// ak 构造测试三段键（D312）：布局取固定值，分片取零，块哈希取标签；仲裁算例
+// 只需按键区分前缀链与命中块，不依赖具体布局。
+func ak(label string) index.Key {
+	return index.Key{LayoutID: "0123456789abcdef", BlockHash: label}
+}
+
+// aks 按标签顺序构造三段键链（D312），供前缀链输入。
+func aks(labels ...string) []index.Key {
+	out := make([]index.Key, 0, len(labels))
+	for _, label := range labels {
+		out = append(out, ak(label))
+	}
+	return out
+}
 
 // pathRow 是 T1 路径行的表值：稳态带宽（字节/秒）、固定开销（秒）与最小档
 // 字节数、p25 直测耗时（秒）（D27）。
@@ -124,8 +141,8 @@ func TestDecideBillsRDMAPathRow(t *testing.T) {
 	f.t1[PathRDMAHBM] = pathRow{bw: 2e9, fixed: 5e-4}
 	a := New(f)
 	d := a.Decide(Input{
-		PrefixHashes:  []string{"r"},
-		Blocks:        []HitBlock{{Hash: "r", Bytes: 640000000, Replicas: []Replica{{Layer: PathRDMAHBM, Node: "node-2"}}}},
+		PrefixKeys:    aks("r"),
+		Blocks:        []HitBlock{{Key: ak("r"), Bytes: 640000000, Replicas: []Replica{{Layer: PathRDMAHBM, Node: "node-2"}}}},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
 		BytesPerToken: 1000,
@@ -146,7 +163,7 @@ func TestDecideBillsRDMAPathRow(t *testing.T) {
 func TestDecideFormNotChunkedOutputsNotRetrievable(t *testing.T) {
 	f := newFake()
 	a := New(f)
-	d := a.Decide(Input{FormChunked: false, Snapshot: baseSnap(), PrefixHashes: []string{"h1"}})
+	d := a.Decide(Input{FormChunked: false, Snapshot: baseSnap(), PrefixKeys: aks("h1")})
 	if d.Action != ActionNotRetrievable {
 		t.Errorf("action = %v, want 不可取回", d.Action)
 	}
@@ -167,10 +184,10 @@ func TestDecideFormNotChunkedOutputsNotRetrievable(t *testing.T) {
 func TestDecideSingleLayerMatchesWholeSegment(t *testing.T) {
 	a := New(newFake())
 	d := a.Decide(Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -195,8 +212,8 @@ func TestDecideSingleLayerMatchesWholeSegment(t *testing.T) {
 	if len(d.Layers) != 1 || d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" {
 		t.Fatalf("layers = %+v, want dram/node-1", d.Layers)
 	}
-	if len(d.Layers[0].Hashes) != 2 || d.Layers[0].Hashes[0] != "h1" || d.Layers[0].Hashes[1] != "h2" {
-		t.Errorf("hashes = %v, want prefix order [h1 h2]", d.Layers[0].Hashes)
+	if len(d.Layers[0].Keys) != 2 || d.Layers[0].Keys[0] != ak("h1") || d.Layers[0].Keys[1] != ak("h2") {
+		t.Errorf("hashes = %v, want prefix order [h1 h2]", d.Layers[0].Keys)
 	}
 }
 
@@ -210,10 +227,10 @@ func TestDecideLayeredMixedAcrossNodes(t *testing.T) {
 	f.tokenTime = 2e-4
 	a := New(f)
 	d := a.Decide(Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 640000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 320000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}},
+			{Key: ak("h1"), Bytes: 640000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 320000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -231,10 +248,10 @@ func TestDecideLayeredMixedAcrossNodes(t *testing.T) {
 	if len(d.Layers) != 2 {
 		t.Fatalf("layers = %+v, want two groups", d.Layers)
 	}
-	if d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" || len(d.Layers[0].Hashes) != 1 || d.Layers[0].Hashes[0] != "h1" {
+	if d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" || len(d.Layers[0].Keys) != 1 || d.Layers[0].Keys[0] != ak("h1") {
 		t.Errorf("layer[0] = %+v, want dram/node-1/[h1]", d.Layers[0])
 	}
-	if d.Layers[1].Layer != PathTCPRemote || d.Layers[1].Node != "node-2" || len(d.Layers[1].Hashes) != 1 || d.Layers[1].Hashes[0] != "h2" {
+	if d.Layers[1].Layer != PathTCPRemote || d.Layers[1].Node != "node-2" || len(d.Layers[1].Keys) != 1 || d.Layers[1].Keys[0] != ak("h2") {
 		t.Errorf("layer[1] = %+v, want tcp-remote/node-2/[h2]", d.Layers[1])
 	}
 }
@@ -248,9 +265,9 @@ func TestDecideReplicaPicksMinCostLayer(t *testing.T) {
 	f.tokenTime = 1e-5
 	a := New(f)
 	d := a.Decide(Input{
-		PrefixHashes: []string{"x"},
+		PrefixKeys: aks("x"),
 		Blocks: []HitBlock{
-			{Hash: "x", Bytes: 64000000, Replicas: []Replica{
+			{Key: ak("x"), Bytes: 64000000, Replicas: []Replica{
 				{Layer: PathNVMeStaged, Node: "node-1"},
 				{Layer: PathNVMeDirect, Node: "node-1"},
 			}},
@@ -277,9 +294,9 @@ func TestDecideSameCostReplicaKeepsFirstNode(t *testing.T) {
 	f.tokenTime = 1e-5
 	a := New(f)
 	d := a.Decide(Input{
-		PrefixHashes: []string{"y"},
+		PrefixKeys: aks("y"),
 		Blocks: []HitBlock{
-			{Hash: "y", Bytes: 64000000, Replicas: []Replica{
+			{Key: ak("y"), Bytes: 64000000, Replicas: []Replica{
 				{Layer: PathDRAM, Node: "node-2"},
 				{Layer: PathDRAM, Node: "node-1"},
 			}},
@@ -303,9 +320,9 @@ func TestDecideSkipsReplicaWithMissingRow(t *testing.T) {
 	f.tokenTime = 1e-5
 	a := New(f)
 	d := a.Decide(Input{
-		PrefixHashes: []string{"z"},
+		PrefixKeys: aks("z"),
 		Blocks: []HitBlock{
-			{Hash: "z", Bytes: 64000000, Replicas: []Replica{
+			{Key: ak("z"), Bytes: 64000000, Replicas: []Replica{
 				{Layer: PathTCPRemote, Node: "node-2"},
 				{Layer: PathDRAM, Node: "node-1"},
 			}},
@@ -327,9 +344,9 @@ func TestDecideSkipsReplicaWithMissingRow(t *testing.T) {
 func TestDecideAllRowsMissingFallsBack(t *testing.T) {
 	a := New(newFake())
 	d := a.Decide(Input{
-		PrefixHashes: []string{"w"},
+		PrefixKeys: aks("w"),
 		Blocks: []HitBlock{
-			{Hash: "w", Bytes: 64000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}},
+			{Key: ak("w"), Bytes: 64000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -353,10 +370,10 @@ func TestDecideHysteresisKeepsWithinBand(t *testing.T) {
 	f := newFake()
 	a := New(f)
 	in := Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -378,10 +395,10 @@ func TestDecideHysteresisFlipsOutsideBand(t *testing.T) {
 	f := newFake()
 	a := New(f)
 	in := Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -406,17 +423,17 @@ func TestDecideHysteresisFirstBareCompare(t *testing.T) {
 	f := newFake()
 	a := New(f)
 	blocks := func(hash string) []HitBlock {
-		return []HitBlock{{Hash: hash, Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}}
+		return []HitBlock{{Key: ak(hash), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}}
 	}
 	recompute := func(target float64) float64 { return target / (512000.0 * 1.5) }
 	// 重算 0.6 小于取回 0.8101，裸比较输出重算。
 	f.tokenTime = recompute(0.6)
-	if d := a.Decide(Input{PrefixHashes: []string{"p1"}, Blocks: blocks("p1"), Snapshot: baseSnap(), FormChunked: true, BytesPerToken: 1000}); d.Action != ActionRecompute {
+	if d := a.Decide(Input{PrefixKeys: aks("p1"), Blocks: blocks("p1"), Snapshot: baseSnap(), FormChunked: true, BytesPerToken: 1000}); d.Action != ActionRecompute {
 		t.Errorf("action = %v, want 重算", d.Action)
 	}
 	// 重算 2.4 大于取回 0.8101，裸比较输出取回。
 	f.tokenTime = recompute(2.4)
-	if d := a.Decide(Input{PrefixHashes: []string{"p2"}, Blocks: blocks("p2"), Snapshot: baseSnap(), FormChunked: true, BytesPerToken: 1000}); d.Action != ActionRetrieve {
+	if d := a.Decide(Input{PrefixKeys: aks("p2"), Blocks: blocks("p2"), Snapshot: baseSnap(), FormChunked: true, BytesPerToken: 1000}); d.Action != ActionRetrieve {
 		t.Errorf("action = %v, want 取回", d.Action)
 	}
 }
@@ -442,7 +459,7 @@ func TestDecideConcurrentSamePrefixStable(t *testing.T) {
 		go func(hash string) {
 			defer wg.Done()
 			in := Input{
-				PrefixHashes:  []string{hash},
+				PrefixKeys:    aks(hash),
 				Snapshot:      Snapshot{QueueDelaySec: 0, InflightRatio: 0.2, DecodeBatch: 8, PrefillTokens: 1024, InflightBlocks: 4},
 				FormChunked:   true,
 				BytesPerToken: 1000,
@@ -450,10 +467,10 @@ func TestDecideConcurrentSamePrefixStable(t *testing.T) {
 			var want Action
 			if hash == "p1" {
 				want = ActionRetrieve
-				in.Blocks = []HitBlock{{Hash: hash, Bytes: 736000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}}
+				in.Blocks = []HitBlock{{Key: ak(hash), Bytes: 736000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}}
 			} else {
 				want = ActionRecompute
-				in.Blocks = []HitBlock{{Hash: hash, Bytes: 128000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}}}
+				in.Blocks = []HitBlock{{Key: ak(hash), Bytes: 128000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}}}
 			}
 			if d := a.Decide(in); d.Action != want {
 				t.Errorf("prefix %s action = %v, want %v", hash, d.Action, want)
@@ -522,8 +539,8 @@ func (g *fakeGear) GearOf(replicaID string) GearReading {
 // 1e9 × 0.8 × 0.8 = 6.4e8，字节项 128e6 ÷ 6.4e8 = 0.2。
 func gearInput(replicaID string) Input {
 	return Input{
-		PrefixHashes:  []string{"g"},
-		Blocks:        []HitBlock{{Hash: "g", Bytes: 128000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		PrefixKeys:    aks("g"),
+		Blocks:        []HitBlock{{Key: ak("g"), Bytes: 128000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
 		BytesPerToken: 1000,
@@ -691,10 +708,10 @@ func TestEnumerateRetrieveMatchesDecideShape(t *testing.T) {
 	a := New(newFake(), WithGearSource(g))
 	a.nowMs = func() int64 { return 42000 } // 固定决策时刻：期限同值可精确对比（R54）
 	in := Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 1e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}},
-			{Hash: "h2", Bytes: 2e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}},
+			{Key: ak("h1"), Bytes: 1e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}},
+			{Key: ak("h2"), Bytes: 2e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -722,13 +739,13 @@ func TestEnumerateRetrieveMatchesDecideShape(t *testing.T) {
 	}
 	for i, want := range normal.Layers {
 		got := enum.Layers[i]
-		if got.Layer != want.Layer || got.Node != want.Node || len(got.Hashes) != len(want.Hashes) {
+		if got.Layer != want.Layer || got.Node != want.Node || len(got.Keys) != len(want.Keys) {
 			t.Errorf("enum group %d = %+v, want %+v", i, got, want)
 			continue
 		}
-		for j, h := range want.Hashes {
-			if got.Hashes[j] != h {
-				t.Errorf("enum group %d hash %d = %s, want %s", i, j, got.Hashes[j], h)
+		for j, h := range want.Keys {
+			if got.Keys[j] != h {
+				t.Errorf("enum group %d hash %d = %s, want %s", i, j, got.Keys[j], h)
 			}
 		}
 	}
@@ -747,10 +764,10 @@ func TestEnumerateRetrieveNotRetrievableCases(t *testing.T) {
 	f := newFake()
 	a := New(f)
 	in := Input{
-		PrefixHashes: []string{"h1"},
-		Blocks:       []HitBlock{{Hash: "h1", Bytes: 1e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}}},
-		Snapshot:     baseSnap(),
-		FormChunked:  false,
+		PrefixKeys:  aks("h1"),
+		Blocks:      []HitBlock{{Key: ak("h1"), Bytes: 1e6, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-a"}}}},
+		Snapshot:    baseSnap(),
+		FormChunked: false,
 	}
 	d, ok := a.EnumerateRetrieve(in)
 	if ok || d.Action != ActionNotRetrievable || d.Layers != nil {
@@ -761,7 +778,7 @@ func TestEnumerateRetrieveNotRetrievableCases(t *testing.T) {
 	}
 
 	in.FormChunked = true
-	in.Blocks = []HitBlock{{Hash: "h1", Bytes: 1e6, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}}}
+	in.Blocks = []HitBlock{{Key: ak("h1"), Bytes: 1e6, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}}}
 	d, ok = a.EnumerateRetrieve(in)
 	if ok || d.Action != ActionNotRetrievable || d.Layers != nil {
 		t.Errorf("all rows missing = (%+v, %v), want bare not-retrievable unlisted", d, ok)
@@ -778,11 +795,11 @@ func TestEnumerateRetrieveNotRetrievableCases(t *testing.T) {
 func TestRetrieveCostTruncatesAtMissingRow(t *testing.T) {
 	a := New(newFake())
 	in := Input{
-		PrefixHashes: []string{"h1", "h2", "h3"},
+		PrefixKeys: aks("h1", "h2", "h3"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 640000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
-			{Hash: "h3", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h1"), Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 640000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+			{Key: ak("h3"), Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
 		},
 		Snapshot:    baseSnap(),
 		FormChunked: true,
@@ -798,7 +815,7 @@ func TestRetrieveCostTruncatesAtMissingRow(t *testing.T) {
 	if !almostEq(total, want) {
 		t.Errorf("totalSec = %v, want %v", total, want)
 	}
-	if len(groups) != 1 || groups[0].Node != "node-1" || len(groups[0].Hashes) != 1 || groups[0].Hashes[0] != "h1" {
+	if len(groups) != 1 || groups[0].Node != "node-1" || len(groups[0].Keys) != 1 || groups[0].Keys[0] != ak("h1") {
 		t.Errorf("groups = %+v, want 仅 node-1 的 h1", groups)
 	}
 }
@@ -813,9 +830,9 @@ func TestRetrieveCostUsesMinBlockDirectTime(t *testing.T) {
 	f.t1[PathNVMeDirect] = pathRow{bw: 5e8, fixed: 2e-4, minBytes: 8000000, minSec: 3e-3}
 	a := New(f)
 	in := Input{
-		PrefixHashes: []string{"h1"},
+		PrefixKeys: aks("h1"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 4000000, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-1"}}},
+			{Key: ak("h1"), Bytes: 4000000, Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-1"}}},
 		},
 		Snapshot:    baseSnap(),
 		FormChunked: true,
@@ -835,9 +852,9 @@ func TestRetrieveCostUsesMinBlockDirectTime(t *testing.T) {
 func TestRetrieveCostAllMissingRowsInfeasible(t *testing.T) {
 	a := New(newFake())
 	in := Input{
-		PrefixHashes: []string{"h1"},
+		PrefixKeys: aks("h1"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 640000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+			{Key: ak("h1"), Bytes: 640000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
 		},
 		Snapshot:    baseSnap(),
 		FormChunked: true,
@@ -859,10 +876,10 @@ func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	a := newDeadlineArbiter(t, newFake())
 	a.nowMs = func() int64 { return 100000 }
 	in := Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+			{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -874,7 +891,7 @@ func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	}
 	blocks := 0
 	for _, g := range d.Layers {
-		blocks += len(g.Hashes)
+		blocks += len(g.Keys)
 	}
 	if blocks != 1 {
 		t.Errorf("enumerated blocks = %d, want 1", blocks)
@@ -896,10 +913,10 @@ func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 	a := New(newFake())
 	in := Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+			{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
 		},
 		Snapshot:      baseSnap(),
 		FormChunked:   true,
@@ -914,7 +931,7 @@ func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 	}
 	blocks := 0
 	for _, g := range d.Layers {
-		blocks += len(g.Hashes)
+		blocks += len(g.Keys)
 	}
 	if blocks != 1 {
 		t.Errorf("layers blocks = %d, want 1", blocks)
@@ -932,8 +949,8 @@ func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 func TestDecideInflightRateShrinksEffectiveBandwidth(t *testing.T) {
 	in := func(hash string) Input {
 		return Input{
-			PrefixHashes:  []string{hash},
-			Blocks:        []HitBlock{{Hash: hash, Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+			PrefixKeys:    aks(hash),
+			Blocks:        []HitBlock{{Key: ak(hash), Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
 			Snapshot:      Snapshot{QueueDelaySec: 0.01},
 			FormChunked:   true,
 			BytesPerToken: 1000,
@@ -971,8 +988,8 @@ func TestDecideInflightQueueNoEstimateFallback(t *testing.T) {
 	a := New(newFake())
 	a.nowMs = func() int64 { return 100000 }
 	in := Input{
-		PrefixHashes:       []string{"h"},
-		Blocks:             []HitBlock{{Hash: "h", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		PrefixKeys:         aks("h"),
+		Blocks:             []HitBlock{{Key: ak("h"), Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
 		Snapshot:           Snapshot{QueueDelaySec: 0.01, QueueLength: 4},
 		FormChunked:        true,
 		BytesPerToken:      1000,
@@ -996,8 +1013,8 @@ func TestDecideInflightRatioClampedToCap(t *testing.T) {
 	a := New(newFake())
 	a.nowMs = func() int64 { return 100000 }
 	in := Input{
-		PrefixHashes:       []string{"h"},
-		Blocks:             []HitBlock{{Hash: "h", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		PrefixKeys:         aks("h"),
+		Blocks:             []HitBlock{{Key: ak("h"), Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
 		Snapshot:           Snapshot{QueueDelaySec: 0.01},
 		FormChunked:        true,
 		BytesPerToken:      1000,
@@ -1022,8 +1039,8 @@ func TestDecideInflightRatioClampedToCap(t *testing.T) {
 // 取回 = 0.01 + 1e-4 + 640000000 ÷ 6.4e8 = 1.0101。
 func TestDecideInflightRateZeroKeepsSnapshotRatio(t *testing.T) {
 	in := Input{
-		PrefixHashes:  []string{"h"},
-		Blocks:        []HitBlock{{Hash: "h", Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		PrefixKeys:    aks("h"),
+		Blocks:        []HitBlock{{Key: ak("h"), Bytes: 640000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
 		Snapshot:      Snapshot{QueueDelaySec: 0.01, InflightRatio: 0.2},
 		FormChunked:   true,
 		BytesPerToken: 1000,
@@ -1044,10 +1061,10 @@ func TestDecideInflightRateZeroKeepsSnapshotRatio(t *testing.T) {
 func TestEnumerateRetrieveAppliesInflightRate(t *testing.T) {
 	in := func() Input {
 		return Input{
-			PrefixHashes: []string{"h1", "h2"},
+			PrefixKeys: aks("h1", "h2"),
 			Blocks: []HitBlock{
-				{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-				{Hash: "h2", Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
+				{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+				{Key: ak("h2"), Bytes: 512000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-x"}}},
 			},
 			Snapshot:      Snapshot{QueueDelaySec: 0.01},
 			FormChunked:   true,

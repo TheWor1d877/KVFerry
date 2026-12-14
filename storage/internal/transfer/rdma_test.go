@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 )
 
@@ -93,14 +94,14 @@ func TestRDMAAssemblyStagesViaRegistrar(t *testing.T) {
 		Registrar:  verbs,
 	})
 	data := make([]byte, 40)
-	region, err := lru.Stage("hash-a", data)
+	region, err := lru.Stage(blocktest.Key("hash-a"), data)
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	if region.Addr == 0 || region.RKey == 0 {
 		t.Fatalf("stage region = %+v, want non-zero addr and rkey", region)
 	}
-	if got, ok := lru.Region("hash-a"); !ok || got.Addr != region.Addr || got.RKey != region.RKey {
+	if got, ok := lru.Region(blocktest.Key("hash-a")); !ok || got.Addr != region.Addr || got.RKey != region.RKey {
 		t.Fatalf("cached region = %+v ok=%v, want %+v", got, ok, region)
 	}
 }
@@ -116,11 +117,11 @@ func TestRDMAStagingRegistersBlockOnce(t *testing.T) {
 		Registrar:  verbs,
 	})
 	data := make([]byte, 40)
-	first, err := lru.Stage("hash-a", data)
+	first, err := lru.Stage(blocktest.Key("hash-a"), data)
 	if err != nil {
 		t.Fatalf("stage first: %v", err)
 	}
-	second, err := lru.Stage("hash-a", data)
+	second, err := lru.Stage(blocktest.Key("hash-a"), data)
 	if err != nil {
 		t.Fatalf("stage second: %v", err)
 	}
@@ -147,22 +148,22 @@ func TestRDMAStagingReplyCarriesSourceCRC(t *testing.T) {
 	for i := range data {
 		data[i] = byte(0x5A + i)
 	}
-	if _, err := lru.Stage("hash-a", data); err != nil {
+	if _, err := lru.Stage(blocktest.Key("hash-a"), data); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	want := crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
-	got, ok := lru.StagingCRC("hash-a")
+	got, ok := lru.StagingCRC(blocktest.Key("hash-a"))
 	if !ok || got != want {
 		t.Fatalf("staging crc = %d ok=%v, want %d", got, ok, want)
 	}
-	if _, err := lru.Stage("hash-a", data); err != nil {
+	if _, err := lru.Stage(blocktest.Key("hash-a"), data); err != nil {
 		t.Fatalf("stage second: %v", err)
 	}
-	if again, ok := lru.StagingCRC("hash-a"); !ok || again != want {
+	if again, ok := lru.StagingCRC(blocktest.Key("hash-a")); !ok || again != want {
 		t.Fatalf("staging crc after restage = %d ok=%v, want %d", again, ok, want)
 	}
 	// 未暂存的块不回 CRC。
-	if _, ok := lru.StagingCRC("hash-b"); ok {
+	if _, ok := lru.StagingCRC(blocktest.Key("hash-b")); ok {
 		t.Fatal("unstaged block must not carry a staging crc")
 	}
 }
@@ -181,7 +182,7 @@ func TestRDMAStagingReleasesRegionOnSweep(t *testing.T) {
 		Clock:      func() time.Time { return now },
 	})
 	data := make([]byte, 40)
-	if _, err := lru.Stage("hash-a", data); err != nil {
+	if _, err := lru.Stage(blocktest.Key("hash-a"), data); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	now = now.Add(9 * time.Second)
@@ -190,13 +191,13 @@ func TestRDMAStagingReleasesRegionOnSweep(t *testing.T) {
 	}
 	now = now.Add(2 * time.Second)
 	released := lru.SweepStaging()
-	if len(released) != 1 || released[0] != "hash-a" {
+	if len(released) != 1 || released[0] != blocktest.Key("hash-a") {
 		t.Fatalf("released = %v, want [hash-a]", released)
 	}
-	if _, ok := lru.StagingCRC("hash-a"); ok {
+	if _, ok := lru.StagingCRC(blocktest.Key("hash-a")); ok {
 		t.Fatal("released staging entry must not carry a crc")
 	}
-	if rc := lru.RefCount("hash-a"); rc != 0 {
+	if rc := lru.RefCount(blocktest.Key("hash-a")); rc != 0 {
 		t.Fatalf("refcount after expiry = %d, want 0", rc)
 	}
 	if bytes_, blocks, _ := lru.StagingStats(); bytes_ != 0 || blocks != 0 {
@@ -207,8 +208,8 @@ func TestRDMAStagingReleasesRegionOnSweep(t *testing.T) {
 	}
 }
 
-// TestQPParamsFrameRoundTrip 覆盖 40 字节 QP 参数帧往返（D184、D239）：六项
-// 字段按定长布局大端编码后逐项还原，帧长恒为 40 字节。
+// TestQPParamsFrameRoundTrip 覆盖 44 字节 QP 参数帧往返（D184、D239）：七项
+// 字段按定长布局大端编码后逐项还原，帧长恒为 44 字节。
 func TestQPParamsFrameRoundTrip(t *testing.T) {
 	p := qpParams{
 		GIDIndex: 7,
@@ -217,6 +218,7 @@ func TestQPParamsFrameRoundTrip(t *testing.T) {
 		PSN:      0xABCDEF,
 		RKey:     0x55AA55AA,
 		Addr:     0x1122334455667788,
+		PathMTU:  3,
 	}
 	b := encodeQPParams(p)
 	if len(b) != qpParamsFrameSize {
@@ -231,58 +233,75 @@ func TestQPParamsFrameRoundTrip(t *testing.T) {
 	}
 }
 
-// TestQPParamsFrameRejectsWrongLength 覆盖帧长校验：长度不是 40 字节按解码
+// TestQPParamsFrameRejectsWrongLength 覆盖帧长校验：长度不是 44 字节按解码
 // 失败返回，不产出参数。
 func TestQPParamsFrameRejectsWrongLength(t *testing.T) {
-	for _, n := range []int{0, 39, 41, 80} {
+	for _, n := range []int{0, 43, 45, 80} {
 		if _, err := decodeQPParams(make([]byte, n)); err == nil {
 			t.Errorf("decode %d bytes must fail", n)
 		}
 	}
 }
 
-// TestReadSegmentsDoubleBound 覆盖段长双重约束（D185、R140）：阈值内单段读完；
-// 超阈值按 QP 数均分；均分超过单 WR 载荷上限 2 GiB 时按上限继续拆段；阈值内
-// 但超过上限同样按上限拆段；余数并入末段；QP 数不足 1 按单 QP 兜底。
-func TestReadSegmentsDoubleBound(t *testing.T) {
-	giB := int64(1) << 30
-	cases := []struct {
-		name      string
-		total     int64
-		qpCount   int
-		threshold int64
-		wantLens  []int64
-	}{
-		{"single within threshold", 1 << 20, 4, 64 << 20, []int64{1 << 20}},
-		{"striped evenly", 100 << 20, 4, 64 << 20, []int64{25 << 20, 25 << 20, 25 << 20, 25 << 20}},
-		{"stripe capped by wr limit", 5 * giB, 4, 64 << 20, []int64{1280 << 20, 1280 << 20, 1280 << 20, 1280 << 20}},
-		{"even split capped repeatedly", 10 * giB, 2, 64 << 20, []int64{2 * giB, 2 * giB, 2 * giB, 2 * giB, 2 * giB}},
-		{"within threshold over wr limit", 3 * giB, 1, 4 * giB, []int64{2 * giB, 1 * giB}},
-		{"remainder lands on last segment", 100<<20 + 7, 4, 64 << 20,
-			[]int64{26214402, 26214402, 26214402, 26214401}},
-		{"qp count below one falls back to single", 100 << 20, 0, 64 << 20, []int64{100 << 20}},
-		{"non positive total yields no segment", 0, 4, 64 << 20, nil},
+// TestEffectivePathMTU 覆盖两端 path MTU 取小（D185）：编码较小者胜出，
+// 非法编码回落到本端。
+func TestEffectivePathMTU(t *testing.T) {
+	cases := []struct{ local, peer, want uint32 }{
+		{3, 3, 3},
+		{3, 5, 3},
+		{5, 2, 2},
+		{3, 0, 3},
+		{0, 2, 2},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := readSegments(tc.total, tc.qpCount, tc.threshold, maxWRPayloadBytes)
-			if len(got) != len(tc.wantLens) {
-				t.Fatalf("segments = %v, want %v", got, tc.wantLens)
-			}
-			var sum int64
-			for i, n := range got {
-				if i < len(tc.wantLens) && n != tc.wantLens[i] {
-					t.Fatalf("segment %d = %d, want %d", i, n, tc.wantLens[i])
-				}
-				if n > maxWRPayloadBytes {
-					t.Fatalf("segment %d = %d exceeds wr payload limit %d", i, n, maxWRPayloadBytes)
-				}
-				sum += n
-			}
-			if sum != tc.total {
-				t.Fatalf("segment sum = %d, want total %d", sum, tc.total)
-			}
-		})
+	for _, c := range cases {
+		if got := effectivePathMTU(c.local, c.peer); got != c.want {
+			t.Errorf("effectivePathMTU(%d,%d) = %d, want %d", c.local, c.peer, got, c.want)
+		}
+	}
+}
+
+// TestExchangePreambleRoundTrip 覆盖交换前导编解码（D184）：魔数与 QP 数按大端
+// 定长编码，帧长恒为前导长度。
+func TestExchangePreambleRoundTrip(t *testing.T) {
+	for _, qpCount := range []int{0, 1, 4, 1024} {
+		b := encodeExchangePreamble(qpCount)
+		if len(b) != exchangePreambleSize {
+			t.Fatalf("preamble size = %d, want %d", len(b), exchangePreambleSize)
+		}
+		got, err := decodeExchangePreamble(b)
+		if err != nil {
+			t.Fatalf("decode preamble: %v", err)
+		}
+		if got != qpCount {
+			t.Fatalf("decoded qp count = %d, want %d", got, qpCount)
+		}
+	}
+}
+
+// TestExchangePreambleRejectsBadMagic 覆盖前导校验：魔数不符或长度不对按解码
+// 失败返回。
+func TestExchangePreambleRejectsBadMagic(t *testing.T) {
+	b := encodeExchangePreamble(2)
+	b[0] ^= 0xff
+	if _, err := decodeExchangePreamble(b); err == nil {
+		t.Fatal("decode must fail on mismatched magic")
+	}
+	if _, err := decodeExchangePreamble(make([]byte, exchangePreambleSize-1)); err == nil {
+		t.Fatal("decode must fail on wrong length")
+	}
+}
+
+// TestMatchExchangeMagic 覆盖 peek 判定（D184）：前 4 字节等于交换魔数才命中，
+// 数据帧魔数 KVF1 不命中。
+func TestMatchExchangeMagic(t *testing.T) {
+	if !matchExchangeMagic(encodeExchangePreamble(1)) {
+		t.Fatal("exchange preamble must match")
+	}
+	if matchExchangeMagic([]byte{0x4b, 0x56, 0x46, 0x31}) {
+		t.Fatal("data frame magic must not match")
+	}
+	if matchExchangeMagic([]byte{0x4b}) {
+		t.Fatal("short head must not match")
 	}
 }
 
@@ -301,9 +320,9 @@ func TestVerbsConfigWithDefaults(t *testing.T) {
 		t.Fatalf("queue defaults = qp %d cq %d poll %d, want %d/%d/%d",
 			cfg.QPCount, cfg.CQDepth, cfg.PollBatch, defaultQPCount, defaultCQDepth, defaultPollBatch)
 	}
-	if cfg.StripeThreshold != defaultStripeThresholdBytes || cfg.MaxWRPayload != maxWRPayloadBytes {
-		t.Fatalf("segment defaults = threshold %d payload %d, want %d/%d",
-			cfg.StripeThreshold, cfg.MaxWRPayload, defaultStripeThresholdBytes, maxWRPayloadBytes)
+	if cfg.StripeThreshold != defaultStripeThresholdBytes {
+		t.Fatalf("stripe threshold default = %d, want %d",
+			cfg.StripeThreshold, defaultStripeThresholdBytes)
 	}
 	if cfg.ReleaseGrace != defaultReleaseGrace {
 		t.Fatalf("release grace = %v, want %v", cfg.ReleaseGrace, defaultReleaseGrace)

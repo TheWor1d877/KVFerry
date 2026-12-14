@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,14 +26,23 @@ capacity_bytes: 1073741824
 engine_endpoint: "localhost:9300"
 `
 
-// fullRequired 是合法本地角色配置：用入口地址下沉与回源，不建环（D281）。
-const fullRequired = baseRequired + `
+// fullRequiredNoAuth 是合法本地角色配置：用入口地址下沉与回源，不建环（D281），
+// 不写鉴权键，供鉴权默认值与 token 装配用例自行追加。
+const fullRequiredNoAuth = baseRequired + `
 role: local
 remote_entry:
   - "127.0.0.1:9100"
 `
 
-// remoteRequired 是合法远端角色配置：members 含本机，副本数与最少确认数在范围内。
+// fullRequired 在本地角色配置上带一条静态 token：鉴权缺省开启（D316），
+// 不关心鉴权的用例用它作为合法配置。
+const fullRequired = fullRequiredNoAuth + `
+auth_tokens:
+  - test-token
+`
+
+// remoteRequired 是合法远端角色配置：members 含本机，副本数与最少确认数在
+// 范围内，带一条静态 token 满足缺省鉴权。
 const remoteRequired = baseRequired + `
 role: remote
 members:
@@ -42,6 +50,8 @@ members:
   - "node-2:9100"
 replication_factor: 2
 min_ack: 1
+auth_tokens:
+  - test-token
 `
 
 func TestDefaults(t *testing.T) {
@@ -135,6 +145,15 @@ func TestDefaults(t *testing.T) {
 	if cfg.RDMAHBMPoolMIB != DefaultRDMAHBMPoolMIB {
 		t.Errorf("rdma_hbm_pool_mib = %d, want %d", cfg.RDMAHBMPoolMIB, DefaultRDMAHBMPoolMIB)
 	}
+	if cfg.RDMADevice != "" {
+		t.Errorf("rdma_device = %q, want empty (first device)", cfg.RDMADevice)
+	}
+	if cfg.RDMAPortNum != DefaultRDMAPortNum {
+		t.Errorf("rdma_port_num = %d, want %d", cfg.RDMAPortNum, DefaultRDMAPortNum)
+	}
+	if cfg.RDMAGIDIndex != DefaultRDMAGIDIndex {
+		t.Errorf("rdma_gid_index = %d, want %d", cfg.RDMAGIDIndex, DefaultRDMAGIDIndex)
+	}
 	if cfg.ProbeMode != DefaultProbeMode {
 		t.Errorf("probe_mode = %q, want %q", cfg.ProbeMode, DefaultProbeMode)
 	}
@@ -149,6 +168,26 @@ func TestDefaults(t *testing.T) {
 	}
 	if DefaultEventBufferCapacity != event.DefaultCapacity {
 		t.Errorf("DefaultEventBufferCapacity = %d, want %d to match event.DefaultCapacity (D171)", DefaultEventBufferCapacity, event.DefaultCapacity)
+	}
+}
+
+// TestTransferListenDerivedFromListen 覆盖数据通道监听（D60）：未显式配置时
+// 按 gRPC 监听端口加一推导，连接器按 storage_addr 端口加一推数据面地址才能对上。
+func TestTransferListenDerivedFromListen(t *testing.T) {
+	cfg, _, err := Load(writeConfig(t, fullRequired+"\nlisten: 127.0.0.1:19100\n"), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TransferListen != "127.0.0.1:19101" {
+		t.Errorf("transfer_listen = %q, want 127.0.0.1:19101", cfg.TransferListen)
+	}
+
+	cfg, _, err = Load(writeConfig(t, fullRequired+"\nlisten: 127.0.0.1:19100\ntransfer_listen: 127.0.0.1:20101\n"), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TransferListen != "127.0.0.1:20101" {
+		t.Errorf("显式 transfer_listen 被覆盖成 %q", cfg.TransferListen)
 	}
 }
 
@@ -354,6 +393,44 @@ func TestRDMAChannelKeysExplicitAndInvalid(t *testing.T) {
 		} else if !strings.Contains(err.Error(), tc.key) {
 			t.Errorf("error %q should mention %s", err.Error(), tc.key)
 		}
+	}
+}
+
+// TestRDMAVerbsLocationKeysExplicitAndInvalid 覆盖设备、端口与 GID 索引三个键
+// （D310）：显式取值生效；越界端口、负 GID 与非字符串设备名按键名报错。
+func TestRDMAVerbsLocationKeysExplicitAndInvalid(t *testing.T) {
+	content := fullRequired + "\nrdma_device: \"mlx5_1\"\nrdma_port_num: 2\nrdma_gid_index: 3\n"
+	cfg, _, err := Load(writeConfig(t, content), nil)
+	if err != nil {
+		t.Fatalf("load explicit: %v", err)
+	}
+	if cfg.RDMADevice != "mlx5_1" {
+		t.Errorf("rdma_device = %q, want mlx5_1", cfg.RDMADevice)
+	}
+	if cfg.RDMAPortNum != 2 {
+		t.Errorf("rdma_port_num = %d, want 2", cfg.RDMAPortNum)
+	}
+	if cfg.RDMAGIDIndex != 3 {
+		t.Errorf("rdma_gid_index = %d, want 3", cfg.RDMAGIDIndex)
+	}
+
+	for _, value := range []string{"0", "-1", "256"} {
+		_, _, err := Load(writeConfig(t, fullRequired+"\nrdma_port_num: "+value+"\n"), nil)
+		if err == nil {
+			t.Errorf("rdma_port_num %s should be rejected", value)
+		} else if !strings.Contains(err.Error(), "rdma_port_num") {
+			t.Errorf("error %q should mention rdma_port_num", err.Error())
+		}
+	}
+	if _, _, err := Load(writeConfig(t, fullRequired+"\nrdma_gid_index: -1\n"), nil); err == nil {
+		t.Errorf("rdma_gid_index -1 should be rejected")
+	} else if !strings.Contains(err.Error(), "rdma_gid_index") {
+		t.Errorf("error %q should mention rdma_gid_index", err.Error())
+	}
+	if _, _, err := Load(writeConfig(t, fullRequired+"\nrdma_device: 0\n"), nil); err == nil {
+		t.Errorf("non-string rdma_device should be rejected")
+	} else if !strings.Contains(err.Error(), "rdma_device") {
+		t.Errorf("error %q should mention rdma_device", err.Error())
 	}
 }
 
@@ -603,14 +680,11 @@ func TestSecurityDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.AuthRequired {
-		t.Error("auth_required default = true, want false")
+	if !cfg.AuthRequired {
+		t.Error("auth_required default = false, want true")
 	}
-	if len(cfg.AuthTokens) != 0 {
-		t.Errorf("auth_tokens default = %v, want empty", cfg.AuthTokens)
-	}
-	if len(cfg.TenantQuotas) != 0 {
-		t.Errorf("tenant_quotas default = %v, want empty", cfg.TenantQuotas)
+	if len(cfg.AuthTokens) != 1 || cfg.AuthTokens[0] != "test-token" {
+		t.Errorf("auth_tokens = %v, want [test-token]", cfg.AuthTokens)
 	}
 	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" || cfg.TLSCAFile != "" {
 		t.Errorf("tls defaults = %q %q %q, want empty", cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSCAFile)
@@ -682,13 +756,13 @@ tls_client_key_file: /tmp/client.key
 func TestAuthTokensInlineAndFile(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "tokens.yaml")
-	if err := os.WriteFile(tokenFile, []byte("file-token: tenant-b\n"), 0o644); err != nil {
+	if err := os.WriteFile(tokenFile, []byte("- file-token\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	cfg, _, err := Load(writeConfig(t, fullRequired+`
+	cfg, _, err := Load(writeConfig(t, fullRequiredNoAuth+`
 auth_required: true
 auth_tokens:
-  inline-token: tenant-a
+  - inline-token
 auth_tokens_file: `+tokenFile+"\n"), nil)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -696,13 +770,13 @@ auth_tokens_file: `+tokenFile+"\n"), nil)
 	if !cfg.AuthRequired {
 		t.Error("auth_required = false, want true")
 	}
-	want := map[string]string{"inline-token": "tenant-a", "file-token": "tenant-b"}
+	want := []string{"inline-token", "file-token"}
 	if len(cfg.AuthTokens) != len(want) {
 		t.Fatalf("auth_tokens = %v, want %v", cfg.AuthTokens, want)
 	}
-	for token, tenant := range want {
-		if cfg.AuthTokens[token] != tenant {
-			t.Errorf("auth_tokens[%q] = %q, want %q", token, cfg.AuthTokens[token], tenant)
+	for i, token := range want {
+		if cfg.AuthTokens[i] != token {
+			t.Errorf("auth_tokens[%d] = %q, want %q", i, cfg.AuthTokens[i], token)
 		}
 	}
 }
@@ -710,12 +784,12 @@ auth_tokens_file: `+tokenFile+"\n"), nil)
 func TestAuthTokensDuplicateAcrossInlineAndFile(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "tokens.yaml")
-	if err := os.WriteFile(tokenFile, []byte("dup-token: tenant-b\n"), 0o644); err != nil {
+	if err := os.WriteFile(tokenFile, []byte("- dup-token\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	_, _, err := Load(writeConfig(t, fullRequired+`
+	_, _, err := Load(writeConfig(t, fullRequiredNoAuth+`
 auth_tokens:
-  dup-token: tenant-a
+  - dup-token
 auth_tokens_file: `+tokenFile+"\n"), nil)
 	if err == nil {
 		t.Fatal("duplicate token accepted, want error")
@@ -726,16 +800,13 @@ auth_tokens_file: `+tokenFile+"\n"), nil)
 }
 
 func TestAuthTokenEmptyValuesRejected(t *testing.T) {
-	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  \"\": tenant-a\n"), nil); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_tokens:\n  - \"\"\n"), nil); err == nil {
 		t.Error("empty token accepted, want error")
-	}
-	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  token-a: \"\"\n"), nil); err == nil {
-		t.Error("empty tenant accepted, want error")
 	}
 }
 
 func TestAuthRequiredRequiresWhitelist(t *testing.T) {
-	_, _, err := Load(writeConfig(t, fullRequired+"auth_required: true\n"), nil)
+	_, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_required: true\n"), nil)
 	if err == nil {
 		t.Fatal("auth_required without tokens accepted, want error")
 	}
@@ -745,38 +816,20 @@ func TestAuthRequiredRequiresWhitelist(t *testing.T) {
 }
 
 func TestAuthTokensMissingFileTolerance(t *testing.T) {
-	// 可选 Secret 缺失时挂载为空目录（D283）：不校验时按空白名单启动。
-	cfg, _, err := Load(writeConfig(t, fullRequired+"auth_tokens_file: /nonexistent/tokens.yaml\n"), nil)
+	// 显式关闭鉴权时 Secret 文件缺失按空白名单启动（D283、D316）。
+	cfg, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_required: false\nauth_tokens_file: /nonexistent/tokens.yaml\n"), nil)
 	if err != nil {
-		t.Fatalf("missing token file without auth_required: %v", err)
+		t.Fatalf("missing token file with auth_required false: %v", err)
 	}
 	if len(cfg.AuthTokens) != 0 {
 		t.Errorf("auth_tokens = %v, want empty", cfg.AuthTokens)
 	}
-	// 开启校验后空白名单必须报错，缺文件同样报错。
-	if _, _, err := Load(writeConfig(t, fullRequired+"auth_required: true\nauth_tokens_file: /nonexistent/tokens.yaml\n"), nil); err == nil {
-		t.Fatal("missing token file with auth_required accepted, want error")
+	// 缺省开启鉴权时空白名单必须报错，缺文件同样报错。
+	if _, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_tokens_file: /nonexistent/tokens.yaml\n"), nil); err == nil {
+		t.Fatal("missing token file with default auth accepted, want error")
 	}
 }
 
-func TestTenantQuotas(t *testing.T) {
-	cfg, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: 1048576\n  tenant-b: 0\n"), nil)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if cfg.TenantQuotas["tenant-a"] != 1048576 {
-		t.Errorf("tenant_quotas[tenant-a] = %d, want 1048576", cfg.TenantQuotas["tenant-a"])
-	}
-	if _, ok := cfg.TenantQuotas["tenant-b"]; !ok {
-		t.Error("tenant_quotas[tenant-b] missing")
-	}
-	if _, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  tenant-a: -1\n"), nil); err == nil {
-		t.Error("negative tenant quota accepted, want error")
-	}
-	if _, _, err := Load(writeConfig(t, fullRequired+"tenant_quotas:\n  \"\": 1\n"), nil); err == nil {
-		t.Error("empty tenant quota key accepted, want error")
-	}
-}
 // TestSetOverridesHitMissAndRepeat 覆盖 --set 覆盖行为：命中键覆盖文件值，未覆盖
 // 键保持文件值，同键重复 --set 后者胜。
 func TestSetOverridesHitMissAndRepeat(t *testing.T) {
@@ -832,7 +885,7 @@ func TestSetOverridesTypeAndUnknownKey(t *testing.T) {
 			t.Errorf("error %q should list available key %s", err, key)
 		}
 	}
-	for _, excluded := range []string{"auth_tokens", "remote_token", "tenant_quotas"} {
+	for _, excluded := range []string{"auth_tokens", "remote_token"} {
 		if strings.Contains(err.Error(), excluded) {
 			t.Errorf("error %q must not offer excluded key %s", err, excluded)
 		}
@@ -873,14 +926,14 @@ func TestSetOverridesRoleKeysGuarded(t *testing.T) {
 
 // overrideSampleValues 给白名单每个键一个合法示例值，供白名单一致性测试逐键套用。
 var overrideSampleValues = map[string]string{
-	"audit_interval_s":          "600",
-	"audit_max_mbps":            "64",
-	"audit_sample_pct":          "5",
-	"auth_required":             "true",
-	"block_ttl_s":               "120",
-	"capacity_bytes":            "2147483648",
-	"decision_endpoint":         "localhost:9201",
-	"direct_read_enabled":       "true",
+	"audit_interval_s":    "600",
+	"audit_max_mbps":      "64",
+	"audit_sample_pct":    "5",
+	"auth_required":       "true",
+	"block_ttl_s":         "120",
+	"capacity_bytes":      "2147483648",
+	"decision_endpoint":   "localhost:9201",
+	"direct_read_enabled": "true",
 
 	"engine_endpoint":           "localhost:9301",
 	"event_buffer_capacity":     "8192",
@@ -903,7 +956,10 @@ var overrideSampleValues = map[string]string{
 	"remote_entry":              "127.0.0.1:9100",
 	"replication_factor":        "1",
 	"rdma_cq_poll_batch":        "16",
+	"rdma_device":               "mlx5_0",
+	"rdma_gid_index":            "1",
 	"rdma_hbm_pool_mib":         "64",
+	"rdma_port_num":             "2",
 	"rdma_qp_count":             "2",
 	"rdma_staging_pin_pct":      "30",
 	"rdma_stripe_threshold_mib": "32",
@@ -939,7 +995,7 @@ func TestSetOverridesCoverWhitelist(t *testing.T) {
 }
 
 func TestResolvedEntries(t *testing.T) {
-	path := writeConfig(t, fullRequired+"\nlisten: :9200\nauth_tokens:\n  token-a: tenant-a\n")
+	path := writeConfig(t, fullRequiredNoAuth+"\nlisten: :9200\nauth_tokens:\n  - token-a\n")
 	_, entries, err := Load(path, []string{"probe_interval_s=45"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -957,15 +1013,23 @@ func TestResolvedEntries(t *testing.T) {
 		t.Errorf("probe_interval_s entry = %+v, want L3 with --set", e)
 	}
 
-	// Secret 类值脱敏：remote_token 输出 ***，auth_tokens 输出租户名单，
-	// token 原文不落条目。
-	e = byKey["auth_tokens"]
-	tenants, ok := e.Value.([]string)
-	if !ok || len(tenants) != 1 || tenants[0] != "tenant-a" {
-		t.Errorf("auth_tokens entry = %+v, want tenant list", e)
+	// 设备定位三键的 resolved 出口取代码缺省：空设备名、端口 1、GID 0。
+	if e = byKey["rdma_device"]; e.Layer != "L0" || e.Value != "" {
+		t.Errorf("rdma_device entry = %+v, want L0 empty", e)
 	}
-	if strings.Contains(fmt.Sprint(e.Value), "token-a") {
-		t.Errorf("auth_tokens entry leaks token: %+v", e)
+	if e = byKey["rdma_port_num"]; e.Layer != "L0" || e.Value != DefaultRDMAPortNum {
+		t.Errorf("rdma_port_num entry = %+v, want L0 %d", e, DefaultRDMAPortNum)
+	}
+	if e = byKey["rdma_gid_index"]; e.Layer != "L0" || e.Value != DefaultRDMAGIDIndex {
+		t.Errorf("rdma_gid_index entry = %+v, want L0 %d", e, DefaultRDMAGIDIndex)
+	}
+
+	// Secret 类值脱敏：remote_token 输出 ***；auth_tokens 输出等长列表，逐项
+	// 脱敏为 ***，token 原文不落条目。
+	e = byKey["auth_tokens"]
+	tokens, ok := e.Value.([]string)
+	if !ok || len(tokens) != 1 || tokens[0] != "***" {
+		t.Errorf("auth_tokens entry = %+v, want masked token list", e)
 	}
 	if e.Layer != "L2" || e.Source != path {
 		t.Errorf("auth_tokens entry = %+v, want L2 with config file path", e)
@@ -976,14 +1040,41 @@ func TestResolvedEntries(t *testing.T) {
 	}
 }
 
+// TestResolvedEntriesAuthTokensFileOnly 仅经 token 文件配置 auth_tokens 时，条目
+// 来源记 L2 且 source 指向 token 文件，而非代码缺省。
+func TestResolvedEntriesAuthTokensFileOnly(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "tokens.yaml")
+	if err := os.WriteFile(tokenFile, []byte("- file-token\n"), 0o644); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	path := writeConfig(t, fullRequiredNoAuth+"auth_tokens_file: "+tokenFile+"\n")
+	_, entries, err := Load(path, nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	byKey := map[string]Entry{}
+	for _, e := range entries {
+		byKey[e.Key] = e
+	}
+	e := byKey["auth_tokens"]
+	tokens, ok := e.Value.([]string)
+	if !ok || len(tokens) != 1 || tokens[0] != "***" {
+		t.Errorf("auth_tokens entry = %+v, want masked token list", e)
+	}
+	if e.Layer != "L2" || e.Source != tokenFile {
+		t.Errorf("auth_tokens entry = %+v, want L2 with token file path %q", e, tokenFile)
+	}
+}
+
 func TestCompactMasksAndJoins(t *testing.T) {
 	entries := []Entry{
 		{Key: "role", Value: "local", Layer: "L2", Source: "config.yaml"},
 		{Key: "remote_token", Value: "***", Layer: "L2", Source: "config.yaml"},
-		{Key: "tenant_quotas", Value: map[string]int64{"tenant-a": 1048576, "tenant-b": 0}, Layer: "L2", Source: "config.yaml"},
+		{Key: "auth_tokens", Value: []string{"***", "***"}, Layer: "L2", Source: "config.yaml"},
 	}
 	got := Compact(entries)
-	want := "role=local remote_token=*** tenant_quotas=tenant-a:1048576,tenant-b:0"
+	want := "role=local remote_token=*** auth_tokens=***,***"
 	if got != want {
 		t.Errorf("Compact = %q, want %q", got, want)
 	}

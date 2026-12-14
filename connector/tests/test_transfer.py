@@ -30,9 +30,13 @@ from kvferry_connector.frame import (
     FrameTooLargeError,
     ShortFrameError,
     UnknownFrameTypeError,
+    AUTH_HEADER_SIZE,
+    AUTH_MAGIC,
+    FRAME_AUTH,
     crc32c,
     decode_frame,
     encode,
+    encode_auth,
 )
 from kvferry_connector.scheduler import AbortEvent, RequestDoneEvent
 from kvferry_connector.state import BlockState
@@ -64,6 +68,50 @@ def _make_engine(num_layers: int = 1) -> TransferEngine:
     )
     _engines.append(engine)
     return engine
+
+
+def test_probe_false_when_no_listener(monkeypatch):
+    """数据面不可达时探测为假：准入据此让请求整请求重算，冷却窗口内不重试。"""
+    picker = socket.socket()
+    picker.bind(("127.0.0.1", 0))
+    port = picker.getsockname()[1]
+    picker.close()
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr=f"127.0.0.1:{port}",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=BLOCK_BYTES,
+    )
+    _engines.append(engine)
+    assert engine.probe() is False
+
+    def _no_connect(*args, **kwargs):
+        raise AssertionError("冷却窗口内不应重试建连")
+
+    monkeypatch.setattr(transfer_mod, "connect", _no_connect)
+    assert engine.probe() is False
+
+
+def test_probe_true_with_listener():
+    """数据面可建连时探测为真，重复探测复用同一连接。"""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr=f"127.0.0.1:{port}",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=BLOCK_BYTES,
+    )
+    _engines.append(engine)
+    try:
+        assert engine.probe() is True
+        assert engine.probe() is True
+    finally:
+        listener.close()
 
 
 def test_engine_inflight_bytes_per_ms_transfers_scheduler_window():
@@ -101,6 +149,21 @@ def test_request_frame_header_layout():
     assert int.from_bytes(buf[72:80], "big") == 4096
     assert int.from_bytes(buf[80:84], "big") == 0
     assert int.from_bytes(buf[84:88], "big") == 0
+
+
+def test_auth_frame_layout():
+    """鉴权帧布局（D316）：8 字节头、token 与 CRC32C，与 Go 侧逐字节一致。"""
+    token = "secret-token"
+    buf = encode_auth(token)
+
+    assert len(buf) == AUTH_HEADER_SIZE + len(token) + 4
+    assert buf[0:4] == bytes([0x4B, 0x56, 0x46, 0x41])
+    assert buf[4] == FRAME_AUTH
+    assert buf[5] == 0
+    assert int.from_bytes(buf[6:8], "big") == len(token)
+    assert buf[AUTH_HEADER_SIZE : AUTH_HEADER_SIZE + len(token)] == token.encode()
+    assert int.from_bytes(buf[-4:], "big") == crc32c(token.encode())
+    assert AUTH_MAGIC == 0x4B564641
 
 
 def test_data_frame_header_layout():
@@ -390,6 +453,28 @@ def _stub_send(monkeypatch):
     return sent
 
 
+def test_ensure_connection_sends_auth_frame_first(monkeypatch):
+    """连接建立后先发鉴权帧（D316），业务帧在其后。"""
+    a, b = socket.socketpair()
+    monkeypatch.setattr(transfer_mod, "connect", lambda addr, timeout_s=0: a)
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr="127.0.0.1:9101",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1, storage_token="channel-token"),
+        block_bytes=BLOCK_BYTES,
+        num_layers=1,
+    )
+    _engines.append(engine)
+    try:
+        b.settimeout(2)
+        assert engine._ensure_connection() is a
+        got = b.recv(AUTH_HEADER_SIZE + len("channel-token") + 4)
+        assert got == encode_auth("channel-token")
+    finally:
+        b.close()
+
+
 def test_send_request_segments_by_layer(monkeypatch):
     # 块按层序连发层段帧（R73）：第 l 段寻址 = lookup 偏移 + l×层段字节，
     # 长度取层段字节（D146）。
@@ -477,7 +562,7 @@ def test_send_request_orders_layers_across_batch(monkeypatch):
 def test_flush_sends_interleaves_requests_by_layer(monkeypatch):
     """同一 tick 两个请求各一批（各 2 块、2 层）：按层轮转发送，顺序为
     A0,B0,A1,B1（请求粒度），不再把一个请求的全部层发完才轮到另一个
-    （M3/R130 层游标跨批）。"""
+    （R130 层游标跨批）。"""
     sent = []
     monkeypatch.setattr(
         transfer_mod,
@@ -514,7 +599,7 @@ def test_flush_sends_interleaves_requests_by_layer(monkeypatch):
 
 
 def test_flush_sends_skips_request_aborted_before_flush(monkeypatch):
-    """flush 前撤读：请求的待发批次被移除，后续层段不再发送（M3）。"""
+    """flush 前撤读：请求的待发批次被移除，后续层段不再发送。"""
     sent = []
     monkeypatch.setattr(
         transfer_mod,
@@ -635,7 +720,7 @@ def _ledger_records(path):
 
 
 def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
-    """首帧账本（M1）：同一请求只写一次，请求终态后清理，下一段生命周期重记。"""
+    """首帧账本：同一请求只写一次，请求终态后清理，下一段生命周期重记。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
     monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     monkeypatch.setattr(transfer_mod, "send_frame", lambda sock, frame: None)
@@ -677,7 +762,7 @@ def test_first_frame_ledger_once_per_request_and_cleanup(tmp_path, monkeypatch):
 
 
 def test_done_and_abort_ledger_fields(tmp_path, monkeypatch):
-    """请求终态账本（M1）：done 记完成/失败/字节/耗时/结果，abort 记计数与原因。"""
+    """请求终态账本：done 记完成/失败/字节/耗时/结果，abort 记计数与原因。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
     monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     engine = _make_engine()
@@ -718,7 +803,7 @@ def test_done_and_abort_ledger_fields(tmp_path, monkeypatch):
 
 
 def test_layer_ready_ledger_via_existing_subscription(tmp_path, monkeypatch):
-    """层就绪账本（M1）：层事件既有订阅回调处写 layer_ready，带层号。"""
+    """层就绪账本：层事件既有订阅回调处写 layer_ready，带层号。"""
     ledger_path = tmp_path / "connector_ledger.jsonl"
     monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
     engine = _make_engine()

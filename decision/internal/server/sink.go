@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
@@ -35,8 +36,8 @@ func WithSinkLog(l *telemetry.Logger) SinkOption {
 	return func(disp *SinkDispatcher) { disp.log = l }
 }
 
-// SinkDispatcher 把保留决策输出的沉远层块哈希下发到存储节点 SinkBlock 端点
-// （D76）：按节点标识持有端点客户端，块哈希逐节点发出，持有该块近层副本的
+// SinkDispatcher 把保留决策输出的沉远层块三段键下发到存储节点 SinkBlock 端点
+// （D76）：按节点标识持有端点客户端，三段键逐节点发出，持有该块近层副本的
 // 节点受理即执行下沉（D50），其余节点本地无该块按受理完成返回不下沉；下发
 // 失败记日志不重试，保留查询响应不受下发耗时与失败影响。
 type SinkDispatcher struct {
@@ -65,32 +66,33 @@ func NewSinkDispatcher(nodeID string, clients map[string]SinkClient, opts ...Sin
 	return d
 }
 
-// Dispatch 异步派发一次下沉下发（D76）：块哈希逐节点在后台发到 SinkBlock 端点，
+// Dispatch 异步派发一次下沉下发（D76）：块三段键逐节点在后台发到 SinkBlock 端点，
 // 派发后立即返回，调用方不等下发结果；下发失败记日志不重试。会话编号随打点
 // 携带供链路对账。nil 接收方、空块清单或空客户端注册表为空操作。
-func (d *SinkDispatcher) Dispatch(session string, hashes []string) {
-	if d == nil || len(hashes) == 0 || len(d.clients) == 0 {
+func (d *SinkDispatcher) Dispatch(session string, keys []index.Key) {
+	if d == nil || len(keys) == 0 || len(d.clients) == 0 {
 		return
 	}
-	go d.dispatch(context.Background(), session, hashes)
+	go d.dispatch(context.Background(), session, keys)
 }
 
 // dispatch 同步执行逐节点逐块下发（D76）：每块独立限时，失败记日志继续后续
 // 块，单节点或单块失败不影响其余节点与其余块；节点按标识排序遍历保持打点
 // 顺序稳定。
-func (d *SinkDispatcher) dispatch(ctx context.Context, session string, hashes []string) {
+func (d *SinkDispatcher) dispatch(ctx context.Context, session string, keys []index.Key) {
 	nodes := make([]string, 0, len(d.clients))
 	for node := range d.clients {
 		nodes = append(nodes, node)
 	}
 	sort.Strings(nodes)
 	for _, node := range nodes {
-		for _, hash := range hashes {
+		for _, key := range keys {
 			start := time.Now()
 			cctx, cancel := context.WithTimeout(ctx, d.timeout)
+			// 下发报文的块标识只有三段键一条来源（D312）。
 			_, err := d.clients[node].SinkBlock(cctx, &storageapi.SinkBlockRequest{
-				NodeId:    d.nodeID,
-				BlockHash: hash,
+				NodeId:   d.nodeID,
+				BlockKey: key.ToBlockKey(),
 			})
 			cancel()
 			f := telemetry.Fields{
@@ -101,7 +103,7 @@ func (d *SinkDispatcher) dispatch(ctx context.Context, session string, hashes []
 			}
 			if err != nil {
 				f.Result = "error"
-				f.Reason = "block " + hash + ": " + err.Error()
+				f.Reason = "block " + key.String() + ": " + err.Error()
 				d.log.Warn("sink dispatch failed", f)
 				continue
 			}

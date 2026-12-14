@@ -1,4 +1,4 @@
-"""每请求观测账本（M1）：环境变量开关、单例与 JSONL 落盘。"""
+"""每请求观测账本：环境变量开关、单例与 JSONL 落盘。"""
 
 from __future__ import annotations
 

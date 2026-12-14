@@ -9,12 +9,12 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
-	"sync/atomic"
 
 	"github.com/TheWor1d877/KVFerry/internal/config"
 	"github.com/TheWor1d877/KVFerry/internal/drill"
 	"github.com/TheWor1d877/KVFerry/internal/probe"
-	"github.com/TheWor1d877/KVFerry/internal/sticky"
+	"github.com/TheWor1d877/KVFerry/internal/route"
+	"github.com/TheWor1d877/KVFerry/internal/telemetry"
 )
 
 // ctxKey 标识网关写进请求 context 的值，改路传输层按同一组键取值（D20）。
@@ -23,18 +23,17 @@ type ctxKey int
 const (
 	ctxTargetKey ctxKey = iota
 	ctxSessionKey
-	ctxTableKey
+	ctxRouteKey
 	ctxReroutedKey
 )
 
 const unavailableBody = `{"error":{"message":"no healthy upstream"}}`
 
-// New 返回网关主处理器：会话解析、粘性路由、标准库反代与错误响应（D17、D18、D19、D24、R10、R11）。
-func New(cfg config.Config, table *sticky.Table, probes *probe.Manager, events *drill.Buffer) http.Handler {
-	var counter atomic.Uint64
-
+// New 返回网关主处理器：会话解析、确定性路由、标准库反代与错误响应（D17、D18、D19、D24、R10、R11）。
+// engineAPIKey 非空时出站请求以 Bearer 覆盖 Authorization（D314）。
+func New(cfg config.Config, engineAPIKey string, probes *probe.Manager, events *drill.Buffer, metrics *telemetry.Metrics) http.Handler {
 	rp := &httputil.ReverseProxy{
-		Transport: newTransport(events, probes),
+		Transport: newTransport(events, probes, metrics),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			target, _ := pr.In.Context().Value(ctxTargetKey).(string)
 			scheme, host := splitTarget(target)
@@ -42,6 +41,9 @@ func New(cfg config.Config, table *sticky.Table, probes *probe.Manager, events *
 			pr.Out.URL.Host = host
 			pr.Out.Host = host
 			restoreForwardedHeaders(pr.Out.Header, pr.In.Header)
+			if engineAPIKey != "" {
+				pr.Out.Header.Set("Authorization", "Bearer "+engineAPIKey)
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			writeTransportError(w, r, err, probes)
@@ -74,25 +76,25 @@ func New(cfg config.Config, table *sticky.Table, probes *probe.Manager, events *
 			return
 		}
 
-		var target string
-		if session != "" {
-			if node, ok := table.Lookup(session); ok {
-				target = node
-			}
-		}
-		if target == "" {
-			idx := (counter.Add(1) - 1) % uint64(len(healthy))
-			target = healthy[idx]
-			if session != "" {
-				table.Assign(session, target)
-			}
-		}
+		routeKey := routeKeyFor(r, session)
+		target := route.Pick(routeKey, healthy)
 
 		ctx := context.WithValue(r.Context(), ctxTargetKey, target)
 		ctx = context.WithValue(ctx, ctxSessionKey, session)
-		ctx = context.WithValue(ctx, ctxTableKey, table)
+		ctx = context.WithValue(ctx, ctxRouteKey, routeKey)
 		rp.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// routeKeyFor 取路由键：会话标识优先，缺失时依次用 X-Request-Id 与请求远端地址兜底（D19、R11）。
+func routeKeyFor(r *http.Request, session string) string {
+	if session != "" {
+		return session
+	}
+	if id := r.Header.Get("X-Request-Id"); id != "" {
+		return id
+	}
+	return r.RemoteAddr
 }
 
 // forwardedHeaderNames 是标准库 Rewrite 模式剥离的转发头，网关按入站原值恢复（D18）。

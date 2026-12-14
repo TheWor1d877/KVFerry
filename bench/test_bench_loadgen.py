@@ -192,7 +192,7 @@ def test_summarize_counts_failed_by_cause(loadgen):
     }
 
 
-# ---- fetch_bytes 从 connector 账本聚合（M1）：不依赖存储层 ready 标志 ----
+# ---- fetch_bytes 从 connector 账本聚合：不依赖存储层 ready 标志 ----
 
 
 def _write_ledger(path: Path, events: list[dict]) -> Path:
@@ -467,6 +467,7 @@ def test_kvferry_transfer_extra_carries_save_keys(loadgen, monkeypatch):
     assert set(extra) == {
         "storage_addr",
         "decision_addr",
+        "model_identity",
         "put_kv_enabled",
         "kv_spec_block_bytes",
         "kv_spec_precision",
@@ -730,6 +731,80 @@ def test_send_one_group_header_carries_config_name(loadgen, tmp_path):
     assert client.headers["X-KVFerry-Group"] == "kvferry-cold"
     assert client.headers["X-Request-Id"] == "cold1-000000"
     assert result["error"] is not None
+
+
+def test_send_one_carries_gateway_bearer(loadgen, tmp_path, monkeypatch):
+    # 网关入口鉴权（D314）：负载请求带 Authorization: Bearer <gateway token>。
+    monkeypatch.setenv(loadgen.config.ENV_GATEWAY_TOKEN, "gateway-secret")
+    spec = SimpleNamespace(
+        group="kvferry-cold",
+        group_params={},
+        tier="S",
+        max_output_tokens=4,
+        gateway="http://127.0.0.1:9000",
+    )
+    request = {"session": 1, "n_input": 3, "text": "hello"}
+    logger = loadgen.RoundLogger(
+        tmp_path / loadgen.ROUND_LOG_NAME, {"round": "cold-1", "group": "kvferry-cold"}
+    )
+    client = _HeaderCaptureClient()
+    asyncio.run(loadgen._send_one(client, spec, request, "cold1-000000", logger, None))
+    logger.close()
+    assert client.headers["Authorization"] == "Bearer gateway-secret"
+
+
+def test_wait_gateway_ready_carries_gateway_bearer(loadgen, monkeypatch):
+    # 端到端门禁走代理路径（D314）：/v1/models 同样要求 Bearer token。
+    headers: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            headers.append(self.headers.get("Authorization"))
+            body = b'{"data":[]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv(loadgen.config.ENV_GATEWAY_TOKEN, "gateway-secret")
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+        loadgen.wait_gateway_ready(endpoint, timeout_s=2.0, interval_s=0.01)
+    finally:
+        _stop(server)
+    assert headers == ["Bearer gateway-secret"]
+
+def test_reset_storage_carries_storage_bearer(loadgen, monkeypatch):
+    # 存储管理端点始终要求 token（D316）：复位请求带 storage token。
+    headers: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            headers.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv(loadgen.config.ENV_STORAGE_TOKEN, "storage-secret")
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+        loadgen.reset_storage(endpoint)
+    finally:
+        _stop(server)
+    assert headers == ["Bearer storage-secret"]
+
 
 # ---- 组内对账（D10）：请求数与首轮精确相等，P50 与组内有效轮中位数比 ----
 

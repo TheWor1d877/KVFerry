@@ -73,8 +73,6 @@ type Options struct {
 	BlockTTL time.Duration
 	// Now 是时钟注入点（D278），透传给段层；nil 时由段层取 time.Now。
 	Now func() time.Time
-	// OnDrop 在块真正消失后回调（D284），透传给段层，供装配方释放租户配额。
-	OnDrop func(hash string)
 }
 
 // Open 装配段层并完成启动口径校验编排（D44、D55）：数据大文件不存在时按节点口径
@@ -95,7 +93,6 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		Metrics:      opts.Metrics,
 		BlockTTL:     opts.BlockTTL,
 		Now:          opts.Now,
-		OnDrop:       opts.OnDrop,
 	})
 	if err == nil {
 		verdict := VerdictMatch
@@ -133,7 +130,6 @@ func Open(dataDir, nodeID string, kvSpec spec.KVCacheSpec, capacityBytes int64, 
 		Metrics:      opts.Metrics,
 		BlockTTL:     opts.BlockTTL,
 		Now:          opts.Now,
-		OnDrop:       opts.OnDrop,
 	})
 	if err != nil {
 		return nil, VerdictRebuild, err

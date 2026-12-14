@@ -9,12 +9,52 @@ from typing import Any
 
 import grpc
 
-# transfer_path 的合法取值；rdma 在第一版是空实现。
+# transfer_path 的合法取值；rdma 走 verbs 通道，装配期探测不到设备或依赖时
+# 按装配失败拒绝，不回退 TCP（D121、D185）。
 VALID_PATHS = ("tcp", "rdma")
+
+# 模型身份配置键（D322）：取值 name@revision，必填，缺省或非法在装配期拒绝。
+MODEL_IDENTITY_KEY = "model_identity"
 
 
 class ConfigError(ValueError):
     """配置取值非法。"""
+
+
+@dataclass(frozen=True)
+class ModelIdentity:
+    """模型身份（D322）：名字与修订号，文本形式为 name@revision。"""
+
+    name: str
+    revision: str
+
+    def __str__(self) -> str:
+        return f"{self.name}@{self.revision}"
+
+
+def parse_model_identity(
+    raw: object, *, key: str = MODEL_IDENTITY_KEY
+) -> ModelIdentity:
+    """解析 name@revision（D322）：取最后一个 @ 分段，两段非空且不含空白。
+
+    非字符串、缺 @、名字或修订号为空、含 NUL 或空白字符时抛 ConfigError，
+    错误信息带配置键名。
+    """
+    if not isinstance(raw, str):
+        raise ConfigError(f"{key} must be a string, got {raw!r}")
+    if any(char == "\x00" or char.isspace() for char in raw):
+        raise ConfigError(f"{key} must not contain NUL or whitespace, got {raw!r}")
+    name, separator, revision = raw.rpartition("@")
+    if not separator or not name or not revision:
+        raise ConfigError(f"{key} must be in name@revision form, got {raw!r}")
+    return ModelIdentity(name=name, revision=revision)
+
+
+def model_identity_from_extra(extra: Mapping[str, Any]) -> ModelIdentity:
+    """从 kv_connector_extra_config 读取并解析模型身份（D322），缺失即拒绝。"""
+    if MODEL_IDENTITY_KEY not in extra:
+        raise ConfigError(f"{MODEL_IDENTITY_KEY} is required")
+    return parse_model_identity(extra[MODEL_IDENTITY_KEY])
 
 
 # 写块通路七键的环境变量注入名（D143、D221）：env 名到 kv_connector_extra_config
@@ -112,6 +152,8 @@ class TransferConfig:
     """
 
     transfer_path: str = "tcp"
+    # 模型身份（D322）：块 ID 按模型命名空间，装配期必填。
+    model_identity: ModelIdentity | None = None
     inflight_blocks_cap: int | None = None
     rate_limit_mbps: int = 0
     lookup_timeout_ms: int = 500
@@ -141,6 +183,15 @@ class TransferConfig:
     rdma_cq_poll_batch: int = 32
     rdma_hbm_pool_mib: int | None = None
     rdma_ack_timeout_ms: int | None = None
+    # RDMA 设备与交换五键（D184、D185）：设备名空串取第一台；端口号取 1..255；
+    # gid_index 取 0 表示扫 IPv4-mapped 项自动选择，显式非零直接使用；
+    # mtu_bytes 未设置取端口 active_mtu，设置时与端口值取较小；交换地址空串
+    # 取数据面 transfer_addr。
+    rdma_device: str = ""
+    rdma_port_num: int = 1
+    rdma_gid_index: int = 0
+    rdma_mtu_bytes: int | None = None
+    rdma_exchange_addr: str = ""
     # GDS 直连两键（D244、D245）：开关缺省 true，关闭时直连读通道不装配、
     # 取回落既有 pinned 通路；池容量缺省 None 走 KV 池容量推导，显式配置
     # 必须为正整数。
@@ -191,8 +242,18 @@ def direct_config_from_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
 
 NON_CONTIGUOUS_HIT_ENV = "KVFERRY_NON_CONTIGUOUS_HIT_ENABLED"
 
+# 决策 RPC token 配置键与环境变量（D315）：env 优先于 extra_config，token
+# 非空时决策查询、完成上报、档位与探针上报都附 authorization: Bearer。
+DECISION_TOKEN_KEY = "decision_token"
+DECISION_TOKEN_ENV = "KVFERRY_DECISION_TOKEN"
+
+# 存储 token 环境变量（D316）：与 extra_config 的 storage_token 同义，env
+# 优先；该 token 同时用于存储 gRPC 调用与数据通道鉴权首帧。
+STORAGE_TOKEN_ENV = "KVFERRY_STORAGE_TOKEN"
+
 # 存储节点安全四键（D283）：transfer_path 之外的独立配置，不参与运输引擎
-# 装配；键值从 kv_connector_extra_config 读取，缺省空串。
+# 装配；键值从 kv_connector_extra_config 读取，token 可经环境变量注入
+# （D316），缺省空串。
 STORAGE_SECURITY_CFG_KEYS: tuple[str, ...] = (
     "storage_tls_ca_file",
     "storage_tls_cert_file",
@@ -206,11 +267,14 @@ STORAGE_SECURITY_CFG_KEYS: tuple[str, ...] = (
 STORAGE_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
 
-def storage_security_from_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
-    """从 kv_connector_extra_config 解析存储安全四键（D283）。
+def storage_security_from_extra(
+    extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """从 kv_connector_extra_config 解析存储安全四键（D283、D316）。
 
-    只返回已设置的键；取值必须是字符串，非字符串抛 ConfigError。文件路径
-    同配校验在 validate_config 统一执行。
+    只返回已设置的键；取值必须是字符串，非字符串抛 ConfigError。环境变量
+    KVFERRY_STORAGE_TOKEN 非空时覆盖 storage_token 原值。文件路径同配校验在
+    validate_config 统一执行。
     """
     values: dict[str, Any] = {}
     for key in STORAGE_SECURITY_CFG_KEYS:
@@ -220,14 +284,32 @@ def storage_security_from_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, str):
             raise ConfigError(f"{key} must be a string, got {raw!r}")
         values[key] = raw
+    env = os.environ if environ is None else environ
+    token = env.get(STORAGE_TOKEN_ENV)
+    if token is not None and token != "":
+        values["storage_token"] = token
     return values
 
 
+def decision_token_from_extra(
+    extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
+) -> str:
+    """解析决策 RPC token（D315）：env 优先于 extra_config，缺省空串。"""
+    env = os.environ if environ is None else environ
+    token = env.get(DECISION_TOKEN_ENV)
+    if token is not None and token != "":
+        return token
+    raw = extra.get(DECISION_TOKEN_KEY, "")
+    if not isinstance(raw, str):
+        raise ConfigError(f"{DECISION_TOKEN_KEY} must be a string, got {raw!r}")
+    return raw
+
+
 def storage_security_config_from_extra(
-    extra: Mapping[str, Any],
+    extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
 ) -> TransferConfig:
-    """构造只带存储安全四键的 TransferConfig，供各存储通道装配复用（D283）。"""
-    cfg = TransferConfig(**storage_security_from_extra(extra))
+    """构造只带存储安全四键的 TransferConfig，供各存储通道装配复用（D283、D316）。"""
+    cfg = TransferConfig(**storage_security_from_extra(extra, environ))
     validate_config(cfg)
     return cfg
 
@@ -325,6 +407,13 @@ def validate_config(cfg: TransferConfig) -> None:
         raise ConfigError(
             f"transfer_path must be one of {VALID_PATHS}, got {cfg.transfer_path!r}"
         )
+    if cfg.model_identity is not None and not isinstance(
+        cfg.model_identity, ModelIdentity
+    ):
+        raise ConfigError(
+            "model_identity must be a ModelIdentity or None, "
+            f"got {cfg.model_identity!r}"
+        )
     if cfg.inflight_blocks_cap is not None and cfg.inflight_blocks_cap <= 0:
         raise ConfigError(
             f"inflight_blocks_cap must be positive or None, got {cfg.inflight_blocks_cap}"
@@ -404,6 +493,27 @@ def validate_config(cfg: TransferConfig) -> None:
     if cfg.rdma_ack_timeout_ms is not None and cfg.rdma_ack_timeout_ms <= 0:
         raise ConfigError(
             f"rdma_ack_timeout_ms must be positive or None, got {cfg.rdma_ack_timeout_ms}"
+        )
+    # RDMA 设备与交换五键校验（D184、D185）：设备名与交换地址取字符串；端口号
+    # 为正整数；gid_index 取非负整数，0 表示自动；mtu_bytes 取正整数或未设置。
+    if not isinstance(cfg.rdma_device, str):
+        raise ConfigError(f"rdma_device must be a string, got {cfg.rdma_device!r}")
+    if not isinstance(cfg.rdma_exchange_addr, str):
+        raise ConfigError(
+            f"rdma_exchange_addr must be a string, got {cfg.rdma_exchange_addr!r}"
+        )
+    if not 1 <= cfg.rdma_port_num <= 255:
+        raise ConfigError(
+            f"rdma_port_num must be in [1, 255], got {cfg.rdma_port_num}"
+        )
+    if cfg.rdma_gid_index < 0:
+        raise ConfigError(
+            "rdma_gid_index must be non-negative (0 selects automatically), "
+            f"got {cfg.rdma_gid_index}"
+        )
+    if cfg.rdma_mtu_bytes is not None and cfg.rdma_mtu_bytes <= 0:
+        raise ConfigError(
+            f"rdma_mtu_bytes must be positive or None, got {cfg.rdma_mtu_bytes}"
         )
     # GDS 直连两键校验（D244、D245）：开关非布尔拒绝，池容量取零或负拒绝、
     # 未设置走 KV 池容量推导。

@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
@@ -19,9 +20,9 @@ type indexAdminResponse struct {
 	Count  int      `json:"count"`
 }
 
-// indexAdminHandler 导出节点登记索引（D280）：GET /admin/index?node=&prefix=，
-// node 必填为空回 400，prefix 按小写十六进制前缀过滤，hashes 升序；非 GET 回
-// 405 并带 Allow 头，路径不符回 404。
+// indexAdminHandler 导出节点登记索引（D280、D312）：GET /admin/index?node=&prefix=，
+// node 必填为空回 400，prefix 按小写十六进制前缀过滤块哈希，hashes 升序；非 GET 回
+// 405 并带 Allow 头，路径不符回 404。登记键为三段键，导出按块哈希取末段。
 func indexAdminHandler(ix *index.Index) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != indexAdminPath {
@@ -40,11 +41,12 @@ func indexAdminHandler(ix *index.Index) http.Handler {
 		}
 		prefix := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("prefix")))
 		hashes := make([]string, 0)
-		for _, hash := range ix.Hashes(node) {
-			if prefix == "" || strings.HasPrefix(hash, prefix) {
-				hashes = append(hashes, hash)
+		for _, key := range ix.Keys(node) {
+			if prefix == "" || strings.HasPrefix(key.BlockHash, prefix) {
+				hashes = append(hashes, key.BlockHash)
 			}
 		}
+		sort.Strings(hashes)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(indexAdminResponse{
 			Node:   node,

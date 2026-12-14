@@ -37,13 +37,15 @@ class _RecordingChannel:
     def __init__(self) -> None:
         self.methods: list[str] = []
         self.calls: list[tuple] = []
+        self.metadatas: list = []
         self.response = decision_pb2.ReportCompletionResponse(accepted=True)
 
     def unary_unary(self, method, request_serializer=None, response_deserializer=None):
         self.methods.append(method)
 
-        def invoke(request, timeout=None):
+        def invoke(request, timeout=None, metadata=None):
             self.calls.append((request, timeout))
+            self.metadatas.append(metadata)
             return self.response
 
         return invoke
@@ -144,6 +146,16 @@ def test_grpc_report_client_targets_report_method():
     assert request.completed_ms == 1234
     assert request.ttft_ms == 56
     assert request.fetch_ok is True
+
+
+def test_grpc_report_client_carries_token():
+    """完成上报附 Bearer metadata（D315）。"""
+    channel = _RecordingChannel()
+    client = GrpcReportClient(channel, token="rpc-token")
+
+    client.report("r1", 1234, 56, True)
+
+    assert channel.metadatas[0] == (("authorization", "Bearer rpc-token"),)
 
 
 def test_grpc_report_error_is_silent(monkeypatch):

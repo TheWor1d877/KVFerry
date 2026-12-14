@@ -139,7 +139,10 @@ def _vllm_config(extra: dict) -> SimpleNamespace:
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
-        kv_connector_extra_config=extra,
+        kv_connector_extra_config={
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+            **extra,
+        },
     )
     return SimpleNamespace(
         kv_transfer_config=cfg,
@@ -192,7 +195,10 @@ def test_production_path_assembles_transfer_and_registers(hub, monkeypatch):
             "storage_addr": f"127.0.0.1:{server.port - 1}",
         }
         connector = KVFerryConnector(
-            _vllm_config(extra), KVConnectorRole.SCHEDULER, layout
+            _vllm_config(extra),
+            KVConnectorRole.SCHEDULER,
+            layout,
+            hash_to_id=upstream._hash_to_text,
         )
 
         assert connector._hit_guard_reason() is None

@@ -19,3 +19,7 @@ storage/kvferry-storage.exe
 
 # cuFile 运行时库诊断日志
 cufile.log
+
+# 代理工具的本地 worktree 目录
+.codebuddy/
+.qoder/

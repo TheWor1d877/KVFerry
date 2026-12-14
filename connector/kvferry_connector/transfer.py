@@ -24,7 +24,7 @@ from typing import Any
 from .assembly import Assembly
 from .buffer import PinnedPool, SharedPinnedAllocator
 from .config import TransferConfig
-from .conn import DEFAULT_TIMEOUT_S, connect, send_frame
+from .conn import DEFAULT_TIMEOUT_S, connect, send_auth, send_frame
 from .cufile import CuFileError
 from .direct import DirectError
 from .frame import FRAME_REQUEST, Frame, crc_impl
@@ -38,6 +38,10 @@ from .scheduler import (
 from .state import BlockState, BlockTable
 
 logger = logging.getLogger(__name__)
+
+# 数据面不可达冷却窗口：一次建连失败后这段时间内的准入直接判不可达，
+# 避免每个请求各付一次建连超时。
+_UNREACHABLE_COOLDOWN_NS = 1_000_000_000
 
 
 @dataclass(frozen=True)
@@ -176,7 +180,7 @@ class TransferEngine:
         self._layer_bytes = self._block_bytes // self._num_layers
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
-        # 待发队列与每请求层游标（M3/R130）：_send_request 只登记批次，
+        # 待发队列与每请求层游标（R130）：_send_request 只登记批次，
         # 调度步末尾 flush_sends 按层轮转发送，同一 tick 内多请求按层交错。
         self._pending_lock = threading.Lock()
         self._pending_sends: dict[str, list[Any]] = {}
@@ -186,6 +190,9 @@ class TransferEngine:
         self._cancelled_blocks: set[str] = set()
         self._closed = threading.Event()
         self._sock: socket.socket | None = None
+        # 最近一次建连失败时刻（单调时钟纳秒）：准入在放行取回前探测可达性，
+        # 窗口内直接判不可达，请求改走整请求重算。
+        self._connect_failed_ns = 0
         self._recv_thread: threading.Thread | None = None
         self._payloads: dict[str, bytes] = {}
         self._offsets: dict[str, int] = {}
@@ -197,7 +204,7 @@ class TransferEngine:
         # 取回批次起点：register 成功时登记 request_id 的单调时钟读数，
         # 完成打点取差值后清除。dict 读写受 GIL 保证原子，不引入同步点。
         self._starts: dict[str, int] = {}
-        # 首帧账本（M1）：同一请求只记一次 first_frame，请求终态时清理。
+        # 首帧账本：同一请求只记一次 first_frame，请求终态时清理。
         self._first_frame_seen: set[str] = set()
         # 分段计时账本：请求帧发完时刻、首段与末段装配时刻、已装配段数。
         # 只在开关打开时写入，块收齐层段后记一条并清除。
@@ -798,7 +805,7 @@ class TransferEngine:
         # 接收侧复用调度出队预占的槽（D63/D64 槽账本单一来源）：装配中心在
         # Scheduler 之前构造，此处后置注入。
         self._assembly.set_slot_provider(self._scheduler.take_inflight_slot)
-        # 层就绪账本（M1）：层事件既有订阅回调处落一条 layer_ready。
+        # 层就绪账本：层事件既有订阅回调处落一条 layer_ready。
         self._scheduler.layer_aggregator.subscribe(self._on_layer_event)
         self._registrar = SchedulerRegistrar(self._scheduler)
         logger.info(
@@ -905,7 +912,7 @@ class TransferEngine:
         )
 
     def _handle_abort(self, event: AbortEvent) -> None:
-        # 撤读先清待发批次（M3）：已撤读请求的剩余层段不再发送。
+        # 撤读先清待发批次：已撤读请求的剩余层段不再发送。
         self._drop_pending(event.request_id, event.failed_block_ids)
         # 直连撤读（D246）：未完成直连块逐槽回池，撤读事件同步发给存储节点
         # 释放段 pin。
@@ -950,7 +957,7 @@ class TransferEngine:
             self._on_request_done(event)
 
     def _on_layer_event(self, event: Any) -> None:
-        """层事件订阅回调（M1）：层 l 全部块装配齐时落一条 layer_ready。"""
+        """层事件订阅回调：层 l 全部块装配齐时落一条 layer_ready。"""
         get_ledger().record(
             "layer_ready",
             request_id=event.request_id,
@@ -1054,7 +1061,7 @@ class TransferEngine:
         )
 
     def _send_request(self, batch: Sequence[Any]) -> None:
-        """登记一批待发块（M3/R130）：发送推迟到调度步末尾的 flush_sends。"""
+        """登记一批待发块（R130）：发送推迟到调度步末尾的 flush_sends。"""
         if self._on_fetch_start is not None:
             # 出队首发回调（D101 取回发起取点）：逐块触发，首发块判重在
             # 回调侧；发送失败不影响取点（出队即发起，R71）。
@@ -1070,7 +1077,7 @@ class TransferEngine:
                 self._pending_sends.setdefault(request_id, []).append(block)
 
     def flush_sends(self) -> None:
-        """按层轮转发送全部待发批次（M3/R130）。
+        """按层轮转发送全部待发批次（R130）。
 
         同一 tick 内多个请求的批次按层交错：先发全部请求的 layer 0，再发
         全部请求的 layer 1，直到各自的层游标推进到全部层；每层按批内块序
@@ -1361,7 +1368,7 @@ class TransferEngine:
                 for _, blocks in pending
                 for block in blocks
             }
-            # 首帧账本（M1）：发首帧前按请求去重记一条。
+            # 首帧账本：发首帧前按请求去重记一条。
             for request_id, blocks in pending:
                 if not request_id or request_id in self._first_frame_seen:
                     continue
@@ -1385,6 +1392,9 @@ class TransferEngine:
                         with self._pending_lock:
                             if block.block_id in self._cancelled_blocks:
                                 continue
+                        # 帧块 id 槽定长 64 字节、与 Go 侧逐字节一致（D58），只放
+                        # 三段键的块哈希段（D312）：布局与分片两段在装载/保存计划
+                        # 与出网请求面校验，字节与 CRC 不含这两段。
                         send_frame(
                             sock,
                             Frame(
@@ -1399,7 +1409,7 @@ class TransferEngine:
                     if sent:
                         with self._pending_lock:
                             self._layer_cursor[request_id] = layer_no + 1
-                        # 发送进度账本（M3）：每发完一个请求的一层记一条，
+                        # 发送进度账本：每发完一个请求的一层记一条，
                         # 不逐帧记。
                         get_ledger().record(
                             "send_layer",
@@ -1448,18 +1458,50 @@ class TransferEngine:
                 else:
                     self._pending_sends.pop(request_id, None)
 
+    def probe(self) -> bool:
+        """数据面当前可达性（准入用）：已建连直接为真，未建连尝试一次建连。
+
+        不可达时准入拒绝放行本请求，调用方按未命中处理、整请求重算，不再
+        带着空块放行后在取回失败时补齐。建连失败记时刻，冷却窗口内后续
+        请求直接判不可达。
+        """
+        if self._sock is not None:
+            return True
+        failed_ns = self._connect_failed_ns
+        if failed_ns and time.monotonic_ns() - failed_ns <= _UNREACHABLE_COOLDOWN_NS:
+            return False
+        return self._ensure_connection() is not None
+
     def _ensure_connection(self) -> socket.socket | None:
         if self._sock is not None:
             return self._sock
         try:
             sock = connect(self._transfer_addr, timeout_s=DEFAULT_TIMEOUT_S)
         except (OSError, ValueError) as exc:
+            self._connect_failed_ns = time.monotonic_ns()
             logger.warning(
                 "kvferry transfer connect failed addr=%s reason=%s result=unreachable",
                 self._transfer_addr,
                 type(exc).__name__,
             )
             return None
+        # 数据通道鉴权首帧（D316）：配置了存储 token 时先发鉴权帧，存储端
+        # 校验通过后才读 88 字节业务帧；发送失败按建立失败关闭连接。
+        token = self._cfg.storage_token
+        if token:
+            try:
+                send_auth(sock, token)
+            except ConnectionError as exc:
+                self._connect_failed_ns = time.monotonic_ns()
+                logger.warning(
+                    "kvferry transfer auth send failed addr=%s reason=%s "
+                    "result=unauthenticated",
+                    self._transfer_addr,
+                    type(exc).__name__,
+                )
+                sock.close()
+                return None
+        self._connect_failed_ns = 0
         self._sock = sock
         thread = threading.Thread(
             target=self._receive_loop,

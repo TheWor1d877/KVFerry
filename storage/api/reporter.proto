@@ -8,15 +8,17 @@ option go_package = "github.com/TheWor1d877/KVFerry/storage/api";
 
 // D47：节点事件，kind 取 register、demote、evict、offline、oversized；seq 为节点内单调递增序号。
 message StorageEvent {
+  reserved 4;
+  reserved "block_hash";
   string kind = 1;
   string node_id = 2;
   int64 segment_seq = 3;
-  string block_hash = 4;
   kvferry.storage.v1.BlockLayer layer = 5;
   string reason = 6;
   int64 seq = 7;
   int64 ts_ms = 8;
   bool resync = 9;
+  kvferry.storage.v1.BlockKey block_key = 10;  // 块标识唯一来源（D312）
 }
 
 // D41：事件确认，决策回最高连续确认序号。
@@ -26,10 +28,12 @@ message EventAck {
 
 // D48：清单块条目。
 message ManifestEntry {
-  string block_hash = 1;
+  reserved 1;
+  reserved "block_hash";
   kvferry.storage.v1.BlockLayer layer = 2;
   int64 offset = 3;
   int64 block_bytes = 4;
+  kvferry.storage.v1.BlockKey block_key = 5;  // 块标识唯一来源（D312）
 }
 
 // D41、D48：心跳请求，节点报节点编号、容量水位、清单片与分片信息。
@@ -43,9 +47,11 @@ message HeartbeatRequest {
 
 // D41：pin 变更，决策在心跳响应里下发（R25）。
 message PinChange {
-  string block_hash = 1;
+  reserved 1;
+  reserved "block_hash";
   bool pinned = 2;
   int64 pin_ttl_s = 3;
+  kvferry.storage.v1.BlockKey block_key = 4;  // 块标识唯一来源（D312）
 }
 
 // D41：心跳响应，回 pin 变更与全量重报请求。

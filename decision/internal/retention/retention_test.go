@@ -6,7 +6,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 )
+
+// testKey 构造三段键（D312）：布局取测试固定值，分片取零，块哈希取标签，供保留
+// 判据的逐块请求与输出比对。
+func testKey(hash string) index.Key {
+	return index.Key{LayoutID: "0123456789abcdef", BlockHash: hash}
+}
 
 // fakeClock 手动推进的测试时钟：间隔样本经 Advance 构造（D77）。
 type fakeClock struct {
@@ -165,7 +173,7 @@ func TestDecideInsufficientSinksRemote(t *testing.T) {
 		case "s-wide":
 			observeIntervals(tr, clock, session, ms(10), ms(20), ms(85))
 		}
-		got := d.Decide(Request{Session: session, BlockHash: "b"})
+		got := d.Decide(Request{Session: session, Key: testKey("b")})
 		if got.Action != ActionSink || got.Layer != LayerRemote {
 			t.Fatalf("%s: decision = %+v, want sink remote", session, got)
 		}
@@ -184,7 +192,7 @@ func TestConfidenceTierBehavior(t *testing.T) {
 	observeIntervals(tr, clock, "s-high", ms(10), ms(20), ms(30))
 	d := NewDecider(Options{Tracker: tr})
 
-	got := d.Decide(Request{Session: "s-mid", BlockHash: "b"})
+	got := d.Decide(Request{Session: "s-mid", Key: testKey("b")})
 	if got.Action != ActionKeep || got.Layer != LayerLocal {
 		t.Fatalf("mid decision = %+v, want keep local", got)
 	}
@@ -192,7 +200,7 @@ func TestConfidenceTierBehavior(t *testing.T) {
 		t.Fatalf("mid confidence = %v, want mid", got.Confidence)
 	}
 
-	got = d.Decide(Request{Session: "s-high", BlockHash: "b"})
+	got = d.Decide(Request{Session: "s-high", Key: testKey("b")})
 	if got.Action != ActionKeep || got.Layer != LayerLocal {
 		t.Fatalf("high decision = %+v, want keep local", got)
 	}
@@ -200,7 +208,7 @@ func TestConfidenceTierBehavior(t *testing.T) {
 		t.Fatalf("high confidence = %v, want high", got.Confidence)
 	}
 
-	got = d.Decide(Request{Session: "s-low", BlockHash: "b"})
+	got = d.Decide(Request{Session: "s-low", Key: testKey("b")})
 	if got.Action != ActionSink || got.Confidence != ConfidenceLow {
 		t.Fatalf("low decision = %+v, want sink remote with low", got)
 	}
@@ -215,13 +223,13 @@ func TestDecideNearUsageFullSinks(t *testing.T) {
 	usage := 0.5
 	d := NewDecider(Options{Tracker: tr, NearUsage: func() float64 { return usage }})
 
-	got := d.Decide(Request{Session: "s-high", BlockHash: "b"})
+	got := d.Decide(Request{Session: "s-high", Key: testKey("b")})
 	if got.Action != ActionKeep || got.Layer != LayerLocal {
 		t.Fatalf("usage 0.5 decision = %+v, want keep local", got)
 	}
 
 	usage = 1.0
-	got = d.Decide(Request{Session: "s-high", BlockHash: "b"})
+	got = d.Decide(Request{Session: "s-high", Key: testKey("b")})
 	if got.Action != ActionSink || got.Layer != LayerRemote {
 		t.Fatalf("usage 1.0 decision = %+v, want sink remote", got)
 	}
@@ -238,7 +246,7 @@ func TestDecideFailureSinksRemote(t *testing.T) {
 			return Decision{}, errors.New("decision unavailable")
 		},
 	})
-	got := d.Decide(Request{Session: "s", BlockHash: "b"})
+	got := d.Decide(Request{Session: "s", Key: testKey("b")})
 	if got.Action != ActionSink || got.Layer != LayerRemote {
 		t.Fatalf("failed decision = %+v, want sink remote", got)
 	}
@@ -257,7 +265,7 @@ func TestDecideTimeoutSinksRemote(t *testing.T) {
 			return Decision{Action: ActionKeep}, nil
 		},
 	})
-	got := d.Decide(Request{Session: "s", BlockHash: "b"})
+	got := d.Decide(Request{Session: "s", Key: testKey("b")})
 	if got.Action != ActionSink || got.Layer != LayerRemote {
 		t.Fatalf("timed out decision = %+v, want sink remote", got)
 	}
@@ -269,18 +277,18 @@ func TestDecideTimeoutSinksRemote(t *testing.T) {
 // TestDecideThreeActionsAndSinkTrigger 覆盖三态输出与下沉触发（D76）：输出沉远层时
 // 按该输出触发存储节点的下沉流程；留近层与丢弃不触发；丢弃经决策函数注入点可达。
 func TestDecideThreeActionsAndSinkTrigger(t *testing.T) {
-	script := map[string]Decision{
-		"b-sink": {Action: ActionSink, Layer: LayerRemote},
-		"b-keep": {Action: ActionKeep, Layer: LayerLocal},
-		"b-drop": {Action: ActionDrop},
+	script := map[index.Key]Decision{
+		testKey("b-sink"): {Action: ActionSink, Layer: LayerRemote},
+		testKey("b-keep"): {Action: ActionKeep, Layer: LayerLocal},
+		testKey("b-drop"): {Action: ActionDrop},
 	}
 	var mu sync.Mutex
 	var sunk []Decision
 	d := NewDecider(Options{
 		Decide: func(_ context.Context, req Request, _ IntervalStats, _ float64) (Decision, error) {
-			out := script[req.BlockHash]
+			out := script[req.Key]
 			out.Session = req.Session
-			out.BlockHash = req.BlockHash
+			out.Key = req.Key
 			return out, nil
 		},
 		OnSink: func(decision Decision) {
@@ -290,17 +298,17 @@ func TestDecideThreeActionsAndSinkTrigger(t *testing.T) {
 		},
 	})
 
-	got := d.Decide(Request{Session: "s", BlockHash: "b-sink"})
+	got := d.Decide(Request{Session: "s", Key: testKey("b-sink")})
 	if got.Action != ActionSink || got.Layer != LayerRemote {
 		t.Fatalf("sink decision = %+v, want sink remote", got)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(sunk) != 1 || sunk[0].Session != "s" || sunk[0].BlockHash != "b-sink" || sunk[0].Action != ActionSink {
+	if len(sunk) != 1 || sunk[0].Session != "s" || sunk[0].Key != testKey("b-sink") || sunk[0].Action != ActionSink {
 		t.Fatalf("sink trigger = %+v, want exactly the sink decision", sunk)
 	}
 
-	got = d.Decide(Request{Session: "s", BlockHash: "b-keep"})
+	got = d.Decide(Request{Session: "s", Key: testKey("b-keep")})
 	if got.Action != ActionKeep || got.Layer != LayerLocal {
 		t.Fatalf("keep decision = %+v, want keep local", got)
 	}
@@ -308,7 +316,7 @@ func TestDecideThreeActionsAndSinkTrigger(t *testing.T) {
 		t.Fatalf("keep must not trigger sink, trigger = %+v", sunk)
 	}
 
-	got = d.Decide(Request{Session: "s", BlockHash: "b-drop"})
+	got = d.Decide(Request{Session: "s", Key: testKey("b-drop")})
 	if got.Action != ActionDrop {
 		t.Fatalf("drop decision = %+v, want drop", got)
 	}
@@ -328,7 +336,7 @@ func TestDecideWithCarriesUsage(t *testing.T) {
 	}
 	d := NewDecider(Options{Decide: decide})
 
-	res := d.DecideWith(Request{Session: "s", BlockHash: "b"}, 0.7)
+	res := d.DecideWith(Request{Session: "s", Key: testKey("b")}, 0.7)
 	if got != 0.7 {
 		t.Fatalf("usage = %v, want 0.7", got)
 	}
@@ -336,7 +344,7 @@ func TestDecideWithCarriesUsage(t *testing.T) {
 		t.Fatalf("decision = %+v, want keep local", res)
 	}
 
-	res = d.Decide(Request{Session: "s", BlockHash: "b"})
+	res = d.Decide(Request{Session: "s", Key: testKey("b")})
 	if got != 0 {
 		t.Fatalf("decide usage = %v, want 0 without explicit usage", got)
 	}

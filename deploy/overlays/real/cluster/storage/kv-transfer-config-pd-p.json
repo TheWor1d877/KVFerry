@@ -1,0 +1,35 @@
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_both",
+  "engine_id": "__ENGINE_ID__",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "KVFerryConnector",
+        "kv_connector_module_path": "kvferry_connector.upstream",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+          "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+          "storage_addr": "__STORAGE_ADDR__",
+          "decision_addr": "kvferry-decision.kvferry.svc.cluster.local:9200",
+          "source_node": "__SOURCE_NODE__",
+          "replica_id": "__REPLICA_ID__",
+          "recv_buffer_mib": 2048,
+          "direct_read_enabled": false,
+          "storage_token": "",
+          "storage_tls_ca_file": "",
+          "storage_tls_cert_file": "",
+          "storage_tls_key_file": ""
+        }
+      },
+      {
+        "kv_connector": "NixlConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+          "transfer_mode": "pull"
+        }
+      }
+    ]
+  }
+}

@@ -46,7 +46,10 @@ def _connector(
     layered: bool | str | None = None,
 ) -> KVFerryConnector:
     now = clock or FakeClock()
-    extra: dict = {"block_size": 4}
+    extra: dict = {
+        "block_size": 4,
+        "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+    }
     if layered is not None:
         # D113 开关显式注入；str 形态供非法取值用例。
         extra["layered_prefill_enabled"] = layered

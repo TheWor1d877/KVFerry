@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
@@ -23,14 +24,22 @@ import (
 // fakeReporter 是心跳测试的决策端替身（D41）：记录请求，按脚本回 pin 变更与全量重报，
 // 实现客户端接口供 HeartbeatDeps.Client 注入。
 type fakeReporter struct {
-	mu       sync.Mutex
-	requests []*api.HeartbeatRequest
-	pins     []*api.PinChange
-	full     bool
+	mu           sync.Mutex
+	requests     []*api.HeartbeatRequest
+	attempts     int
+	heartbeatErr error
+	pins         []*api.PinChange
+	full         bool
 }
 
 func (f *fakeReporter) Heartbeat(ctx context.Context, req *api.HeartbeatRequest, _ ...grpc.CallOption) (*api.HeartbeatResponse, error) {
 	f.mu.Lock()
+	f.attempts++
+	if f.heartbeatErr != nil {
+		err := f.heartbeatErr
+		f.mu.Unlock()
+		return nil, err
+	}
 	f.requests = append(f.requests, req)
 	pins, full := f.pins, f.full
 	f.mu.Unlock()
@@ -51,11 +60,29 @@ func (f *fakeReporter) recorded() []*api.HeartbeatRequest {
 	return append([]*api.HeartbeatRequest(nil), f.requests...)
 }
 
+func (f *fakeReporter) attemptCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts
+}
+
+func (f *fakeReporter) setHeartbeatError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.heartbeatErr = err
+}
+
+func (f *fakeReporter) setFullRereport(full bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.full = full
+}
+
 func hbEntries(n int) []manifest.Entry {
 	entries := make([]manifest.Entry, n)
 	for i := range entries {
 		entries[i] = manifest.Entry{
-			BlockHash:  "hash",
+			BlockHash:  blocktest.Key("hash"),
 			SegmentSeq: int64(i),
 			Layer:      api.BlockLayer_BLOCK_LAYER_LOCAL,
 			Offset:     int64(100 + i),
@@ -90,7 +117,8 @@ func TestHeartbeatRequestFields(t *testing.T) {
 		t.Fatalf("entries = %d, want 2", len(req.GetEntries()))
 	}
 	e := req.GetEntries()[0]
-	if e.GetBlockHash() != "hash" || e.GetLayer() != api.BlockLayer_BLOCK_LAYER_LOCAL || e.GetOffset() != 100 || e.GetBlockBytes() != 64 {
+	if e.GetBlockKey() == nil || blocktest.Canonical(e.GetBlockKey()) != blocktest.Key("hash") ||
+		e.GetLayer() != api.BlockLayer_BLOCK_LAYER_LOCAL || e.GetOffset() != 100 || e.GetBlockBytes() != 64 {
 		t.Fatalf("entry = %+v", e)
 	}
 }
@@ -129,8 +157,8 @@ func TestHeartbeatSharding(t *testing.T) {
 // TestHeartbeatPinChanges 覆盖响应 pin 变更下发消费回调（D41、R25）。
 func TestHeartbeatPinChanges(t *testing.T) {
 	f := &fakeReporter{pins: []*api.PinChange{
-		{BlockHash: "hash-a", Pinned: true, PinTtlS: 60},
-		{BlockHash: "hash-b", Pinned: false},
+		{BlockKey: blocktest.Obj("hash-a").ToProto(), Pinned: true, PinTtlS: 60},
+		{BlockKey: blocktest.Obj("hash-b").ToProto(), Pinned: false},
 	}}
 	var got []*api.PinChange
 	h := NewHeartbeat(HeartbeatDeps{
@@ -145,10 +173,10 @@ func TestHeartbeatPinChanges(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("consumed %d pin changes, want 2", len(got))
 	}
-	if got[0].GetBlockHash() != "hash-a" || !got[0].GetPinned() || got[0].GetPinTtlS() != 60 {
+	if blocktest.Canonical(got[0].GetBlockKey()) != blocktest.Key("hash-a") || !got[0].GetPinned() || got[0].GetPinTtlS() != 60 {
 		t.Errorf("pin change 0 = %+v", got[0])
 	}
-	if got[1].GetBlockHash() != "hash-b" || got[1].GetPinned() {
+	if blocktest.Canonical(got[1].GetBlockKey()) != blocktest.Key("hash-b") || got[1].GetPinned() {
 		t.Errorf("pin change 1 = %+v", got[1])
 	}
 }
@@ -169,6 +197,39 @@ func TestHeartbeatFullRereport(t *testing.T) {
 	h.Beat(context.Background())
 	if calls != 1 {
 		t.Fatalf("full rereport callback fired %d times, want 1 per beat", calls)
+	}
+}
+
+// TestHeartbeatRetriesAfterFailure 覆盖决策连接断开导致心跳失败后循环不中断，
+// 下一轮心跳仍经同一客户端重试并在恢复后触发全量重报（D41、D51、D318）。
+func TestHeartbeatRetriesAfterFailure(t *testing.T) {
+	f := &fakeReporter{}
+	f.setHeartbeatError(errors.New("decision unavailable"))
+	rereported := 0
+	h := NewHeartbeat(HeartbeatDeps{
+		NodeID:      "node-1",
+		Client:      f,
+		ShardBlocks: 4096,
+		Source:      func() ([]manifest.Entry, float64, error) { return hbEntries(1), 0.5, nil },
+		OnFullRereport: func() {
+			rereported++
+		},
+	})
+	h.Beat(context.Background())
+	if f.attemptCount() != 1 || len(f.recorded()) != 0 {
+		t.Fatalf("first beat attempts=%d recorded=%d, want failed attempt only", f.attemptCount(), len(f.recorded()))
+	}
+	if rereported != 0 {
+		t.Fatalf("rereport on failed beat = %d, want 0", rereported)
+	}
+	f.setHeartbeatError(nil)
+	f.setFullRereport(true)
+	h.Beat(context.Background())
+	if f.attemptCount() != 2 || len(f.recorded()) != 1 {
+		t.Fatalf("second beat attempts=%d recorded=%d, want 2/1", f.attemptCount(), len(f.recorded()))
+	}
+	if rereported != 1 {
+		t.Fatalf("rereport after recovery = %d, want 1", rereported)
 	}
 }
 

@@ -12,10 +12,19 @@ const (
 	FrameHeaderSize = 88
 	// Magic 标识数据通道帧，取 ASCII "KVF1"。
 	Magic uint32 = 0x4B564631
-	// 三种帧类型，头里 frame_type 只取这三值。
+	// 三种帧类型，88 字节头里 frame_type 只取这三值。
 	FrameRequest uint8 = 1
 	FrameData    uint8 = 2
 	FrameAck     uint8 = 3
+	// FrameAuth 是连接建立后的鉴权帧类型（D316）；鉴权帧使用独立 8 字节头与
+	// 魔数，不复用 88 字节数据帧头，块 id 为空也不会被数据帧解析拒绝。
+	FrameAuth uint8 = 4
+	// AuthMagic 标识鉴权帧，取 ASCII "KVFA"。
+	AuthMagic uint32 = 0x4B564641
+	// AuthHeaderSize 是鉴权帧定长头长度：魔数 4、类型 1、保留 1、token 长度 2。
+	AuthHeaderSize = 8
+	// AuthTokenMax 是 token 长度上限，避免按对端伪造的长度分配内存。
+	AuthTokenMax = 4096
 	// 确认帧结果取值，请求帧与数据帧固定 ResultNA。
 	ResultNA     uint8 = 0
 	ResultOK     uint8 = 1
@@ -32,6 +41,7 @@ var (
 	ErrShortFrame       = errors.New("frame buffer truncated")
 	ErrCRCMismatch      = errors.New("frame CRC32C mismatch")
 	ErrBadBlockID       = errors.New("frame block id invalid")
+	ErrBadAuthToken     = errors.New("auth frame token invalid")
 )
 
 // crc32cTable 是 Castagnoli 多项式（反射 0x82F63B78）的查表，与段层块字节校验
@@ -155,6 +165,54 @@ func decodeHeader(buf []byte) (Frame, error) {
 		Length:        binary.BigEndian.Uint32(buf[80:84]),
 		CRC32C:        binary.BigEndian.Uint32(buf[84:88]),
 	}, nil
+}
+
+// EncodeAuth 把 token 编码为鉴权帧（D316）：8 字节头（魔数、类型、保留位、
+// token 长度）后接 token 字节与 token 的 CRC32C。token 为空或超长拒绝。
+func EncodeAuth(token string) ([]byte, error) {
+	if token == "" {
+		return nil, fmt.Errorf("%w: empty token", ErrBadAuthToken)
+	}
+	if len(token) > AuthTokenMax {
+		return nil, fmt.Errorf("%w: token %d bytes exceeds %d", ErrFrameTooLarge, len(token), AuthTokenMax)
+	}
+	buf := make([]byte, AuthHeaderSize+len(token)+4)
+	binary.BigEndian.PutUint32(buf[0:4], AuthMagic)
+	buf[4] = FrameAuth
+	// buf[5] 是保留位，buf[6:8] 是 token 长度。
+	binary.BigEndian.PutUint16(buf[6:8], uint16(len(token)))
+	copy(buf[AuthHeaderSize:], token)
+	crc := crc32.Checksum(buf[AuthHeaderSize:AuthHeaderSize+len(token)], crc32cTable)
+	binary.BigEndian.PutUint32(buf[AuthHeaderSize+len(token):], crc)
+	return buf, nil
+}
+
+// DecodeAuth 解析完整鉴权帧（D316），返回 token；魔数、类型、长度与 CRC 任一
+// 不符都拒绝。
+func DecodeAuth(buf []byte) (string, error) {
+	if len(buf) < AuthHeaderSize+4 {
+		return "", fmt.Errorf("%w: %d bytes", ErrShortFrame, len(buf))
+	}
+	if binary.BigEndian.Uint32(buf[0:4]) != AuthMagic {
+		return "", ErrBadMagic
+	}
+	if buf[4] != FrameAuth {
+		return "", fmt.Errorf("%w: %d", ErrUnknownFrameType, buf[4])
+	}
+	length := int(binary.BigEndian.Uint16(buf[6:8]))
+	if length == 0 || length > AuthTokenMax {
+		return "", fmt.Errorf("%w: token length %d", ErrFrameTooLarge, length)
+	}
+	if len(buf) != AuthHeaderSize+length+4 {
+		return "", fmt.Errorf("%w: got %d bytes, want %d", ErrShortFrame, len(buf), AuthHeaderSize+length+4)
+	}
+	token := buf[AuthHeaderSize : AuthHeaderSize+length]
+	got := crc32.Checksum(token, crc32cTable)
+	want := binary.BigEndian.Uint32(buf[AuthHeaderSize+length:])
+	if got != want {
+		return "", fmt.Errorf("%w: got 0x%08x, want 0x%08x", ErrCRCMismatch, got, want)
+	}
+	return string(token), nil
 }
 
 func isKnownFrameType(t uint8) bool {

@@ -1,4 +1,4 @@
-"""非连续命中：位图、驻留段与块映射（M1/M2）。
+"""非连续命中：位图、驻留段与块映射。
 
 用真实 ``KVFerryConnector``（SCHEDULER 角色）与真实 vLLM ``Request``，覆盖
 段 token 求和、只映射驻留块、位图版本同源、决策响应带空洞、留尾与查询失败
@@ -27,10 +27,14 @@ from kvferry_connector.hit_bitmap import (
     resident_block_numbers,
     sum_resident_tokens,
 )
+from kvferry_connector.layout import BlockKeyScope
 from kvferry_connector.lookup import LookupResult
 from kvferry_connector.upstream import AssemblyHub, KVFerryConnector
 
 BLOCK_SIZE = 4
+
+# 块键两段（D312）：决策查询按它与 prefix_hashes 同序补齐三段键。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 0))
 NUM_BLOCKS = 100
 
 
@@ -122,6 +126,7 @@ def _make_connector(
             "deadline_ms": 1000,
             "block_size": BLOCK_SIZE,
             "layered_prefill_enabled": layered,
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
         },
     )
     return KVFerryConnector(
@@ -135,6 +140,7 @@ def _make_connector(
         decision=decision,
         clock=clock,
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 
@@ -146,7 +152,7 @@ def _response(groups):
         entry_group = resp.layer_blocks.add(layer=layer)
         for block_hash, deadline_ms in blocks:
             entry = entry_group.blocks.add()
-            entry.block_hash = block_hash
+            entry.block_key.CopyFrom(SCOPE.key(block_hash).to_proto())
             entry.deadline_ms = deadline_ms
     return resp
 
@@ -283,7 +289,7 @@ def test_decision_response_with_holes_builds_bitmap(hub):
     hit = {hashes[index].hex() for index in (0, 2, 5)}
     _arm_hub(hub, FakeLookup(hit))
     connector = _make_connector(
-        FakeLookup(hit), decision=DecisionClient(call), clock=lambda: 0
+        FakeLookup(hit), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
 
     external, _ = connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
@@ -321,7 +327,7 @@ def test_switch_off_short_circuits_lookup(hub):
     found = _hole_found(hashes, set())
     _arm_hub(hub, FakeLookup(found))
     connector = _make_connector(
-        FakeLookup(found), decision=DecisionClient(call), clock=lambda: 0
+        FakeLookup(found), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
     connector._non_contiguous_hit_enabled = False
 
@@ -356,7 +362,7 @@ def test_decision_request_carries_bitmap_and_segments(hub, caplog):
 
     _arm_hub(hub, FakeLookup(hit))
     connector = _make_connector(
-        FakeLookup(hit), decision=DecisionClient(call), clock=lambda: 0
+        FakeLookup(hit), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
 
     external, _ = connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
@@ -423,7 +429,7 @@ def test_decision_without_segments_uses_resident_segments(hub):
     )
     _arm_hub(hub, FakeLookup(hit))
     connector = _make_connector(
-        FakeLookup(hit), decision=DecisionClient(call), clock=lambda: 0
+        FakeLookup(hit), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
 
     external, _ = connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
@@ -515,7 +521,7 @@ def test_remote_miss_blocks_joined_via_retrieve_segment(hub, caplog):
 
     _arm_hub(hub, FakeLookup(hit))
     connector = _make_connector(
-        FakeLookup(hit), decision=DecisionClient(call), clock=lambda: 0
+        FakeLookup(hit), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
 
     external, _ = connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
@@ -557,7 +563,7 @@ def test_fallback_tail_clip_keeps_decision_segments(hub):
 
     _arm_hub(hub, FailingLookup())
     connector = _make_connector(
-        FailingLookup(), decision=DecisionClient(call), clock=lambda: 0
+        FailingLookup(), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
     request = SimpleNamespace(request_id="r1", block_hashes=hashes, num_tokens=10)
 
@@ -594,7 +600,7 @@ def test_miss_blocks_sent_as_segments_and_remote_segment_binds(hub):
 
     _arm_hub(hub, FakeLookup(hit))
     connector = _make_connector(
-        FakeLookup(hit), decision=DecisionClient(call), clock=lambda: 0
+        FakeLookup(hit), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
 
     external, _ = connector.get_num_new_matched_tokens(_real_request("r1", hashes), 0)
@@ -634,7 +640,7 @@ def test_tail_cut_blocks_not_sent_as_miss_segments(hub):
 
     _arm_hub(hub, FakeLookup(found))
     connector = _make_connector(
-        FakeLookup(found), decision=DecisionClient(call), clock=lambda: 0
+        FakeLookup(found), decision=DecisionClient(call, scope=SCOPE), clock=lambda: 0
     )
     request = SimpleNamespace(request_id="r1", block_hashes=hashes, num_tokens=10)
 

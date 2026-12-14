@@ -7,33 +7,42 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc/metadata"
+
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
 
-// StreamOptions 是事件流客户端可注入参数（D41、D47）：断线重试间隔与发送轮询间隔，
-// 测试注入短值替代真实等待。
+// StreamOptions 是事件流客户端可注入参数（D41、D47、D315、D318）：断线重试
+// 初始退避、退避上限、发送轮询间隔与决策 RPC token；测试注入短值替代真实等待。
+// Backoff 在连接建立后断开时从初值重算，连续打开流失败时按两倍递增到 MaxBackoff；
+// Token 非空时 StreamEvents 打开流前附加 authorization: Bearer metadata。
 type StreamOptions struct {
-	Backoff time.Duration
-	Tick    time.Duration
+	Backoff    time.Duration
+	MaxBackoff time.Duration
+	Tick       time.Duration
+	Token      string
 }
 
 const (
-	defaultBackoff = time.Second
-	defaultTick    = 100 * time.Millisecond
+	defaultBackoff    = time.Second
+	defaultMaxBackoff = 2 * time.Second
+	defaultTick       = 100 * time.Millisecond
 )
 
 // Stream 是 StreamEvents 客户端（D41、D47）：事件按 seq 顺序出网，决策回确认序号推进
 // 续传位点，断线后从决策确认的 seq 之后续传；连接断开时把 offline 事件写进缓冲。
 // 传输连接经 api.StorageReporterClient 注入，测试用 bufconn。
 type Stream struct {
-	nodeID  string
-	buf     *Buffer
-	client  api.StorageReporterClient
-	log     *telemetry.Logger
-	backoff time.Duration
-	tick    time.Duration
-	synced  atomic.Bool
+	nodeID     string
+	buf        *Buffer
+	client     api.StorageReporterClient
+	log        *telemetry.Logger
+	backoff    time.Duration
+	maxBackoff time.Duration
+	tick       time.Duration
+	token      string
+	synced     atomic.Bool
 }
 
 // NewStream 建立事件流客户端（D41、D47）。
@@ -44,16 +53,24 @@ func NewStream(nodeID string, buf *Buffer, client api.StorageReporterClient, log
 	if opts.Backoff <= 0 {
 		opts.Backoff = defaultBackoff
 	}
+	if opts.MaxBackoff <= 0 {
+		opts.MaxBackoff = defaultMaxBackoff
+	}
+	if opts.MaxBackoff < opts.Backoff {
+		opts.MaxBackoff = opts.Backoff
+	}
 	if opts.Tick <= 0 {
 		opts.Tick = defaultTick
 	}
 	return &Stream{
-		nodeID:  nodeID,
-		buf:     buf,
-		client:  client,
-		log:     log,
-		backoff: opts.Backoff,
-		tick:    opts.Tick,
+		nodeID:     nodeID,
+		buf:        buf,
+		client:     client,
+		log:        log,
+		backoff:    opts.Backoff,
+		maxBackoff: opts.MaxBackoff,
+		tick:       opts.Tick,
+		token:      opts.Token,
 	}
 }
 
@@ -63,10 +80,12 @@ func NewStream(nodeID string, buf *Buffer, client api.StorageReporterClient, log
 // 未确认事件覆盖丢失，触发不必要的 resync）。
 var ErrOpenFailed = errors.New("event stream open failed")
 
-// Run 驱动事件流（D47）：断线后写 offline 事件、记日志并按 backoff 重连，重连先补传事件；
-// ctx 取消即退出，退出不写 offline。
+// Run 驱动事件流（D47、D318）：断线后写 offline 事件、记日志并按退避重连，重连先
+// 补传事件；连接建立后再次断开的等待从初始退避起算，连续打开流失败时等待按两倍
+// 递增到上限。ctx 取消即退出，退出不写 offline。
 func (s *Stream) Run(ctx context.Context) {
 	retry := int64(0)
+	delay := s.backoff
 	for {
 		err := s.connectOnce(ctx, retry)
 		if ctx.Err() != nil {
@@ -77,9 +96,11 @@ func (s *Stream) Run(ctx context.Context) {
 		if err != nil {
 			reason = err.Error()
 		}
+		established := err == nil || !errors.Is(err, ErrOpenFailed)
 		// offline 只承载断线语义：连接建立后中断才写，open 失败的重试不写。
-		if err == nil || !errors.Is(err, ErrOpenFailed) {
+		if established {
 			s.buf.Offline(reason)
+			delay = s.backoff
 		}
 		s.log.Warn("event stream disconnected", telemetry.Fields{
 			NodeID: s.nodeID,
@@ -88,12 +109,35 @@ func (s *Stream) Run(ctx context.Context) {
 			Reason: reason,
 			Result: "disconnected",
 		})
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(s.backoff):
+		case <-timer.C:
+		}
+		if !established {
+			delay = nextStreamBackoff(delay, s.maxBackoff)
 		}
 	}
+}
+
+// nextStreamBackoff 返回下一轮重连等待时长（D318）：当前等待按两倍增长并夹在上限。
+func nextStreamBackoff(current, max time.Duration) time.Duration {
+	if current <= 0 {
+		current = defaultBackoff
+	}
+	if max <= 0 {
+		max = defaultMaxBackoff
+	}
+	if current >= max {
+		return max
+	}
+	next := current * 2
+	if next <= 0 || next > max {
+		return max
+	}
+	return next
 }
 
 // connectOnce 走一次连接生命周期（D41）：建立流后重置发送位点从确认位点补传，
@@ -101,6 +145,12 @@ func (s *Stream) Run(ctx context.Context) {
 func (s *Stream) connectOnce(ctx context.Context, retry int64) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// 连接建立即带节点标识（D320）：metadata 随 RPC 打开发送，空缓冲也有值，
+	// 服务端据此在流入口绑定节点，不依赖首条事件。
+	streamCtx = metadata.AppendToOutgoingContext(streamCtx, "x-kvferry-node-id", s.nodeID)
+	if s.token != "" {
+		streamCtx = metadata.AppendToOutgoingContext(streamCtx, "authorization", "Bearer "+s.token)
+	}
 	stream, err := s.client.StreamEvents(streamCtx)
 	if err != nil {
 		return fmt.Errorf("%w: open event stream: %v", ErrOpenFailed, err)

@@ -31,9 +31,9 @@ const (
 
 // resolvedEntries 按 YAML 键名字母序构造全部配置键的来源条目：--set 覆盖的键
 // 记 L3，配置文件写值的键记 L2 且来源文件为 --config 指向的路径，其余记 L0
-// 代码缺省。auth_tokens 的值来自内联映射与 token 文件合并，内联未写而 token
-// 文件配置时来源记 token 文件路径。remote_token 与 auth_tokens 是 Secret 类
-// 值，值脱敏为 ***，auth_tokens 输出租户名单，token 原文不落输出。
+// 代码缺省。auth_tokens 的值来自内联列表与 token 文件合并，内联未写而 token
+// 文件配置时来源记 token 文件路径。remote_token 是 Secret 类值，值脱敏为
+// ***；auth_tokens 按 token 列表输出。
 func resolvedEntries(cfg Config, path string, present func(string) bool, overrideHit map[string]bool) []Entry {
 	values := configValues(cfg)
 	keys := make([]string, 0, len(values))
@@ -50,9 +50,9 @@ func resolvedEntries(cfg Config, path string, present func(string) bool, overrid
 			e.Layer, e.Source = LayerSet, SourceSet
 		case present(key):
 			e.Layer, e.Source = LayerFile, path
-		}
-		if key == "auth_tokens" && e.Layer == LayerFile && !present("auth_tokens") && cfg.AuthTokensFile != "" {
-			e.Source = cfg.AuthTokensFile
+		case key == "auth_tokens" && cfg.AuthTokensFile != "":
+			// 内联未写而仅经 token 文件配置时，来源记 token 文件路径。
+			e.Layer, e.Source = LayerFile, cfg.AuthTokensFile
 		}
 		entries = append(entries, e)
 	}
@@ -60,25 +60,25 @@ func resolvedEntries(cfg Config, path string, present func(string) bool, overrid
 }
 
 // configValues 给出 YAML 键名到生效值的映射：与 fileConfig 的键名一一对应，
-// Secret 类值在构造处脱敏，auth_tokens 输出租户名单。
+// Secret 类值在构造处脱敏；auth_tokens 输出与 token 数等长的列表，每项脱敏为
+// ***，token 原文不落输出。
 func configValues(cfg Config) map[string]any {
-	tenants := make([]string, 0, len(cfg.AuthTokens))
-	for _, tenant := range cfg.AuthTokens {
-		tenants = append(tenants, tenant)
+	tokens := make([]string, len(cfg.AuthTokens))
+	for i := range tokens {
+		tokens[i] = "***"
 	}
-	sort.Strings(tenants)
 	return map[string]any{
-		"audit_interval_s":          cfg.AuditIntervalS,
-		"audit_max_mbps":            cfg.AuditMaxMbps,
-		"audit_sample_pct":          cfg.AuditSamplePct,
-		"auth_required":             cfg.AuthRequired,
-		"auth_tokens":               tenants,
-		"auth_tokens_file":          cfg.AuthTokensFile,
-		"block_ttl_s":               cfg.BlockTTLS,
-		"capacity_bytes":            cfg.CapacityBytes,
-		"data_dir":                  cfg.DataDir,
-		"decision_endpoint":         cfg.DecisionEndpoint,
-		"direct_read_enabled":       cfg.DirectRead,
+		"audit_interval_s":    cfg.AuditIntervalS,
+		"audit_max_mbps":      cfg.AuditMaxMbps,
+		"audit_sample_pct":    cfg.AuditSamplePct,
+		"auth_required":       cfg.AuthRequired,
+		"auth_tokens":         tokens,
+		"auth_tokens_file":    cfg.AuthTokensFile,
+		"block_ttl_s":         cfg.BlockTTLS,
+		"capacity_bytes":      cfg.CapacityBytes,
+		"data_dir":            cfg.DataDir,
+		"decision_endpoint":   cfg.DecisionEndpoint,
+		"direct_read_enabled": cfg.DirectRead,
 
 		"engine_endpoint":           cfg.EngineEndpoint,
 		"event_buffer_capacity":     cfg.EventBufferCapacity,
@@ -100,9 +100,13 @@ func configValues(cfg Config) map[string]any {
 		"read_cache_bytes":          cfg.ReadCacheBytes,
 		"remote_entry":              cfg.RemoteEntry,
 		"remote_token":              maskSecret(cfg.RemoteToken),
+		"remote_token_file":         cfg.RemoteTokenFile,
 		"replication_factor":        cfg.ReplicationFactor,
 		"rdma_cq_poll_batch":        cfg.RDMACQPollBatch,
+		"rdma_device":               cfg.RDMADevice,
+		"rdma_gid_index":            cfg.RDMAGIDIndex,
 		"rdma_hbm_pool_mib":         cfg.RDMAHBMPoolMIB,
+		"rdma_port_num":             cfg.RDMAPortNum,
 		"rdma_qp_count":             cfg.RDMAQPCount,
 		"rdma_staging_pin_pct":      cfg.RDMAStagingPinPct,
 		"rdma_stripe_threshold_mib": cfg.RDMAStripeThresholdMIB,
@@ -117,7 +121,6 @@ func configValues(cfg Config) map[string]any {
 		"tls_key_file":              cfg.TLSKeyFile,
 		"transfer_listen":           cfg.TransferListen,
 		"transfer_path":             cfg.TransferPath,
-		"tenant_quotas":             cfg.TenantQuotas,
 	}
 }
 
@@ -143,17 +146,6 @@ func compactValue(v any) string {
 	switch t := v.(type) {
 	case []string:
 		return strings.Join(t, ",")
-	case map[string]int64:
-		keys := make([]string, 0, len(t))
-		for key := range t {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		pairs := make([]string, 0, len(t))
-		for _, key := range keys {
-			pairs = append(pairs, fmt.Sprintf("%s:%d", key, t[key]))
-		}
-		return strings.Join(pairs, ",")
 	case time.Duration:
 		return t.String()
 	default:

@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,12 @@ const (
 	DefaultRDMAHBMPoolMIB         = 0
 )
 
+// RDMA 设备定位键的缺省值（D310）：端口缺省 1，GID 索引 0 表示自动选择。
+const (
+	DefaultRDMAPortNum  uint8 = 1
+	DefaultRDMAGIDIndex       = 0
+)
+
 // DefaultProbeMode 是盘探测方式的缺省取值（D190）：read 在可达性检查之上加
 // 探测文件写读回读，覆盖面最全。
 const DefaultProbeMode = "read"
@@ -63,9 +70,9 @@ type Config struct {
 	NVMEWatermarkPct   int
 	HeartbeatIntervalS int
 
-	SaveRateRatio      float64
-	PinQuotaBytes      int64
-	PinTTLS            int64
+	SaveRateRatio float64
+	PinQuotaBytes int64
+	PinTTLS       int64
 	// BlockTTLS 是块写入后的存活时长（D278），秒；0 关闭 TTL 释放，负数拒绝。
 	BlockTTLS           int64
 	ManifestShardBlocks int
@@ -80,7 +87,10 @@ type Config struct {
 	// MinAck 是入口写判定成功所需的最少确认副本数（D281），缺省 1。
 	MinAck int
 	// RemoteToken 是节点互调携带的 Bearer token（D283），空串不附 metadata。
+	// RemoteTokenFile 是 Secret 挂载的 token 文件路径（D316）；配置文件只写路径，
+	// token 原文不进 ConfigMap。
 	RemoteToken     string
+	RemoteTokenFile string
 	RPCMaxMessageMB int
 	AuditIntervalS  int
 	AuditSamplePct  int
@@ -88,8 +98,7 @@ type Config struct {
 	// EventBufferCapacity 是事件环形缓冲容量（D171），条数口径；取值按正式跑
 	// 最大单轮事件量乘安全系数，缺省 DefaultEventBufferCapacity。
 	EventBufferCapacity int
-	// TransferPath 是数据通道路径，取 tcp 或 rdma（D60）。RDMA 当前为空实现，
-	// 开关只影响选择结果，不改 TCP 行为。
+	// TransferPath 是数据通道路径，取 tcp 或 rdma（D60）。
 	TransferPath string
 	// TransferListen 是数据通道监听地址，与 gRPC 监听分开（D57、D58）。双实例
 	// 演练时两个进程各取不同端口，gRPC 与数据通道也各取不同端口。
@@ -101,7 +110,8 @@ type Config struct {
 	// 到达上限时 LookupBlocks 延迟回地址。
 	RDMAStagingPinPct int
 	// RDMAQPCount 是单请求条带化 QP 数（D60 rdma_qp_count），缺省 1；装配期
-	// 按来源节点建立该数量的 RC QP（D185），标定回填前的保守值。
+	// 每条交换连接建立一组该数量的 RC QP（D185），组数随对端 exchange 地址增加，
+	// 而非每个来源节点各固定一组；标定回填前的保守值。
 	RDMAQPCount int
 	// RDMACQPollBatch 是 CQ 轮询单批完成事件数（D60 rdma_cq_poll_batch），缺省 32。
 	RDMACQPollBatch int
@@ -112,6 +122,13 @@ type Config struct {
 	// 消费方为取回组件的接收落点（R119），存储节点只解析与校验不消费该值；
 	// 0 表示未配置，标定值回填后替代该哨兵。
 	RDMAHBMPoolMIB int
+	// RDMADevice 是 verbs 设备名（D310 rdma_device），空表示取第一台设备。
+	RDMADevice string
+	// RDMAPortNum 是 verbs 端口号（D310 rdma_port_num），取值 1..255，缺省 1。
+	RDMAPortNum uint8
+	// RDMAGIDIndex 是本端 GID 表索引（D310 rdma_gid_index），取非负整数；0 表示
+	// 自动选择首个 IPv4-mapped 项，非零时直接用该索引。
+	RDMAGIDIndex int
 	// ProbeMode 是盘探测方式（D190），取 stat 或 read：stat 只检查数据目录与
 	// 探测文件可达，read 在 stat 之上加探测文件写读回读。
 	ProbeMode string
@@ -139,26 +156,25 @@ type Config struct {
 	// 两项同配或全空；全空时回退到服务端证书，需其含 ClientAuth EKU。
 	TLSClientCertFile string
 	TLSClientKeyFile  string
-	// AuthRequired 为 true 时 gRPC 与管理面校验 Bearer token（D283），缺省 false。
+	// AuthRequired 为 true 时 gRPC 与数据通道校验 Bearer token（D283、D316），
+	// 缺省 true；管理面不随本开关，始终校验。
 	AuthRequired bool
-	// AuthTokens 是静态 token 到租户的映射（D283），内联键与文件合并后的结果。
-	AuthTokens map[string]string
-	// AuthTokensFile 是 token 映射文件路径（D283），可选。
+	// AuthTokens 是静态 Bearer token 白名单（D283），内联列表与文件合并后的结果。
+	AuthTokens []string
+	// AuthTokensFile 是 token 列表文件路径（D283），可选。
 	AuthTokensFile string
-	// TenantQuotas 是租户到驻留字节上限的映射（D284），非负数。
-	TenantQuotas map[string]int64
 }
 
 type fileConfig struct {
-	NodeID              string   `yaml:"node_id"`
-	DecisionEndpoint    string   `yaml:"decision_endpoint"`
-	DataDir             string   `yaml:"data_dir"`
-	CapacityBytes       *int64   `yaml:"capacity_bytes"`
-	EngineEndpoint      string   `yaml:"engine_endpoint"`
-	Listen              string   `yaml:"listen"`
-	ReadCacheBytes      *int64   `yaml:"read_cache_bytes"`
-	NVMEWatermarkPct    *int     `yaml:"nvme_watermark_pct"`
-	HeartbeatIntervalS  *int     `yaml:"heartbeat_interval_s"`
+	NodeID             string `yaml:"node_id"`
+	DecisionEndpoint   string `yaml:"decision_endpoint"`
+	DataDir            string `yaml:"data_dir"`
+	CapacityBytes      *int64 `yaml:"capacity_bytes"`
+	EngineEndpoint     string `yaml:"engine_endpoint"`
+	Listen             string `yaml:"listen"`
+	ReadCacheBytes     *int64 `yaml:"read_cache_bytes"`
+	NVMEWatermarkPct   *int   `yaml:"nvme_watermark_pct"`
+	HeartbeatIntervalS *int   `yaml:"heartbeat_interval_s"`
 
 	SaveRateRatio       *float64 `yaml:"save_rate_ratio"`
 	PinQuotaBytes       *int64   `yaml:"pin_quota_bytes"`
@@ -175,8 +191,11 @@ type fileConfig struct {
 	ReplicationFactor *int `yaml:"replication_factor"`
 	// 空值表示未配置，缺省值由 defaults 补 1；入口写最少确认数（D281）。
 	MinAck *int `yaml:"min_ack"`
-	// 空串表示未配置；节点互调 token（D283）。
-	RemoteToken         string `yaml:"remote_token"`
+	// 空串表示未配置；节点互调 token（D283）。生产部署走 remote_token_file，
+	// 两项同配按配置错误拒绝（D316）。
+	RemoteToken string `yaml:"remote_token"`
+	// 空串表示未配置；Secret 挂载的节点互调 token 文件路径（D316）。
+	RemoteTokenFile     string `yaml:"remote_token_file"`
 	RPCMaxMessageMB     *int   `yaml:"rpc_max_message_mb"`
 	AuditIntervalS      *int   `yaml:"audit_interval_s"`
 	AuditSamplePct      *int   `yaml:"audit_sample_pct"`
@@ -198,6 +217,12 @@ type fileConfig struct {
 	// 空值表示未配置，缺省 0 表示未配置；直落显存中转池容量（D60），消费方
 	// 为取回组件（R119）。
 	RDMAHBMPoolMIB *int `yaml:"rdma_hbm_pool_mib"`
+	// 字符串键，空表示未配置，缺省取第一台 verbs 设备（D310）。
+	RDMADevice any `yaml:"rdma_device"`
+	// 空值表示未配置，缺省值由 defaults 补 1；verbs 端口号取 1..255（D310）。
+	RDMAPortNum *int `yaml:"rdma_port_num"`
+	// 空值表示未配置，缺省 0 表示自动选择；本端 GID 表索引，非负（D310）。
+	RDMAGIDIndex *int `yaml:"rdma_gid_index"`
 	// 空串表示未配置，缺省值由 defaults 补 read；盘探测方式（D190）。
 	ProbeMode string `yaml:"probe_mode"`
 	// 空值表示未配置，缺省值由 defaults 补 30；盘探测周期（D190）。
@@ -221,12 +246,10 @@ type fileConfig struct {
 	TLSClientKeyFile  string `yaml:"tls_client_key_file"`
 	// 未配置取 false；开启后缺 token 或 token 不在白名单一律 Unauthenticated（D283）。
 	AuthRequired *bool `yaml:"auth_required"`
-	// 静态 token 到租户的映射，空映射合法但 auth_required 为 true 时拒绝装载（D283）。
-	AuthTokens map[string]string `yaml:"auth_tokens"`
-	// 可选；YAML 映射文件，与内联 auth_tokens 合并，重复 token 报错（D283）。
+	// 静态 token 列表，空列表合法但 auth_required 为 true 时拒绝装载（D283）。
+	AuthTokens []string `yaml:"auth_tokens"`
+	// 可选；YAML 列表文件，与内联 auth_tokens 合并，重复 token 报错（D283）。
 	AuthTokensFile string `yaml:"auth_tokens_file"`
-	// 租户到驻留字节上限的映射，非负数；负数按键名报错（D284）。
-	TenantQuotas map[string]int64 `yaml:"tenant_quotas"`
 }
 
 func defaults() Config {
@@ -257,8 +280,9 @@ func defaults() Config {
 		// 段 pin 超期宽限缺省 30s（D254），零与负值在校验处拒绝。
 		PinGracePeriod: DefaultPinGracePeriod,
 		TransferPath:   "tcp",
-		// 数据通道缺省监听与 gRPC 的 :9100 相邻，双实例各自改端口不冲突。
-		TransferListen: ":9101",
+		// 数据通道监听缺省留空，按 gRPC 监听端口加一推导（D60）：连接器按
+		// storage_addr 的端口加一推数据面地址，两者必须相邻。显式配置优先。
+		TransferListen: "",
 		RateLimitMbps:  0,
 		// RDMA 暂存缺省占读缓存一半，到达上限时延迟回地址（D182）。
 		RDMAStagingPinPct: DefaultRDMAStagingPinPct,
@@ -269,14 +293,19 @@ func defaults() Config {
 		RDMACQPollBatch:        DefaultRDMACQPollBatch,
 		RDMAStripeThresholdMIB: DefaultRDMAStripeThresholdMIB,
 		RDMAHBMPoolMIB:         DefaultRDMAHBMPoolMIB,
+		// 设备名缺省空表示取第一台，端口 1，GID 0 表示自动选择（D310）。
+		RDMADevice:   "",
+		RDMAPortNum:  DefaultRDMAPortNum,
+		RDMAGIDIndex: DefaultRDMAGIDIndex,
 		// 盘探测四项缺省（D190）：read 方式、30 秒周期、3 次翻转与 3 次恢复，
 		// 数值为演练回填前的临时保守值。
 		ProbeMode:             DefaultProbeMode,
 		ProbeIntervalS:        DefaultProbeIntervalS,
 		ProbeFailThreshold:    DefaultProbeFailThreshold,
 		ProbeSuccessThreshold: DefaultProbeSuccessThreshold,
-		AuthTokens:            map[string]string{},
-		TenantQuotas:          map[string]int64{},
+		// 鉴权默认收紧（D316）：未显式关闭时 gRPC 与数据通道都要求 Bearer token。
+		AuthRequired: true,
+		AuthTokens:   []string{},
 	}
 }
 
@@ -364,6 +393,17 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	if fc.RemoteToken != "" {
 		cfg.RemoteToken = fc.RemoteToken
 	}
+	cfg.RemoteTokenFile = fc.RemoteTokenFile
+	if cfg.RemoteTokenFile != "" {
+		if cfg.RemoteToken != "" {
+			return Config{}, nil, fmt.Errorf("remote_token and remote_token_file must not both be set")
+		}
+		token, err := loadSecretToken(cfg.RemoteTokenFile)
+		if err != nil {
+			return Config{}, nil, err
+		}
+		cfg.RemoteToken = token
+	}
 	if fc.RPCMaxMessageMB != nil {
 		cfg.RPCMaxMessageMB = *fc.RPCMaxMessageMB
 	}
@@ -403,6 +443,23 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	if fc.RDMAHBMPoolMIB != nil {
 		cfg.RDMAHBMPoolMIB = *fc.RDMAHBMPoolMIB
 	}
+	if fc.RDMADevice != nil {
+		name, ok := fc.RDMADevice.(string)
+		if !ok {
+			return Config{}, nil, fmt.Errorf("rdma_device must be a string, got %T", fc.RDMADevice)
+		}
+		cfg.RDMADevice = name
+	}
+	if fc.RDMAPortNum != nil {
+		n := *fc.RDMAPortNum
+		if n < 1 || n > 255 {
+			return Config{}, nil, fmt.Errorf("rdma_port_num must be in [1, 255], got %d", n)
+		}
+		cfg.RDMAPortNum = uint8(n)
+	}
+	if fc.RDMAGIDIndex != nil {
+		cfg.RDMAGIDIndex = *fc.RDMAGIDIndex
+	}
 	if fc.ProbeMode != "" {
 		cfg.ProbeMode = fc.ProbeMode
 	}
@@ -436,42 +493,31 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	if fc.AuthRequired != nil {
 		cfg.AuthRequired = *fc.AuthRequired
 	}
-	for token, tenant := range fc.AuthTokens {
+	for _, token := range fc.AuthTokens {
 		if token == "" {
 			return Config{}, nil, fmt.Errorf("auth_tokens token must not be empty")
 		}
-		if tenant == "" {
-			return Config{}, nil, fmt.Errorf("auth_tokens[%q] tenant must not be empty", token)
-		}
-		cfg.AuthTokens[token] = tenant
+		cfg.AuthTokens = append(cfg.AuthTokens, token)
 	}
 	cfg.AuthTokensFile = fc.AuthTokensFile
 	if cfg.AuthTokensFile != "" {
 		fileTokens, err := loadTokenFile(cfg.AuthTokensFile)
 		if err != nil {
-			// 部署清单把可选 Secret 挂到固定路径（D283）：Secret 缺失时
-			// auth_required=false 按空白名单继续启动，开启校验时仍报错。
+			// 部署清单把 Secret 挂到固定路径（D283、D316）：显式关闭
+			// auth_required 时允许文件缺失按空白名单继续启动，缺省开启校验
+			// 时缺失即报错。
 			if errors.Is(err, os.ErrNotExist) && !cfg.AuthRequired {
-				fileTokens = map[string]string{}
+				fileTokens = nil
 			} else {
 				return Config{}, nil, err
 			}
 		}
-		for token, tenant := range fileTokens {
-			if _, exists := cfg.AuthTokens[token]; exists {
+		for _, token := range fileTokens {
+			if slices.Contains(cfg.AuthTokens, token) {
 				return Config{}, nil, fmt.Errorf("auth token configured both inline and in %s", cfg.AuthTokensFile)
 			}
-			cfg.AuthTokens[token] = tenant
+			cfg.AuthTokens = append(cfg.AuthTokens, token)
 		}
-	}
-	for tenant, limit := range fc.TenantQuotas {
-		if tenant == "" {
-			return Config{}, nil, fmt.Errorf("tenant_quotas tenant must not be empty")
-		}
-		if limit < 0 {
-			return Config{}, nil, fmt.Errorf("tenant_quotas[%q] must be non-negative, got %d", tenant, limit)
-		}
-		cfg.TenantQuotas[tenant] = limit
 	}
 
 	// 命中的键写入出现集合：角色专属键的禁止校验对覆盖值同样生效（D281），
@@ -566,6 +612,17 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 		return Config{}, nil, fmt.Errorf("rdma_hbm_pool_mib must be non-negative, got %d", cfg.RDMAHBMPoolMIB)
 	}
 
+	// verbs 端口号取 1..255（D310）：0 无意义，超出 uint8 的取值在套用处已拒绝，
+	// 这里兜住未配置与非法缺省。
+	if cfg.RDMAPortNum == 0 {
+		return Config{}, nil, fmt.Errorf("rdma_port_num must be in [1, 255], got %d", cfg.RDMAPortNum)
+	}
+
+	// GID 索引取非负整数（D310）：0 表示自动选择，负值无意义，拒绝。
+	if cfg.RDMAGIDIndex < 0 {
+		return Config{}, nil, fmt.Errorf("rdma_gid_index must be non-negative, got %d", cfg.RDMAGIDIndex)
+	}
+
 	// 盘探测方式只允许 stat 或 read（D190），与 transfer_path 同口径不做大小写归一。
 	if cfg.ProbeMode != "stat" && cfg.ProbeMode != "read" {
 		return Config{}, nil, fmt.Errorf("probe_mode must be stat or read, got %q", cfg.ProbeMode)
@@ -620,12 +677,37 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 		return Config{}, nil, fmt.Errorf("auth_required requires at least one entry in auth_tokens or auth_tokens_file")
 	}
 
+	// 数据通道监听未显式配置时按 gRPC 监听端口加一推导（D60）：连接器不读本
+	// 配置，按 storage_addr 端口加一推数据面地址，写死缺省端口在换端口时必然
+	// 对不上，表现为取回连接被拒。
+	if cfg.TransferListen == "" {
+		derived, err := deriveTransferListen(cfg.Listen)
+		if err != nil {
+			return Config{}, nil, err
+		}
+		cfg.TransferListen = derived
+	}
+
 	return cfg, resolvedEntries(cfg, path, present, overrideHit), nil
 }
 
+// deriveTransferListen 按 gRPC 监听地址推出数据通道监听：同主机、端口加一。
+// 端口越界或地址不含端口时报错，不做猜测。
+func deriveTransferListen(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", fmt.Errorf("listen %q cannot derive transfer_listen, set transfer_listen explicitly: %w", listen, err)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n <= 0 || n >= 65535 {
+		return "", fmt.Errorf("listen port %q cannot derive transfer_listen, set transfer_listen explicitly", port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(n+1)), nil
+}
+
 // overrideKeys 是 --set 覆盖白名单的全集，键名与 YAML 键一致，按字母序排列；
-// auth_tokens、auth_tokens_file、remote_token 与 tenant_quotas 经配置文件与
-// Secret 管理，不在覆盖范围。未知键报错按本清单列出全部可用键。
+// auth_tokens、auth_tokens_file 与 remote_token 经配置文件与 Secret 管理，
+// remote_token_file 不在覆盖范围。未知键报错按本清单列出全部可用键。
 var overrideKeys = []string{
 	"audit_interval_s", "audit_max_mbps", "audit_sample_pct", "auth_required",
 	"block_ttl_s", "capacity_bytes", "decision_endpoint", "direct_read_enabled",
@@ -634,7 +716,8 @@ var overrideKeys = []string{
 	"nvme_watermark_pct", "pin_grace_period", "pin_quota_bytes", "pin_ttl_s",
 	"probe_fail_threshold", "probe_interval_s", "probe_mode", "probe_success_threshold",
 	"rate_limit_mbps", "read_cache_bytes", "remote_entry", "replication_factor",
-	"rdma_cq_poll_batch", "rdma_hbm_pool_mib", "rdma_qp_count", "rdma_staging_pin_pct",
+	"rdma_cq_poll_batch", "rdma_device", "rdma_gid_index", "rdma_hbm_pool_mib",
+	"rdma_port_num", "rdma_qp_count", "rdma_staging_pin_pct",
 	"rdma_stripe_threshold_mib", "role", "rpc_max_message_mb", "save_rate_ratio",
 	"t1_table_path", "tls_ca_file", "tls_cert_file", "tls_client_cert_file",
 	"tls_client_key_file", "tls_key_file", "transfer_listen", "transfer_path",
@@ -804,6 +887,23 @@ func applyOverride(cfg *Config, raw string) error {
 			return fmt.Errorf("parse rdma_hbm_pool_mib: %w", err)
 		}
 		cfg.RDMAHBMPoolMIB = n
+	case "rdma_device":
+		cfg.RDMADevice = value
+	case "rdma_port_num":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_port_num: %w", err)
+		}
+		if n < 1 || n > 255 {
+			return fmt.Errorf("rdma_port_num must be in [1, 255], got %d", n)
+		}
+		cfg.RDMAPortNum = uint8(n)
+	case "rdma_gid_index":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_gid_index: %w", err)
+		}
+		cfg.RDMAGIDIndex = n
 	case "probe_mode":
 		cfg.ProbeMode = value
 	case "probe_interval_s":
@@ -945,23 +1045,38 @@ func memberIsSelf(cfg Config, member string) bool {
 	return err == nil && listenHost != "" && host == listenHost
 }
 
-// loadTokenFile 读取 token 到租户的 YAML 映射文件（D283），空键或空租户报错。
-func loadTokenFile(path string) (map[string]string, error) {
+// loadSecretToken 读取单 token 文件（D316），去掉首尾空白，空内容报错。
+func loadSecretToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read remote_token_file: %w", err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", fmt.Errorf("remote_token_file is empty: %s", path)
+	}
+	return token, nil
+}
+
+// loadTokenFile 读取 token 列表文件（D283），空 token 报错。
+func loadTokenFile(path string) ([]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read auth_tokens_file: %w", err)
 	}
-	tokens := map[string]string{}
+	var tokens []string
 	if err := yaml.Unmarshal(raw, &tokens); err != nil {
 		return nil, fmt.Errorf("parse auth_tokens_file: %w", err)
 	}
-	for token, tenant := range tokens {
+	seen := make(map[string]bool, len(tokens))
+	for _, token := range tokens {
 		if token == "" {
 			return nil, fmt.Errorf("auth_tokens_file %s has an empty token", path)
 		}
-		if tenant == "" {
-			return nil, fmt.Errorf("auth_tokens_file %s token %q has an empty tenant", path, token)
+		if seen[token] {
+			return nil, fmt.Errorf("auth_tokens_file %s has a duplicate token", path)
 		}
+		seen[token] = true
 	}
 	return tokens, nil
 }

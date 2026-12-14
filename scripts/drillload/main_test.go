@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	sapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
@@ -89,7 +90,7 @@ func TestSpecOfInvalidValuesFail(t *testing.T) {
 	}
 }
 
-// ---- M5：已知答案探针逐字节比对 ----
+// ---- 已知答案探针逐字节比对 ----
 
 func TestExpectedBlockByteWrapsPast255(t *testing.T) {
 	// 期望字节与 cmdSeed 写块口径一致：第 i 块整块字节为 byte(i)，块序号按
@@ -212,12 +213,24 @@ func (s *stubBlockClient) GetBlock(
 	return s.resp, s.err
 }
 
+// testKeys 按 drill 块标识生成三段键链（D312）：布局取 16 位固定值，分片取 (0,0,0)。
+func testKeys(t *testing.T, ids []string) []*sapi.BlockKey {
+	t.Helper()
+	layout := "0123456789abcdef"
+	zero := 0
+	keys, err := (&keyFlags{layoutID: &layout, pp: &zero, dcp: &zero, tp: &zero}).blockKeys(ids)
+	if err != nil {
+		t.Fatalf("构造三段键: %v", err)
+	}
+	return keys
+}
+
 func TestVerifyOneBlockConsistent(t *testing.T) {
 	spec := &sapi.KVSpec{BlockBytes: 8}
 	// 哈希清单按 seed 写块顺序排列，index 3 取第 4 个哈希（期望整块字节 3）。
 	hashes := []string{"drill-h0", "drill-h1", "drill-h2", "drill-h3"}
 	client := &stubBlockClient{resp: &sapi.GetBlockResponse{BlockData: bytes.Repeat([]byte{3}, 8)}}
-	result := verifyOneBlock(client, spec, hashes, 3)
+	result := verifyOneBlock(client, spec, hashes, testKeys(t, hashes), 3)
 	if !result.OK {
 		t.Fatalf("result = %+v, want ok", result)
 	}
@@ -235,7 +248,7 @@ func TestVerifyOneBlockReportsFirstDiff(t *testing.T) {
 	got := bytes.Repeat([]byte{3}, 8)
 	got[5] = 9
 	client := &stubBlockClient{resp: &sapi.GetBlockResponse{BlockData: got}}
-	result := verifyOneBlock(client, spec, hashes, 3)
+	result := verifyOneBlock(client, spec, hashes, testKeys(t, hashes), 3)
 	if result.OK {
 		t.Fatalf("result = %+v, want 不一致", result)
 	}
@@ -247,10 +260,30 @@ func TestVerifyOneBlockReportsFirstDiff(t *testing.T) {
 	}
 }
 
+func TestBearerUnaryInterceptorAddsMetadata(t *testing.T) {
+	var got string
+	invoker := func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		if md, ok := metadata.FromOutgoingContext(ctx); ok {
+			if values := md.Get("authorization"); len(values) > 0 {
+				got = values[0]
+			}
+		}
+		return nil
+	}
+	if err := bearerUnaryInterceptor("drill-secret")(
+		context.Background(), "/x", nil, nil, nil, invoker,
+	); err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	if got != "Bearer drill-secret" {
+		t.Fatalf("authorization = %q, want Bearer drill-secret", got)
+	}
+}
+
 func TestVerifyOneBlockReadFailureFails(t *testing.T) {
 	spec := &sapi.KVSpec{BlockBytes: 8}
 	client := &stubBlockClient{err: errors.New("boom")}
-	result := verifyOneBlock(client, spec, []string{"drill-h0"}, 0)
+	result := verifyOneBlock(client, spec, []string{"drill-h0"}, testKeys(t, []string{"drill-h0"}), 0)
 	if result.OK {
 		t.Fatalf("result = %+v, want 读回失败判不一致", result)
 	}

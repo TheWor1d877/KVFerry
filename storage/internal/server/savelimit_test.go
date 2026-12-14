@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
@@ -43,7 +44,7 @@ func saveLimitReq(hash string) *api.PutBlockRequest {
 	nodeSpec := saveLimitSpec()
 	return &api.PutBlockRequest{
 		NodeId:    "node-1",
-		BlockHash: hash,
+		BlockKey:  keyProtoOf(hash),
 		Spec:      &api.KVSpec{BlockBytes: nodeSpec.BlockBytes, KvPrecision: nodeSpec.KVPrecision, BytesPerToken: nodeSpec.BytesPerToken, AlignmentPad: nodeSpec.AlignmentPad},
 		BlockData: data,
 	}
@@ -58,7 +59,7 @@ func TestPutBlockRateLimiterThrottlesWrites(t *testing.T) {
 	s := newSaveLimitServer(t, limiter)
 	ctx := context.Background()
 	for i := 0; i < 4; i++ {
-		resp, err := s.PutBlock(ctx, saveLimitReq("hash-limited"))
+		resp, err := s.PutBlock(ctx, saveLimitReq(blocktest.Key("hash-limited")))
 		if err != nil {
 			t.Fatalf("put with limiter: %v", err)
 		}
@@ -74,7 +75,7 @@ func TestPutBlockRateLimiterThrottlesWrites(t *testing.T) {
 	off := transfer.NewLimiter(0, 0)
 	s = newSaveLimitServer(t, off)
 	for i := 0; i < 4; i++ {
-		if _, err := s.PutBlock(ctx, saveLimitReq("hash-unthrottled")); err != nil {
+		if _, err := s.PutBlock(ctx, saveLimitReq(blocktest.Key("hash-unthrottled"))); err != nil {
 			t.Fatalf("put with limiter off: %v", err)
 		}
 	}
@@ -85,7 +86,7 @@ func TestPutBlockRateLimiterThrottlesWrites(t *testing.T) {
 	// 未注入限速器：写入按盘能力执行。
 	s = newSaveLimitServer(t, nil)
 	for i := 0; i < 4; i++ {
-		if _, err := s.PutBlock(ctx, saveLimitReq("hash-no-limiter")); err != nil {
+		if _, err := s.PutBlock(ctx, saveLimitReq(blocktest.Key("hash-no-limiter"))); err != nil {
 			t.Fatalf("put without limiter: %v", err)
 		}
 	}

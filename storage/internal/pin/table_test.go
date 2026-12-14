@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
@@ -47,22 +48,22 @@ func newTable(t *testing.T, dir string, blockBytes, quota int64, ttl time.Durati
 func TestAddRemoveAndPinned(t *testing.T) {
 	dir := t.TempDir()
 	tab := newTable(t, dir, 64, 0, 0, newFakeClock(), nil)
-	if err := tab.Add("hash-a", 0); err != nil {
+	if err := tab.Add(blocktest.Key("hash-a"), 0); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if !tab.Pinned("hash-a") {
+	if !tab.Pinned(blocktest.Key("hash-a")) {
 		t.Error("hash-a should be pinned after add")
 	}
-	if tab.Pinned("hash-b") {
+	if tab.Pinned(blocktest.Key("hash-b")) {
 		t.Error("unknown key must not be pinned")
 	}
 	if got := tab.UsedBytes(); got != 64 {
 		t.Errorf("used bytes = %d, want 64", got)
 	}
-	if err := tab.Remove("hash-a"); err != nil {
+	if err := tab.Remove(blocktest.Key("hash-a")); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	if tab.Pinned("hash-a") {
+	if tab.Pinned(blocktest.Key("hash-a")) {
 		t.Error("hash-a should be released after remove")
 	}
 	if got := tab.UsedBytes(); got != 0 {
@@ -74,19 +75,19 @@ func TestQuotaReclaimsOldest(t *testing.T) {
 	dir := t.TempDir()
 	var reclaimed []string
 	tab := newTable(t, dir, 64, 128, 0, newFakeClock(), func(h string) { reclaimed = append(reclaimed, h) })
-	for _, h := range []string{"hash-1", "hash-2", "hash-3"} {
+	for _, h := range []string{blocktest.Key("hash-1"), blocktest.Key("hash-2"), blocktest.Key("hash-3")} {
 		if err := tab.Add(h, 0); err != nil {
 			t.Fatalf("add %s: %v", h, err)
 		}
 	}
 	// 第三块加入后总量超配额，按 LRU 回收最旧的 hash-1（R34）。
-	if len(reclaimed) != 1 || reclaimed[0] != "hash-1" {
+	if len(reclaimed) != 1 || reclaimed[0] != blocktest.Key("hash-1") {
 		t.Errorf("reclaimed = %v, want [hash-1]", reclaimed)
 	}
-	if tab.Pinned("hash-1") {
+	if tab.Pinned(blocktest.Key("hash-1")) {
 		t.Error("hash-1 should be released after quota reclaim")
 	}
-	if !tab.Pinned("hash-2") || !tab.Pinned("hash-3") {
+	if !tab.Pinned(blocktest.Key("hash-2")) || !tab.Pinned(blocktest.Key("hash-3")) {
 		t.Error("hash-2 and hash-3 should stay pinned")
 	}
 	if got := tab.UsedBytes(); got != 128 {
@@ -97,10 +98,10 @@ func TestQuotaReclaimsOldest(t *testing.T) {
 func TestQuotaSingleBlockExceeded(t *testing.T) {
 	dir := t.TempDir()
 	tab := newTable(t, dir, 64, 32, 0, newFakeClock(), nil)
-	if err := tab.Add("hash-a", 0); !errors.Is(err, ErrQuotaExceeded) {
+	if err := tab.Add(blocktest.Key("hash-a"), 0); !errors.Is(err, ErrQuotaExceeded) {
 		t.Errorf("add over quota = %v, want ErrQuotaExceeded", err)
 	}
-	if tab.Pinned("hash-a") {
+	if tab.Pinned(blocktest.Key("hash-a")) {
 		t.Error("rejected pin must not be recorded")
 	}
 	if len(tab.Hashes()) != 0 {
@@ -112,15 +113,15 @@ func TestTTLExpiresAndSweep(t *testing.T) {
 	dir := t.TempDir()
 	clk := newFakeClock()
 	tab := newTable(t, dir, 64, 0, 0, clk, nil)
-	if err := tab.Add("hash-a", 1*time.Second); err != nil {
+	if err := tab.Add(blocktest.Key("hash-a"), 1*time.Second); err != nil {
 		t.Fatalf("add: %v", err)
 	}
 	clk.advance(2 * time.Second)
-	if tab.Pinned("hash-a") {
+	if tab.Pinned(blocktest.Key("hash-a")) {
 		t.Error("expired pin must report unpinned before sweep")
 	}
 	released := tab.Sweep()
-	if len(released) != 1 || released[0] != "hash-a" {
+	if len(released) != 1 || released[0] != blocktest.Key("hash-a") {
 		t.Errorf("sweep released = %v, want [hash-a]", released)
 	}
 	if got := tab.UsedBytes(); got != 0 {
@@ -141,13 +142,13 @@ func TestManifestReload(t *testing.T) {
 	dir := t.TempDir()
 	clk := newFakeClock()
 	tab := newTable(t, dir, 64, 0, 0, clk, nil)
-	if err := tab.Add("hash-a", time.Hour); err != nil {
+	if err := tab.Add(blocktest.Key("hash-a"), time.Hour); err != nil {
 		t.Fatalf("add a: %v", err)
 	}
-	if err := tab.Add("hash-b", 0); err != nil {
+	if err := tab.Add(blocktest.Key("hash-b"), 0); err != nil {
 		t.Fatalf("add b: %v", err)
 	}
-	if err := tab.Add("hash-c", 1*time.Second); err != nil {
+	if err := tab.Add(blocktest.Key("hash-c"), 1*time.Second); err != nil {
 		t.Fatalf("add c: %v", err)
 	}
 	clk.advance(2 * time.Second)
@@ -157,10 +158,10 @@ func TestManifestReload(t *testing.T) {
 	if err := tab2.Load(); err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if !tab2.Pinned("hash-a") || !tab2.Pinned("hash-b") {
+	if !tab2.Pinned(blocktest.Key("hash-a")) || !tab2.Pinned(blocktest.Key("hash-b")) {
 		t.Error("unexpired pins must be restored")
 	}
-	if tab2.Pinned("hash-c") {
+	if tab2.Pinned(blocktest.Key("hash-c")) {
 		t.Error("expired pin must not be restored")
 	}
 	if got := tab2.UsedBytes(); got != 128 {
@@ -172,7 +173,7 @@ func TestReloadKeepsLRUOrder(t *testing.T) {
 	dir := t.TempDir()
 	clk := newFakeClock()
 	tab := newTable(t, dir, 64, 0, 0, clk, nil)
-	for _, h := range []string{"hash-1", "hash-2", "hash-3"} {
+	for _, h := range []string{blocktest.Key("hash-1"), blocktest.Key("hash-2"), blocktest.Key("hash-3")} {
 		if err := tab.Add(h, 0); err != nil {
 			t.Fatalf("add %s: %v", h, err)
 		}
@@ -184,10 +185,10 @@ func TestReloadKeepsLRUOrder(t *testing.T) {
 	if err := tab2.Load(); err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if err := tab2.Add("hash-4", 0); err != nil {
+	if err := tab2.Add(blocktest.Key("hash-4"), 0); err != nil {
 		t.Fatalf("add 4: %v", err)
 	}
-	if len(reclaimed) != 1 || reclaimed[0] != "hash-1" {
+	if len(reclaimed) != 1 || reclaimed[0] != blocktest.Key("hash-1") {
 		t.Errorf("reclaimed after reload = %v, want [hash-1]", reclaimed)
 	}
 }
@@ -218,10 +219,10 @@ func TestReclaimDrivesSegmentDropAndLog(t *testing.T) {
 	defer st.Close()
 
 	data := make([]byte, 64)
-	if _, _, err := st.Put("hash-a", data); err != nil {
+	if _, _, err := st.Put(blocktest.Key("hash-a"), data); err != nil {
 		t.Fatalf("put a: %v", err)
 	}
-	if _, _, err := st.Put("hash-b", data); err != nil {
+	if _, _, err := st.Put(blocktest.Key("hash-b"), data); err != nil {
 		t.Fatalf("put b: %v", err)
 	}
 
@@ -230,18 +231,18 @@ func TestReclaimDrivesSegmentDropAndLog(t *testing.T) {
 			t.Errorf("drop block %s failed", h)
 		}
 	})
-	if err := tab.Add("hash-a", 0); err != nil {
+	if err := tab.Add(blocktest.Key("hash-a"), 0); err != nil {
 		t.Fatalf("add a: %v", err)
 	}
-	if err := tab.Add("hash-b", 0); err != nil {
+	if err := tab.Add(blocktest.Key("hash-b"), 0); err != nil {
 		t.Fatalf("add b: %v", err)
 	}
 
 	// 超配额回收经装配回调释放段：键摘除、段号回位图、回收日志一条（R34）。
-	if _, _, err := st.Get("hash-a"); !errors.Is(err, segment.ErrNotFound) {
+	if _, _, err := st.Get(blocktest.Key("hash-a")); !errors.Is(err, segment.ErrNotFound) {
 		t.Errorf("reclaimed block read = %v, want NotFound", err)
 	}
-	if _, _, err := st.Get("hash-b"); err != nil {
+	if _, _, err := st.Get(blocktest.Key("hash-b")); err != nil {
 		t.Errorf("new block read = %v, want readable", err)
 	}
 	if st.UsedSegments() != 1 {
@@ -259,14 +260,14 @@ func TestReclaimDrivesSegmentDropAndLog(t *testing.T) {
 	}
 	found := false
 	for _, e := range events {
-		if e.Kind == "evict" && e.BlockHash == "hash-a" && e.Reason == segment.ReasonPinQuota {
+		if e.Kind == "evict" && e.BlockHash == blocktest.Key("hash-a") && e.Reason == segment.ReasonPinQuota {
 			found = true
 		}
 	}
 	if !found {
 		t.Errorf("events = %+v, want evict event with reason pin_quota_exceeded", events)
 	}
-	if err := tab.Remove("hash-b"); err != nil {
+	if err := tab.Remove(blocktest.Key("hash-b")); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
 	if tab.UsedBytes() != 0 {

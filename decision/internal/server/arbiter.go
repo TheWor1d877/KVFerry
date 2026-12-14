@@ -96,7 +96,7 @@ func (s *ArbiterService) decideSegments(req *api.DecisionQueryRequest) *api.Deci
 	}
 	hits := 0
 	for _, b := range in.Blocks {
-		if b.Hash != "" && len(b.Replicas) > 0 {
+		if !b.Key.IsZero() && len(b.Replicas) > 0 {
 			hits++
 		}
 	}
@@ -119,9 +119,10 @@ func (s *ArbiterService) decideSegments(req *api.DecisionQueryRequest) *api.Deci
 	return resp
 }
 
-// locateSegments 把请求转成段级裁决输入（D264）：块候选按前缀块号占位，索引
-// 未登记的块留空；位图置位块照旧收全部候选，位图缺失块仍查索引、只收跨机候选
-// 进段裁决（D303，本机副本被 sink 驱逐后登记只剩远端）；段范围按请求顺序透传。
+// locateSegments 把请求转成段级裁决输入（D264、D312）：块候选按前缀块号占位，
+// 三段键缺失或非法的块留空占位，索引未登记的块同样留空；位图置位块照旧收全部
+// 候选，位图缺失块仍查索引、只收跨机候选进段裁决（D303，本机副本被 sink 驱逐后
+// 登记只剩远端）；段范围按请求顺序透传。
 func (s *ArbiterService) locateSegments(req *api.DecisionQueryRequest) arbitrate.SegmentInput {
 	in := arbitrate.SegmentInput{
 		Snapshot:           SnapshotFromRequest(req),
@@ -133,21 +134,25 @@ func (s *ArbiterService) locateSegments(req *api.DecisionQueryRequest) arbitrate
 		BitmapBlocks:       int(req.GetBitmapBlocks()),
 		BitmapVersion:      req.GetBitmapVersion(),
 	}
-	in.Blocks = make([]arbitrate.HitBlock, len(req.GetPrefixHashes()))
-	for index, hash := range req.GetPrefixHashes() {
+	in.Blocks = make([]arbitrate.HitBlock, len(req.GetBlockKeys()))
+	for i, raw := range req.GetBlockKeys() {
 		// 位图范围外的块不在驻留口径内，不进候选（D262、D264）。
-		if len(req.GetHitBitmap()) > 0 && index >= int(req.GetBitmapBlocks()) {
+		if len(req.GetHitBitmap()) > 0 && i >= int(req.GetBitmapBlocks()) {
+			continue
+		}
+		key, reason := index.ParseKey(raw)
+		if reason != "" {
 			continue
 		}
 		// 位图缺失块收跨机候选（D303）：replica_id 为空或索引只剩本机登记
 		// （索引过期）时不进候选，保留占位索引供段按绝对块号定位。
 		resident := len(req.GetHitBitmap()) == 0 ||
-			req.GetHitBitmap()[index/8]&(1<<uint(index%8)) != 0
-		b, ok := s.blockCandidates(hash, req.GetReplicaId(), resident)
+			req.GetHitBitmap()[i/8]&(1<<uint(i%8)) != 0
+		b, ok := s.blockCandidates(key, req.GetReplicaId(), resident)
 		if !ok {
 			continue
 		}
-		in.Blocks[index] = b
+		in.Blocks[i] = b
 	}
 	for _, seg := range req.GetSegments() {
 		in.Segments = append(in.Segments, arbitrate.SegmentRange{
@@ -194,28 +199,32 @@ func (s *ArbiterService) EnumerateRetrieve(_ context.Context, req *api.DecisionQ
 	return resp, true
 }
 
-// locate 把决策查询请求转成仲裁输入（D67、D89）：逐块查块索引定位命中块，同块
-// 多份登记全部进来源层选路候选，索引未登记的哈希不进账；排队延迟与在飞块数不
-// 随请求携带，快照对应项为零值；在途占用比例随请求携带（inflight_bytes_per_ms，
-// D88 快照随查询携带），经仲裁按表行带宽换算填进快照（D173）；登记块到表行
-// 路径的映射经 pathOfLayerFor 按装配期路径、拓扑与直连定档执行（D300）——登记
-// 节点等于引擎节点（同主机）按装配期直连定档映射 nvme-direct 或 tcp-loopback
-// （D249），登记节点不等于引擎节点或层位跨机按装配期 transfer_path 选
-// rdma-hbm、rdma-pinned 或 tcp-remote（D183）。
-// 正常仲裁与旁路枚举共用本定位，两条路径的索引查找口径一致（D125）。
+// locate 把决策查询请求转成仲裁输入（D67、D89、D312）：逐块按三段键查块索引
+// 定位命中块，同块多份登记全部进来源层选路候选，索引未登记的块不进账；缺段或
+// 非法三段键的块跳过，不回退裸哈希。排队延迟与在飞块数不随请求携带，快照对应
+// 项为零值；在途占用比例随请求携带（inflight_bytes_per_ms，D88 快照随查询携带），
+// 经仲裁按表行带宽换算填进快照（D173）；登记块到表行路径的映射经 pathOfLayerFor
+// 按装配期路径、拓扑与直连定档执行（D300）——登记节点等于引擎节点（同主机）按
+// 装配期直连定档映射 nvme-direct 或 tcp-loopback（D249），登记节点不等于引擎节点
+// 或层位跨机按装配期 transfer_path 选 rdma-hbm、rdma-pinned 或 tcp-remote
+// （D183）。正常仲裁与旁路枚举共用本定位，两条路径的索引查找口径一致（D125）。
 func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 	in := arbitrate.Input{
-		PrefixHashes:       req.GetPrefixHashes(),
 		Snapshot:           SnapshotFromRequest(req),
 		FormChunked:        s.form.ChunkedRetrieval,
 		BytesPerToken:      s.form.BytesPerToken,
 		ReplicaID:          req.GetReplicaId(),
 		InflightBytesPerMs: req.GetInflightBytesPerMs(),
 	}
-	for _, hash := range req.GetPrefixHashes() {
+	for _, raw := range req.GetBlockKeys() {
+		key, reason := index.ParseKey(raw)
+		if reason != "" {
+			continue
+		}
+		in.PrefixKeys = append(in.PrefixKeys, key)
 		// 非段路径不做位图过滤，全部块按驻留口径收全部候选（D125 同一索引
 		// 查找口径）；候选组装与段路径共用 blockCandidates（D303）。
-		b, ok := s.blockCandidates(hash, req.GetReplicaId(), true)
+		b, ok := s.blockCandidates(key, req.GetReplicaId(), true)
 		if !ok {
 			continue
 		}
@@ -224,17 +233,17 @@ func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 	return in
 }
 
-// blockCandidates 查索引组装一个块的候选（D303）：驻留块收全部登记（本机与
-// 跨机），位图缺失块只收跨机登记——登记节点不等于查询方 replica_id（replica_id
-// 非空，D301）；replica_id 为空不收（缺 replica_id 部署维持位图缺失不进候选的
-// 现状口径，不误判），索引只剩本机登记说明索引过期（本机实际已驱逐）同样不收。
-// 无任何候选返回 false（缺行口径，D92），由调用方按重算处理。
-func (s *ArbiterService) blockCandidates(hash, replicaID string, resident bool) (arbitrate.HitBlock, bool) {
-	records := s.querier.Hits(hash, s.form.Spec)
+// blockCandidates 按三段键查索引组装一个块的候选（D303、D312）：驻留块收全部
+// 登记（本机与跨机），位图缺失块只收跨机登记——登记节点不等于查询方 replica_id
+// （replica_id 非空，D301）；replica_id 为空不收（缺 replica_id 部署维持位图缺失
+// 不进候选的现状口径，不误判），索引只剩本机登记说明索引过期（本机实际已驱逐）
+// 同样不收。无任何候选返回 false（缺行口径，D92），由调用方按重算处理。
+func (s *ArbiterService) blockCandidates(key index.Key, replicaID string, resident bool) (arbitrate.HitBlock, bool) {
+	records := s.querier.Hits(key, s.form.Spec)
 	if len(records) == 0 {
 		return arbitrate.HitBlock{}, false
 	}
-	b := arbitrate.HitBlock{Hash: hash, Bytes: s.form.Spec.BlockBytes}
+	b := arbitrate.HitBlock{Key: key, Bytes: s.form.Spec.BlockBytes}
 	for _, rec := range records {
 		if !resident && (replicaID == "" || rec.Node == replicaID) {
 			continue

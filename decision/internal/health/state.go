@@ -147,7 +147,8 @@ func (t *Tracker) Skip(node string) bool {
 }
 
 // Unhealthy 报告是否存在失联节点（D51）：任一已知节点处于疑似、判死或滞回返回
-// true，求值与 Skip 同源做惰性迁移。健康端点把它与重建窗口判据并存（D87）。
+// true，求值与 Skip 同源做惰性迁移。就绪判据不读取本值，节点失联只影响调度池
+// 摘除（D87、D317）。
 func (t *Tracker) Unhealthy() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()

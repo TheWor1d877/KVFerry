@@ -169,6 +169,11 @@ def _iso(timestamp: float | None = None) -> str:
     )
 
 
+def _auth_headers(token: str) -> dict[str, str]:
+    """装置侧 HTTP 鉴权头（D314、D315）：token 为空时不带 authorization。"""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def check_gateway(endpoint: str | None) -> str:
     if not endpoint:
         raise GatewayError(
@@ -206,12 +211,13 @@ def wait_gateway_ready(
 
     base = gateway.rstrip("/")
     url = f"{base}{GATEWAY_READY_PATH}"
+    headers = _auth_headers(config.gateway_token())
     limit = config.DEFAULT_HEALTH_TIMEOUT_S if timeout_s is None else timeout_s
     deadline = time.monotonic() + limit
     last = "尚无响应"
     while time.monotonic() < deadline:
         try:
-            response = httpx.get(url, timeout=5.0)
+            response = httpx.get(url, timeout=5.0, headers=headers)
             if response.status_code < 400:
                 return
             last = f"HTTP {response.status_code}"
@@ -298,7 +304,14 @@ def _kvferry_connector_transfer(
     extra: dict[str, Any] = {
         "storage_addr": storage_addr,
         "decision_addr": decision_addr,
+        "model_identity": config.MODEL_IDENTITY,
     }
+    # connector 鉴权（D315、D316）：token 非空时显式注入，决策 gRPC 与存储
+    # gRPC/数据通道首帧都带 Bearer；空值不注入，由装配期缺 token 显式失败。
+    if config.decision_token():
+        extra["decision_token"] = config.decision_token()
+    if config.storage_token():
+        extra["storage_token"] = config.storage_token()
     try:
         extra.update(config.put_kv_extra_config(tier))
     except ValueError as exc:
@@ -513,28 +526,61 @@ def _decision_port_free(port: int) -> bool:
         return True
 
 
-def _wait_decision_ready(admin_addr: str, pid: int, timeout_s: float) -> None:
-    # 决策服务就绪等待（D93 装置接线约定 4）：轮询决策服务 admin 端点的
-    # /healthz，等 D87 就绪判据翻转（重建窗口关闭 + 无失联节点）。TCP 拨号
-    # 只证明进程监听，重建窗口期查询全降级重算，kvferry 组会整组落空，因此
-    # 就绪门禁等健康判据；进程提前退出立即报错不等到超时。
+def _decision_rebuild_completed(log_path: Path, log_offset: int) -> bool:
+    """判断当轮决策日志在起始偏移之后是否出现重建完成打点（D49）。"""
+    try:
+        with open(log_path, "rb") as handle:
+            handle.seek(log_offset)
+            return b'"msg":"rebuild completed"' in handle.read()
+    except OSError:
+        return False
+
+
+def _wait_decision_ready(
+    admin_addr: str,
+    pid: int,
+    timeout_s: float,
+    *,
+    log_path: Path | None = None,
+    log_offset: int = 0,
+) -> None:
+    # 决策服务就绪等待（D93 装置接线约定 4）：先轮询 admin 端点的 /healthz
+    # 确认进程装配与监听完成（D87、D317），再等当轮日志出现 rebuild completed
+    # 确认重建窗口关闭（D49）；重建窗口期查询全降级重算，kvferry 组会整组
+    # 落空，因此就绪门禁同时等监听就绪与窗口关闭；进程提前退出立即报错。
     import httpx
 
     url = f"http://{admin_addr}/healthz"
+    headers = _auth_headers(config.decision_admin_token())
     deadline = time.monotonic() + timeout_s
     last = "尚无响应"
+    serving = False
+    window_closed = log_path is None
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
             raise DecisionError(f"决策服务进程提前退出（pid={pid}）")
-        try:
-            response = httpx.get(url, timeout=config.DECISION_PROBE_TIMEOUT_S)
-            if response.status_code == 200:
-                return
-            last = f"HTTP {response.status_code}"
-        except Exception as exc:
-            last = f"{type(exc).__name__}: {exc}"
+        if not window_closed and log_path is not None:
+            window_closed = _decision_rebuild_completed(log_path, log_offset)
+        if not serving:
+            try:
+                response = httpx.get(
+                    url, timeout=config.DECISION_PROBE_TIMEOUT_S, headers=headers
+                )
+                if response.status_code == 200:
+                    serving = True
+                else:
+                    last = f"HTTP {response.status_code}"
+            except Exception as exc:
+                last = f"{type(exc).__name__}: {exc}"
+        if serving and window_closed:
+            return
         time.sleep(0.5)
-    raise DecisionError(f"决策服务健康端点 {url} 就绪检查未通过: {last}")
+    if not serving:
+        raise DecisionError(f"决策服务健康端点 {url} 就绪检查未通过: {last}")
+    raise DecisionError(
+        f"决策服务重建窗口在 {timeout_s}s 内未关闭: 日志 {log_path} 未出现 "
+        "rebuild completed 打点"
+    )
 
 
 def start_decision_for_round(
@@ -595,6 +641,7 @@ def start_decision_for_round(
         if not env.get(form_env, "").strip():
             env[form_env] = form_value
     log_path = config.logs_dir(tier) / f"{DECISION_LOG_PREFIX}{group}-{rep}.log"
+    log_offset = log_path.stat().st_size if log_path.exists() else 0
     process = _spawn(command, log_path, env)
     _managed_decision = {"pid": process.pid}
     try:
@@ -602,6 +649,8 @@ def start_decision_for_round(
             config.DECISION_ADMIN_LISTEN_ADDR,
             process.pid,
             config.DECISION_READY_TIMEOUT_S,
+            log_path=log_path,
+            log_offset=log_offset,
         )
     except Exception:
         stop_managed_decision()
@@ -700,7 +749,11 @@ def reset_storage(endpoint: str) -> None:
     import httpx
 
     try:
-        response = httpx.post(f"{endpoint.rstrip('/')}/admin/reset", timeout=30.0)
+        response = httpx.post(
+            f"{endpoint.rstrip('/')}/admin/reset",
+            timeout=30.0,
+            headers=_auth_headers(config.storage_token()),
+        )
     except Exception as exc:
         raise DependencyError(
             f"存储层复位失败: {endpoint}（{type(exc).__name__}: {exc}）"
@@ -888,6 +941,7 @@ async def _send_one(
             "X-KVFerry-Session": str(request["session"]),
             "X-KVFerry-Group": spec.group,
         }
+        headers.update(_auth_headers(config.gateway_token()))
         policy = spec.group_params.get("fetch-policy")
         if policy is not None:
             headers["X-KVFerry-Fetch-Policy"] = str(policy)
@@ -1047,7 +1101,9 @@ def collect_drill_events(
         "error": None,
     }
     try:
-        response = httpx.get(url, timeout=10.0)
+        response = httpx.get(
+            url, timeout=10.0, headers=_auth_headers(config.gateway_token())
+        )
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
         logger.emit("drill_events", **result)
@@ -1162,7 +1218,7 @@ def _fetch_bytes_from_ledger(
     planned_ids: set[str],
     window_ms: tuple[int, int] | None = None,
 ) -> int | None:
-    """按 connector 账本聚合本轮成功取回字节（M1）。
+    """按 connector 账本聚合本轮成功取回字节。
 
     只认 ``done`` 事件里最后一次生命周期的成功完成记录：同一 request_id 的
     重试会追加多条 done，后写的覆盖前一条，避免重复计数；预热段与正式段共用

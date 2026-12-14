@@ -1,0 +1,44 @@
+# PD 双池最小集群部署 overlay（本机 kind 集群接入闸门用）。
+#
+# 定位：本 overlay 在 real 层之上增补两个引擎工作负载（P、D），产出
+# kvferry-pd-p 与 kvferry-pd-d 两个 Deployment、两份 PD 专用 ConfigMap，以及与
+# real 层同口径的四个鉴权 Secret 和决策管理 NetworkPolicy；不含、也不改动
+# real 层的单池形态（kvferry-replica StatefulSet 与四组件 base）。单池与 PD
+# 各自独立 kubectl apply，同名 Secret 与策略内容一致。real 层继续负责存储
+# DaemonSet、决策、网关与单池引擎；PD 假定这些已在集群中就位（脚本 up 前会
+# 确认）。
+#
+# "复用 real 层的 base 与 ConfigMap"体现在：PD 的两份引擎 ConfigMap 直接引 real
+# 层写点文件 —— env 段复用 ../real/cluster/storage/save-env.env（写块通路键、
+# 引擎缓存字节、模型目录口径与单池逐项一致），files 段复用本目录下新增的
+# kv-transfer-config-pd-p.json / kv-transfer-config-pd-d.json 两份 connector 模板
+# （占位符与 real 层单池模板同集，渲染机制同 render-config initContainer）。
+#
+# 注意 files 段的名字：real 层已有同名 files 段 kvferry-cluster-storage-files，
+# 本 overlay 不重复定义它，另起独立名 kvferry-pd-storage-files，避免与 real 层
+# 产生物冲突。因清单需引 overlay 目录外的 base 文件（../real/...），渲染须带
+# --load-restrictor=LoadRestrictionsNone，与 scripts/cluster.sh 口径一致。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kvferry
+resources:
+  # 引擎 Secret 注入与决策管理端点 NetworkPolicy 与 real 层同口径：PD overlay
+  # 可独立 apply，四个 Secret 与策略随本 overlay 一并产出。
+  - ../../secret-gateway-auth.yaml
+  - ../../secret-decision-rpc.yaml
+  - ../../secret-storage-auth.yaml
+  - ../../secret-engine-api-key.yaml
+  - ../../decision-admin-networkpolicy.yaml
+  - engine-pd-p.yaml
+  - engine-pd-d.yaml
+configMapGenerator:
+  # env 段：引擎 envFrom 注入的写块通路与启动参数键，值与单池同源（复用 real 层
+  # save-env.env），不重复站点值。
+  - name: kvferry-pd-storage
+    envs:
+      - ../real/cluster/storage/save-env.env
+  # files 段：PD 两份 connector 配置模板，经 render-config initContainer 渲染。
+  - name: kvferry-pd-storage-files
+    files:
+      - ../real/cluster/storage/kv-transfer-config-pd-p.json
+      - ../real/cluster/storage/kv-transfer-config-pd-d.json

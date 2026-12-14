@@ -23,6 +23,10 @@ upstreams:
   - 127.0.0.1:8002
 drill:
   events_path: /var/lib/kvferry/drill-events.jsonl
+auth:
+  token_file: /etc/kvferry/auth/token
+engine:
+  api_key_file: /etc/kvferry/engine/api-key
 `
 
 func TestConfigDefaults(t *testing.T) {
@@ -31,6 +35,10 @@ upstreams:
   - 127.0.0.1:8001
 drill:
   events_path: /var/lib/kvferry/drill-events.jsonl
+auth:
+  token_file: /etc/kvferry/auth/token
+engine:
+  api_key_file: /etc/kvferry/engine/api-key
 `)
 	cfg, _, err := Load(path, nil)
 	if err != nil {
@@ -53,6 +61,12 @@ drill:
 	}
 	if cfg.DrillEventsPath != "/var/lib/kvferry/drill-events.jsonl" {
 		t.Errorf("DrillEventsPath = %q, want /var/lib/kvferry/drill-events.jsonl", cfg.DrillEventsPath)
+	}
+	if cfg.AuthTokenFile != "/etc/kvferry/auth/token" {
+		t.Errorf("AuthTokenFile = %q, want /etc/kvferry/auth/token", cfg.AuthTokenFile)
+	}
+	if cfg.EngineAPIKeyFile != "/etc/kvferry/engine/api-key" {
+		t.Errorf("EngineAPIKeyFile = %q, want /etc/kvferry/engine/api-key", cfg.EngineAPIKeyFile)
 	}
 	if len(cfg.Upstreams) != 1 || cfg.Upstreams[0] != "127.0.0.1:8001" {
 		t.Errorf("Upstreams = %v, want [127.0.0.1:8001]", cfg.Upstreams)
@@ -145,7 +159,7 @@ func TestConfigMissingDrillEventsPath(t *testing.T) {
 		t.Fatal("Load succeeded with empty drill.events_path override, want error")
 	}
 
-	path = writeConfig(t, "listen: 127.0.0.1:9000\nupstreams:\n  - 127.0.0.1:8001\n")
+	path = writeConfig(t, "listen: 127.0.0.1:9000\nupstreams:\n  - 127.0.0.1:8001\nauth:\n  token_file: /etc/kvferry/auth/token\nengine:\n  api_key_file: /etc/kvferry/engine/api-key\n")
 	if _, _, err := Load(path, nil); err == nil {
 		t.Fatal("Load succeeded without drill.events_path, want error")
 	}
@@ -209,7 +223,7 @@ func TestConfigYAMLThresholdExplicit(t *testing.T) {
 }
 
 func TestConfigSourceEntries(t *testing.T) {
-	path := writeConfig(t, "listen: 127.0.0.1:19000\nupstreams:\n  - 127.0.0.1:8001\ndrill:\n  events_path: /var/lib/kvferry/drill-events.jsonl\n")
+	path := writeConfig(t, "listen: 127.0.0.1:19000\nupstreams:\n  - 127.0.0.1:8001\ndrill:\n  events_path: /var/lib/kvferry/drill-events.jsonl\nauth:\n  token_file: /etc/kvferry/auth/token\nengine:\n  api_key_file: /etc/kvferry/engine/api-key\n")
 	cfg, entries, err := Load(path, []string{"probe.interval=250ms"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -236,6 +250,30 @@ func TestConfigSourceEntries(t *testing.T) {
 	e = byKey["upstreams"]
 	if e.Layer != "L2" || e.Source != path {
 		t.Errorf("upstreams entry = %+v, want L2 with config file path", e)
+	}
+	for _, key := range []string{"auth.token_file", "engine.api_key_file"} {
+		e = byKey[key]
+		if e.Layer != "L2" || e.Source != path {
+			t.Errorf("%s entry = %+v, want L2 with config file path", key, e)
+		}
+	}
+}
+
+func TestConfigRequiresAuthPaths(t *testing.T) {
+	body := "listen: 127.0.0.1:9000\nupstreams:\n  - 127.0.0.1:8001\ndrill:\n  events_path: /var/lib/kvferry/drill-events.jsonl\n"
+	if _, _, err := Load(writeConfig(t, body), nil); err == nil {
+		t.Fatal("Load succeeded without auth.token_file, want error")
+	}
+	body += "auth:\n  token_file: /etc/kvferry/auth/token\n"
+	if _, _, err := Load(writeConfig(t, body), nil); err == nil {
+		t.Fatal("Load succeeded without engine.api_key_file, want error")
+	}
+	body += "engine:\n  api_key_file: /etc/kvferry/engine/api-key\n"
+	if _, _, err := Load(writeConfig(t, body), nil); err != nil {
+		t.Fatalf("Load with auth paths: %v", err)
+	}
+	if _, _, err := Load(writeConfig(t, body), []string{"auth.token_file="}); err == nil {
+		t.Fatal("Load succeeded with empty auth.token_file override, want error")
 	}
 }
 

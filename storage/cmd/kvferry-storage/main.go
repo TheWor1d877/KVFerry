@@ -3,13 +3,11 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,15 +17,16 @@ import (
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/audit"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
-	"github.com/TheWor1d877/KVFerry/storage/internal/quota"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/server"
@@ -39,6 +38,13 @@ import (
 
 // reasonSinkDemoted 是下沉成功后同主机段回收的原因取值（D50）。
 const reasonSinkDemoted = "sink_demoted"
+
+// envStorageDecisionToken 是存储上报决策服务的 Bearer token 环境变量（D316），
+// 由 Secret 注入，不进 ConfigMap。
+const envStorageDecisionToken = "KVFERRY_STORAGE_DECISION_TOKEN"
+
+// defaultAdminListen 是管理端点缺省监听地址（D316）：只绑回环，端口 9102。
+const defaultAdminListen = "127.0.0.1:9102"
 
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
@@ -58,7 +64,7 @@ func run(args []string) int {
 		overrides = append(overrides, value)
 		return nil
 	})
-	fs.StringVar(&adminListen, "admin-listen", "", "管理端点监听地址（空 = 不启用；bench 装置的存储层复位经此端点）")
+	fs.StringVar(&adminListen, "admin-listen", defaultAdminListen, "管理端点监听地址，主机部分必须是回环地址（缺省 127.0.0.1:9102；空 = 不启用）")
 	fs.StringVar(&metricsListen, "metrics-listen", "", "指标端点监听地址（空 = 不启用；Prometheus 抓取 /metrics）")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -71,6 +77,12 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "--spec-file is required")
 		return 1
 	}
+	if adminListen != "" {
+		if err := validateAdminListen(adminListen); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
 
 	cfg, entries, err := config.Load(configPath, overrides)
 	if err != nil {
@@ -80,70 +92,12 @@ func run(args []string) int {
 
 	log := telemetry.New()
 
-	// 租户配额账本（D285）：启动读 data_dir/tenants.snapshot，段层恢复后用
-	// store.HasBlock 对账，去掉盘上已不存在的块；账本变化原子写回同路径。
-	quotaTable := quota.New()
-	quotaSnapshotPath := filepath.Join(cfg.DataDir, "tenants.snapshot")
-	if raw, err := os.ReadFile(quotaSnapshotPath); err == nil {
-		var snapshot quota.Snapshot
-		if err := json.Unmarshal(raw, &snapshot); err != nil {
-			log.Warn("quota snapshot load failed", telemetry.Fields{
-				Result: "failed",
-				Reason: err.Error(),
-			})
-		} else {
-			quotaTable.Load(snapshot)
-		}
-	} else if !os.IsNotExist(err) {
-		log.Warn("quota snapshot load failed", telemetry.Fields{
-			Result: "failed",
-			Reason: err.Error(),
-		})
-	}
-	writeQuotaSnapshot := func() {
-		if err := quotaTable.Persist(quotaSnapshotPath); err != nil {
-			log.Warn("quota snapshot persist failed", telemetry.Fields{
-				Result: "failed",
-				Reason: err.Error(),
-			})
-		}
-	}
-	// 账本变化合并后落盘（D285）：高频写入与批量驱逐不逐次写快照，脏位每 200ms
-	// 合并一次；进程退出前再落一次，崩溃时最多丢 200ms 的记账，重启对账按盘上
-	// 块剪除多余项，漏记的块在后续写入或驱逐时补齐。
-	var quotaDirty atomic.Bool
-	persistQuota := func() { quotaDirty.Store(true) }
-	quotaCtx, cancelQuota := context.WithCancel(context.Background())
-	var quotaWG sync.WaitGroup
-	quotaWG.Add(1)
-	go func() {
-		defer quotaWG.Done()
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-quotaCtx.Done():
-				if quotaDirty.Swap(false) {
-					writeQuotaSnapshot()
-				}
-				return
-			case <-ticker.C:
-				if quotaDirty.Swap(false) {
-					writeQuotaSnapshot()
-				}
-			}
-		}
-	}()
-	defer func() {
-		cancelQuota()
-		quotaWG.Wait()
-	}()
-	onDrop := func(hash string) {
-		if affected := quotaTable.Release(hash); len(affected) > 0 {
-			persistQuota()
-		}
-	}
 	verifier := server.NewTokenVerifier(cfg.AuthTokens)
+	decisionToken := strings.TrimSpace(os.Getenv(envStorageDecisionToken))
+	if decisionToken == "" {
+		fmt.Fprintln(os.Stderr, envStorageDecisionToken+" is required")
+		return 1
+	}
 
 	// 数据通道路径装配（D60、D121）：启动最早期调用路径选择；rdma 在此建立 verbs
 	// 通道并注册暂存内存区，装配器缺失、verbs 不可用或注册失败都报错退出，
@@ -157,6 +111,9 @@ func run(args []string) int {
 	// 装配器工厂注入（D121、R139）：cgo 构建且 ib_uverbs 设备可用时注入真实
 	// verbs 装配器，其余形态维持回环装配器，装配失败退出不退化 TCP。
 	rdmaCfg := transfer.VerbsConfig{
+		DeviceName:      cfg.RDMADevice,
+		PortNum:         cfg.RDMAPortNum,
+		GIDIndex:        cfg.RDMAGIDIndex,
 		QPCount:         cfg.RDMAQPCount,
 		PollBatch:       cfg.RDMACQPollBatch,
 		StripeThreshold: int64(cfg.RDMAStripeThresholdMIB) << 20,
@@ -229,6 +186,7 @@ func run(args []string) int {
 	decisionConn, err := grpc.NewClient(
 		cfg.DecisionEndpoint,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(bearerClientInterceptor(decisionToken)),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff: backoff.Config{
 				BaseDelay:  500 * time.Millisecond,
@@ -258,15 +216,12 @@ func run(args []string) int {
 		WatermarkPct: cfg.NVMEWatermarkPct,
 		Metrics:      metrics,
 		BlockTTL:     blockTTL,
-		OnDrop:       onDrop,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer store.Close()
-	quotaTable.Reconcile(store.HasBlock)
-	writeQuotaSnapshot()
 
 	// 块 TTL 扫描（D278）：block_ttl_s 大于 0 时起周期执行体，周期取 ttl/4 与 60s
 	// 较小值且不小于 1s；ctx 取消退出，ttl 为 0 不起执行体。
@@ -465,8 +420,9 @@ func run(args []string) int {
 		}
 	}
 
-	// 事件流客户端（D41、D47）：断线续传与重连补传，决策不可达时循环重试不阻塞服务（D51）。
-	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{})
+	// 事件流客户端（D41、D47、D315）：断线续传与重连补传，决策不可达时循环
+	// 重试不阻塞服务（D51）；流式调用与一元调用同源携带决策 RPC token。
+	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{Token: decisionToken})
 	streamCtx, cancelStream := context.WithCancel(context.Background())
 	defer cancelStream()
 	go stream.Run(streamCtx)
@@ -544,7 +500,16 @@ func run(args []string) int {
 		sender.SetLimiter(transfer.NewLimiter(cfg.RateLimitMbps, 0))
 	}
 	chanSrv := transfer.New(transferMaxBytes, sender, log)
+	// 数据通道鉴权（D316）：auth_required 开启时连接首个帧必须是鉴权帧。
+	chanSrv.SetAuth(cfg.AuthRequired, verifier)
 	defer chanSrv.Close()
+	// rdma 路径把被动方地址交换入口注入数据通道（D184）：连接首 4 字节命中
+	// 交换魔数时由 ServeExchange 接替 88 字节帧读取。
+	if path == transfer.PathRDMA {
+		if rdmaCh, ok := channel.(*transfer.RDMAChannel); ok {
+			chanSrv.SetExchange(rdmaCh.ServeExchange)
+		}
+	}
 	transferLis, err := net.Listen("tcp", cfg.TransferListen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("listen transfer %s: %w", cfg.TransferListen, err))
@@ -563,8 +528,9 @@ func run(args []string) int {
 		Path:   string(channel.Path()),
 	})
 
-	// 管理端点装配（D276）：-admin-listen 非空时起 HTTP 服务，提供块列表、
-	// 单块释放、统计、逐块校验与复位；缺省不启用，不改变既有部署面。
+	// 管理端点装配（D276、D316）：-admin-listen 缺省 127.0.0.1:9102，起 HTTP
+	// 服务提供块列表、单块释放、统计、逐块校验与复位；端点始终要求 Bearer
+	// token，且监听地址按回环校验。
 	if adminListen != "" {
 		adminLis, err := net.Listen("tcp", adminListen)
 		if err != nil {
@@ -573,9 +539,7 @@ func run(args []string) int {
 		}
 		go func() {
 			migration := adminOptions{
-				authRequired:      cfg.AuthRequired,
 				verifier:          verifier,
-				tenants:           quotaTenantProvider(quotaTable, cfg.TenantQuotas),
 				configEntries:     entries,
 				role:              cfg.Role,
 				members:           cfg.Members,
@@ -678,7 +642,7 @@ func run(args []string) int {
 	go probe.Run(probeCtx)
 
 	// gRPC 服务端（D283）：配置证书时用 mTLS 并要求客户端证书，三项全空保持明文；
-	// auth_required=true 时拦截器校验 Bearer token 并把租户写入 context。
+	// auth_required=true 时拦截器校验 Bearer token。
 	tlsOption, err := server.ServerTLSOption(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSCAFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("load storage server tls: %w", err))
@@ -687,6 +651,7 @@ func run(args []string) int {
 	gsrv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(server.MaxRecvMsgSize(int64(cfg.RPCMaxMessageMB))),
 		grpc.UnaryInterceptor(server.UnaryAuthInterceptorWithLog(cfg.AuthRequired, verifier, cfg.NodeID, log)),
+		grpc.StreamInterceptor(server.StreamAuthInterceptorWithLog(cfg.AuthRequired, verifier, cfg.NodeID, log)),
 		tlsOption,
 	)
 	var localRemote, entryRemote *remote.Client
@@ -713,9 +678,6 @@ func run(args []string) int {
 		Staging:         path == transfer.PathRDMA,
 		Metrics:         metrics,
 		Log:             log,
-		Quota:           quotaTable,
-		TenantQuotas:    cfg.TenantQuotas,
-		PersistQuota:    persistQuota,
 	}))
 	// 标准健康检查（grpc.health.v1，TODO B 类条目一）：与业务 gRPC 同端口，
 	// 消费方连接前探活复用此端点；就绪状态与 BlockStore 的 Ready 同源（D46），
@@ -737,6 +699,32 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// validateAdminListen 校验管理端点只绑回环地址（D316）：主机部分必须显式写出
+// 且为 loopback，不接受空主机（会绑全部网卡）或非回环地址。
+func validateAdminListen(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("admin-listen %q: %w", addr, err)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("admin-listen %q must bind a loopback address", addr)
+	}
+	return nil
+}
+
+// bearerClientInterceptor 给发往决策服务的 gRPC 请求附加 authorization metadata
+// （D316）。
+func bearerClientInterceptor(token string) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+		return invoker(ctx, method, req, reply, conn, opts...)
+	}
 }
 
 // blockTTLSweepInterval 返回块 TTL 扫描周期（D278）：取 ttl/4 与 60s 的较小值，
@@ -860,27 +848,37 @@ func (r *sinkRunner) Sink(blockHash string) {
 	r.drop(blockHash)
 }
 
-// newPinConsumer 建立心跳响应 pin 变更消费者（R25、R34）：pin 变更仅走 pin 语义
-// 本身——写进 pin 表并落盘，不触发下沉。
+// newPinConsumer 建立心跳响应 pin 变更消费者（R25、R34）：pin 变更只认三段键（D312），
+// 键缺失或格式非法按无效变更记日志跳过，不以裸哈希兜底；变更仅走 pin 语义本身——
+// 写进 pin 表并落盘，不触发下沉。
 func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) server.PinConsumer {
 	return server.PinConsumerFunc(func(change *api.PinChange) {
+		key, err := block.KeyFromProto(change.GetBlockKey())
+		if err != nil {
+			log.Warn("pin change rejected", telemetry.Fields{
+				NodeID: nodeID,
+				Result: "pin_key_invalid",
+				Reason: err.Error(),
+			})
+			return
+		}
+		canonical := key.Canonical()
 		log.Info("pin change received", telemetry.Fields{
 			NodeID:    nodeID,
-			BlockHash: change.GetBlockHash(),
+			BlockHash: canonical,
 			PinnedSet: true,
 			Pinned:    change.GetPinned(),
 			Result:    "pin_received",
 		})
-		var err error
 		if change.GetPinned() {
-			err = pins.Add(change.GetBlockHash(), time.Duration(change.GetPinTtlS())*time.Second)
+			err = pins.Add(canonical, time.Duration(change.GetPinTtlS())*time.Second)
 		} else {
-			err = pins.Remove(change.GetBlockHash())
+			err = pins.Remove(canonical)
 		}
 		if err != nil {
 			log.Warn("pin change apply failed", telemetry.Fields{
 				NodeID:    nodeID,
-				BlockHash: change.GetBlockHash(),
+				BlockHash: canonical,
 				Result:    "pin_apply_failed",
 				Reason:    err.Error(),
 			})

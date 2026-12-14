@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 决策进程崩溃恢复演练（D280）：删除决策 Pod，等重建窗口关闭后重复漂移检查，
-# 直到索引与存储登记零差异或超时。路径按仓库根解析。
+# 决策进程崩溃恢复演练（D280）：删除决策 Pod，待 /healthz 确认进程可服务后
+# 重复漂移检查，直到重建窗口收敛、索引与存储登记零差异或超时。路径按仓库根解析。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,7 +11,11 @@ TIMEOUT_S=300
 STORAGE_ADMIN_PORT=9102
 DECISION_ADMIN_PORT=9201
 LOCAL_DECISION_PORT="${LOCAL_DECISION_PORT:-19201}"
+LOCAL_STORAGE_PORT="${LOCAL_STORAGE_PORT:-19102}"
 PF_PID=""
+STORAGE_PF_PID=""
+DECISION_TOKEN=""
+STORAGE_TOKEN=""
 
 usage() {
     printf 'usage: %s --node <node> [--namespace kvferry] [--timeout-s 300]\n' "$(basename "$0")" >&2
@@ -41,14 +45,38 @@ stop_port_forward() {
         wait "$PF_PID" 2>/dev/null || true
         PF_PID=""
     fi
+    if [[ -n "$STORAGE_PF_PID" ]]; then
+        kill "$STORAGE_PF_PID" 2>/dev/null || true
+        wait "$STORAGE_PF_PID" 2>/dev/null || true
+        STORAGE_PF_PID=""
+    fi
 }
 trap stop_port_forward EXIT
 
 start_port_forward() {
     local pod="$1"
-    stop_port_forward
+    if [[ -n "$PF_PID" ]]; then
+        kill "$PF_PID" 2>/dev/null || true
+        wait "$PF_PID" 2>/dev/null || true
+    fi
     kubectl -n "$NAMESPACE" port-forward "pod/$pod" "${LOCAL_DECISION_PORT}:${DECISION_ADMIN_PORT}" >/dev/null 2>&1 &
     PF_PID=$!
+}
+
+wait_tcp() { # wait_tcp <host:port>；port-forward 就绪前最多等 10 秒
+    local host="${1%:*}" port="${1##*:}" i
+    for i in $(seq 1 20); do
+        (echo >/dev/tcp/"$host"/"$port") >/dev/null 2>&1 && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+start_storage_port_forward() {
+    local pod="$1"
+    kubectl -n "$NAMESPACE" port-forward "pod/$pod" "${LOCAL_STORAGE_PORT}:${STORAGE_ADMIN_PORT}" >/dev/null 2>&1 &
+    STORAGE_PF_PID=$!
+    wait_tcp "127.0.0.1:${LOCAL_STORAGE_PORT}" || fail "storage admin port-forward not ready"
 }
 
 http_ready() {
@@ -77,15 +105,29 @@ decision_pod() {
         -o jsonpath='{.items[0].metadata.name}'
 }
 
-storage_addr() {
-    local pod ip
+storage_pod() {
+    local pod
     pod="$(kubectl -n "$NAMESPACE" get pods \
         -l 'app in (kvferry-storage-local,kvferry-storage-remote)' \
         --field-selector "spec.nodeName=${NODE}" -o jsonpath='{.items[0].metadata.name}')"
     [[ -n "$pod" ]] || fail "no storage pod on node ${NODE}"
-    ip="$(kubectl -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.status.podIP}')"
-    [[ -n "$ip" ]] || fail "storage pod ${pod} has no podIP"
-    printf '%s:%s' "$ip" "$STORAGE_ADMIN_PORT"
+    printf '%s' "$pod"
+}
+
+storage_token() {
+    local token
+    token="$(kubectl -n "$NAMESPACE" get secret kvferry-storage-auth \
+        -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    [[ -n "$token" ]] || fail "Secret kvferry-storage-auth 缺 token"
+    printf '%s' "$token"
+}
+
+decision_token() {
+    local token
+    token="$(kubectl -n "$NAMESPACE" get secret kvferry-decision-rpc \
+        -o jsonpath='{.data.admin-token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    [[ -n "$token" ]] || fail "Secret kvferry-decision-rpc 缺 admin-token"
+    printf '%s' "$token"
 }
 
 drift_once() {
@@ -93,6 +135,8 @@ drift_once() {
     if out="$("$PYTHON" "$ROOT/scripts/check_index_drift.py" \
         --storage "$STORAGE_ADDR" \
         --decision "127.0.0.1:${LOCAL_DECISION_PORT}" \
+        --storage-token "$STORAGE_TOKEN" \
+        --decision-token "$DECISION_TOKEN" \
         --node "$NODE" --timeout 5 2>&1)"; then
         rc=0
     else
@@ -106,7 +150,10 @@ json_field() {
     "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1" <<<"$2" 2>/dev/null || true
 }
 
-STORAGE_ADDR="$(storage_addr)"
+STORAGE_TOKEN="$(storage_token)"
+DECISION_TOKEN="$(decision_token)"
+start_storage_port_forward "$(storage_pod)"
+STORAGE_ADDR="127.0.0.1:${LOCAL_STORAGE_PORT}"
 log "storage=${STORAGE_ADDR} node=${NODE} namespace=${NAMESPACE}"
 
 BEFORE_POD="$(decision_pod)"

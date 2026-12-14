@@ -9,22 +9,25 @@ import (
 
 	"github.com/TheWor1d877/KVFerry/internal/drill"
 	"github.com/TheWor1d877/KVFerry/internal/probe"
-	"github.com/TheWor1d877/KVFerry/internal/sticky"
+	"github.com/TheWor1d877/KVFerry/internal/route"
+	"github.com/TheWor1d877/KVFerry/internal/telemetry"
 )
 
 // rerouteTransport 在响应头到达前的传输失败时改路重发一次（D20）。
 type rerouteTransport struct {
-	base   http.RoundTripper
-	events *drill.Buffer
-	probes *probe.Manager
+	base    http.RoundTripper
+	events  *drill.Buffer
+	probes  *probe.Manager
+	metrics *telemetry.Metrics
 }
 
 // newTransport 返回注入改路能力的传输层，底层用 http.DefaultTransport（D20、R10）。
-func newTransport(events *drill.Buffer, probes *probe.Manager) http.RoundTripper {
-	return &rerouteTransport{base: http.DefaultTransport, events: events, probes: probes}
+func newTransport(events *drill.Buffer, probes *probe.Manager, metrics *telemetry.Metrics) http.RoundTripper {
+	return &rerouteTransport{base: http.DefaultTransport, events: events, probes: probes, metrics: metrics}
 }
 
-// RoundTrip 首次失败后从健康副本改路重发一次，成功时改写会话映射并记事件与日志（D19、D20、D22）。
+// RoundTrip 首次失败后从健康副本改路重发一次，改路目标按同一路由键从排除原节点后的
+// 健康集选取，成功时记事件与日志（D19、D20、D22）。
 func (t *rerouteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	start := time.Now()
 
@@ -43,8 +46,10 @@ func (t *rerouteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	to := firstOther(t.probes.Healthy(), from)
+	routeKey, _ := ctx.Value(ctxRouteKey).(string)
+	to := pickOther(routeKey, t.probes.Healthy(), from)
 	if to == "" {
+		t.metrics.Reroute(telemetry.RerouteFailed)
 		return nil, err
 	}
 
@@ -52,10 +57,12 @@ func (t *rerouteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	hasBody := r.Body != nil && r.Body != http.NoBody
 	if hasBody {
 		if r.GetBody == nil {
+			t.metrics.Reroute(telemetry.RerouteFailed)
 			return nil, err
 		}
 		body, err = r.GetBody()
 		if err != nil {
+			t.metrics.Reroute(telemetry.RerouteFailed)
 			return nil, err
 		}
 	}
@@ -71,16 +78,13 @@ func (t *rerouteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 	resp2, err2 := t.base.RoundTrip(clone)
 	if err2 != nil {
+		t.metrics.Reroute(telemetry.RerouteFailed)
 		return nil, err2
 	}
 
-	session, _ := ctx.Value(ctxSessionKey).(string)
-	if session != "" {
-		if table, ok := ctx.Value(ctxTableKey).(*sticky.Table); ok && table != nil {
-			table.Assign(session, to)
-		}
-	}
+	t.metrics.Reroute(telemetry.RerouteOK)
 
+	session, _ := ctx.Value(ctxSessionKey).(string)
 	requestID := r.Header.Get("X-Request-Id")
 	t.events.Record(drill.Event{
 		TsMs:      time.Now().UnixMilli(),
@@ -99,12 +103,13 @@ func (t *rerouteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp2, nil
 }
 
-// firstOther 按配置顺序返回第一个不是 failed 的健康副本，没有候选时返回空串（D20）。
-func firstOther(healthy []string, failed string) string {
+// pickOther 从健康副本中排除 failed 后按同一路由键做确定性选择，无候选时返回空串（D19、D20）。
+func pickOther(routeKey string, healthy []string, failed string) string {
+	candidates := make([]string, 0, len(healthy))
 	for _, node := range healthy {
 		if node != failed {
-			return node
+			candidates = append(candidates, node)
 		}
 	}
-	return ""
+	return route.Pick(routeKey, candidates)
 }

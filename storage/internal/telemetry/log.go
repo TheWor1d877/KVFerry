@@ -84,14 +84,13 @@ type Fields struct {
 	Config string
 	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
 	Version string
-	// Tenant 记租户，Limit 与 Used 记配额上限与当前驻留字节（D284）。
-	Tenant string
-	Limit  int64
-	Used   int64
 	// PinnedSet 标记本条打点携带 pin 变更布尔，Pinned 记 pin 变更标记（R25）：
 	// 真值登记 pin，假值解除 pin；pin 变更消费打点两字段成对输出。
 	PinnedSet bool
 	Pinned    bool
+	// TokenDigest 是被拒 token 的 SHA-256 摘要前缀，鉴权失败打点使用；token
+	// 原文不进日志（D316）。
+	TokenDigest string
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希与时间戳，经短哈希得到，
@@ -160,6 +159,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Reason != "" {
 		attrs = append(attrs, slog.String("reason", f.Reason))
+	}
+	if f.TokenDigest != "" {
+		attrs = append(attrs, slog.String("token_digest", f.TokenDigest))
 	}
 	if f.Layer != "" {
 		attrs = append(attrs, slog.String("layer", f.Layer))
@@ -268,13 +270,6 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Missing != 0 {
 		attrs = append(attrs, slog.Int64("missing", f.Missing))
-	}
-	if f.Tenant != "" {
-		attrs = append(attrs,
-			slog.String("tenant", f.Tenant),
-			slog.Int64("limit", f.Limit),
-			slog.Int64("used", f.Used),
-		)
 	}
 	if f.Blocks != 0 {
 		attrs = append(attrs, slog.Int64("blocks", f.Blocks))

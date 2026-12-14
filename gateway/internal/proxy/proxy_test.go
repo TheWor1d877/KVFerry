@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,7 +15,8 @@ import (
 	"github.com/TheWor1d877/KVFerry/internal/config"
 	"github.com/TheWor1d877/KVFerry/internal/drill"
 	"github.com/TheWor1d877/KVFerry/internal/probe"
-	"github.com/TheWor1d877/KVFerry/internal/sticky"
+	"github.com/TheWor1d877/KVFerry/internal/route"
+	"github.com/TheWor1d877/KVFerry/internal/telemetry"
 )
 
 // upstreamRecorder 记录到达模拟上游的请求，并按配置回响应。
@@ -66,6 +68,12 @@ func (u *upstreamRecorder) snapshot() (int, string, string, string, http.Header,
 	return u.hits, u.method, u.path, u.host, u.header.Clone(), append([]byte(nil), u.body...)
 }
 
+func (u *upstreamRecorder) hitCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.hits
+}
+
 func mustParseURL(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(raw)
@@ -75,21 +83,19 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	return u
 }
 
-func newGateway(t *testing.T, upstreams []string) (http.Handler, *sticky.Table) {
+func newGateway(t *testing.T, upstreams []string) http.Handler {
 	t.Helper()
 	cfg := config.Config{Upstreams: upstreams}
-	table := sticky.NewTable()
 	probes := probe.NewManager(cfg, probe.Callbacks{})
 	events := drill.NewBuffer(16)
-	return New(cfg, table, probes, events), table
+	return New(cfg, "", probes, events, telemetry.NewMetrics(len(upstreams)))
 }
 
-func newGatewayServer(t *testing.T, upstreams []string) (*httptest.Server, *sticky.Table) {
+func newGatewayServer(t *testing.T, upstreams []string) *httptest.Server {
 	t.Helper()
-	handler, table := newGateway(t, upstreams)
-	srv := httptest.NewServer(handler)
+	srv := httptest.NewServer(newGateway(t, upstreams))
 	t.Cleanup(srv.Close)
-	return srv, table
+	return srv
 }
 
 func doRequest(t *testing.T, gwURL, method, path, body string, header http.Header) *http.Response {
@@ -124,13 +130,34 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return buf
 }
 
+// pickKey 搜索满足条件的路由键，测试按 route.Pick 的确定性结果构造用例。
+func pickKey(t *testing.T, accept func(string) bool) string {
+	t.Helper()
+	for i := 0; i < 100000; i++ {
+		key := fmt.Sprintf("key-%d", i)
+		if accept(key) {
+			return key
+		}
+	}
+	t.Fatal("no key satisfies routing predicate")
+	return ""
+}
+
+// keyForNode 返回在当前节点集上确定性选中 want 的路由键。
+func keyForNode(t *testing.T, nodes []string, want string) string {
+	t.Helper()
+	return pickKey(t, func(key string) bool {
+		return route.Pick(key, nodes) == want
+	})
+}
+
 func TestProxyForwardsRequestVerbatim(t *testing.T) {
 	up := &upstreamRecorder{respBody: `{"ok":true}`, respHeader: http.Header{"X-Upstream": {"yes"}}}
 	upSrv := httptest.NewServer(up)
 	t.Cleanup(upSrv.Close)
 	upAddr := upSrv.Listener.Addr().String()
 
-	gw, _ := newGatewayServer(t, []string{upAddr})
+	gw := newGatewayServer(t, []string{upAddr})
 
 	const body = `{"session_id":"s1","model":"m"}`
 	header := http.Header{
@@ -178,7 +205,7 @@ func TestProxyForwardsForwardedHeaders(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	t.Cleanup(upSrv.Close)
 
-	gw, _ := newGatewayServer(t, []string{upSrv.Listener.Addr().String()})
+	gw := newGatewayServer(t, []string{upSrv.Listener.Addr().String()})
 
 	want := http.Header{
 		"Forwarded":         {"for=203.0.113.7;proto=https;by=203.0.113.1"},
@@ -218,7 +245,7 @@ func TestProxyPassthroughResponse(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	t.Cleanup(upSrv.Close)
 
-	gw, _ := newGatewayServer(t, []string{upSrv.Listener.Addr().String()})
+	gw := newGatewayServer(t, []string{upSrv.Listener.Addr().String()})
 
 	resp := doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", nil)
 	if resp.StatusCode != http.StatusCreated {
@@ -239,7 +266,7 @@ func TestProxyPassthroughResponse(t *testing.T) {
 	}
 }
 
-func TestProxyRoundRobinWithoutSession(t *testing.T) {
+func TestProxySessionlessRequestIDFallback(t *testing.T) {
 	first := &upstreamRecorder{}
 	firstSrv := httptest.NewServer(first)
 	t.Cleanup(firstSrv.Close)
@@ -247,25 +274,82 @@ func TestProxyRoundRobinWithoutSession(t *testing.T) {
 	secondSrv := httptest.NewServer(second)
 	t.Cleanup(secondSrv.Close)
 
-	gw, table := newGatewayServer(t, []string{
-		firstSrv.Listener.Addr().String(),
-		secondSrv.Listener.Addr().String(),
-	})
+	firstAddr := firstSrv.Listener.Addr().String()
+	secondAddr := secondSrv.Listener.Addr().String()
+	addrs := []string{firstAddr, secondAddr}
+	gw := newGatewayServer(t, addrs)
 
-	doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", nil)
-	doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", nil)
+	idFirst := keyForNode(t, addrs, firstAddr)
+	idSecond := keyForNode(t, addrs, secondAddr)
 
-	firstHits, _, _, _, _, _ := first.snapshot()
-	secondHits, _, _, _, _, _ := second.snapshot()
-	if firstHits != 1 || secondHits != 1 {
-		t.Fatalf("upstream hits = %d, %d; want 1, 1", firstHits, secondHits)
+	doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", http.Header{"X-Request-Id": {idFirst}})
+	doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", http.Header{"X-Request-Id": {idFirst}})
+	doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", http.Header{"X-Request-Id": {idSecond}})
+
+	if got := first.hitCount(); got != 2 {
+		t.Errorf("first upstream hits = %d, want 2", got)
 	}
-	if node, ok := table.Lookup(""); ok {
-		t.Errorf("Lookup(\"\") = %q, true; want absent for sessionless request", node)
+	if got := second.hitCount(); got != 1 {
+		t.Errorf("second upstream hits = %d, want 1", got)
 	}
 }
 
-func TestProxySessionSticky(t *testing.T) {
+func TestProxySessionlessRemoteAddrFallback(t *testing.T) {
+	first := &upstreamRecorder{}
+	firstSrv := httptest.NewServer(first)
+	t.Cleanup(firstSrv.Close)
+	second := &upstreamRecorder{}
+	secondSrv := httptest.NewServer(second)
+	t.Cleanup(secondSrv.Close)
+
+	firstAddr := firstSrv.Listener.Addr().String()
+	secondAddr := secondSrv.Listener.Addr().String()
+	addrs := []string{firstAddr, secondAddr}
+	handler := newGateway(t, addrs)
+
+	remoteFor := func(want string) string {
+		for i := 0; i < 100000; i++ {
+			addr := fmt.Sprintf("192.0.2.1:%d", 20000+i)
+			if route.Pick(addr, addrs) == want {
+				return addr
+			}
+		}
+		t.Fatalf("no remote address routes to %s", want)
+		return ""
+	}
+
+	cases := []struct {
+		remote string
+		want   *upstreamRecorder
+	}{
+		{remoteFor(firstAddr), first},
+		{remoteFor(secondAddr), second},
+	}
+	for _, tc := range cases {
+		beforeFirst := first.hitCount()
+		beforeSecond := second.hitCount()
+		req := httptest.NewRequest(http.MethodGet, "http://gateway.test/v1/models", nil)
+		req.RemoteAddr = tc.remote
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status for remote %s = %d, want 200", tc.remote, rec.Code)
+		}
+		if tc.want == first {
+			if first.hitCount() != beforeFirst+1 || second.hitCount() != beforeSecond {
+				t.Errorf("remote %s routed wrong: first %d->%d, second %d->%d",
+					tc.remote, beforeFirst, first.hitCount(), beforeSecond, second.hitCount())
+			}
+		} else {
+			if second.hitCount() != beforeSecond+1 || first.hitCount() != beforeFirst {
+				t.Errorf("remote %s routed wrong: first %d->%d, second %d->%d",
+					tc.remote, beforeFirst, first.hitCount(), beforeSecond, second.hitCount())
+			}
+		}
+	}
+}
+
+func TestProxySessionDeterministicRoute(t *testing.T) {
 	first := &upstreamRecorder{}
 	firstSrv := httptest.NewServer(first)
 	t.Cleanup(firstSrv.Close)
@@ -273,27 +357,75 @@ func TestProxySessionSticky(t *testing.T) {
 	secondSrv := httptest.NewServer(second)
 	t.Cleanup(secondSrv.Close)
 	firstAddr := firstSrv.Listener.Addr().String()
+	secondAddr := secondSrv.Listener.Addr().String()
+	addrs := []string{firstAddr, secondAddr}
 
-	gw, table := newGatewayServer(t, []string{
-		firstAddr,
-		secondSrv.Listener.Addr().String(),
-	})
+	gw := newGatewayServer(t, addrs)
+	expected := route.Pick("s1", addrs)
 
 	header := http.Header{"X-Session-ID": {"s1"}, "Content-Type": {"application/json"}}
 	doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
 	doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
 
-	firstHits, _, _, _, _, _ := first.snapshot()
-	secondHits, _, _, _, _, _ := second.snapshot()
-	if firstHits != 2 || secondHits != 0 {
-		t.Fatalf("upstream hits = %d, %d; want 2, 0", firstHits, secondHits)
+	firstHits, secondHits := first.hitCount(), second.hitCount()
+	wantFirst, wantSecond := 0, 0
+	if expected == firstAddr {
+		wantFirst = 2
+	} else {
+		wantSecond = 2
 	}
-	if node, ok := table.Lookup("s1"); !ok || node != firstAddr {
-		t.Errorf("Lookup(s1) = %q, %v; want %q, true", node, ok, firstAddr)
+	if firstHits != wantFirst || secondHits != wantSecond {
+		t.Fatalf("upstream hits = %d, %d; want %d, %d (expected %s)", firstHits, secondHits, wantFirst, wantSecond, expected)
 	}
 }
 
-func TestProxyStickyNodeDropReroutes(t *testing.T) {
+func TestProxyReplicasAgreeOnSessionRoute(t *testing.T) {
+	first := &upstreamRecorder{}
+	firstSrv := httptest.NewServer(first)
+	t.Cleanup(firstSrv.Close)
+	second := &upstreamRecorder{}
+	secondSrv := httptest.NewServer(second)
+	t.Cleanup(secondSrv.Close)
+	addrs := []string{firstSrv.Listener.Addr().String(), secondSrv.Listener.Addr().String()}
+
+	gw1 := newGatewayServer(t, addrs)
+	gw2 := newGatewayServer(t, addrs)
+
+	for i := 0; i < 8; i++ {
+		session := fmt.Sprintf("replica-session-%d", i)
+		want := route.Pick(session, addrs)
+		header := http.Header{"X-Session-ID": {session}}
+
+		beforeFirst, beforeSecond := first.hitCount(), second.hitCount()
+		doRequest(t, gw1.URL, http.MethodGet, "/v1/models", "", header)
+		got1 := hitDelta(first, second, addrs[0], addrs[1], beforeFirst, beforeSecond)
+
+		beforeFirst, beforeSecond = first.hitCount(), second.hitCount()
+		doRequest(t, gw2.URL, http.MethodGet, "/v1/models", "", header)
+		got2 := hitDelta(first, second, addrs[0], addrs[1], beforeFirst, beforeSecond)
+
+		if got1 != want || got2 != want {
+			t.Errorf("session %q: replica1 picked %q, replica2 picked %q, want %q", session, got1, got2, want)
+		}
+	}
+}
+
+// hitDelta 返回本次请求命中的节点地址；命中数不是恰好一个节点时返回空串。
+func hitDelta(first, second *upstreamRecorder, firstAddr, secondAddr string, beforeFirst, beforeSecond int) string {
+	dFirst := first.hitCount() - beforeFirst
+	dSecond := second.hitCount() - beforeSecond
+	switch {
+	case dFirst == 1 && dSecond == 0:
+		return firstAddr
+	case dSecond == 1 && dFirst == 0:
+		return secondAddr
+	default:
+		return ""
+	}
+}
+
+// TestProxyRestartSelectsSameNode 验证重启后的新 handler 对同会话选择与旧 handler 相同，不依赖进程内计数。
+func TestProxyRestartSelectsSameNode(t *testing.T) {
 	first := &upstreamRecorder{}
 	firstSrv := httptest.NewServer(first)
 	t.Cleanup(firstSrv.Close)
@@ -302,66 +434,30 @@ func TestProxyStickyNodeDropReroutes(t *testing.T) {
 	t.Cleanup(secondSrv.Close)
 	firstAddr := firstSrv.Listener.Addr().String()
 	secondAddr := secondSrv.Listener.Addr().String()
+	addrs := []string{firstAddr, secondAddr}
 
-	gw, table := newGatewayServer(t, []string{firstAddr, secondAddr})
-
+	gw1 := newGatewayServer(t, addrs)
+	doRequest(t, gw1.URL, http.MethodGet, "/v1/models", "", http.Header{"X-Request-Id": {"unrelated-request"}})
 	header := http.Header{"X-Session-ID": {"s1"}}
-	doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
-	if node, ok := table.Lookup("s1"); !ok || node != firstAddr {
-		t.Fatalf("Lookup(s1) before drop = %q, %v; want %q, true", node, ok, firstAddr)
-	}
+	expected := route.Pick("s1", addrs)
 
-	table.DropNode(firstAddr)
-
-	doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
-
-	firstHits, _, _, _, _, _ := first.snapshot()
-	secondHits, _, _, _, _, _ := second.snapshot()
-	if firstHits != 1 || secondHits != 1 {
-		t.Fatalf("upstream hits = %d, %d; want 1, 1", firstHits, secondHits)
-	}
-	if node, ok := table.Lookup("s1"); !ok || node != secondAddr {
-		t.Errorf("Lookup(s1) after drop = %q, %v; want %q, true", node, ok, secondAddr)
-	}
-}
-
-// TestProxyRestartReselectsAndRegisters 验证新实例的空映射下同会话按轮询重选并重新登记，不沿用旧实例映射。
-func TestProxyRestartReselectsAndRegisters(t *testing.T) {
-	first := &upstreamRecorder{}
-	firstSrv := httptest.NewServer(first)
-	t.Cleanup(firstSrv.Close)
-	second := &upstreamRecorder{}
-	secondSrv := httptest.NewServer(second)
-	t.Cleanup(secondSrv.Close)
-	firstAddr := firstSrv.Listener.Addr().String()
-	secondAddr := secondSrv.Listener.Addr().String()
-	upstreams := []string{firstAddr, secondAddr}
-
-	gw1, table1 := newGatewayServer(t, upstreams)
-	// 先发一次无会话请求把轮询计数器推到 1，让 s1 落在第二个副本，与重启后的首个选择区分开。
-	doRequest(t, gw1.URL, http.MethodGet, "/v1/models", "", nil)
-	header := http.Header{"X-Session-ID": {"s1"}}
+	beforeFirst, beforeSecond := first.hitCount(), second.hitCount()
 	doRequest(t, gw1.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
-	if node, ok := table1.Lookup("s1"); !ok || node != secondAddr {
-		t.Fatalf("Lookup(s1) before restart = %q, %v; want %q, true", node, ok, secondAddr)
-	}
+	got1 := hitDelta(first, second, firstAddr, secondAddr, beforeFirst, beforeSecond)
 
-	// 丢弃旧实例，新建映射表与 handler 模拟进程重启。
-	gw2, table2 := newGatewayServer(t, upstreams)
+	// 丢弃旧 handler，新建 handler 模拟进程重启。
+	gw2 := newGatewayServer(t, addrs)
+	beforeFirst, beforeSecond = first.hitCount(), second.hitCount()
 	doRequest(t, gw2.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
+	got2 := hitDelta(first, second, firstAddr, secondAddr, beforeFirst, beforeSecond)
 
-	if node, ok := table2.Lookup("s1"); !ok || node != firstAddr {
-		t.Errorf("Lookup(s1) after restart = %q, %v; want %q, true", node, ok, firstAddr)
-	}
-	firstHits, _, _, _, _, _ := first.snapshot()
-	secondHits, _, _, _, _, _ := second.snapshot()
-	if firstHits != 2 || secondHits != 1 {
-		t.Errorf("upstream hits after restart = %d, %d; want 2, 1", firstHits, secondHits)
+	if got1 != expected || got2 != expected {
+		t.Errorf("session s1 picked %q before restart and %q after restart, want %q", got1, got2, expected)
 	}
 }
 
 func TestProxyNoHealthyUpstream(t *testing.T) {
-	gw, _ := newGatewayServer(t, nil)
+	gw := newGatewayServer(t, nil)
 
 	resp := doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, nil)
 	if resp.StatusCode != http.StatusServiceUnavailable {
@@ -385,7 +481,7 @@ func TestProxyUpstreamConnectionRefused(t *testing.T) {
 	closed.Close()
 
 	logs := captureLogs(t)
-	gw, _ := newGatewayServer(t, []string{closedAddr})
+	gw := newGatewayServer(t, []string{closedAddr})
 
 	header := http.Header{"X-Request-Id": {"rid-502"}}
 	resp := doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", header)
@@ -408,7 +504,7 @@ func TestProxyBodyReadErrorReturns400(t *testing.T) {
 	t.Cleanup(upSrv.Close)
 
 	logs := captureLogs(t)
-	handler, _ := newGateway(t, []string{upSrv.Listener.Addr().String()})
+	handler := newGateway(t, []string{upSrv.Listener.Addr().String()})
 
 	req := &http.Request{
 		Method:        http.MethodPost,
@@ -437,5 +533,29 @@ func TestProxyBodyReadErrorReturns400(t *testing.T) {
 		!strings.Contains(entry, `"request_id":"rid-400"`) ||
 		!strings.Contains(entry, `"error":"`) {
 		t.Errorf("400 log missing fields: %s", entry)
+	}
+}
+
+// TestProxyOverridesAuthorizationWithEngineKey 验证网关用 engine key 覆盖入站
+// Authorization，客户端 token 不落到上游（D314）。
+func TestProxyOverridesAuthorizationWithEngineKey(t *testing.T) {
+	up := &upstreamRecorder{respBody: `{"ok":true}`}
+	upSrv := httptest.NewServer(up)
+	t.Cleanup(upSrv.Close)
+
+	cfg := config.Config{Upstreams: []string{strings.TrimPrefix(upSrv.URL, "http://")}}
+	probes := probe.NewManager(cfg, probe.Callbacks{})
+	events := drill.NewBuffer(16)
+	gw := httptest.NewServer(New(cfg, "engine-key", probes, events, telemetry.NewMetrics(1)))
+	t.Cleanup(gw.Close)
+
+	header := http.Header{"Authorization": {"Bearer client-token"}}
+	resp := doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", header)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	_, _, _, _, gotHeader, _ := up.snapshot()
+	if got := gotHeader.Get("Authorization"); got != "Bearer engine-key" {
+		t.Errorf("upstream Authorization = %q, want Bearer engine-key", got)
 	}
 }

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import grpc
 
 from . import storage_pb2
+from .layout import BlockKey, BlockKeyScope, LayoutMismatchError, require_scope
 
 logger = logging.getLogger(__name__)
 
@@ -90,15 +91,22 @@ def apply_results(
 
 
 class GrpcLookupClient(LookupClient):
-    """基于 gRPC channel 的批量查询客户端。"""
+    """基于 gRPC channel 的批量查询客户端。
+
+    scope 是本实例的块键两段（布局指纹与分片，D312）：LookupBlocks、GetBlock
+    与 PutBlock 的请求都按它逐块展开三段键，块标识只有这一个字段。未装配
+    scope 说明布局没算出来，请求直接拒绝。
+    """
 
     def __init__(
         self,
         channel: grpc.Channel,
         timeout_ms: int = 500,
         metadata: Sequence[tuple[str, str]] | None = None,
+        scope: BlockKeyScope | None = None,
     ) -> None:
         self._metadata = tuple(metadata or ())
+        self._scope = scope
         self._stub = channel.unary_unary(
             "/kvferry.storage.v1.BlockStore/LookupBlocks",
             request_serializer=storage_pb2.LookupBlocksRequest.SerializeToString,
@@ -120,27 +128,39 @@ class GrpcLookupClient(LookupClient):
         super().__init__(self._grpc_call, timeout_ms)
 
     def _grpc_call(self, block_hashes: list[str], timeout: float) -> list[LookupResult]:
-        request = storage_pb2.LookupBlocksRequest(block_hashes=block_hashes)
+        scope = require_scope(self._scope, "lookup")
+        # 块标识只带三段键（D312），逐块展开。
+        request = storage_pb2.LookupBlocksRequest(
+            block_keys=scope.protos(block_hashes),
+        )
         if self._metadata:
             response = self._stub(request, timeout=timeout, metadata=self._metadata)
         else:
             response = self._stub(request, timeout=timeout)
-        return [
-            LookupResult(
-                block_hash=entry.block_hash,
-                found=entry.found,
-                segment_offset=entry.segment_offset,
-                block_bytes=entry.block_bytes,
-                mem_addr=entry.mem_addr,
-                rkey=entry.rkey,
-                # proto3 整型零值不区分未携带：source_crc 为 0 按 None 上抛（D200）。
-                source_crc=entry.source_crc or None,
-                # proto3 字符串零值即空串：segment_path 空串表示未携带（D246），
-                # 登记侧按空串保守走帧面。
-                segment_path=entry.segment_path,
+        entries = []
+        for entry in response.entries:
+            # 响应条目必须回带三段键（D312）：缺键即按错误拒绝，不静默跳过、
+            # 不按裸哈希回落；布局段与本实例不一致同样拒绝挂载该块。
+            if not entry.HasField("block_key"):
+                raise LayoutMismatchError("lookup 响应缺块键：拒绝挂载")
+            key = BlockKey.from_proto(entry.block_key)
+            scope.check(key, "lookup 响应")
+            entries.append(
+                LookupResult(
+                    block_hash=key.block_hash,
+                    found=entry.found,
+                    segment_offset=entry.segment_offset,
+                    block_bytes=entry.block_bytes,
+                    mem_addr=entry.mem_addr,
+                    rkey=entry.rkey,
+                    # proto3 整型零值不区分未携带：source_crc 为 0 按 None 上抛（D200）。
+                    source_crc=entry.source_crc or None,
+                    # proto3 字符串零值即空串：segment_path 空串表示未携带（D246），
+                    # 登记侧按空串保守走帧面。
+                    segment_path=entry.segment_path,
+                )
             )
-            for entry in response.entries
-        ]
+        return entries
 
     def get_block(
         self,
@@ -152,7 +172,11 @@ class GrpcLookupClient(LookupClient):
 
         spec 是块口径声明（D44）：节点按请求 spec 与节点 spec 等值校验，空
         spec 与任何节点 spec 都不等值，调用方必须携带与节点同源的口径。"""
-        request = storage_pb2.GetBlockRequest(block_hash=block_hash, spec=spec)
+        scope = require_scope(self._scope, "get_block")
+        request = storage_pb2.GetBlockRequest(
+            spec=spec,
+            block_key=scope.key(block_hash).to_proto(),
+        )
         try:
             if self._metadata:
                 response = self._get_stub(
@@ -178,12 +202,13 @@ class GrpcLookupClient(LookupClient):
         timeout_ms: int = 5000,
     ) -> bool:
         """PutBlock 单块回写段层（D303）：失败返回 False，不抛错不重试。"""
+        scope = require_scope(self._scope, "put_block")
         request = storage_pb2.PutBlockRequest(
             node_id=node_id,
-            block_hash=block_hash,
             spec=spec,
             block_data=data,
             pin=False,
+            block_key=scope.key(block_hash).to_proto(),
         )
         try:
             if self._metadata:

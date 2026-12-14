@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/startup"
@@ -279,7 +280,7 @@ func TestDiskProbeRestartRestoresServing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first open: %v", err)
 	}
-	if _, _, err := store.Put("hash-a", probeBlockData("hash-a")); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-a"), probeBlockData(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -300,11 +301,11 @@ func TestDiskProbeRestartRestoresServing(t *testing.T) {
 	if verdict != startup.VerdictMatch {
 		t.Fatalf("match restart verdict = %v, want match", verdict)
 	}
-	data, _, err := reopened.Get("hash-a")
+	data, _, err := reopened.Get(blocktest.Key("hash-a"))
 	if err != nil {
 		t.Fatalf("get after match restart: %v", err)
 	}
-	if !bytes.Equal(data, probeBlockData("hash-a")) {
+	if !bytes.Equal(data, probeBlockData(blocktest.Key("hash-a"))) {
 		t.Error("readback after match restart differs from written bytes")
 	}
 	p.probeStep(nil)
