@@ -200,8 +200,12 @@ pin 清单只记块哈希与到期时刻。
 | 数据连接断开（正常关闭与失败）       | info/warn | conn_id、reason、result                                       |
 | 发送降级回退（zerocopy 不可用回写、DRAM 长度不符回 sendfile、fadvise 失败） | warn      | conn_id、block_id、reason、result                             |
 | 批量查询返回                         | info      | trace_id、node_id、hit、miss、duration_ms、result             |
+| RDMA 通道装配（就绪与失败）           | info/warn | path、qp_count、gid_index、mtu、landing、result、reason       |
+| RDMA 地址交换失败（存储节点）         | warn      | conn_id、path、result、reason                                  |
 
 send done 的 layer 字段记发送介质（sendfile 或 zerocopy）；批次按连接聚合，相邻块完成间隔超过 100 毫秒拆批；发送失败与写期限到期同打点位置，reason 记错误文本。
+
+RDMA 通道装配日志在连接器侧打出：path 取 rdma，qp_count 取本组 QP 数，gid_index 取本端选中项，mtu 取端口 active 与配置的较小值（字节），landing 取 hbm 或 host，result 取 ready 或 failed。
 
 ## 请求账本
 

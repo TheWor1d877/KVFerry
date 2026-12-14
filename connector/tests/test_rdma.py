@@ -16,6 +16,8 @@ from kvferry_connector.rdma import (
     HbmStagingPool,
     LoopbackVerbs,
     RdmaChannel,
+    RdmaError,
+    RdmaQpGroup,
     RdmaTransferEngine,
     TopologyProbe,
     select_landing,
@@ -164,12 +166,14 @@ def _make_channel(
     verify_crc: bool = True,
     provider: _ManualProvider | None = None,
     recorder: _Recorder | None = None,
+    exchange_addr="peer:9101",
 ) -> tuple[RdmaChannel, LoopbackVerbs, _Recorder]:
     device = LoopbackVerbs(reader)
     recorder = recorder or _Recorder()
     channel = RdmaChannel(
         device=device,
         qp_count=qp_count,
+        exchange_addr=exchange_addr,
         stripe_threshold_bytes=threshold,
         poll_batch=8,
         block_bytes=BLOCK_BYTES,
@@ -293,13 +297,18 @@ def test_channel_registers_mrs_once_and_posts_without_registration():
         channel.close()
 
 
-def test_channel_groups_qps_by_source_node():
-    """QP 组按来源节点键控：各组独立建 QP 与 MR，READ 落对应组的 QP（D185）。"""
+def test_channel_shares_group_for_same_peer():
+    """同一对端的多个来源节点共用一组：不重复建 QP 与 MR，也不重复改写同一
+    storage QP（D185）。"""
     slots = [_slot(i) for i in range(2)]
     remote, addrs, _ = _remote_for(["a", "b"])
     provider = _ManualProvider({"a": slots[0], "b": slots[1]})
     channel, device, recorder = _make_channel(
-        _reader(remote), slots, qp_count=2, provider=provider
+        _reader(remote),
+        slots,
+        qp_count=2,
+        provider=provider,
+        exchange_addr="peer:9101",
     )
     channel.start()
     try:
@@ -321,7 +330,45 @@ def test_channel_groups_qps_by_source_node():
             crc=None,
         )
         assert _wait_until(lambda: len(recorder.completed) == 2)
-        # 两个来源节点各建一组：QP 与 MR 各自装配（D185）。
+        assert channel.group_count == 1
+        assert device.mr_registrations == 2
+    finally:
+        channel.close()
+
+
+def test_channel_groups_qps_by_peer_address():
+    """不同对端各建一组：QP 与 MR 各自装配，READ 落对应组的 QP（D185）。"""
+    slots = [_slot(i) for i in range(2)]
+    remote, addrs, _ = _remote_for(["a", "b"])
+    provider = _ManualProvider({"a": slots[0], "b": slots[1]})
+    peers = {"sn-0": "peer-a:9101", "sn-1": "peer-b:9101"}
+    channel, device, recorder = _make_channel(
+        _reader(remote),
+        slots,
+        qp_count=2,
+        provider=provider,
+        exchange_addr=lambda node: peers[node],
+    )
+    channel.start()
+    try:
+        channel.read_block(
+            request_id="r1",
+            block_id="a",
+            source_node="sn-0",
+            remote_addr=addrs["a"],
+            rkey=RKEY,
+            crc=None,
+        )
+        assert recorder.event.wait(5)
+        channel.read_block(
+            request_id="r2",
+            block_id="b",
+            source_node="sn-1",
+            remote_addr=addrs["b"],
+            rkey=RKEY,
+            crc=None,
+        )
+        assert _wait_until(lambda: len(recorder.completed) == 2)
         assert channel.group_count == 2
         assert device.mr_registrations == 4
         # 段落到对应组的 QP：sn-0 组占 [0, 2)，sn-1 组占 [2, 4)。
@@ -499,6 +546,102 @@ def test_abort_request_withdraws_pending_completions():
         assert recorder.completed == [] and recorder.failed == []
         channel.abort_request("other", "sn-0")
         assert device.poll(10, timeout_s=0.0) == []
+        # 撤读后整组 stale，下次取用重建 QP 组并重走 start_group 交换。
+        group = channel.group_of("sn-0")
+        assert group is not None and group.stale
+        old_indices = [qp.index for qp in group.qps]
+        rebuilt = channel.ensure_group("sn-0")
+        assert rebuilt is group and not rebuilt.stale
+        assert [qp.index for qp in rebuilt.qps] != old_indices
+        # 旧组 QP 已在设备上销毁，不是留到 close。
+        assert device.closed_groups[-1] == old_indices
+    finally:
+        channel.close()
+
+
+def test_ensure_group_builds_once_under_concurrency(monkeypatch):
+    """同一 exchange_addr 的 check-then-create 串行化，只建一组（D185）。"""
+    device = LoopbackVerbs(None)
+    calls = {"n": 0}
+    entered = threading.Event()
+    release = threading.Event()
+    original = device.start_group
+
+    def slow_start(source, addr, count):
+        calls["n"] += 1
+        entered.set()
+        assert release.wait(2)
+        return original(source, addr, count)
+
+    monkeypatch.setattr(device, "start_group", slow_start)
+    channel = RdmaChannel(
+        device=device,
+        qp_count=1,
+        exchange_addr="peer:9101",
+        stripe_threshold_bytes=0,
+        poll_batch=8,
+        block_bytes=BLOCK_BYTES,
+        slot_views=[],
+        slot_provider=lambda _block: None,
+        on_complete=lambda *_args: None,
+        on_failed=lambda *_args: None,
+        verify_crc=False,
+    )
+    results: list[RdmaQpGroup] = []
+    first = threading.Thread(target=lambda: results.append(channel.ensure_group("sn-0")))
+    first.start()
+    assert entered.wait(2)
+    second = threading.Thread(target=lambda: results.append(channel.ensure_group("sn-0")))
+    second.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(2)
+    second.join(2)
+    try:
+        assert calls["n"] == 1
+        assert len(results) == 2 and results[0] is results[1]
+    finally:
+        channel.close()
+
+
+def test_group_reestablish_failure_fails_block_without_raising(monkeypatch):
+    """重交换失败按块 RDMA 失败返回，不冒泡到 tick（D185）。"""
+    slots = [_slot(0)]
+    remote, addrs, _ = _remote_for(["a"])
+    provider = _ManualProvider({"a": slots[0]})
+    channel, device, recorder = _make_channel(
+        _reader(remote), slots, qp_count=1, threshold=BLOCK_BYTES, provider=provider
+    )
+    try:
+        channel.ensure_group("sn-0")
+        channel.abort_request("r", "sn-0")
+        assert channel.group_of("sn-0").stale
+
+        def boom(*_args, **_kwargs):
+            raise RdmaError("exchange down")
+
+        monkeypatch.setattr(device, "start_group", boom)
+        channel.read_block(
+            request_id="r2",
+            block_id="a",
+            source_node="sn-0",
+            remote_addr=addrs["a"],
+            rkey=RKEY,
+            crc=None,
+        )
+        assert recorder.failed and recorder.failed[0][:2] == ("a", "r2")
+        assert recorder.failed[0][2].startswith("group_failed:")
+
+        # 组已标记不可用，后续块快速失败且仍不外抛。
+        channel.read_block(
+            request_id="r3",
+            block_id="a",
+            source_node="sn-0",
+            remote_addr=addrs["a"],
+            rkey=RKEY,
+            crc=None,
+        )
+        assert [item[1] for item in recorder.failed] == ["r2", "r3"]
     finally:
         channel.close()
 
@@ -692,6 +835,27 @@ def test_register_rejects_blocks_without_address():
     try:
         with pytest.raises(RuntimeError, match="rdma address"):
             engine.register(_binding("req-1", hashes))
+    finally:
+        engine.close()
+
+
+def test_engine_defaults_qp_count_to_one():
+    """缺省 QP 数与存储侧 DefaultRDMAQPCount 对齐为 1（D60、R142）。"""
+    hashes = [_h(0)]
+    remote, _addrs, _crcs = _remote_for(hashes)
+    cfg = TransferConfig(transfer_path="rdma", recv_buffer_mib=1)
+    engine = RdmaTransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr="127.0.0.1:9101",
+        lookup=SimpleNamespace(lookup=lambda hs: []),
+        cfg=cfg,
+        block_bytes=BLOCK_BYTES,
+        device=LoopbackVerbs(_reader(remote)),
+        receipt=_FakeReceipt(),
+    )
+    try:
+        assert engine.rdma_channel is not None
+        assert engine.rdma_channel.qp_count == 1
     finally:
         engine.close()
 

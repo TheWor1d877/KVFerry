@@ -476,6 +476,13 @@ func run(args []string) int {
 	}
 	chanSrv := transfer.New(transferMaxBytes, sender, log)
 	defer chanSrv.Close()
+	// rdma 路径把被动方地址交换入口注入数据通道（D184）：连接首 4 字节命中
+	// 交换魔数时由 ServeExchange 接替 88 字节帧读取。
+	if path == transfer.PathRDMA {
+		if rdmaCh, ok := channel.(*transfer.RDMAChannel); ok {
+			chanSrv.SetExchange(rdmaCh.ServeExchange)
+		}
+	}
 	transferLis, err := net.Listen("tcp", cfg.TransferListen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("listen transfer %s: %w", cfg.TransferListen, err))

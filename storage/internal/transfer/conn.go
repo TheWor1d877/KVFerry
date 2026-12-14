@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -41,6 +42,10 @@ type ConnRegistry interface {
 	UnregisterConn(connID string)
 }
 
+// ExchangeHandler 处理 QP 参数交换连接（D184）：连接首 4 字节命中交换魔数时，
+// Server 在解码 88 字节帧之前把连接转交该处理函数。返回非 nil 表示交换失败。
+type ExchangeHandler func(net.Conn) error
+
 // Server 是发送端的数据通道监听。每条连接一个 goroutine 跑读循环，解码后的帧
 // 交给 Handler；Server 不做业务应答，数据帧回发送属于发送端。
 type Server struct {
@@ -48,10 +53,11 @@ type Server struct {
 	handler       Handler
 	log           *telemetry.Logger
 
-	mu     sync.Mutex
-	ln     net.Listener
-	conns  map[net.Conn]struct{}
-	closed bool
+	mu       sync.Mutex
+	ln       net.Listener
+	conns    map[net.Conn]struct{}
+	closed   bool
+	exchange ExchangeHandler
 
 	connSeq atomic.Uint64
 	wg      sync.WaitGroup
@@ -71,6 +77,20 @@ func New(maxBlockBytes uint32, handler Handler, log *telemetry.Logger) *Server {
 		log:           log,
 		conns:         make(map[net.Conn]struct{}),
 	}
+}
+
+// SetExchange 注入交换连接处理函数（D184）：rdma 路径装配后由装配方注入
+// ServeExchange；未注入时首字节命中交换魔数的连接按坏帧关闭。
+func (s *Server) SetExchange(h ExchangeHandler) {
+	s.mu.Lock()
+	s.exchange = h
+	s.mu.Unlock()
+}
+
+func (s *Server) exchangeHandler() ExchangeHandler {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exchange
 }
 
 // Listen 在 addr 上监听并阻塞服务，直到 Close 被调用。需要读取实际监听地址
@@ -199,10 +219,30 @@ func (s *Server) readLoop(c net.Conn) {
 		_ = c.Close()
 	}()
 
+	br := bufio.NewReader(c)
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(defaultReadTimeout))
+		// 先 peek 4 字节区分交换连接与数据帧（D184）：命中交换魔数时把连接
+		// （连同已缓冲字节）转交交换处理，否则按 88 字节帧继续解码。
+		if peek, err := br.Peek(4); err != nil {
+			s.logDisconnect(connID, "", err)
+			return
+		} else if matchExchangeMagic(peek) {
+			if handler := s.exchangeHandler(); handler != nil {
+				exchangeErr := handler(&bufferedConn{Conn: c, r: br})
+				if exchangeErr != nil {
+					s.log.Warn("transfer exchange failed", telemetry.Fields{
+						ConnID: connID,
+						Path:   "rdma",
+						Result: "failed",
+						Reason: exchangeErr.Error(),
+					})
+				}
+				return
+			}
+		}
 		head := make([]byte, FrameHeaderSize)
-		if _, err := io.ReadFull(c, head); err != nil {
+		if _, err := io.ReadFull(br, head); err != nil {
 			s.logDisconnect(connID, "", err)
 			return
 		}
@@ -222,7 +262,7 @@ func (s *Server) readLoop(c net.Conn) {
 			}
 			data := make([]byte, h.Length)
 			_ = c.SetReadDeadline(time.Now().Add(defaultReadTimeout))
-			if _, err := io.ReadFull(c, data); err != nil {
+			if _, err := io.ReadFull(br, data); err != nil {
 				s.logDisconnect(connID, typ, err)
 				return
 			}
@@ -296,3 +336,12 @@ func frameTypeName(t uint8) string {
 	}
 	return fmt.Sprintf("unknown(%d)", t)
 }
+
+// bufferedConn 让交换处理继续读取 peek 之后已进 bufio 的字节（D184）：读走
+// bufio 缓冲，写与期限沿用底层连接。
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
