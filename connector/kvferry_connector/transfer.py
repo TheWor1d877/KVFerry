@@ -18,7 +18,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .assembly import Assembly
@@ -28,7 +28,10 @@ from .conn import DEFAULT_TIMEOUT_S, connect, send_frame
 from .cufile import CuFileError
 from .direct import DirectError
 from .frame import FRAME_REQUEST, Frame, crc_impl
+from .hit_bitmap import resident_block_numbers
+from .layout import BlockKeyScope
 from .ledger import get_ledger
+from .lookup import ShardLookup
 from .scheduler import (
     AbortEvent,
     RequestDoneEvent,
@@ -61,7 +64,9 @@ class _SegmentScope:
     """一个取回段的完成账（D266）：块 id 到段内块号与已完成/失败集合。
 
     每块终态上报一次，段内块全部终态后产一条 SegmentDoneEvent 交调度器；
-    emitted 置位后迟到事件忽略，避免重复释放预留。
+    emitted 置位后迟到事件忽略，避免重复释放预留。分片布局下 block_seq_by_id
+    的键是分片块 id，completed 与 failed 记逻辑块号：一个逻辑块的全部分片
+    都成功才进 completed，任一分片失败即进 failed。
     """
 
     request_id: str
@@ -70,10 +75,45 @@ class _SegmentScope:
     bitmap_version: int
     deadline_ms: int
     block_seq_by_id: dict[str, int]
-    completed: set[str] = field(default_factory=set)
-    failed: set[str] = field(default_factory=set)
+    completed: set[int] = field(default_factory=set)
+    failed: set[int] = field(default_factory=set)
     transferred_bytes: int = 0
     emitted: bool = False
+    shard_count: int = 1
+    shards_done: dict[int, set[int]] = field(default_factory=dict)
+
+    def note(self, block_id: str, shard_index: int, ok: bool) -> int:
+        """记一个分片终态，返回这次上报是否让逻辑块首次进入终态（1 是，0 否）。
+
+        逻辑块在最后一个分片成功时进 completed；任一分片失败立即使整块进
+        failed 并从 completed 移除。
+        """
+        seq = self.block_seq_by_id.get(block_id)
+        if seq is None:
+            return 0
+        if seq in self.completed or seq in self.failed:
+            return 0
+        if not ok:
+            self.failed.add(seq)
+            return 1
+        done = self.shards_done.setdefault(seq, set())
+        done.add(shard_index)
+        if len(done) < self.shard_count:
+            return 0
+        self.completed.add(seq)
+        return 1
+
+
+@dataclass(frozen=True)
+class _ShardPlan:
+    """一个分片块的登记结果：块 id、段偏移或直连记账、来源节点。"""
+
+    block_hash: str
+    shard_index: int
+    shard_id: str
+    offset: int
+    direct: _DirectAccount | None
+    node: str
 
 
 @dataclass(frozen=True)
@@ -156,10 +196,17 @@ class TransferEngine:
         tick_interval_s: float | None = None,
         direct: Any | None = None,
         datapath: Any | None = None,
+        scope: BlockKeyScope | None = None,
     ) -> None:
         self._storage_addr = storage_addr
         self._transfer_addr = transfer_addr
         self._lookup = lookup
+        # 块键三段（D312）：布局分片集决定一个逻辑块展开成几个分片块，登记、
+        # 出队与装配都以分片块为单位；未装配时按单一分片处理。
+        self._scope = scope
+        self._shards = tuple(scope.shard_set) if scope is not None else ((0, 0, 0),)
+        self._shard_count = len(self._shards)
+        self._own_index = scope.own_index if scope is not None else 0
         # 跨机段块数据面回源（D303）：duck type refetch_all(hashes) -> bool，
         # 登记期对本机无段的块经本地 storage 自动转远端取回并回写段层；未
         # 注入时本机无段块按既有失败口径登记拒绝。
@@ -200,6 +247,18 @@ class TransferEngine:
         # 记已收块的请求 id 与槽字节偏移，供 meta 下发与装配回执释放槽。
         self._block_requests: dict[str, str] = {}
         self._received: dict[str, tuple[str, int]] = {}
+        # 分片账（D312）：分片块 id 到逻辑块哈希与分片下标，逻辑块到分片块
+        # id 序列，分片块到来源节点，分片块到逻辑块序号。一个逻辑块的全部分片
+        # 都送达才算该块完成，取回字节按分片累加。
+        self._shard_logical: dict[str, str] = {}
+        self._shard_index_of: dict[str, int] = {}
+        self._logical_shards: dict[str, tuple[str, ...]] = {}
+        self._shard_nodes: dict[str, str] = {}
+        self._shard_seq: dict[str, int] = {}
+        # 每个存储节点一条连接与一个接收线程：同块不同分片可落不同节点，
+        # 帧按分片各自发往其来源节点。
+        self._socks: dict[str, socket.socket] = {}
+        self._recv_threads: dict[str, threading.Thread] = {}
         self._shared_alloc: SharedPinnedAllocator | None = None
         # 取回批次起点：register 成功时登记 request_id 的单调时钟读数，
         # 完成打点取差值后清除。dict 读写受 GIL 保证原子，不引入同步点。
@@ -260,6 +319,44 @@ class TransferEngine:
         while not self._tick_stop.wait(interval_s):
             self.tick()
 
+    # ------------------------------------------------------------- 分片
+
+    def _shard_id(self, block_hash: str, index: int) -> str:
+        """分片块 id：单分片布局沿用块哈希，多分片布局加下标后缀区分槽与段。"""
+        if self._shard_count == 1:
+            return block_hash
+        return f"{block_hash}#{index}"
+
+    def _logical_hash(self, block_id: str) -> str:
+        """分片块 id 回到逻辑块哈希；单分片布局原样返回。"""
+        if self._shard_count == 1:
+            return block_id
+        return block_id.rsplit("#", 1)[0]
+
+    def _frame_block_id(self, block_id: str) -> str:
+        """帧里只放三段键的块哈希段（D58/D312），分片两段不进帧。"""
+        return self._logical_hash(block_id)
+
+    def _shard_ids_of(self, block_hash: str) -> tuple[str, ...]:
+        """逻辑块的全部分片块 id，未登记时按布局宽度补齐。"""
+        known = self._logical_shards.get(block_hash)
+        if known is not None:
+            return known
+        return tuple(self._shard_id(block_hash, index) for index in range(self._shard_count))
+
+    def received_offsets(self, block_hash: str) -> tuple[int, ...]:
+        """逻辑块各分片的共享区槽偏移，按分片集顺序；未收分片记 -1。"""
+        offsets = []
+        for block_id in self._shard_ids_of(block_hash):
+            received = self._received.get(block_id)
+            offsets.append(received[1] if received is not None else -1)
+        return tuple(offsets)
+
+    def received_offset_for(self, block_hash: str, index: int) -> int:
+        """指定分片的共享区槽偏移；未送达返回零。"""
+        received = self._received.get(self._shard_id(block_hash, index))
+        return received[1] if received is not None else 0
+
     # ------------------------------------------------------------- 视图
 
     @property
@@ -287,17 +384,22 @@ class TransferEngine:
         return alloc.name if alloc is not None else None
 
     def received_offset(self, block_hash: str) -> int | None:
-        """已收块在共享中转区的槽字节偏移；未收或降级形态返回 None。"""
-        entry = self._received.get(block_hash)
+        """已收块在共享中转区的槽字节偏移；未收或降级形态返回 None。
+
+        多分片布局取本实例分片的槽：worker 只搬自己那一份。
+        """
+        entry = self._received.get(self._shard_id(block_hash, self._own_index))
         return entry[1] if entry is not None else None
 
     def segment_received(self, block_hash: str, layer_no: int) -> bool:
         """段就绪查询（D149）：读装配中心段账本就绪集合，供等待侧按段
-        提前写；装配中心未建时返回 False。"""
+        提前写；装配中心未建时返回 False。多分片布局查本实例分片。"""
         assembly = getattr(self, "_assembly", None)
         if assembly is None:
             return False
-        return assembly.segment_received(block_hash, layer_no)
+        return assembly.segment_received(
+            self._shard_id(block_hash, self._own_index), layer_no
+        )
 
     def segment_data(self, block_hash: str, layer_no: int) -> memoryview | None:
         """段数据切片（D149）：装配槽视图按块内相对偏移 × 层段字节切段；
@@ -305,13 +407,27 @@ class TransferEngine:
         assembly = getattr(self, "_assembly", None)
         if assembly is None:
             return None
-        return assembly.segment_view(block_hash, layer_no)
+        return assembly.segment_view(
+            self._shard_id(block_hash, self._own_index), layer_no
+        )
 
     def block_bytes(self) -> int:
         return self._block_bytes
 
     def state(self, request_id: str, block_hash: str) -> str:
-        record = self._table.get(request_id, block_hash)
+        """逻辑块状态：全部分片接通才算 done，任一分片失败即 failed。"""
+        states = [
+            self._shard_state(request_id, block_id)
+            for block_id in self._shard_ids_of(block_hash)
+        ]
+        if any(state == "failed" for state in states):
+            return "failed"
+        if all(state == "done" for state in states):
+            return "done"
+        return "pending"
+
+    def _shard_state(self, request_id: str, block_id: str) -> str:
+        record = self._table.get(request_id, block_id)
         if record is None:
             return "pending"
         if record.state in (BlockState.RECEIVED, BlockState.ASSEMBLED):
@@ -321,7 +437,8 @@ class TransferEngine:
         return "pending"
 
     def data(self, block_hash: str) -> memoryview | None:
-        payload = self._payloads.get(block_hash)
+        """降级形态块字节；多分片布局返回本实例分片的字节。"""
+        payload = self._payloads.get(self._shard_id(block_hash, self._own_index))
         return memoryview(payload) if payload is not None else None
 
     def tick(self) -> None:
@@ -362,10 +479,13 @@ class TransferEngine:
     # ------------------------------------------------------------- 登记
 
     def register(self, binding: Any) -> None:
-        """命中登记：先查段偏移，再交给 SchedulerRegistrar 入队。
+        """命中登记：先查段偏移，再按分片登记入队。
 
         直连装配且命中项携段路径与现算 CRC 的块按段路径记账（D247），不发
-        请求帧；其余块走既有段偏移账本。"""
+        请求帧；其余块走既有段偏移账本。单分片布局交 SchedulerRegistrar
+        入队；多分片布局由本引擎按驻留块展开全部分片入队，块序与驻留顺序
+        一致。
+        """
         if not self._ensure_ready() or self._registrar is None:
             raise RuntimeError("transfer engine is not initialized")
         segments = _binding_segments(binding)
@@ -380,48 +500,179 @@ class TransferEngine:
             raise RuntimeError(
                 f"lookup returned {len(results)} entries for {len(hashes)} blocks"
             )
-        offsets: list[int] = []
-        direct_accounts: dict[str, _DirectAccount] = {}
-        for index, result in enumerate(results):
+        plans = self._plan_shards(
+            binding, hashes, results, range(start, end)
+        )
+        self._apply_shards(binding, hashes, plans)
+
+        if self._shard_count == 1:
+            self._registrar(binding)
+            return
+        self._enqueue_shards(binding, self._resident_entries(binding))
+
+    def _resident_entries(self, binding: Any) -> list[tuple[str, int, int]]:
+        """驻留块的分片入队项（D263、D312）：块哈希、绝对块号与期限。
+
+        有位图按位图取驻留块号，无位图按连续匹配范围；期限按驻留块在驻留
+        序列内的下标取，与 SchedulerRegistrar 同口径。
+        """
+        bitmap = getattr(binding, "bitmap", None)
+        start = int(binding.start_block)
+        if int(getattr(bitmap, "n_blocks", 0) or 0) > 0:
+            resident = tuple(
+                block
+                for block in resident_block_numbers(bitmap)
+                if block >= start
+            )
+        else:
+            resident = tuple(range(start, start + int(binding.matched_blocks)))
+        deadlines = binding.block_deadlines
+        entries: list[tuple[str, int, int]] = []
+        for offset, seq in enumerate(resident):
+            deadline = (
+                deadlines[offset] if offset < len(deadlines) else binding.deadline_ms
+            )
+            entries.append((binding.block_hashes[seq], seq, deadline))
+        return entries
+
+    def _shard_nodes_at(self, binding: Any, seq: int) -> tuple[str, ...]:
+        """逻辑块的逐分片来源节点：优先绑定上的分片节点矩阵，缺省用块节点。"""
+        matrix = getattr(binding, "block_shard_nodes", ()) or ()
+        if 0 <= seq < len(matrix) and matrix[seq]:
+            nodes = tuple(matrix[seq])
+            if len(nodes) != self._shard_count:
+                raise RuntimeError(
+                    f"block {seq} shard nodes {len(nodes)} != shard count "
+                    f"{self._shard_count}"
+                )
+            return nodes
+        nodes = getattr(binding, "block_nodes", ()) or ()
+        node = nodes[seq] if 0 <= seq < len(nodes) and nodes[seq] else getattr(
+            binding, "source_node", ""
+        )
+        return tuple([node or ""] * self._shard_count)
+
+    def _plan_shards(
+        self,
+        binding: Any,
+        hashes: Sequence[str],
+        results: Sequence[Any],
+        seqs: Sequence[int],
+    ) -> list[_ShardPlan]:
+        """把逐块查询结果展开成逐分片登记项，逐分片校验字节与来源。
+
+        分片字节必须与引擎块字节一致：分片块只覆盖一个引擎秩持有的部分，
+        不等的分片按错误拒绝，避免把错长度的字节写进 KV 槽。
+        """
+        plans: list[_ShardPlan] = []
+        for index, (block_hash, result) in enumerate(zip(hashes, results, strict=True)):
             if not result.found:
                 raise RuntimeError(
-                    f"block {hashes[index]!r} not found on storage {self._storage_addr}"
+                    f"block {block_hash!r} not found on storage {self._storage_addr}"
                 )
-            size = int(getattr(result, "block_bytes", 0) or 0)
-            if size and size != self._block_bytes:
+            shards = tuple(getattr(result, "shards", ()) or ()) or (
+                # 单分片布局的查询结果不带分片明细，按标量字段补一项。
+                ShardLookup(
+                    shard_id=self._shards[0],
+                    found=bool(result.found),
+                    segment_offset=int(getattr(result, "segment_offset", 0) or 0),
+                    block_bytes=int(getattr(result, "block_bytes", 0) or 0),
+                    source_crc=getattr(result, "source_crc", None),
+                    segment_path=str(getattr(result, "segment_path", "") or ""),
+                ),
+            )
+            if len(shards) != self._shard_count:
                 raise RuntimeError(
-                    f"block {hashes[index]!r} size {size} != engine block "
-                    f"bytes {self._block_bytes}"
+                    f"block {block_hash!r} shards {len(shards)} != shard count "
+                    f"{self._shard_count}"
                 )
-            seg_path = str(getattr(result, "segment_path", "") or "")
-            source_crc = getattr(result, "source_crc", None)
-            if self._direct is not None and seg_path and source_crc:
-                # 直连命中块按段路径与块长度记账（D247）：跨面按块各自选面，
-                # 缺段路径或缺现算 CRC 的块保守走既有帧面。
-                direct_accounts[hashes[index]] = _DirectAccount(
-                    segment_path=seg_path,
-                    source_crc=int(source_crc),
-                    segment_offset=int(result.segment_offset),
+            nodes = self._shard_nodes_at(binding, seqs[index])
+            for shard_index, shard in enumerate(shards):
+                if not shard.found:
+                    raise RuntimeError(
+                        f"block {block_hash!r} shard {shard.shard_id} not found "
+                        f"on storage {self._storage_addr}"
+                    )
+                size = int(getattr(shard, "block_bytes", 0) or 0)
+                if size and size != self._block_bytes:
+                    raise RuntimeError(
+                        f"block {block_hash!r} shard {shard.shard_id} size {size} "
+                        f"!= engine block bytes {self._block_bytes}"
+                    )
+                seg_path = str(getattr(shard, "segment_path", "") or "")
+                source_crc = getattr(shard, "source_crc", None)
+                shard_id = self._shard_id(block_hash, shard_index)
+                direct: _DirectAccount | None = None
+                if self._direct is not None and seg_path and source_crc:
+                    # 直连命中分片按段路径与块长度记账（D247）：跨面按分片各自
+                    # 选面，缺段路径或缺现算 CRC 的分片保守走既有帧面。
+                    direct = _DirectAccount(
+                        segment_path=seg_path,
+                        source_crc=int(source_crc),
+                        segment_offset=int(getattr(shard, "segment_offset", 0)),
+                    )
+                plans.append(
+                    _ShardPlan(
+                        block_hash=block_hash,
+                        shard_index=shard_index,
+                        shard_id=shard_id,
+                        offset=int(getattr(shard, "segment_offset", 0)),
+                        direct=direct,
+                        node=nodes[shard_index] if shard_index < len(nodes) else "",
+                    )
                 )
-                continue
-            offsets.append(int(result.segment_offset))
+        return plans
+
+    def _apply_shards(
+        self, binding: Any, hashes: Sequence[str], plans: Sequence[_ShardPlan]
+    ) -> None:
+        """记分片登记结果：偏移或直连记账、块到请求映射、逻辑块分片序列。"""
         with self._lock:
-            offset_hashes = [
-                block_hash for block_hash in hashes if block_hash not in direct_accounts
-            ]
-            for block_hash, offset in zip(offset_hashes, offsets, strict=True):
-                self._offsets[block_hash] = offset
-            for block_hash, account in direct_accounts.items():
-                self._direct_segments[block_hash] = account
-            if direct_accounts:
-                self._direct_request_blocks.setdefault(binding.request_id, []).extend(
-                    direct_accounts
-                )
+            direct_ids: list[str] = []
+            for plan in plans:
+                if plan.direct is not None:
+                    self._direct_segments[plan.shard_id] = plan.direct
+                    direct_ids.append(plan.shard_id)
+                else:
+                    self._offsets[plan.shard_id] = plan.offset
+                self._shard_logical[plan.shard_id] = plan.block_hash
+                self._shard_index_of[plan.shard_id] = plan.shard_index
+                self._shard_nodes[plan.shard_id] = plan.node
+                self._block_requests[plan.shard_id] = binding.request_id
+            if direct_ids:
+                self._direct_request_blocks.setdefault(
+                    binding.request_id, []
+                ).extend(direct_ids)
             for block_hash in hashes:
-                self._block_requests[block_hash] = binding.request_id
+                self._logical_shards[block_hash] = tuple(
+                    self._shard_id(block_hash, index)
+                    for index in range(self._shard_count)
+                )
             self._starts[binding.request_id] = time.monotonic_ns()
 
-        self._registrar(binding)
+    def _enqueue_shards(
+        self,
+        binding: Any,
+        entries: Sequence[tuple[str, int, int]],
+    ) -> None:
+        """按分片入队：每个逻辑块展开全部分片，按来源节点分组下发。
+
+        分片序号取 ``逻辑块号 × 分片数 + 分片下标``，请求内唯一；调度器的
+        块表、槽与期限按分片块记，逻辑块全部 shard 终态才算完成。
+        """
+        scheduler = self._scheduler
+        assert scheduler is not None
+        groups: dict[str, list[tuple[str, int, int]]] = {}
+        for block_hash, seq, deadline in entries:
+            for shard_index in range(self._shard_count):
+                shard_id = self._shard_id(block_hash, shard_index)
+                node = self._shard_nodes.get(shard_id, binding.source_node) or ""
+                shard_seq = seq * self._shard_count + shard_index
+                self._shard_seq[shard_id] = seq
+                groups.setdefault(node, []).append((shard_id, shard_seq, deadline))
+        for node, blocks in groups.items():
+            scheduler.enqueue(binding.request_id, blocks, node)
+        scheduler.tick()
 
     @staticmethod
     def _shift_deadlines(
@@ -490,7 +741,9 @@ class TransferEngine:
         # 转远端环取回，回写段层后重新查询，登记与帧面校验复用既有通路
         # （D200 CRC 不绕过）；回源后仍 miss 的块按既有失败口径拒绝。
         # 回源与期限平移都在段账构造之前，scope 与入队块期限取平移后口径。
-        missing = [hash for hash, result in zip(hashes, results) if not result.found]
+        missing = [
+            hash for hash, result in zip(hashes, results, strict=True) if not result.found
+        ]
         if missing and self._datapath is not None:
             refetch_start = time.monotonic_ns()
             refetched = self._datapath.refetch_all(missing)
@@ -519,58 +772,31 @@ class TransferEngine:
             if count <= 0:
                 continue
             deadline = int(_segment_field(segment, "deadline_ms", 0))
+            shard_seq_by_id: dict[str, int] = {}
+            for seq in range(start, start + count):
+                for shard_index in range(self._shard_count):
+                    shard_id = self._shard_id(binding.block_hashes[seq], shard_index)
+                    shard_seq_by_id[shard_id] = seq
             scope = _SegmentScope(
                 request_id=binding.request_id,
                 start_block=start,
                 block_count=count,
                 bitmap_version=int(_segment_field(segment, "bitmap_version", 0)),
                 deadline_ms=deadline,
-                block_seq_by_id={
-                    binding.block_hashes[seq]: seq
-                    for seq in range(start, start + count)
-                },
+                block_seq_by_id=shard_seq_by_id,
+                shard_count=self._shard_count,
             )
             scopes.append(scope)
             for seq in range(start, start + count):
                 entries.append((binding.block_hashes[seq], seq, start, count))
-        offsets: list[int] = []
-        direct_accounts: dict[str, _DirectAccount] = {}
-        for index, result in enumerate(results):
-            if not result.found:
-                raise RuntimeError(
-                    f"block {hashes[index]!r} not found on storage {self._storage_addr}"
-                )
-            size = int(getattr(result, "block_bytes", 0) or 0)
-            if size and size != self._block_bytes:
-                raise RuntimeError(
-                    f"block {hashes[index]!r} size {size} != engine block "
-                    f"bytes {self._block_bytes}"
-                )
-            seg_path = str(getattr(result, "segment_path", "") or "")
-            source_crc = getattr(result, "source_crc", None)
-            if self._direct is not None and seg_path and source_crc:
-                direct_accounts[hashes[index]] = _DirectAccount(
-                    segment_path=seg_path,
-                    source_crc=int(source_crc),
-                    segment_offset=int(result.segment_offset),
-                )
-                continue
-            offsets.append(int(result.segment_offset))
-        with self._lock:
-            offset_hashes = [
-                block_hash for block_hash in hashes if block_hash not in direct_accounts
-            ]
-            for block_hash, offset in zip(offset_hashes, offsets, strict=True):
-                self._offsets[block_hash] = offset
-            for block_hash, account in direct_accounts.items():
-                self._direct_segments[block_hash] = account
-            if direct_accounts:
-                self._direct_request_blocks.setdefault(binding.request_id, []).extend(
-                    direct_accounts
-                )
-            for block_hash in hashes:
-                self._block_requests[block_hash] = binding.request_id
-            self._starts[binding.request_id] = time.monotonic_ns()
+        hash_seqs: list[int] = []
+        for segment in retrieve:
+            start = int(_segment_field(segment, "start_block", 0))
+            count = int(_segment_field(segment, "block_count", 0))
+            for seq in range(start, start + count):
+                hash_seqs.append(seq)
+        plans = self._plan_shards(binding, hashes, results, hash_seqs)
+        self._apply_shards(binding, hashes, plans)
         with self._segment_lock:
             previous = self._request_segments.pop(binding.request_id, ())
             for scope in previous:
@@ -601,9 +827,9 @@ class TransferEngine:
             }
 
         scheduler.reserve_segments(
-            binding.request_id, retrieve, self._block_bytes
+            binding.request_id, retrieve, self._block_bytes * self._shard_count
         )
-        groups: dict[str, list[tuple[str, int, int]]] = {}
+        enqueue_entries: list[tuple[str, int, int]] = []
         for block_hash, seq, seg_start, _ in entries:
             scope = next(s for s in scopes if s.start_block == seg_start)
             offset = seq - int(binding.start_block)
@@ -614,49 +840,42 @@ class TransferEngine:
                 deadline = deadlines[offset]
             else:
                 deadline = binding.deadline_ms
-            nodes = binding.block_nodes
-            node = (
-                nodes[offset]
-                if 0 <= offset < len(nodes) and nodes[offset]
-                else binding.source_node
-            )
-            groups.setdefault(node or "", []).append((block_hash, seq, deadline))
-        for node, blocks in groups.items():
-            scheduler.enqueue(binding.request_id, blocks, node)
-        scheduler.tick()
+            enqueue_entries.append((block_hash, seq, deadline))
+        self._enqueue_shards(binding, enqueue_entries)
 
     # ------------------------------------------------------------- 内部
 
     def _note_segment_block(self, block_id: str, ok: bool, nbytes: int = 0) -> None:
-        """累计段内块终态（D266）：段内块全部终态后产一条段完成事件。
+        """累计段内分片块终态（D266）：段内逻辑块全部终态后产一条段完成事件。
 
-        块只计一次，重复完成或迟到事件忽略；成功块保留在完成集合，失败块
-        只进失败集合，二者不相交。段事件交调度器释放该段预留。
+        分片只计一次，重复完成或迟到事件忽略；一个逻辑块的全部分片都成功
+        才进完成集合，任一分片失败即进失败集合，二者不相交。段事件交调度器
+        释放该段预留。
         """
         scope = self._block_scope.get(block_id)
         if scope is None:
             return
         scheduler = self._scheduler
         event: SegmentDoneEvent | None = None
+        shard_index = self._shard_index_of.get(block_id, 0)
         with self._segment_lock:
             if scope.emitted:
                 return
-            if block_id in scope.completed or block_id in scope.failed:
+            seq = scope.block_seq_by_id.get(block_id)
+            if seq is None:
                 return
+            if not ok and seq not in scope.failed:
+                # 失败分片立即把整块记失败：同块其余分片不必再等。
+                scope.note(block_id, shard_index, False)
+            elif ok:
+                scope.note(block_id, shard_index, True)
             if ok:
-                scope.completed.add(block_id)
                 scope.transferred_bytes += nbytes or self._block_bytes
-            else:
-                scope.failed.add(block_id)
             if len(scope.completed) + len(scope.failed) < scope.block_count:
                 return
             scope.emitted = True
-            completed_seqs = frozenset(
-                scope.block_seq_by_id[block_id] for block_id in scope.completed
-            )
-            failed_seqs = frozenset(
-                scope.block_seq_by_id[block_id] for block_id in scope.failed
-            )
+            completed_seqs = frozenset(scope.completed)
+            failed_seqs = frozenset(scope.failed)
             if not failed_seqs:
                 result = "ok"
             elif not completed_seqs:
@@ -934,7 +1153,51 @@ class TransferEngine:
         self._discard_failed_slots(event.request_id, event.failed_block_ids)
         self._drop_request_segments(event.request_id)
         if self._on_abort is not None:
-            self._on_abort(event)
+            self._on_abort(self._translate_event(event))
+
+    def _translate_event(self, event: Any) -> Any:
+        """分片块终态事件回到逻辑块口径（D61）。
+
+        调度器按分片块记账；上游按逻辑块判断失败与重算。一个逻辑块的全部
+        分片都在完成集合里才算完成，任一分片在失败集合里且未完成即失败；
+        前缀深度按逻辑块重算，缺一个分片的逻辑块不进前缀。单分片布局原样
+        返回，不复制事件。
+        """
+        if self._shard_count == 1:
+            return event
+        completed = frozenset(event.completed_block_ids)
+        failed = frozenset(event.failed_block_ids)
+        completed_logical: list[str] = []
+        failed_logical: list[str] = []
+        completed_seqs: set[int] = set()
+        seen: set[str] = set()
+        for block_id in sorted(completed):
+            block_hash = self._logical_hash(block_id)
+            if block_hash in seen:
+                continue
+            shard_ids = self._shard_ids_of(block_hash)
+            if not all(shard_id in completed for shard_id in shard_ids):
+                continue
+            seen.add(block_hash)
+            completed_logical.append(block_hash)
+            seq = self._shard_seq.get(shard_ids[0], -1)
+            if seq >= 0:
+                completed_seqs.add(seq)
+        for block_id in sorted(failed):
+            block_hash = self._logical_hash(block_id)
+            if block_hash in seen:
+                continue
+            seen.add(block_hash)
+            failed_logical.append(block_hash)
+        prefix_depth = 0
+        while prefix_depth in completed_seqs:
+            prefix_depth += 1
+        return replace(
+            event,
+            completed_block_ids=frozenset(completed_logical),
+            failed_block_ids=frozenset(failed_logical),
+            prefix_depth=prefix_depth,
+        )
 
     def _handle_request_done(self, event: RequestDoneEvent) -> None:
         self._drop_pending(event.request_id, event.failed_block_ids)
@@ -954,7 +1217,7 @@ class TransferEngine:
         self._drop_request_segments(event.request_id)
         self._log_request_done(event)
         if self._on_request_done is not None:
-            self._on_request_done(event)
+            self._on_request_done(self._translate_event(event))
 
     def _on_layer_event(self, event: Any) -> None:
         """层事件订阅回调（M1）：层 l 全部块装配齐时落一条 layer_ready。"""
@@ -1358,10 +1621,40 @@ class TransferEngine:
         snapshot_ids: list[str],
     ) -> None:
         try:
-            sock = self._ensure_connection()
-            if sock is None:
-                self._fail_pending(pending, "connect_failed")
-                return
+            # 分片可落不同存储节点：按分片来源节点各建一条连接，缺失节点
+            # 只让该节点上的分片失败，其余分片继续发送。
+            nodes = {
+                self._shard_nodes.get(block.block_id, "")
+                for _, blocks in pending
+                for block in blocks
+            }
+            socks: dict[str, socket.socket] = {}
+            failed: dict[str, list[Any]] = {}
+            for node in nodes:
+                sock = self._connection_for(node)
+                if sock is None:
+                    failed.setdefault(node, [])
+                else:
+                    socks[node] = sock
+            if failed:
+                fail_pending: list[tuple[str, list[Any]]] = []
+                for request_id, blocks in pending:
+                    bad = [
+                        block
+                        for block in blocks
+                        if self._shard_nodes.get(block.block_id, "") in failed
+                    ]
+                    if bad:
+                        fail_pending.append((request_id, bad))
+                        blocks = [block for block in blocks if block not in bad]
+                self._fail_pending(fail_pending, "connect_failed")
+                pending = [
+                    (request_id, blocks)
+                    for request_id, blocks in pending
+                    if blocks
+                ]
+                if not pending:
+                    return
             # 段寻址 = lookup 偏移 + l×层段字节（D146）。
             offsets = {
                 block.block_id: self._offsets.get(block.block_id, 0)
@@ -1392,6 +1685,9 @@ class TransferEngine:
                         with self._pending_lock:
                             if block.block_id in self._cancelled_blocks:
                                 continue
+                        sock = socks.get(self._shard_nodes.get(block.block_id, ""))
+                        if sock is None:
+                            continue
                         # 帧块 id 槽定长 64 字节、与 Go 侧逐字节一致（D58），只放
                         # 三段键的块哈希段（D312）：布局与分片两段在装载/保存计划
                         # 与出网请求面校验，字节与 CRC 不含这两段。
@@ -1399,7 +1695,7 @@ class TransferEngine:
                             sock,
                             Frame(
                                 type=FRAME_REQUEST,
-                                block_id=block.block_id,
+                                block_id=self._frame_block_id(block.block_id),
                                 segment_offset=offsets[block.block_id]
                                 + layer_no * self._layer_bytes,
                                 length=self._layer_bytes,
@@ -1472,28 +1768,66 @@ class TransferEngine:
             return False
         return self._ensure_connection() is not None
 
+    def _transfer_addr_of(self, node: str) -> str:
+        """分片来源节点的传输地址：存储 gRPC 端口加一（D58）。
+
+        节点为空或就是配置的存储节点时用引擎建好的传输地址。
+        """
+        if not node or node == self._storage_addr:
+            return self._transfer_addr
+        host, sep, port = node.rpartition(":")
+        if not sep:
+            return self._transfer_addr
+        try:
+            return f"{host}:{int(port) + 1}"
+        except ValueError:
+            return self._transfer_addr
+
+    def _connection_for(self, node: str) -> socket.socket | None:
+        """按分片来源节点取连接，缺失时建连并起该节点的接收线程。
+
+        配置的存储节点走 `_ensure_connection`：该路径承载可达性探测与建连
+        冷却，连接复用同一条；其它节点按传输地址各自建连。
+        """
+        addr = self._transfer_addr_of(node)
+        if addr == self._transfer_addr:
+            return self._ensure_connection()
+        sock = self._socks.get(addr)
+        if sock is not None:
+            return sock
+        return self._connect_to(addr)
+
     def _ensure_connection(self) -> socket.socket | None:
         if self._sock is not None:
             return self._sock
+        return self._connect_to(self._transfer_addr)
+
+    def _connect_to(self, addr: str) -> socket.socket | None:
+        if addr == self._transfer_addr and self._sock is not None:
+            return self._sock
         try:
-            sock = connect(self._transfer_addr, timeout_s=DEFAULT_TIMEOUT_S)
+            sock = connect(addr, timeout_s=DEFAULT_TIMEOUT_S)
         except (OSError, ValueError) as exc:
             self._connect_failed_ns = time.monotonic_ns()
             logger.warning(
                 "kvferry transfer connect failed addr=%s reason=%s result=unreachable",
-                self._transfer_addr,
+                addr,
                 type(exc).__name__,
             )
             return None
         self._connect_failed_ns = 0
-        self._sock = sock
+        self._socks[addr] = sock
+        if addr == self._transfer_addr:
+            self._sock = sock
         thread = threading.Thread(
             target=self._receive_loop,
             args=(sock,),
-            name="kvferry-transfer-recv",
+            name=f"kvferry-transfer-recv-{addr}",
             daemon=True,
         )
-        self._recv_thread = thread
+        if addr == self._transfer_addr:
+            self._recv_thread = thread
+        self._recv_threads[addr] = thread
         thread.start()
         return sock
 
@@ -1512,13 +1846,23 @@ class TransferEngine:
             if not ok:
                 # 单帧校验失败已丢弃并回 failed，连接仍可继续；块由期限兜底。
                 continue
-        self._close_socket()
+        self._close_socket(sock)
 
-    def _close_socket(self) -> None:
-        sock = self._sock
-        self._sock = None
-        if sock is not None:
+    def _close_socket(self, sock: socket.socket | None = None) -> None:
+        if sock is None:
+            socks = list(self._socks.items())
+            self._socks.clear()
+            self._sock = None
+        else:
+            socks = [
+                (addr, item) for addr, item in self._socks.items() if item is sock
+            ]
+            for addr, _ in socks:
+                self._socks.pop(addr, None)
+            if self._sock is sock:
+                self._sock = None
+        for _, item in socks:
             try:
-                sock.close()
+                item.close()
             except OSError:
                 pass

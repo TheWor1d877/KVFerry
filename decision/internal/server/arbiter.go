@@ -14,10 +14,11 @@ import (
 var _ RetrieveEnumerator = (*ArbiterService)(nil)
 
 // ArbiterService 把命中查询与决策算术装配成决策查询服务的仲裁出口（D70、D72）：
-// 请求按前缀哈希链逐块查块索引定位命中块（D67、D89），同块多份登记全部进来源层
-// 选路候选，索引未登记的哈希不进账，链上全部未登记时按缺行口径输出重算（D92）。
-// 两笔账与命中块数随当次响应返回（D84、D67），不经全局最近值，并发决策下记录
-// 行不串号。
+// 请求按前缀块键链逐逻辑块查块索引定位命中块（D67、D89），逻辑块按请求携带的
+// 布局分片集展开成全部分片逐片查索引，全部分片都有副本才算命中（PDM2）；同块
+// 多份登记全部进来源层选路候选，索引未登记的块不进账，链上全部未登记时按缺行
+// 口径输出重算（D92）。两笔账与命中块数随当次响应返回（D84、D67），不经全局
+// 最近值，并发决策下记录行不串号。
 type ArbiterService struct {
 	querier *index.Querier
 	form    index.FormConfig
@@ -148,7 +149,7 @@ func (s *ArbiterService) locateSegments(req *api.DecisionQueryRequest) arbitrate
 		// （索引过期）时不进候选，保留占位索引供段按绝对块号定位。
 		resident := len(req.GetHitBitmap()) == 0 ||
 			req.GetHitBitmap()[i/8]&(1<<uint(i%8)) != 0
-		b, ok := s.blockCandidates(key, req.GetReplicaId(), resident)
+		b, ok := s.blockCandidates(key, req.GetShards(), req.GetReplicaId(), resident)
 		if !ok {
 			continue
 		}
@@ -201,8 +202,10 @@ func (s *ArbiterService) EnumerateRetrieve(_ context.Context, req *api.DecisionQ
 
 // locate 把决策查询请求转成仲裁输入（D67、D89、D312）：逐块按三段键查块索引
 // 定位命中块，同块多份登记全部进来源层选路候选，索引未登记的块不进账；缺段或
-// 非法三段键的块跳过，不回退裸哈希。排队延迟与在飞块数不随请求携带，快照对应
-// 项为零值；在途占用比例随请求携带（inflight_bytes_per_ms，D88 快照随查询携带），
+// 非法三段键的块跳过，不回退裸哈希。每个逻辑块按请求携带的布局分片集展开成全部
+// 分片逐片查索引，全部分片都有副本才算命中（PDM2），命中深度按逻辑块计。排队
+// 延迟与在飞块数不随请求携带，快照对应项为零值；在途占用比例随请求携带
+// （inflight_bytes_per_ms，D88 快照随查询携带），
 // 经仲裁按表行带宽换算填进快照（D173）；登记块到表行路径的映射经 pathOfLayerFor
 // 按装配期路径、拓扑与直连定档执行（D300）——登记节点等于引擎节点（同主机）按
 // 装配期直连定档映射 nvme-direct 或 tcp-loopback（D249），登记节点不等于引擎节点
@@ -224,7 +227,7 @@ func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 		in.PrefixKeys = append(in.PrefixKeys, key)
 		// 非段路径不做位图过滤，全部块按驻留口径收全部候选（D125 同一索引
 		// 查找口径）；候选组装与段路径共用 blockCandidates（D303）。
-		b, ok := s.blockCandidates(key, req.GetReplicaId(), true)
+		b, ok := s.blockCandidates(key, req.GetShards(), req.GetReplicaId(), true)
 		if !ok {
 			continue
 		}
@@ -233,30 +236,58 @@ func (s *ArbiterService) locate(req *api.DecisionQueryRequest) arbitrate.Input {
 	return in
 }
 
-// blockCandidates 按三段键查索引组装一个块的候选（D303、D312）：驻留块收全部
-// 登记（本机与跨机），位图缺失块只收跨机登记——登记节点不等于查询方 replica_id
-// （replica_id 非空，D301）；replica_id 为空不收（缺 replica_id 部署维持位图缺失
-// 不进候选的现状口径，不误判），索引只剩本机登记说明索引过期（本机实际已驱逐）
-// 同样不收。无任何候选返回 false（缺行口径，D92），由调用方按重算处理。
-func (s *ArbiterService) blockCandidates(key index.Key, replicaID string, resident bool) (arbitrate.HitBlock, bool) {
+// shardKeys 把一个逻辑块三段键展开成布局分片集的全部分片键（PDM2）：只换分片段，
+// 布局指纹与块哈希保持不变；分片集为空表示单分片布局，按块键自带分片处理。
+func shardKeys(key index.Key, shards []*storageapi.ShardId) []index.Key {
+	if len(shards) == 0 {
+		return []index.Key{key}
+	}
+	out := make([]index.Key, 0, len(shards))
+	for _, sh := range shards {
+		out = append(out, key.WithShard(sh.GetPpRank(), sh.GetDcpRank(), sh.GetTpRank()))
+	}
+	return out
+}
+
+// blockCandidates 按三段键查索引组装一个逻辑块的候选（D303、D312、PDM2）：逻辑块
+// 按请求布局分片集展开成全部分片，逐分片查索引收候选；全部分片都有候选副本时该
+// 逻辑块才算命中，任一分片无候选返回 false（缺行口径，D92），由调用方按重算处理。
+// 驻留块收全部登记（本机与跨机），位图缺失块只收跨机登记——登记节点不等于查询方
+// replica_id（replica_id 非空，D301）；replica_id 为空不收（缺 replica_id 部署维持
+// 位图缺失不进候选的现状口径，不误判），索引只剩本机登记说明索引过期（本机实际已
+// 驱逐）同样不收。逻辑块级候选取首个分片的候选，供在途占用换算与段驻留判据取层。
+func (s *ArbiterService) blockCandidates(key index.Key, shards []*storageapi.ShardId, replicaID string, resident bool) (arbitrate.HitBlock, bool) {
+	b := arbitrate.HitBlock{Key: key, Bytes: s.form.Spec.BlockBytes}
+	for _, shardKey := range shardKeys(key, shards) {
+		replicas := s.shardReplicas(shardKey, replicaID, resident)
+		if len(replicas) == 0 {
+			return arbitrate.HitBlock{}, false
+		}
+		b.Shards = append(b.Shards, arbitrate.ShardHit{Key: shardKey, Replicas: replicas})
+	}
+	b.Replicas = b.Shards[0].Replicas
+	return b, true
+}
+
+// shardReplicas 按分片三段键查索引收该分片的候选副本：驻留口径下的全部登记按装配
+// 期路径与直连定档映射来源层（D183、D249、D300），位图缺失口径下只收跨机登记；
+// 无候选返回空（该分片不命中）。
+func (s *ArbiterService) shardReplicas(key index.Key, replicaID string, resident bool) []arbitrate.Replica {
 	records := s.querier.Hits(key, s.form.Spec)
 	if len(records) == 0 {
-		return arbitrate.HitBlock{}, false
+		return nil
 	}
-	b := arbitrate.HitBlock{Key: key, Bytes: s.form.Spec.BlockBytes}
+	var replicas []arbitrate.Replica
 	for _, rec := range records {
 		if !resident && (replicaID == "" || rec.Node == replicaID) {
 			continue
 		}
-		b.Replicas = append(b.Replicas, arbitrate.Replica{
+		replicas = append(replicas, arbitrate.Replica{
 			Layer: s.pathOfLayerFor(rec, replicaID),
 			Node:  rec.Node,
 		})
 	}
-	if len(b.Replicas) == 0 {
-		return arbitrate.HitBlock{}, false
-	}
-	return b, true
+	return replicas
 }
 
 // LastGear 返回最近一次算账用的档位读数（D116），透传仲裁读数出口。

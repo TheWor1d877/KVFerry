@@ -51,10 +51,10 @@ type Fields struct {
 	Reason       string
 	// Config 记 resolved 配置键值紧凑描述，启动打点输出；Secret 类值由构造方
 	// 脱敏后传入。
-	Config       string
-	FromState    string
-	ToState      string
-	Retry        int64
+	Config    string
+	FromState string
+	ToState   string
+	Retry     int64
 	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
 	Version string
 }

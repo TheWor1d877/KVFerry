@@ -23,6 +23,7 @@ def main() -> int:
     base = AutoConfig.from_pretrained(SRC)
     cfg = AutoConfig.from_pretrained(SRC)
     cfg.num_hidden_layers = int(os.environ.get("KVFERRY_TINY_LAYERS", "2"))
+    cfg.layer_types = ["full_attention"] * cfg.num_hidden_layers
     cfg.hidden_size = int(os.environ.get("KVFERRY_TINY_HIDDEN", "384"))
     cfg.num_attention_heads = int(os.environ.get("KVFERRY_TINY_HEADS", "8"))
     cfg.num_key_value_heads = int(os.environ.get("KVFERRY_TINY_KV_HEADS", "2"))
@@ -33,7 +34,7 @@ def main() -> int:
         "layers": cfg.num_hidden_layers, "hidden": cfg.hidden_size,
         "heads": cfg.num_attention_heads, "kv_heads": cfg.num_key_value_heads,
         "head_dim": cfg.head_dim, "intermediate": cfg.intermediate_size,
-        "vocab": cfg.vocab_size, "dtype": base.torch_dtype,
+        "vocab": cfg.vocab_size, "dtype": str(base.torch_dtype),
     }))
 
     torch.manual_seed(0)

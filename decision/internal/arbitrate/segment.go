@@ -112,7 +112,7 @@ func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool 
 				return false
 			}
 		}
-		if b.Key.IsZero() || len(b.Replicas) == 0 {
+		if b.Key.IsZero() || len(b.shards()[0].Replicas) == 0 {
 			return false
 		}
 	}
@@ -120,14 +120,17 @@ func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool 
 }
 
 // hasRemoteReplica 判断块候选是否有跨机登记（D303）：候选登记节点不等于查询
-// 方 replica_id 即跨机；replica_id 为空恒为 false，避免缺 replica_id 部署误判。
+// 方 replica_id 即跨机；任一分片有跨机候选即算跨机；replica_id 为空恒为 false，
+// 避免缺 replica_id 部署误判。
 func hasRemoteReplica(b HitBlock, replicaID string) bool {
 	if replicaID == "" {
 		return false
 	}
-	for _, r := range b.Replicas {
-		if r.Node != replicaID {
-			return true
+	for _, sh := range b.shards() {
+		for _, r := range sh.Replicas {
+			if r.Node != replicaID {
+				return true
+			}
 		}
 	}
 	return false

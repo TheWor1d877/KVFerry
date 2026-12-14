@@ -195,12 +195,40 @@ type Replica struct {
 	Node  string
 }
 
+// ShardHit 是一个分片的命中候选（PDM2）：分片三段键（布局与块哈希同逻辑块、
+// 分片段为本分片）与该分片在各节点的候选副本。逻辑块的全部分片都有候选副本时
+// 该逻辑块才算命中，命中深度按逻辑块计。
+type ShardHit struct {
+	Key      index.Key
+	Replicas []Replica
+}
+
 // HitBlock 是一个命中块：定位键为三段键（布局，分片，块哈希），块字节由形态
-// 口径换算，同键多份副本进来源层选路（D89）。
+// 口径换算，同键多份副本进来源层选路（D89）。Bytes 是单分片块字节，重算口径与
+// 分片字节计量都以它为准，不乘分片数（PDM2）；Shards 是分片级候选，顺序与请求
+// 布局分片集一致，为空表示单分片块、按 Replicas 处理。
 type HitBlock struct {
 	Key      index.Key
 	Bytes    int64
 	Replicas []Replica
+	Shards   []ShardHit
+}
+
+// shards 返回逻辑块的分片级候选（PDM2）：显式分片集为空时按单分片口径把逻辑块
+// 自身的候选当作唯一分片，单分片与多分片两条口径在算术层同构。
+func (b HitBlock) shards() []ShardHit {
+	if len(b.Shards) > 0 {
+		return b.Shards
+	}
+	return []ShardHit{{Key: b.Key, Replicas: b.Replicas}}
+}
+
+// shardCount 返回逻辑块的分片数（PDM2）：显式分片集为空按单分片计。
+func (b HitBlock) shardCount() int {
+	if len(b.Shards) > 0 {
+		return len(b.Shards)
+	}
+	return 1
 }
 
 // Input 是一次决策算术的输入（D67）：前缀三段键链既定迟滞键也定块顺序，
@@ -220,12 +248,27 @@ type Input struct {
 	InflightBytesPerMs int64
 }
 
-// SourceBlocks 是来源层块列表的一个分组（D68）：按来源层路径与来源节点分组，
-// 组内块按三段键以前缀深度顺序排列，跨来源节点的指令拆分以此为界。
-type SourceBlocks struct {
+// ShardSource 是一个分片选路后的来源（PDM2）：分片三段键、来源层路径与来源节点。
+type ShardSource struct {
+	Key   index.Key
 	Layer Path
 	Node  string
-	Keys  []index.Key
+}
+
+// PlacedBlock 是一个逻辑块与它全部分片的来源（PDM2）：分片顺序与请求布局分片集
+// 一致，单分片块只有一个元素；Key 是逻辑块三段键（分片段取首分片）。
+type PlacedBlock struct {
+	Key    index.Key
+	Shards []ShardSource
+}
+
+// SourceBlocks 是来源层块列表的一个分组（D68）：按来源层路径与来源节点分组，
+// 组内块按三段键以前缀深度顺序排列，跨来源节点的指令拆分以此为界。组的层位与
+// 节点取逻辑块首个分片选中的来源（PDM2），单分片块即该块自身。
+type SourceBlocks struct {
+	Layer  Path
+	Node   string
+	Blocks []PlacedBlock
 }
 
 // Decision 是决策算术的输出，字段对齐决策查询响应（D68）。
@@ -395,10 +438,11 @@ func (a *Arbiter) inflightRatio(in Input, fallback float64) float64 {
 	ratio := 0.0
 	if in.InflightBytesPerMs > 0 {
 		for _, b := range in.Blocks {
-			if len(b.Replicas) == 0 {
+			shards := b.shards()
+			if len(shards[0].Replicas) == 0 {
 				continue
 			}
-			bw, _, ok := a.tables.FetchPath(b.Replicas[0].Layer)
+			bw, _, ok := a.tables.FetchPath(shards[0].Replicas[0].Layer)
 			if !ok || bw <= 0 {
 				continue
 			}
@@ -434,95 +478,140 @@ func OverheadWithinLimit(lookupMs, reportedMs, decodeStepMs, floorMs float64) bo
 	return lookupMs+reportedMs <= math.Max(decodeStepMs*0.01, floorMs)
 }
 
+// shardPick 是一个分片选路的结果：来源层路径、来源节点与该分片的耗时口径；
+// direct 表示该分片低于最小档、走最小档 p25 直测折算（直测值已含固定开销）。
+type shardPick struct {
+	layer     Path
+	node      string
+	direct    bool
+	directSec float64
+	bw        float64
+}
+
+// pickShard 在单个分片的候选副本里选耗时项最小的来源（D89 选路口径，PDM2 按分片
+// 各选各的）：返回选中的来源、候选里各节点的固定开销读数与是否找到可用候选。
+// 路径行缺行或有效带宽被折扣、在途占用与档位压到零的候选不参与选路；同一节点的
+// 各层固定开销取候选里的最大值，供汇总按请求帧计（D62）。无可用候选返回 false，
+// 该逻辑块按不命中处理（D92 缺行口径）。
+func (a *Arbiter) pickShard(sh ShardHit, bytes int64, discount, keep, gearRatioVal float64) (shardPick, map[string]float64, bool) {
+	nodeFixed := make(map[string]float64)
+	var best shardPick
+	var bestCost float64
+	found := false
+	for _, r := range sh.Replicas {
+		bw, fixed, has := a.tables.FetchPath(r.Layer)
+		if !has {
+			continue // 候选路径缺行不参与选路（D92）
+		}
+		eff := bw * discount * keep * gearRatioVal
+		if eff <= 0 {
+			continue // 折扣与占用把有效带宽压到零时该候选不可用
+		}
+		// 不大于最小档的块按最小档 p25 直测耗时线性折算，直测值已含固定
+		// 开销，不再另加（D27）；最小档就是真实工作点，等号走直测值，
+		// 不落到用大档拟合外推出来的带宽项。
+		if minBytes, minSec, ok := a.tables.FetchMinBlock(r.Layer); ok &&
+			bytes > 0 && bytes <= minBytes {
+			directSec := minSec * float64(bytes) / float64(minBytes)
+			cost := directSec / eff
+			if !found || cost < bestCost {
+				best = shardPick{
+					layer:     r.Layer,
+					node:      r.Node,
+					direct:    true,
+					directSec: directSec,
+				}
+				bestCost, found = cost, true
+			}
+			continue
+		}
+		if cur, seen := nodeFixed[r.Node]; !seen || fixed > cur {
+			nodeFixed[r.Node] = fixed // 同节点各层取各路径固定开销的最大值，请求数在汇总时按分片计
+		}
+		cost := float64(bytes) / eff
+		if !found || cost < bestCost {
+			best, bestCost, found = shardPick{layer: r.Layer, node: r.Node, bw: bw}, cost, true
+		}
+	}
+	return best, nodeFixed, found
+}
+
 // retrieveCost 按逐层混合口径算取回总耗时（D62）：每块从登记层位按本层路径口径计
 // 排队延迟、固定开销与字节项，排队延迟按来源节点指令一次。块字节不低于最小档时
-// 按带宽项加固定开销计，固定开销按块请求一次；低于最小档时按最小档 p25 直测耗时
+// 按带宽项加固定开销计，固定开销按请求帧一次；低于最小档时按最小档 p25 直测耗时
 // 线性折算，直测值已含固定开销，不再另加（D27）。
+// 分片口径（PDM2）：一个逻辑块按布局分片集展开成多个分片，各分片在自身候选里选
+// 最优来源路径，固定开销与字节/带宽两项按分片逐项累加，排队延迟仍按来源节点指令
+// 一次（D62 不变）——同节点多分片共用一条指令的排队等待。逻辑块的全部 shards
+// 都选出可用候选才算命中；任一分片缺行按缺行截断处理（D92）。
 // 同块多份副本按各候选的本层耗时项比耗时取最小者作来源层（D89）。
 // 档位折扣比例乘进取回侧有效带宽合成（R78、D116）：候选选路与层汇总两处用调用方
 // 读入的同一比例，本次算术全程一致。
 // 缺行截断（D92 部分取回口径）：某块的全部候选路径缺行或有效带宽被压零时，选路
 // 截断到该块之前——前缀深度顺序保证截断段仍是对齐前缀，尾部不可行块不参与算账
-// 与块列表；usable 是截断后连续可用的块数，groups 只含截断段。首块即缺行时
+// 与块列表；usable 是截断后连续可用的逻辑块数，groups 只含截断段。首块即缺行时
 // usable=0、ok=false，整体不可行（D92 既有口径）。
 func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64, groups []SourceBlocks, usable int, ok bool) {
 	snap := in.Snapshot
 	discount := a.tables.ForwardDiscount(snap.DecodeBatch, snap.PrefillTokens)
 	keep := 1 - snap.InflightRatio
 
-	type pick struct {
-		layer     Path
-		node      string
-		direct    bool
-		directSec float64
-	}
-	picks := make([]pick, len(in.Blocks))
 	layerBandwidth := make(map[Path]float64)
 	layerBytes := make(map[Path]float64)
 	layerDirect := make(map[Path]float64)
 	nodeFixed := make(map[string]float64)
 	blocksByNode := make(map[string]int)
 	nodesUsed := make(map[string]bool)
+	placed := make([]PlacedBlock, len(in.Blocks))
+	primary := make([]shardPick, len(in.Blocks))
 	for i, b := range in.Blocks {
-		var best pick
-		var bestCost float64
-		found := false
-		for _, r := range b.Replicas {
-			bw, fixed, has := a.tables.FetchPath(r.Layer)
-			if !has {
-				continue // 候选路径缺行不参与选路（D92）
+		sources := make([]ShardSource, 0, b.shardCount())
+		picks := make([]shardPick, 0, b.shardCount())
+		blockFixed := make(map[string]float64)
+		complete := true
+		for _, sh := range b.shards() {
+			p, fixed, found := a.pickShard(sh, b.Bytes, discount, keep, gearRatioVal)
+			if !found {
+				complete = false // 任一分片无可用候选：该逻辑块不命中（PDM2）
+				break
 			}
-			eff := bw * discount * keep * gearRatioVal
-			if eff <= 0 {
-				continue // 折扣与占用把有效带宽压到零时该候选不可用
-			}
-			// 不大于最小档的块按最小档 p25 直测耗时线性折算，直测值已含固定
-			// 开销，不再另加（D27）；最小档就是真实工作点，等号走直测值，
-			// 不落到用大档拟合外推出来的带宽项。
-			if minBytes, minSec, ok := a.tables.FetchMinBlock(r.Layer); ok &&
-				b.Bytes > 0 && b.Bytes <= minBytes {
-				directSec := minSec * float64(b.Bytes) / float64(minBytes)
-				cost := directSec / eff
-				if !found || cost < bestCost {
-					best = pick{
-						layer:     r.Layer,
-						node:      r.Node,
-						direct:    true,
-						directSec: directSec,
-					}
-					bestCost, found = cost, true
+			picks = append(picks, p)
+			sources = append(sources, ShardSource{Key: sh.Key, Layer: p.layer, Node: p.node})
+			for node, v := range fixed {
+				if cur, seen := blockFixed[node]; !seen || v > cur {
+					blockFixed[node] = v
 				}
-				continue
-			}
-			layerBandwidth[r.Layer] = bw
-			if cur, seen := nodeFixed[r.Node]; !seen || fixed > cur {
-				nodeFixed[r.Node] = fixed // 同节点各层取各路径固定开销的最大值，块数在汇总时按块计
-			}
-			cost := float64(b.Bytes) / eff
-			if !found || cost < bestCost {
-				best, bestCost, found = pick{layer: r.Layer, node: r.Node}, cost, true
 			}
 		}
-		if !found {
+		if !complete {
 			break // 缺行截断（D92 部分取回口径）：该块及其后不再参与选路
 		}
-		picks[i] = best
-		usable = i + 1
-		nodesUsed[best.node] = true
-		if best.direct {
-			layerDirect[best.layer] += best.directSec
-			continue
+		for _, p := range picks {
+			nodesUsed[p.node] = true
+			if p.direct {
+				layerDirect[p.layer] += p.directSec
+				continue
+			}
+			layerBandwidth[p.layer] = p.bw
+			layerBytes[p.layer] += float64(b.Bytes)
+			blocksByNode[p.node]++ // 每个分片在数据面是一条独立请求帧（PDM2）
 		}
-		layerBytes[best.layer] += float64(b.Bytes)
-		blocksByNode[best.node]++
+		for node, v := range blockFixed {
+			if cur, seen := nodeFixed[node]; !seen || v > cur {
+				nodeFixed[node] = v
+			}
+		}
+		primary[i] = picks[0]
+		placed[i] = PlacedBlock{Key: b.Key, Shards: sources}
+		usable = i + 1
 	}
 	if usable == 0 {
 		return 0, nil, 0, false
 	}
 
-	// 排队延迟按指令计（每来源节点一次）；固定开销按块请求计，每个块在数据面
-	// 是一条独立请求帧，存储侧每帧各付一次固定开销（D62、R20）。低于最小档的
-	// 块走直测折算，直测值已含固定开销，不计入 blocksByNode；节点排队延迟仍按
+	// 排队延迟按指令计（每来源节点一次）；固定开销按请求帧计，每个分片在数据面
+	// 是一条独立请求帧，存储侧每帧各付一次固定开销（D62、R20、PDM2）。低于最小档
+	// 的分片走直测折算，直测值已含固定开销，不计入 blocksByNode；节点排队延迟仍按
 	// 实际使用到的来源节点计一次。
 	nodeNames := make([]string, 0, len(nodesUsed))
 	for node := range nodesUsed {
@@ -552,16 +641,16 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		}
 	}
 
-	// 来源层块列表按来源层路径与来源节点分组，组内按前缀深度顺序（D68）。
+	// 来源层块列表按来源层路径与来源节点分组，组内按前缀深度顺序（D68）：组的层位
+	// 与节点取逻辑块首个分片选中的来源，条目携带全部分片的来源（PDM2）。
 	type groupKey struct {
 		layer Path
 		node  string
 	}
-	grouped := make(map[groupKey][]index.Key)
+	grouped := make(map[groupKey][]PlacedBlock)
 	for i := range usable {
-		b := in.Blocks[i]
-		key := groupKey{layer: picks[i].layer, node: picks[i].node}
-		grouped[key] = append(grouped[key], b.Key)
+		key := groupKey{layer: primary[i].layer, node: primary[i].node}
+		grouped[key] = append(grouped[key], placed[i])
 	}
 
 	nodeByPath := make(map[Path][]string)
@@ -572,13 +661,14 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		nodes := nodeByPath[path]
 		sort.Strings(nodes)
 		for _, node := range nodes {
-			groups = append(groups, SourceBlocks{Layer: path, Node: node, Keys: grouped[groupKey{layer: path, node: node}]})
+			groups = append(groups, SourceBlocks{Layer: path, Node: node, Blocks: grouped[groupKey{layer: path, node: node}]})
 		}
 	}
 	return totalSec, groups, usable, true
 }
 
 // recomputeCost 按命中段口径算重算耗时：命中段 token 数 × 每 token 时间 × 反向增幅。
+// 重算 token 与并行切分无关，每个逻辑块只计单分片块字节，不随分片数放大（PDM2）。
 func (a *Arbiter) recomputeCost(in Input) float64 {
 	if in.BytesPerToken <= 0 {
 		return 0

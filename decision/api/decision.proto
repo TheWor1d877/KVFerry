@@ -59,13 +59,22 @@ message WarmupInstruction {
   repeated kvferry.storage.v1.BlockKey block_keys = 4;  // 块标识唯一来源，按前缀深度顺序（D312）
 }
 
+// 分片来源条目（PDM2）：一个逻辑块的某个分片选路后的来源节点与来源层。同一逻辑
+// 块的各分片可落在不同节点，逐分片各带一条。
+message ShardPlacement {
+  kvferry.storage.v1.ShardId shard_id = 1;  // 分片号三元组，顺序与请求布局分片集一致
+  string node_id = 2;                       // 该分片的来源节点标识
+  kvferry.storage.v1.BlockLayer layer = 3;  // 该分片的来源层
+}
+
 // D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
 message BlockEntry {
   reserved 1;
   reserved "block_hash";
   int64 deadline_ms = 2;
-  string node_id = 3; // D68：来源节点标识
+  string node_id = 3; // D68：来源节点标识，取首个分片的来源节点
   kvferry.storage.v1.BlockKey block_key = 4;  // 块标识唯一来源（D312）
+  repeated ShardPlacement shards = 5;         // 逻辑块全部分片的来源（PDM2），单分片块一条
 }
 
 // D68：按来源层分组的块列表，组内块顺序即前缀深度顺序。
@@ -107,6 +116,9 @@ message SegmentDecision {
 // 口径）：速率窗口记录全部请求的聚合搬运速率，0 表示无数据或无在途传输，决策侧按
 // 表行稳态带宽换算成在途占用比例进取回账（D173）。命中位图与段范围随请求携带
 // （D262、D263）：位图第 i 位对应前缀块 i，字节内低位在前；段范围按起始块号升序。
+// 布局分片集随请求携带（PDM2）：每个逻辑块的块键按该集合展开成全部分片逐片查
+// 索引，只有全部分片都有副本时该逻辑块才算命中；集合为空表示单分片布局，按块键
+// 自带分片处理。
 message DecisionQueryRequest {
   reserved 4;
   reserved "prefix_hashes";
@@ -130,6 +142,7 @@ message DecisionQueryRequest {
   repeated SegmentRange segments = 19; // D263：驻留段范围，按起始块号升序、段间不重叠
   SessionPolicy session_policy = 20; // D295：会话策略，release 触发立即解除 pin（D296）
   repeated kvferry.storage.v1.BlockKey block_keys = 21; // 块标识唯一来源，按前缀深度顺序（D312）
+  repeated kvferry.storage.v1.ShardId shards = 22; // 布局分片集，顺序固定；为空表示单分片，按块键自带分片处理（PDM2）
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；

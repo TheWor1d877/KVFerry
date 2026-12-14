@@ -2879,3 +2879,136 @@ def test_production_assembly_falls_back_on_mode_unavailable(monkeypatch, hub):
     finally:
         if engine is not None:
             engine.close()
+
+
+# --------------------------------------------------------------- 分片布局（D312）
+
+
+def _bare_connector(**attrs) -> KVFerryConnector:
+    """只挂需要属性的连接器实例：分片口径的单元面不需要引擎配置。"""
+    connector = object.__new__(KVFerryConnector)
+    for name, value in attrs.items():
+        setattr(connector, name, value)
+    return connector
+
+
+def _runtime_layout(
+    tp_size: int, replicas: int, shard_id: tuple[int, int, int]
+) -> upstream.RuntimeLayout:
+    return upstream.RuntimeLayout(
+        layout_id=SCOPE.layout_id,
+        shard_id=shard_id,
+        replicas=replicas,
+        tp_size=tp_size,
+        pp_size=1,
+        dcp_size=1,
+        mode="single_sharded",
+    )
+
+
+def test_admission_block_bytes_count_layout_shards():
+    """准入按实际分片字节计量（D312）：逻辑块字节为单分片字节乘分片数；
+    复制布局只有一片，按单分片算。"""
+    sharded = _bare_connector(
+        _block_bytes=4096,
+        _hub=SimpleNamespace(block_bytes=0),
+        _runtime=_runtime_layout(2, 1, (0, 0, 0)),
+    )
+    replicated = _bare_connector(
+        _block_bytes=4096,
+        _hub=SimpleNamespace(block_bytes=0),
+        _runtime=_runtime_layout(2, 2, (0, 0, 0)),
+    )
+
+    assert sharded._admission_block_bytes() == 2 * 4096
+    assert replicated._admission_block_bytes() == 4096
+
+
+def test_shard_nodes_matrix_falls_back_to_block_node():
+    """逐分片来源节点矩阵（D312）：决策给出分片节点的取之，缺项回退块级
+    来源节点，矩阵与驻留块同序、分片顺序与布局分片集一致。"""
+    connector = _bare_connector(
+        _runtime=_runtime_layout(2, 1, (0, 0, 0)),
+        _source_node="node-a",
+    )
+
+    matrix = connector._shard_nodes_matrix(
+        [0, 1],
+        {0: "node-a"},
+        {0: {(0, 0, 1): "node-b"}},
+    )
+
+    assert matrix == (("node-a", "node-b"), ("node-a", "node-a"))
+
+
+def test_block_shard_offsets_matrix_reads_engine_per_shard():
+    """逐块逐分片槽偏移（D312）：未收分片记 -1，worker 按自身分片取槽。"""
+    connector = _bare_connector(
+        _runtime=_runtime_layout(2, 1, (0, 0, 0)),
+        _transfer_engine=SimpleNamespace(
+            received_offsets=lambda hash_: (0, 4096)
+            if hash_ == "h0"
+            else (-1, -1)
+        ),
+    )
+
+    assert connector._block_shard_offsets_of(("h0", "h1")) == ((0, 4096), (-1, -1))
+
+
+def test_block_shard_offsets_matrix_empty_for_single_shard_layout():
+    """单分片布局不另发逐分片偏移（D312）：计划回落块级偏移口径。"""
+    connector = _bare_connector(
+        _runtime=_runtime_layout(2, 2, (0, 0, 0)),
+        _transfer_engine=SimpleNamespace(received_offsets=lambda hash_: (0,)),
+    )
+
+    assert connector._block_shard_offsets_of(("h0",)) == ()
+
+
+def test_worker_view_reads_its_own_shard_slot_and_receipts_shard_id():
+    """worker 取自己分片的槽装配（D312）：偏移取矩阵里自身分片那一项，
+    回执按分片块 id 回流，调度侧据此释放该分片的槽。"""
+    slot = 4096
+    region = SimpleNamespace(view=memoryview(bytearray(slot * 2)))
+    region.view[slot : slot + 4] = b"\x02\x00\x00\x00"
+    view = upstream.SharedRegionFetchView(
+        region, slot, shard_index=1, shard_count=2
+    )
+    plan = upstream.LoadPlan(
+        request_id="r1",
+        block_hashes=("h0",),
+        vllm_block_ids=(0,),
+        block_seq_start=0,
+        block_size=BLOCK_SIZE,
+        block_shard_offsets=((0, slot),),
+    )
+
+    view.update_plan(plan)
+
+    assert view.state("r1", "h0") == "done"
+    assert bytes(view.data("h0")) == bytes([2, 0, 0, 0]) + bytes(slot - 4)
+    view.note_assembled("r1", "h0")
+    assert view.take_receipts() == (("r1", "h0#1"),)
+
+
+def test_worker_view_waits_when_own_shard_slot_is_missing():
+    """自身分片未收（偏移 -1）时 worker 判未就绪（D312）：同块其它分片到齐
+    不代表本 rank 能装配。"""
+    slot = 4096
+    region = SimpleNamespace(view=memoryview(bytearray(slot * 2)))
+    view = upstream.SharedRegionFetchView(
+        region, slot, shard_index=0, shard_count=2
+    )
+    plan = upstream.LoadPlan(
+        request_id="r1",
+        block_hashes=("h0",),
+        vllm_block_ids=(0,),
+        block_seq_start=0,
+        block_size=BLOCK_SIZE,
+        block_shard_offsets=((-1, slot),),
+    )
+
+    view.update_plan(plan)
+
+    assert view.state("r1", "h0") == "pending"
+    assert view.data("h0") is None

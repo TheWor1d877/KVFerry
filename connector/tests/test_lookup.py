@@ -292,3 +292,91 @@ def test_put_block_request_carries_only_block_key():
     assert request.block_key.block_hash == "a"
     assert request.block_key.layout_id == SCOPE.layout_id
     assert request.block_key.shard_id.tp_rank == 2
+
+
+# 分片布局（D312）：一个逻辑块覆盖两片，查询按块序把每块展开成全部分片。
+SHARD_SCOPE = BlockKeyScope(
+    "0123456789abcdef", (0, 0, 0), ((0, 0, 0), (0, 0, 1))
+)
+
+
+def _shard_entry(
+    block_hash,
+    shard,
+    *,
+    found=True,
+    segment_offset=0,
+    block_bytes=1024,
+    source_crc=0,
+    shard_scope=SHARD_SCOPE,
+):
+    return storage_pb2.LookupEntry(
+        block_key=shard_scope.key_of(shard, block_hash).to_proto(),
+        found=found,
+        segment_offset=segment_offset,
+        block_bytes=block_bytes,
+        source_crc=source_crc,
+    )
+
+
+def test_lookup_request_expands_each_block_into_layout_shards():
+    """查询请求按块序展开全部分片块键（D312）：条数为块数乘分片数。"""
+    channel = _RequestRecordingChannel(storage_pb2.LookupBlocksResponse())
+    GrpcLookupClient(channel, scope=SHARD_SCOPE).lookup(["a", "b"])
+
+    request = channel.requests[-1]
+    assert [
+        (key.block_hash, key.shard_id.tp_rank) for key in request.block_keys
+    ] == [("a", 0), ("a", 1), ("b", 0), ("b", 1)]
+
+
+def test_lookup_hit_requires_every_shard_and_keeps_shard_offsets():
+    """全分片命中才算命中（D312）：逐分片偏移与来源各自保留，标量字段取
+    首个分片。"""
+    response = storage_pb2.LookupBlocksResponse(
+        entries=[
+            _shard_entry("a", (0, 0, 0), segment_offset=0, source_crc=0x11),
+            _shard_entry("a", (0, 0, 1), segment_offset=1024, source_crc=0x22),
+        ]
+    )
+    results = GrpcLookupClient(_FakeChannel(response), scope=SHARD_SCOPE).lookup(["a"])
+
+    assert results[0].found is True
+    assert [
+        (shard.shard_id, shard.segment_offset, shard.source_crc)
+        for shard in results[0].shards
+    ] == [
+        ((0, 0, 0), 0, 0x11),
+        ((0, 0, 1), 1024, 0x22),
+    ]
+    assert results[0].segment_offset == 0
+    assert results[0].block_bytes == 1024
+
+
+def test_lookup_misses_block_when_one_shard_entry_is_gone():
+    """删掉一片的响应条目即整块未命中（D312）：缺条目按未命中补位，不按已
+    命中的分片放行部分字节。"""
+    response = storage_pb2.LookupBlocksResponse(
+        entries=[_shard_entry("a", (0, 0, 0), segment_offset=0)]
+    )
+    results = GrpcLookupClient(_FakeChannel(response), scope=SHARD_SCOPE).lookup(["a"])
+
+    assert results[0].found is False
+    assert [(shard.shard_id, shard.found) for shard in results[0].shards] == [
+        ((0, 0, 0), True),
+        ((0, 0, 1), False),
+    ]
+
+
+def test_lookup_misses_block_when_one_shard_reports_not_found():
+    """某一片显式未命中同样按整块未命中处理（D312）。"""
+    response = storage_pb2.LookupBlocksResponse(
+        entries=[
+            _shard_entry("a", (0, 0, 0)),
+            _shard_entry("a", (0, 0, 1), found=False),
+        ]
+    )
+    results = GrpcLookupClient(_FakeChannel(response), scope=SHARD_SCOPE).lookup(["a"])
+
+    assert results[0].found is False
+    assert [shard.found for shard in results[0].shards] == [True, False]

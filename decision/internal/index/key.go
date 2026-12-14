@@ -112,6 +112,13 @@ func (k Key) ToBlockKey() *storageapi.BlockKey {
 	}
 }
 
+// WithShard 在同一逻辑块上换分片段（PDM2 布局分片集展开）：布局指纹与块哈希保持
+// 不变，只替换分片三元组，供逐分片查命中索引。
+func (k Key) WithShard(pp, dcp, tp uint32) Key {
+	k.PPRank, k.DCPRank, k.TPRank = pp, dcp, tp
+	return k
+}
+
 // IsZero 报告键是否零值（未填三段），调用方据此判断键缺失。
 func (k Key) IsZero() bool {
 	return k == Key{}

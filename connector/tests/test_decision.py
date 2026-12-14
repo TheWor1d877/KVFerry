@@ -524,6 +524,48 @@ def test_retrieve_flattens_layer_blocks_in_prefix_order():
     assert outcome.layers == (("h1", "local"), ("h2", "local"), ("h3", "remote"))
 
 
+# 分片布局（D312）：请求携带布局分片集，响应按块给出逐分片来源。
+SHARD_SCOPE = BlockKeyScope(
+    "0123456789abcdef", (0, 0, 0), ((0, 0, 0), (0, 0, 1))
+)
+
+
+def test_request_carries_layout_shard_set():
+    """查询请求携带布局分片集（D312）：决策侧据它把逻辑块展开查索引。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    DecisionClient(call, scope=SHARD_SCOPE).query(prefix_hashes=["h1"], queue_length=1)
+
+    request = call.requests[0]
+    assert [
+        (shard.pp_rank, shard.dcp_rank, shard.tp_rank) for shard in request.shards
+    ] == [(0, 0, 0), (0, 0, 1)]
+
+
+def test_response_carries_per_shard_source_nodes():
+    """响应逐块带全部分片的来源节点（D312）：分片可落不同存储节点。"""
+    response = decision_pb2.DecisionQueryResponse(
+        action=decision_pb2.DECISION_ACTION_RETRIEVE
+    )
+    group = response.layer_blocks.add(layer=storage_pb2.BLOCK_LAYER_LOCAL)
+    entry = group.blocks.add(deadline_ms=900)
+    entry.block_key.CopyFrom(SHARD_SCOPE.key_of((0, 0, 0), "h1").to_proto())
+    for shard, node in (((0, 0, 0), "node-a"), ((0, 0, 1), "node-b")):
+        placement = entry.shards.add(node_id=node)
+        placement.shard_id.CopyFrom(
+            storage_pb2.ShardId(pp_rank=shard[0], dcp_rank=shard[1], tp_rank=shard[2])
+        )
+
+    outcome = DecisionClient(FakeDecisionCall(response), scope=SHARD_SCOPE).query(
+        prefix_hashes=["h1"], queue_length=1
+    )
+
+    assert outcome.action == ACTION_RETRIEVE
+    assert outcome.blocks[0].shard_nodes == (
+        ((0, 0, 0), "node-a"),
+        ((0, 0, 1), "node-b"),
+    )
+
+
 def test_recompute_carries_reason_and_not_retrievable_has_none():
     recompute = DecisionClient(
         FakeDecisionCall(

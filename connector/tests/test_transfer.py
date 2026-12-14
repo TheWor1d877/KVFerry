@@ -6,6 +6,7 @@ import re
 import socket
 import struct
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -34,6 +35,8 @@ from kvferry_connector.frame import (
     decode_frame,
     encode,
 )
+from kvferry_connector.layout import BlockKeyScope
+from kvferry_connector.lookup import LookupResult, ShardLookup
 from kvferry_connector.scheduler import AbortEvent, RequestDoneEvent
 from kvferry_connector.state import BlockState
 from kvferry_connector.transfer import TransferEngine, _RequestAssemblyPlan
@@ -1200,3 +1203,325 @@ def test_assembly_receipt_without_segment_plan_keeps_native_call():
     engine._assembly = recorder
     assert engine.complete_assembly_receipt("r", "h0") is True
     assert recorder.calls == [("r", "h0", {})]
+
+
+# --------------------------------------------------------------- 分片布局（D312）
+
+# 一个布局两片：本实例持 (0, 0, 0) 分片，另一片 (0, 0, 1) 由同布局的另一秩持有。
+SHARD_SCOPE = BlockKeyScope(
+    "0123456789abcdef", (0, 0, 0), ((0, 0, 0), (0, 0, 1))
+)
+
+
+class _ShardScheduler:
+    """记录分片入队、段预留与段完成事件的假调度器。"""
+
+    def __init__(self) -> None:
+        self.enqueued: list[tuple[str, list, str]] = []
+        self.reservations: list[tuple[str, tuple, int]] = []
+        self.segment_events: list = []
+
+    def enqueue(self, request_id, blocks, node):
+        self.enqueued.append((request_id, list(blocks), node))
+
+    def tick(self) -> None:
+        pass
+
+    def reserve_segments(self, request_id, segments, block_bytes):
+        self.reservations.append((request_id, tuple(segments), block_bytes))
+        return SimpleNamespace(state="held")
+
+    def on_segment_done(self, event) -> None:
+        self.segment_events.append(event)
+
+
+def _make_shard_engine(num_layers: int = 1) -> TransferEngine:
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr="127.0.0.1:9101",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=BLOCK_BYTES,
+        num_layers=num_layers,
+        scope=SHARD_SCOPE,
+    )
+    _engines.append(engine)
+    return engine
+
+
+def _shard_result(block_hash, offsets, found=(True, True)) -> LookupResult:
+    shards = tuple(
+        ShardLookup(
+            shard_id=shard,
+            found=is_found,
+            segment_offset=offset,
+            block_bytes=BLOCK_BYTES,
+        )
+        for shard, offset, is_found in zip(
+            SHARD_SCOPE.shard_set, offsets, found, strict=True
+        )
+    )
+    return LookupResult(
+        block_hash=block_hash,
+        found=all(found),
+        segment_offset=offsets[0],
+        block_bytes=BLOCK_BYTES,
+        shards=shards,
+    )
+
+
+def _shard_binding(**overrides) -> SimpleNamespace:
+    fields = {
+        "request_id": "r1",
+        "start_block": 0,
+        "matched_blocks": 2,
+        "block_hashes": ("h0", "h1"),
+        "block_deadlines": [1000, 1000],
+        "block_nodes": ["nodeA", "nodeA"],
+        "block_shard_nodes": [("nodeA", "nodeB"), ("nodeA", "nodeB")],
+        "source_node": "nodeA",
+        "deadline_ms": 1000,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def _register_shards(engine, binding, results) -> _ShardScheduler:
+    engine._scheduler = _ShardScheduler()
+    engine._registrar = lambda item: None
+    engine._lookup = SimpleNamespace(
+        lookup=lambda hashes: [results[hash_] for hash_ in hashes]
+    )
+    engine.register(binding)
+    return engine._scheduler
+
+
+def test_register_expands_each_block_into_layout_shards():
+    """一个逻辑块展开成全部分片块登记（D312）：偏移逐片记，入队序号取
+    逻辑块号乘分片数加分片下标，来源节点逐片取。"""
+    engine = _make_shard_engine()
+    sched = _register_shards(
+        engine,
+        _shard_binding(),
+        {
+            "h0": _shard_result("h0", (100, 5096)),
+            "h1": _shard_result("h1", (9192, 14188)),
+        },
+    )
+
+    assert engine._offsets == {
+        "h0#0": 100,
+        "h0#1": 5096,
+        "h1#0": 9192,
+        "h1#1": 14188,
+    }
+    assert sched.enqueued == [
+        ("r1", [("h0#0", 0, 1000), ("h1#0", 2, 1000)], "nodeA"),
+        ("r1", [("h0#1", 1, 1000), ("h1#1", 3, 1000)], "nodeB"),
+    ]
+
+
+def test_register_rejects_block_when_one_shard_is_missing():
+    """删掉一片即整块拒绝登记（D312）：不按已命中分片放行部分字节。"""
+    engine = _make_shard_engine()
+
+    with pytest.raises(RuntimeError, match="not found"):
+        _register_shards(
+            engine,
+            _shard_binding(),
+            {
+                "h0": _shard_result("h0", (0, 0), found=(True, False)),
+                "h1": _shard_result("h1", (4096, 8192)),
+            },
+        )
+
+
+def test_done_event_requires_every_shard_and_counts_logical_prefix():
+    """终态事件回到逻辑块口径（D61）：全分片完成才算完成，前缀按逻辑块计。"""
+    engine = _make_shard_engine()
+    _register_shards(
+        engine,
+        _shard_binding(),
+        {
+            "h0": _shard_result("h0", (0, 4096)),
+            "h1": _shard_result("h1", (8192, 12288)),
+        },
+    )
+
+    partial = RequestDoneEvent(
+        request_id="r1",
+        completed_block_ids=frozenset({"h0#0", "h1#0", "h1#1"}),
+        failed_block_ids=frozenset(),
+        prefix_depth=0,
+        transferred_bytes=0,
+    )
+    translated = engine._translate_event(partial)
+    # h0 只剩一片未完成：不算完成，前缀停在 0。
+    assert translated.completed_block_ids == frozenset({"h1"})
+    assert translated.prefix_depth == 0
+
+    full = engine._translate_event(
+        replace(
+            partial,
+            completed_block_ids=frozenset(
+                {"h0#0", "h0#1", "h1#0", "h1#1"}
+            ),
+        )
+    )
+    assert full.completed_block_ids == frozenset({"h0", "h1"})
+    assert full.prefix_depth == 2
+
+    broken = engine._translate_event(
+        replace(
+            partial,
+            completed_block_ids=frozenset({"h0#0"}),
+            failed_block_ids=frozenset({"h0#1"}),
+        )
+    )
+    assert broken.completed_block_ids == frozenset()
+    assert broken.failed_block_ids == frozenset({"h0"})
+
+
+def test_flush_sends_each_shard_to_its_own_node(monkeypatch):
+    """分片可落不同存储节点（D312）：帧按分片发往各自节点，段偏移取该片
+    偏移，帧块 id 只放块哈希段。"""
+    pairs: list[tuple[object, Frame]] = []
+    monkeypatch.setattr(
+        transfer_mod, "send_frame", lambda sock, frame: pairs.append((sock, frame))
+    )
+    engine = _make_shard_engine()
+    socks = {"nodeA": object(), "nodeB": object()}
+    engine._connection_for = lambda node: socks[node]
+    engine._offsets.update({"h0#0": 100, "h0#1": 5096})
+    engine._shard_nodes.update({"h0#0": "nodeA", "h0#1": "nodeB"})
+
+    engine._send_request(
+        [SimpleNamespace(block_id="h0#0"), SimpleNamespace(block_id="h0#1")]
+    )
+    engine.flush_sends()
+
+    assert [
+        (sock is socks["nodeA"], frame.block_id, frame.segment_offset)
+        for sock, frame in pairs
+    ] == [(True, "h0", 100), (False, "h0", 5096)]
+
+
+def test_flush_fails_only_shards_of_unreachable_node(monkeypatch):
+    """某节点连不上只失败该节点上的分片（D312），其余分片照常发出。"""
+    pairs: list[tuple[object, Frame]] = []
+    monkeypatch.setattr(
+        transfer_mod, "send_frame", lambda sock, frame: pairs.append((sock, frame))
+    )
+    engine = _make_shard_engine()
+    failed: list[tuple[str, str]] = []
+    engine._scheduler = SimpleNamespace(
+        on_block_failed=lambda block_id, reason: failed.append((block_id, reason)),
+        tick=lambda: None,
+    )
+    socks = {"nodeA": object(), "nodeB": None}
+    engine._connection_for = lambda node: socks[node]
+    engine._offsets.update({"h0#0": 0, "h0#1": 4096})
+    engine._shard_nodes.update({"h0#0": "nodeA", "h0#1": "nodeB"})
+
+    engine._send_request(
+        [SimpleNamespace(block_id="h0#0"), SimpleNamespace(block_id="h0#1")]
+    )
+    engine.flush_sends()
+
+    assert [frame.block_id for _, frame in pairs] == ["h0"]
+    assert failed == [("h0#1", "connect_failed")]
+
+
+def test_received_offsets_read_per_shard_and_own_slot():
+    """逐分片槽偏移与自身分片偏移分开读（D312）：worker 只取自己那片。"""
+    engine = _make_shard_engine()
+    engine._received["h0#0"] = ("r1", 4096)
+    engine._received["h0#1"] = ("r1", 8192)
+
+    assert engine.received_offsets("h0") == (4096, 8192)
+    assert engine.received_offset("h0") == 4096
+
+    engine._received.pop("h0#1")
+    assert engine.received_offsets("h0") == (4096, -1)
+
+
+def test_state_waits_for_every_shard():
+    """逻辑块状态按全部分片判（D312）：缺一片为 pending，全收才 done。"""
+    engine = _make_shard_engine()
+    engine._table.register("r1", "h0#0", 0, "nodeA")
+    engine._table.register("r1", "h0#1", 1, "nodeA")
+
+    engine._table.transition("r1", "h0#0", BlockState.INFLIGHT)
+    engine._table.transition("r1", "h0#0", BlockState.RECEIVED)
+    assert engine.state("r1", "h0") == "pending"
+
+    engine._table.transition("r1", "h0#1", BlockState.INFLIGHT)
+    engine._table.transition("r1", "h0#1", BlockState.RECEIVED)
+    assert engine.state("r1", "h0") == "done"
+
+
+def test_segment_reservation_and_done_count_every_shard():
+    """段预留字节按分片累计（D312），段内逻辑块全分片终态才发段完成事件。"""
+    engine = _make_shard_engine()
+    sched = _register_shards(
+        engine,
+        _shard_binding(
+            matched_blocks=1,
+            block_hashes=("h0",),
+            block_deadlines=[1000],
+            block_nodes=["nodeA"],
+            block_shard_nodes=[("nodeA", "nodeB")],
+            segments=[
+                {
+                    "start_block": 0,
+                    "block_count": 1,
+                    "action": "retrieve",
+                    "deadline_ms": 900,
+                }
+            ],
+        ),
+        {"h0": _shard_result("h0", (0, 4096))},
+    )
+
+    assert sched.reservations[0][2] == 2 * BLOCK_BYTES
+
+    engine._note_segment_block("h0#0", True, BLOCK_BYTES)
+    assert sched.segment_events == []
+
+    engine._note_segment_block("h0#1", True, BLOCK_BYTES)
+    assert len(sched.segment_events) == 1
+    event = sched.segment_events[0]
+    assert event.completed_blocks == frozenset({0})
+    assert event.transferred_bytes == 2 * BLOCK_BYTES
+
+
+def test_segment_done_fails_block_on_first_failed_shard():
+    """任一分片失败立即把整块记失败（D312）：同块其余分片不再等待。"""
+    engine = _make_shard_engine()
+    sched = _register_shards(
+        engine,
+        _shard_binding(
+            matched_blocks=1,
+            block_hashes=("h0",),
+            block_deadlines=[1000],
+            block_nodes=["nodeA"],
+            block_shard_nodes=[("nodeA", "nodeA")],
+            segments=[
+                {
+                    "start_block": 0,
+                    "block_count": 1,
+                    "action": "retrieve",
+                    "deadline_ms": 900,
+                }
+            ],
+        ),
+        {"h0": _shard_result("h0", (0, 4096))},
+    )
+
+    engine._note_segment_block("h0#1", False)
+
+    assert len(sched.segment_events) == 1
+    event = sched.segment_events[0]
+    assert event.failed_blocks == frozenset({0})
+    assert event.completed_blocks == frozenset()
+    assert event.reason == "transfer_failed"
