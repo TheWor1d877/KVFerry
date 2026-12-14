@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -131,6 +132,35 @@ func TestServerClosesOnBadMagic(t *testing.T) {
 	if got := srv.ActiveConns(); got != 0 {
 		t.Fatalf("active conns = %d after bad magic, want 0", got)
 	}
+}
+
+// TestServerRoutesExchangePreamble 覆盖交换前导接线（D184）：连接首 4 字节命中
+// 交换魔数时把连接转交注入的交换处理，不按 88 字节帧解码。
+func TestServerRoutesExchangePreamble(t *testing.T) {
+	rec := &recorder{}
+	srv, ln, _ := startTestServer(t, 1<<20, rec)
+	called := make(chan struct{}, 1)
+	srv.SetExchange(func(c net.Conn) error {
+		buf := make([]byte, exchangePreambleSize-4)
+		_, err := io.ReadFull(c, buf)
+		if err == nil {
+			called <- struct{}{}
+		}
+		return err
+	})
+	c := dialTestServer(t, ln)
+	if _, err := c.Write(encodeExchangePreamble(2)); err != nil {
+		t.Fatalf("write preamble: %v", err)
+	}
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("exchange handler was not invoked")
+	}
+	if got := rec.count(); got != 0 {
+		t.Fatalf("handler received %d frames, want 0", got)
+	}
+	waitFor(t, func() bool { return srv.ActiveConns() == 0 })
 }
 
 func TestServerCloseStopsAccept(t *testing.T) {

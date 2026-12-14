@@ -91,6 +91,9 @@ func run(args []string) int {
 	// 装配器工厂注入（D121、R139）：cgo 构建且 ib_uverbs 设备可用时注入真实
 	// verbs 装配器，其余形态维持回环装配器，装配失败退出不退化 TCP。
 	rdmaCfg := transfer.VerbsConfig{
+		DeviceName:      cfg.RDMADevice,
+		PortNum:         cfg.RDMAPortNum,
+		GIDIndex:        cfg.RDMAGIDIndex,
 		QPCount:         cfg.RDMAQPCount,
 		PollBatch:       cfg.RDMACQPollBatch,
 		StripeThreshold: int64(cfg.RDMAStripeThresholdMIB) << 20,
@@ -476,6 +479,13 @@ func run(args []string) int {
 	}
 	chanSrv := transfer.New(transferMaxBytes, sender, log)
 	defer chanSrv.Close()
+	// rdma 路径把被动方地址交换入口注入数据通道（D184）：连接首 4 字节命中
+	// 交换魔数时由 ServeExchange 接替 88 字节帧读取。
+	if path == transfer.PathRDMA {
+		if rdmaCh, ok := channel.(*transfer.RDMAChannel); ok {
+			chanSrv.SetExchange(rdmaCh.ServeExchange)
+		}
+	}
 	transferLis, err := net.Listen("tcp", cfg.TransferListen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("listen transfer %s: %w", cfg.TransferListen, err))

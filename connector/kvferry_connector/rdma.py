@@ -1,9 +1,10 @@
 """RDMA 数据通道接收端（D185、D184、R118、R119）。
 
-传输路径用 verbs 的 RDMA READ 替代 TCP 帧收发：QP 按来源节点在装配期建立、
+传输路径用 verbs 的 RDMA READ 替代 TCP 帧收发：QP 按对端 exchange 地址在装配期建立、
 数量取 rdma_qp_count；MR 对接收落点各注册一次并按缓冲区复用，传输路径不再
 注册；CQ 完成事件由单独轮询线程取。单块超过 rdma_stripe_threshold_mib 时按
-QP 数拆段，每段独立 post，完成按段聚合回块，任一段失败整块失败（D185）。
+QP 数拆段，段长不超过单 WR 载荷上限 2 GiB（R140，单 QP 也拆），每段独立 post，
+完成按段聚合回块，任一段失败整块失败（D185）。
 
 接收落点分两档，装配期按拓扑与 ACS 状态确定：主机中转复用共享 pinned 中转区，
 直落显存用连接器自管的显存中转池，读进池槽位后设备内拷进 KV 块（R119）。
@@ -14,9 +15,9 @@ QP 数拆段，每段独立 post，完成按段聚合回块，任一段失败整
 直落显存档 CPU 不接触落点数据，完成不走 CRC 比对，链路层 CRC 兜底传输误码
 （R118）。
 
-本机无 IB 网卡，verbs 做成可注入抽象：VerbsDevice 定义通道最小契约，
-LoopbackVerbs 用进程内拷贝模拟 READ 语义供回环装置集成；系统探测失败按装配
-失败处理，不回退 TCP（D121）。
+verbs 做成可注入抽象：VerbsDevice 定义通道最小契约，生产装配注入 pyverbs
+设备；LoopbackVerbs 用进程内拷贝模拟 READ 语义供回环装置集成；系统探测失败按
+装配失败处理，不回退 TCP（D121）。
 """
 
 from __future__ import annotations
@@ -45,6 +46,10 @@ from .transfer import TransferEngine
 
 logger = logging.getLogger(__name__)
 
+# 单 WR 载荷上限（R140）：Soft-RoCE 内核限单 WR 载荷 2 GiB，真实网卡上限各异，
+# 统一按该上限保守取值，段长不按设备分支。
+_MAX_WR_PAYLOAD_BYTES = 2 * 1024**3
+
 # 完成事件的成功状态值；其余取值均按段失败处理（D185）。
 RDMA_OK = "ok"
 # 接收落点两档（D185、R119）：直落显存与主机中转。
@@ -53,7 +58,9 @@ LANDING_HOST = "host"
 
 # 标定产出前的回环形态生效值（D60 缺省取标定值）：条带 QP 数与读完成回执
 # 超时；超时口径取块期限加宽限，与存储节点 rkey 有效期同源（D60、D184）。
-_LOOPBACK_QP_COUNT = 2
+# QP 数缺省与存储侧 DefaultRDMAQPCount 同为 1：交换前导要求两端 QP 数相等，
+# 一侧取 2 一侧取 1 时缺省交换必然失败（R142）。
+_LOOPBACK_QP_COUNT = 1
 _LOOPBACK_ACK_TIMEOUT_MS = 75_000
 
 
@@ -74,10 +81,26 @@ class RdmaCompletion:
 
 
 class MrHandle:
-    """注册内存区句柄：view 是注册区可写字节视图（D185）。"""
+    """注册内存区句柄：view 是注册区可写字节视图（D185）。
 
-    def __init__(self, view: memoryview) -> None:
+    真实 verbs 通道另带注册基址、本地键与远端键：post READ 按 addr 加段偏移
+    写本地 SGE、按 lkey 取本地键；未注册内存的替身只需 view。
+    """
+
+    def __init__(
+        self,
+        view: memoryview,
+        *,
+        addr: int = 0,
+        lkey: int = 0,
+        rkey: int = 0,
+        handle: Any | None = None,
+    ) -> None:
         self.view = view
+        self.addr = addr
+        self.lkey = lkey
+        self.rkey = rkey
+        self.handle = handle
 
 
 class QpHandle:
@@ -120,7 +143,7 @@ class QpHandle:
 
 
 class VerbsDevice(ABC):
-    """verbs 通道最小契约（D185）：本机无 IB 网卡，实现可注入。
+    """verbs 通道最小契约（D185）：实现可注入。
 
     装配期建立 QP 组并对接收落点注册 MR；运行期 poll 取完成事件，abort_pending
     逐 QP 撤指定请求未完成的段（D184）。
@@ -130,9 +153,23 @@ class VerbsDevice(ABC):
     def create_qp(self) -> QpHandle:
         """建立一个 RC QP。"""
 
+    def start_group(
+        self, source_node: str, exchange_addr: str, qp_count: int
+    ) -> list[QpHandle]:
+        """建立一组按对端 exchange 地址键控的 RC QP（D184、D185）。
+
+        缺省实现循环 create_qp 供无参数交换的替身使用；真实通道按 exchange_addr
+        与对端交换 QP 参数并迁 RTR、RTS。返回值与 qp_count 等长。
+        """
+        return [self.create_qp() for _ in range(qp_count)]
+
     @abstractmethod
     def register_memory(self, view: memoryview) -> MrHandle:
         """注册一段内存区，返回 MR 句柄；装配期对接收落点各调用一次（D185）。"""
+
+    @abstractmethod
+    def close_group(self, qps: list[QpHandle]) -> None:
+        """销毁一组 QP（D185）：撤读重建与通道关闭时回收旧组，MR 依调用方释放。"""
 
     @abstractmethod
     def poll(self, batch: int, timeout_s: float) -> list[RdmaCompletion]:
@@ -207,6 +244,7 @@ class LoopbackVerbs(VerbsDevice):
         # READ 提交日志：(qp_index, remote_addr, offset, length, status)，供
         # 测试断言条带化拆段与 QP 轮转（D185）。
         self.read_log: list[tuple[int, int, int, int, str]] = []
+        self.closed_groups: list[list[int]] = []
         self._closed = False
 
     def create_qp(self) -> QpHandle:
@@ -215,6 +253,17 @@ class LoopbackVerbs(VerbsDevice):
                 raise RdmaError("verbs device is closed")
             self._qp_count += 1
             return QpHandle(self._qp_count - 1, self)
+
+    def close_group(self, qps: list[QpHandle]) -> None:
+        """回环替身无 QP 资源，记录回收的组索引供测试断言（D185）。"""
+        with self._cond:
+            self.closed_groups.append([qp.index for qp in qps])
+
+    def start_group(
+        self, source_node: str, exchange_addr: str, qp_count: int
+    ) -> list[QpHandle]:
+        """回环替身按 QP 数建组，不做参数交换（D184、D185）。"""
+        return [self.create_qp() for _ in range(qp_count)]
 
     def register_memory(self, view: memoryview) -> MrHandle:
         with self._cond:
@@ -308,7 +357,7 @@ class _AggState:
 
 
 class RdmaQpGroup:
-    """一个来源节点的 RC QP 组（D185）：接收端按来源节点各建一组。
+    """一个对端的 RC QP 组（D184、D185）：接收端按对端交换地址各建一组。
 
     组内 QP 数取 rdma_qp_count，进程生命周期内复用，不按请求重建；MR 对
     接收落点各槽注册一次并随组归属；READ 在组内 QP 上轮转 post，撤读逐 QP
@@ -318,6 +367,7 @@ class RdmaQpGroup:
     def __init__(
         self,
         source_node: str,
+        exchange_addr: str,
         device: VerbsDevice,
         qp_count: int,
         slot_views: list[memoryview],
@@ -325,9 +375,14 @@ class RdmaQpGroup:
         if qp_count <= 0:
             raise ValueError(f"qp_count must be positive, got {qp_count}")
         self.source_node = source_node
-        # 装配期对该组建 QP 并对接收落点各槽注册一次 MR（D185），注册顺序
+        self.exchange_addr = exchange_addr
+        self._device = device
+        self._qp_count = qp_count
+        self._stale = False
+        # 装配衔接期经 start_group 对该组建 QP：真实通道在此与对端交换参数并
+        # 迁 RTR、RTS（D184、D185）；随后对接收落点各槽注册一次 MR，注册顺序
         # 与槽序一致；传输路径只 post READ，无注册调用。
-        self.qps = [device.create_qp() for _ in range(qp_count)]
+        self.qps = device.start_group(source_node, exchange_addr, qp_count)
         self.mrs = [device.register_memory(view) for view in slot_views]
 
     @property
@@ -364,20 +419,47 @@ class RdmaQpGroup:
             length=length,
         )
 
+    @property
+    def stale(self) -> bool:
+        """组内 QP 已在撤读中迁 ERROR，需重建并重新交换后才能再用。"""
+        return self._stale
+
     def abort_request(self, request_id: str) -> set[str]:
-        """撤读该组上该请求的段：逐 QP 撤未完成的段（D184）。"""
+        """撤读该组上该请求的段：逐 QP 撤未完成的段（D184）。
+
+        撤读会把 QP 迁 ERROR，两端 PSN 不再可靠；整组标记 stale，由通道下次
+        ensure_group 重建并重走 start_group 交换。
+        """
         withdrawn: set[str] = set()
         for qp in self.qps:
             for completion in qp.abort_pending(request_id):
                 withdrawn.add(completion.block_id)
+        self._stale = True
         return withdrawn
+
+    def reestablish(self) -> None:
+        """销毁旧 QP 组，重建并重走 start_group 交换（D184、D185）。"""
+        old = self.qps
+        self._device.close_group(old)
+        self.qps = []
+        self.qps = self._device.start_group(
+            self.source_node, self.exchange_addr, self._qp_count
+        )
+        self._stale = False
+
+    def close(self) -> None:
+        """销毁组内 QP（D185）：通道关闭或组被丢弃时回收，MR 由设备统一释放。"""
+        qps = self.qps
+        self.qps = []
+        self._stale = True
+        self._device.close_group(qps)
 
 
 class RdmaChannel:
-    """RDMA 数据通道（D185）：按来源节点的 QP 组、MR 一次注册、CQ 轮询线程。
+    """RDMA 数据通道（D184、D185）：按对端的 QP 组、MR 一次注册、CQ 轮询线程。
 
-    QP 按来源节点各建一组，由 ensure_group 在装配衔接期建立并在进程生命周期
-    内复用；接收落点槽由 slot_provider 提供（调度器出队预占的槽，D63 槽账本
+    QP 按对端交换地址各建一组，由 ensure_group 在装配衔接期建立并在进程生命
+    周期内复用；接收落点槽由 slot_provider 提供（调度器出队预占的槽，D63 槽账本
     单一来源）；read_block 只 post READ，传输路径无注册调用；完成事件由单独
     轮询线程取，按段聚合回块。
     """
@@ -387,6 +469,7 @@ class RdmaChannel:
         *,
         device: VerbsDevice,
         qp_count: int,
+        exchange_addr: str | Callable[[str], str],
         stripe_threshold_bytes: int,
         poll_batch: int,
         block_bytes: int,
@@ -402,6 +485,13 @@ class RdmaChannel:
             raise ValueError(f"block_bytes must be positive, got {block_bytes}")
         self._device = device
         self._qp_count = qp_count
+        # 对端交换地址：QP 组按对端键控，同一对端的多个来源节点共用一组，
+        # 避免多组对同一 storage QP 重复改写（D184、D185）。
+        self._exchange_addr = (
+            exchange_addr
+            if callable(exchange_addr)
+            else (lambda _source, addr=str(exchange_addr): addr)
+        )
         self._stripe_threshold = stripe_threshold_bytes
         self._poll_batch = poll_batch
         self._block_bytes = block_bytes
@@ -411,28 +501,53 @@ class RdmaChannel:
         self._on_failed = on_failed
         self._verify_crc = verify_crc
         self._groups: dict[str, RdmaQpGroup] = {}
+        # 组字典与 stale 判定用独立通道锁；不并入 _agg_lock，避免交换期长持锁
+        # 阻塞完成聚合。
+        self._group_lock = threading.Lock()
+        self._group_errors: dict[str, str] = {}
         self._agg_lock = threading.Lock()
         self._pending: dict[str, _AggState] = {}
         self._closing = threading.Event()
         self._poll_thread: threading.Thread | None = None
 
     def ensure_group(self, source_node: str) -> RdmaQpGroup:
-        """按来源节点取 QP 组，缺失时装配一组（D185）。
+        """按对端交换地址取 QP 组，缺失时装配一组（D184、D185）。
 
-        组随来源节点键控，进程生命周期内复用；同一来源节点的重复调用返回
-        既有组，不重复建 QP 与 MR。
+        组按对端 transfer_addr 键控，进程生命周期内复用；指向同一对端的多个
+        来源节点共用一组，不重复建 QP 与 MR，也不对同一 storage QP 重复改写。
+        撤读后组标记 stale，下次取用时重建 QP 组并重走 start_group 交换。
         """
-        group = self._groups.get(source_node)
-        if group is None:
-            group = RdmaQpGroup(
-                source_node, self._device, self._qp_count, self._slot_views
-            )
-            self._groups[source_node] = group
-        return group
+        peer = self._exchange_addr(source_node)
+        with self._group_lock:
+            if peer in self._group_errors:
+                raise RdmaError(
+                    f"rdma group {peer} unavailable: {self._group_errors[peer]}"
+                )
+            group = self._groups.get(peer)
+            if group is None:
+                try:
+                    group = RdmaQpGroup(
+                        source_node, peer, self._device, self._qp_count, self._slot_views
+                    )
+                except Exception as exc:
+                    # 组装配失败按不可用标记，后续块快速走 RDMA 失败路径。
+                    self._group_errors[peer] = str(exc)
+                    raise RdmaError(f"assemble rdma group {peer}: {exc}") from exc
+                self._groups[peer] = group
+            elif group.stale:
+                try:
+                    group.reestablish()
+                except Exception as exc:
+                    # 重交换失败只标记一次，不再反复建组。
+                    self._group_errors[peer] = str(exc)
+                    raise RdmaError(f"reestablish rdma group {peer}: {exc}") from exc
+            return group
 
     def group_of(self, source_node: str) -> RdmaQpGroup | None:
-        """读已装配的来源节点组；未建组返回 None。"""
-        return self._groups.get(source_node)
+        """读该来源节点对端已装配的组；未建组返回 None。"""
+        peer = self._exchange_addr(source_node)
+        with self._group_lock:
+            return self._groups.get(peer)
 
     @property
     def qp_count(self) -> int:
@@ -441,8 +556,9 @@ class RdmaChannel:
 
     @property
     def group_count(self) -> int:
-        """已装配的来源节点组数（D185 按来源节点各建一组）。"""
-        return len(self._groups)
+        """已装配的对端 exchange 地址组数（D185 按对端 exchange 地址各建一组）。"""
+        with self._group_lock:
+            return len(self._groups)
 
     @property
     def mr_count(self) -> int:
@@ -477,7 +593,15 @@ class RdmaChannel:
         if slot is None:
             self._on_failed(block_id, request_id, "no_slot")
             return
-        group = self.ensure_group(source_node)
+        try:
+            group = self.ensure_group(source_node)
+        except Exception as exc:
+            # 建组/重交换失败在该块按 RDMA 失败返回，绝不冒泡到调度 tick，
+            # 也不回退 TCP。
+            with self._agg_lock:
+                self._pending.pop(block_id, None)
+            self._on_failed(block_id, request_id, f"group_failed:{exc}")
+            return
         segments = self._split_segments(self._block_bytes)
         with self._agg_lock:
             self._pending[block_id] = _AggState(
@@ -513,7 +637,7 @@ class RdmaChannel:
             ]
             for block_id in cancelled:
                 self._pending.pop(block_id, None)
-        group = self._groups.get(source_node)
+        group = self.group_of(source_node)
         withdrawn = group.abort_request(request_id) if group is not None else set()
         return set(cancelled) | withdrawn
 
@@ -530,6 +654,12 @@ class RdmaChannel:
             thread.join(timeout=2.0)
         with self._agg_lock:
             self._pending.clear()
+        with self._group_lock:
+            groups = list(self._groups.values())
+            self._groups.clear()
+            self._group_errors.clear()
+        for group in groups:
+            group.close()
         self._device.close()
 
     def _poll_loop(self) -> None:
@@ -539,10 +669,14 @@ class RdmaChannel:
                 self._dispatch(completions)
 
     def _split_segments(self, total: int) -> list[tuple[int, int]]:
-        """条带化拆段（D185）：超过阈值按 QP 数均分，每段独立 post。"""
-        if total <= self._stripe_threshold or self._qp_count <= 1:
+        """条带化拆段（D185、R140）：超过阈值时段长取 QP 均分与单 WR 上限较小值。
+
+        块大于单 WR 上限时即使单 QP 也必须拆；阈值判断取条带化阈值与单 WR
+        上限的较小值，块不超过两者才整段 post。
+        """
+        if total <= min(self._stripe_threshold, _MAX_WR_PAYLOAD_BYTES):
             return [(0, total)]
-        per = -(-total // self._qp_count)
+        per = min(-(-total // self._qp_count), _MAX_WR_PAYLOAD_BYTES)
         segments: list[tuple[int, int]] = []
         offset = 0
         while offset < total:
@@ -599,9 +733,10 @@ class HbmStagingPool(PinnedPool):
 class TopologyProbe:
     """拓扑与 ACS 探针（D185、R119）：装配期判定接收落点档位。
 
-    direct_hbm_allowed 取 GPUDirect RDMA 拓扑支持，本机无 CUDA 时为 False；
-    acs_intercepts 取 ACS 重路由状态，探测缺失时按 False 缺省，直落判定由
-    拓扑支持主导。
+    direct_hbm_allowed 取设备能力探测：运行时能加载 cudart 即视为具备
+    GPUDirect RDMA 条件，加载失败为 False；该结果与显存中转池是否装配共同
+    决定接收落点。acs_intercepts 取 ACS 重路由状态，探测缺失时按 False 缺省，
+    直落判定由拓扑支持主导。
     """
 
     def direct_hbm_allowed(self) -> bool:
@@ -772,7 +907,7 @@ class RdmaTransferEngine(TransferEngine):
         self._channel: RdmaChannel | None = None
         self._receipt: StagingReceiptClient | None = None
         # 地址交换账本（D184）：块哈希到注册地址、rkey 与源端 CRC，请求到
-        # 暂存块集合与来源节点，供 READ 寻址、按来源节点选 QP 组与回执、
+        # 暂存块集合与来源节点，供 READ 寻址、按对端 exchange 地址选 QP 组与回执、
         # 撤读通知携带块列表。
         self._rdma_addrs: dict[str, int] = {}
         self._rdma_rkeys: dict[str, int] = {}
@@ -829,25 +964,29 @@ class RdmaTransferEngine(TransferEngine):
         return super()._build_buffer()
 
     def _setup_rdma(self, receipt: StagingReceiptClient | None) -> None:
-        """装配期建立 verbs 通道（D185）：路径探测、QP 组、MR 注册与轮询线程。
+        """装配期建立 verbs 通道（D185）：QP 组、MR 注册与轮询线程。
 
-        任一步失败抛 RdmaUnavailable，不回退 TCP（D121）。引擎未就绪（块字节
-        缺失）时跳过，登记入口按未就绪拒绝。
+        设备未注入抛 RdmaError，注册或组装配失败按同口径上抛，不回退 TCP
+        （D121）。引擎未就绪（块字节缺失）时跳过，登记入口按未就绪拒绝。
         """
         if self._scheduler is None:
             return
-        if self._device is not None:
-            select_path(self._cfg, verbs_available=lambda: True)
-        else:
-            select_path(self._cfg)
+        # 路径开关只做校验；真实设备已由装配方注入，未注入即抛 RdmaError
+        # （D121）：不回退 TCP，也不在此探测系统 verbs。
+        device = self._require_device()
+        select_path(self._cfg, verbs_available=lambda: True)
         cfg = self._cfg
         qp_count = (
             cfg.rdma_qp_count if cfg.rdma_qp_count is not None else _LOOPBACK_QP_COUNT
         )
         threshold_bytes = int(cfg.rdma_stripe_threshold_mib) * 1024 * 1024
+        # 交换地址缺省取数据面 transfer_addr：QP 组按对端键控，多个来源节点
+        # 指向同一对端时共用一组（D184、D185）。
+        exchange_addr = cfg.rdma_exchange_addr or self._transfer_addr
         self._channel = RdmaChannel(
-            device=self._device_or_loopback(),
+            device=device,
             qp_count=qp_count,
+            exchange_addr=exchange_addr,
             stripe_threshold_bytes=threshold_bytes,
             poll_batch=cfg.rdma_cq_poll_batch,
             block_bytes=self._block_bytes,
@@ -872,18 +1011,19 @@ class RdmaTransferEngine(TransferEngine):
             )
         )
         logger.info(
-            "kvferry rdma channel assembled path=rdma qp_count=%d mr_slots=%d "
-            "landing=%s stripe_threshold_bytes=%d result=ready",
+            "kvferry rdma channel assembled path=rdma qp_count=%d gid_index=%d "
+            "mtu=%d landing=%s result=ready",
             self._channel.qp_count,
-            self._channel.mr_count,
+            int(getattr(device, "gid_index", 0)),
+            int(getattr(device, "mtu", 0)),
             self._landing_mode,
-            threshold_bytes,
         )
 
-    def _device_or_loopback(self) -> VerbsDevice:
-        if self._device is not None:
-            return self._device
-        raise RdmaError("verbs device is required for rdma path")
+    def _require_device(self) -> VerbsDevice:
+        """取注入的 verbs 设备；未注入时装配失败抛 RdmaError（D121）。"""
+        if self._device is None:
+            raise RdmaError("verbs device is required for rdma path")
+        return self._device
 
     @property
     def landing_mode(self) -> str:
@@ -947,7 +1087,7 @@ class RdmaTransferEngine(TransferEngine):
             self._rdma_crcs.update(crcs)
             self._rdma_request_blocks.setdefault(binding.request_id, []).extend(hashes)
             self._rdma_request_nodes.setdefault(binding.request_id, binding.source_node)
-        # 装配衔接期按来源节点建 QP 组并复用，传输路径不重建（D185）。
+        # 装配衔接期按对端 exchange 地址建 QP 组并复用，传输路径不重建（D185）。
         if self._channel is not None:
             self._channel.ensure_group(binding.source_node)
 

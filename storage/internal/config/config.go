@@ -37,6 +37,12 @@ const (
 	DefaultRDMAHBMPoolMIB         = 0
 )
 
+// RDMA 设备定位键的缺省值（D310）：端口缺省 1，GID 索引 0 表示自动选择。
+const (
+	DefaultRDMAPortNum  uint8 = 1
+	DefaultRDMAGIDIndex       = 0
+)
+
 // DefaultProbeMode 是盘探测方式的缺省取值（D190）：read 在可达性检查之上加
 // 探测文件写读回读，覆盖面最全。
 const DefaultProbeMode = "read"
@@ -89,8 +95,7 @@ type Config struct {
 	// EventBufferCapacity 是事件环形缓冲容量（D171），条数口径；取值按正式跑
 	// 最大单轮事件量乘安全系数，缺省 DefaultEventBufferCapacity。
 	EventBufferCapacity int
-	// TransferPath 是数据通道路径，取 tcp 或 rdma（D60）。RDMA 当前为空实现，
-	// 开关只影响选择结果，不改 TCP 行为。
+	// TransferPath 是数据通道路径，取 tcp 或 rdma（D60）。
 	TransferPath string
 	// TransferListen 是数据通道监听地址，与 gRPC 监听分开（D57、D58）。双实例
 	// 演练时两个进程各取不同端口，gRPC 与数据通道也各取不同端口。
@@ -102,7 +107,8 @@ type Config struct {
 	// 到达上限时 LookupBlocks 延迟回地址。
 	RDMAStagingPinPct int
 	// RDMAQPCount 是单请求条带化 QP 数（D60 rdma_qp_count），缺省 1；装配期
-	// 按来源节点建立该数量的 RC QP（D185），标定回填前的保守值。
+	// 每条交换连接建立一组该数量的 RC QP（D185），组数随对端 exchange 地址增加，
+	// 而非每个来源节点各固定一组；标定回填前的保守值。
 	RDMAQPCount int
 	// RDMACQPollBatch 是 CQ 轮询单批完成事件数（D60 rdma_cq_poll_batch），缺省 32。
 	RDMACQPollBatch int
@@ -113,6 +119,13 @@ type Config struct {
 	// 消费方为取回组件的接收落点（R119），存储节点只解析与校验不消费该值；
 	// 0 表示未配置，标定值回填后替代该哨兵。
 	RDMAHBMPoolMIB int
+	// RDMADevice 是 verbs 设备名（D310 rdma_device），空表示取第一台设备。
+	RDMADevice string
+	// RDMAPortNum 是 verbs 端口号（D310 rdma_port_num），取值 1..255，缺省 1。
+	RDMAPortNum uint8
+	// RDMAGIDIndex 是本端 GID 表索引（D310 rdma_gid_index），取非负整数；0 表示
+	// 自动选择首个 IPv4-mapped 项，非零时直接用该索引。
+	RDMAGIDIndex int
 	// ProbeMode 是盘探测方式（D190），取 stat 或 read：stat 只检查数据目录与
 	// 探测文件可达，read 在 stat 之上加探测文件写读回读。
 	ProbeMode string
@@ -197,6 +210,12 @@ type fileConfig struct {
 	// 空值表示未配置，缺省 0 表示未配置；直落显存中转池容量（D60），消费方
 	// 为取回组件（R119）。
 	RDMAHBMPoolMIB *int `yaml:"rdma_hbm_pool_mib"`
+	// 字符串键，空表示未配置，缺省取第一台 verbs 设备（D310）。
+	RDMADevice any `yaml:"rdma_device"`
+	// 空值表示未配置，缺省值由 defaults 补 1；verbs 端口号取 1..255（D310）。
+	RDMAPortNum *int `yaml:"rdma_port_num"`
+	// 空值表示未配置，缺省 0 表示自动选择；本端 GID 表索引，非负（D310）。
+	RDMAGIDIndex *int `yaml:"rdma_gid_index"`
 	// 空串表示未配置，缺省值由 defaults 补 read；盘探测方式（D190）。
 	ProbeMode string `yaml:"probe_mode"`
 	// 空值表示未配置，缺省值由 defaults 补 30；盘探测周期（D190）。
@@ -266,6 +285,10 @@ func defaults() Config {
 		RDMACQPollBatch:        DefaultRDMACQPollBatch,
 		RDMAStripeThresholdMIB: DefaultRDMAStripeThresholdMIB,
 		RDMAHBMPoolMIB:         DefaultRDMAHBMPoolMIB,
+		// 设备名缺省空表示取第一台，端口 1，GID 0 表示自动选择（D310）。
+		RDMADevice:   "",
+		RDMAPortNum:  DefaultRDMAPortNum,
+		RDMAGIDIndex: DefaultRDMAGIDIndex,
 		// 盘探测四项缺省（D190）：read 方式、30 秒周期、3 次翻转与 3 次恢复，
 		// 数值为演练回填前的临时保守值。
 		ProbeMode:             DefaultProbeMode,
@@ -398,6 +421,23 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	}
 	if fc.RDMAHBMPoolMIB != nil {
 		cfg.RDMAHBMPoolMIB = *fc.RDMAHBMPoolMIB
+	}
+	if fc.RDMADevice != nil {
+		name, ok := fc.RDMADevice.(string)
+		if !ok {
+			return Config{}, nil, fmt.Errorf("rdma_device must be a string, got %T", fc.RDMADevice)
+		}
+		cfg.RDMADevice = name
+	}
+	if fc.RDMAPortNum != nil {
+		n := *fc.RDMAPortNum
+		if n < 1 || n > 255 {
+			return Config{}, nil, fmt.Errorf("rdma_port_num must be in [1, 255], got %d", n)
+		}
+		cfg.RDMAPortNum = uint8(n)
+	}
+	if fc.RDMAGIDIndex != nil {
+		cfg.RDMAGIDIndex = *fc.RDMAGIDIndex
 	}
 	if fc.ProbeMode != "" {
 		cfg.ProbeMode = fc.ProbeMode
@@ -550,6 +590,17 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 		return Config{}, nil, fmt.Errorf("rdma_hbm_pool_mib must be non-negative, got %d", cfg.RDMAHBMPoolMIB)
 	}
 
+	// verbs 端口号取 1..255（D310）：0 无意义，超出 uint8 的取值在套用处已拒绝，
+	// 这里兜住未配置与非法缺省。
+	if cfg.RDMAPortNum == 0 {
+		return Config{}, nil, fmt.Errorf("rdma_port_num must be in [1, 255], got %d", cfg.RDMAPortNum)
+	}
+
+	// GID 索引取非负整数（D310）：0 表示自动选择，负值无意义，拒绝。
+	if cfg.RDMAGIDIndex < 0 {
+		return Config{}, nil, fmt.Errorf("rdma_gid_index must be non-negative, got %d", cfg.RDMAGIDIndex)
+	}
+
 	// 盘探测方式只允许 stat 或 read（D190），与 transfer_path 同口径不做大小写归一。
 	if cfg.ProbeMode != "stat" && cfg.ProbeMode != "read" {
 		return Config{}, nil, fmt.Errorf("probe_mode must be stat or read, got %q", cfg.ProbeMode)
@@ -618,7 +669,8 @@ var overrideKeys = []string{
 	"nvme_watermark_pct", "pin_grace_period", "pin_quota_bytes", "pin_ttl_s",
 	"probe_fail_threshold", "probe_interval_s", "probe_mode", "probe_success_threshold",
 	"rate_limit_mbps", "read_cache_bytes", "remote_entry", "replication_factor",
-	"rdma_cq_poll_batch", "rdma_hbm_pool_mib", "rdma_qp_count", "rdma_staging_pin_pct",
+	"rdma_cq_poll_batch", "rdma_device", "rdma_gid_index", "rdma_hbm_pool_mib",
+	"rdma_port_num", "rdma_qp_count", "rdma_staging_pin_pct",
 	"rdma_stripe_threshold_mib", "role", "rpc_max_message_mb", "save_rate_ratio",
 	"t1_table_path", "tls_ca_file", "tls_cert_file", "tls_client_cert_file",
 	"tls_client_key_file", "tls_key_file", "transfer_listen", "transfer_path",
@@ -788,6 +840,23 @@ func applyOverride(cfg *Config, raw string) error {
 			return fmt.Errorf("parse rdma_hbm_pool_mib: %w", err)
 		}
 		cfg.RDMAHBMPoolMIB = n
+	case "rdma_device":
+		cfg.RDMADevice = value
+	case "rdma_port_num":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_port_num: %w", err)
+		}
+		if n < 1 || n > 255 {
+			return fmt.Errorf("rdma_port_num must be in [1, 255], got %d", n)
+		}
+		cfg.RDMAPortNum = uint8(n)
+	case "rdma_gid_index":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("parse rdma_gid_index: %w", err)
+		}
+		cfg.RDMAGIDIndex = n
 	case "probe_mode":
 		cfg.ProbeMode = value
 	case "probe_interval_s":

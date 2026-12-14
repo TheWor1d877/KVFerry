@@ -22,6 +22,10 @@ resources:
 patches:
   - path: decision-patch.yaml
   - path: storage-local-memory-patch.yaml
+  # 两份 storage DaemonSet 的 RDMA 设备挂载与 IPC_LOCK 只在真副本部署注入；
+  # base 清单保持与 RDMA 无关，mock overlay 整份不引入。
+  - path: storage-local-rdma-patch.yaml
+  - path: storage-remote-rdma-patch.yaml
 configMapGenerator:
   - name: kvferry-cluster-nodes
     envs:

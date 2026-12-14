@@ -4,6 +4,18 @@
 # 取官方镜像；connector 只叠加 Python 包不改引擎代码。
 ARG BASE_IMAGE=vllm/vllm-openai:v0.34.0
 FROM ${BASE_IMAGE}
+# RDMA 运行栈（D185、R139）：连接器的 pyverbs 通道在引擎解释器里 import
+# pyverbs 与 pyverbs.libibverbs_enums，运行期还需要 libibverbs 与设备工具
+# ibv_devices。底座为 Ubuntu，pyverbs 装进 /usr/lib/python3/dist-packages，
+# 在引擎解释器的 sys.path 内。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        rdma-core \
+        libibverbs1 \
+        librdmacm1t64 \
+        ibverbs-utils \
+        python3-pyverbs \
+    && rm -rf /var/lib/apt/lists/*
 COPY connector/ /build/kvferry-connector/
 COPY kvferry_vllm_ext/ /build/kvferry-vllm-ext/
 RUN pip install --no-cache-dir /build/kvferry-connector/ /build/kvferry-vllm-ext/ \

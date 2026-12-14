@@ -114,6 +114,53 @@ def test_rdma_keys_validation():
         validate_config(TransferConfig(rdma_ack_timeout_ms=0))
 
 
+
+def test_rdma_exchange_keys_defaults():
+    """RDMA 设备与交换五键缺省（D184、D185）：设备名与交换地址空串、端口 1、
+    gid_index 0 自动、mtu 未设置取端口 active。"""
+    cfg = TransferConfig()
+    assert cfg.rdma_device == ""
+    assert cfg.rdma_port_num == 1
+    assert cfg.rdma_gid_index == 0
+    assert cfg.rdma_mtu_bytes is None
+    assert cfg.rdma_exchange_addr == ""
+    validate_config(cfg)
+
+
+def test_rdma_exchange_keys_validation():
+    """五键取值校验（D184、D185）：端口取 1..255，mtu 取正，gid_index 非负且 0 合法。"""
+    validate_config(
+        TransferConfig(
+            rdma_device="mlx5_0",
+            rdma_port_num=2,
+            rdma_gid_index=3,
+            rdma_mtu_bytes=4096,
+            rdma_exchange_addr="10.0.0.2:9101",
+        )
+    )
+    validate_config(
+        TransferConfig(
+            rdma_device="mlx5_0",
+            rdma_port_num=1,
+            rdma_gid_index=0,
+            rdma_mtu_bytes=None,
+            rdma_exchange_addr="",
+        )
+    )
+    validate_config(TransferConfig(rdma_port_num=255))
+    with pytest.raises(ConfigError, match="rdma_port_num"):
+        validate_config(TransferConfig(rdma_port_num=0))
+    with pytest.raises(ConfigError, match="rdma_port_num"):
+        validate_config(TransferConfig(rdma_port_num=256))
+    with pytest.raises(ConfigError, match="rdma_gid_index"):
+        validate_config(TransferConfig(rdma_gid_index=-1))
+    with pytest.raises(ConfigError, match="rdma_mtu_bytes"):
+        validate_config(TransferConfig(rdma_mtu_bytes=0))
+    with pytest.raises(ConfigError, match="rdma_device"):
+        validate_config(TransferConfig(rdma_device=1))  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="rdma_exchange_addr"):
+        validate_config(TransferConfig(rdma_exchange_addr=1))  # type: ignore[arg-type]
+
 def test_direct_keys_defaults():
     """GDS 直连两键缺省（D244、D245）：开关缺省 true，池容量缺省走推导。"""
     cfg = TransferConfig()

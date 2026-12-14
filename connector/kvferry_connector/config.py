@@ -9,7 +9,8 @@ from typing import Any
 
 import grpc
 
-# transfer_path 的合法取值；rdma 在第一版是空实现。
+# transfer_path 的合法取值；rdma 走 verbs 通道，装配期探测不到设备或依赖时
+# 按装配失败拒绝，不回退 TCP（D121、D185）。
 VALID_PATHS = ("tcp", "rdma")
 
 
@@ -141,6 +142,15 @@ class TransferConfig:
     rdma_cq_poll_batch: int = 32
     rdma_hbm_pool_mib: int | None = None
     rdma_ack_timeout_ms: int | None = None
+    # RDMA 设备与交换五键（D184、D185）：设备名空串取第一台；端口号取 1..255；
+    # gid_index 取 0 表示扫 IPv4-mapped 项自动选择，显式非零直接使用；
+    # mtu_bytes 未设置取端口 active_mtu，设置时与端口值取较小；交换地址空串
+    # 取数据面 transfer_addr。
+    rdma_device: str = ""
+    rdma_port_num: int = 1
+    rdma_gid_index: int = 0
+    rdma_mtu_bytes: int | None = None
+    rdma_exchange_addr: str = ""
     # GDS 直连两键（D244、D245）：开关缺省 true，关闭时直连读通道不装配、
     # 取回落既有 pinned 通路；池容量缺省 None 走 KV 池容量推导，显式配置
     # 必须为正整数。
@@ -404,6 +414,27 @@ def validate_config(cfg: TransferConfig) -> None:
     if cfg.rdma_ack_timeout_ms is not None and cfg.rdma_ack_timeout_ms <= 0:
         raise ConfigError(
             f"rdma_ack_timeout_ms must be positive or None, got {cfg.rdma_ack_timeout_ms}"
+        )
+    # RDMA 设备与交换五键校验（D184、D185）：设备名与交换地址取字符串；端口号
+    # 为正整数；gid_index 取非负整数，0 表示自动；mtu_bytes 取正整数或未设置。
+    if not isinstance(cfg.rdma_device, str):
+        raise ConfigError(f"rdma_device must be a string, got {cfg.rdma_device!r}")
+    if not isinstance(cfg.rdma_exchange_addr, str):
+        raise ConfigError(
+            f"rdma_exchange_addr must be a string, got {cfg.rdma_exchange_addr!r}"
+        )
+    if not 1 <= cfg.rdma_port_num <= 255:
+        raise ConfigError(
+            f"rdma_port_num must be in [1, 255], got {cfg.rdma_port_num}"
+        )
+    if cfg.rdma_gid_index < 0:
+        raise ConfigError(
+            "rdma_gid_index must be non-negative (0 selects automatically), "
+            f"got {cfg.rdma_gid_index}"
+        )
+    if cfg.rdma_mtu_bytes is not None and cfg.rdma_mtu_bytes <= 0:
+        raise ConfigError(
+            f"rdma_mtu_bytes must be positive or None, got {cfg.rdma_mtu_bytes}"
         )
     # GDS 直连两键校验（D244、D245）：开关非布尔拒绝，池容量取零或负拒绝、
     # 未设置走 KV 池容量推导。

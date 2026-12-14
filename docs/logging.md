@@ -200,8 +200,12 @@ pin 清单只记块哈希与到期时刻。
 | 数据连接断开（正常关闭与失败）       | info/warn | conn_id、reason、result                                       |
 | 发送降级回退（zerocopy 不可用回写、DRAM 长度不符回 sendfile、fadvise 失败） | warn      | conn_id、block_id、reason、result                             |
 | 批量查询返回                         | info      | trace_id、node_id、hit、miss、duration_ms、result             |
+| RDMA 通道装配（就绪与失败）           | info/warn | path、qp_count、gid_index、mtu、landing、result、reason       |
+| RDMA 地址交换失败（存储节点）         | warn      | conn_id、path、result、reason                                  |
 
 send done 的 layer 字段记发送介质（sendfile 或 zerocopy）；批次按连接聚合，相邻块完成间隔超过 100 毫秒拆批；发送失败与写期限到期同打点位置，reason 记错误文本。
+
+RDMA 通道装配日志在连接器侧打出：path 取 rdma，qp_count 取本组 QP 数，gid_index 取本端选中项，mtu 取端口 active 与配置的较小值（字节），landing 取 hbm 或 host，result 取 ready 或 failed。
 
 ## 请求账本
 
@@ -264,7 +268,7 @@ connector 进程可经环境变量 `KVFERRY_CONNECTOR_REQUEST_LEDGER` 指定一�
 装配探测定档打点（D243、D250）：取回组件装配期调五级探测收尾打一条，probe_level 记探测到达的级号（五级全过取 5），mode 记定档三值 gds、compat、unavailable 之一，reason 记停级原因，全过为空；停级打 warn，全过打 info。定档装配期一次定死（R144），运行期不重探不切换，无运行期打点。
 
 层间流水三处打点：层事件聚合打点在取回组件进程的传输调度器内产生，等待回调返回与层号读数更新打点在 worker 进程的引擎回调内产生。等待回调返回打点的 request_id 单请求记请求 id，多请求合并记 none，回调入参不含完整请求对象；层号读数更新的 request_id 恒记 none，层推进为引擎全局事件无请求归属。层号读数随步经 get_kv_connector_stats 通道回流调度进程，回流通道的口径见指标文档取回组件节（D135）。
-RDMA 数据通道打点（D185、D184、R118、R119）：RDMA 通道装配打点在装配期通道就绪时打一次，path 固定 rdma，qp_count 记每组 QP 数（rdma_qp_count 配置值），mr_slots 记对接收落点注册的 MR 数（每槽一次），landing 记接收落点档位（hbm 直落显存或 host 主机中转，装配期按拓扑与 ACS 状态判定一次，R119），stripe_threshold_bytes 记条带拆段阈值，result 固定 ready；装配期 verbs 探测或注册失败直接报错退出不回退 TCP（D121），无失败打点。读完成回执与撤读通知调用失败各打一条 warn，blocks 记回执或撤读块数，reason 记异常类型，result 固定 fallback_rkey_overdue，暂存由存储节点按 rkey 超期兜底回收（D184）。段完成按段聚合回块，不产段级打点：块完成复用数据面完成打点（直落显存档落点数据经设备内拷进 KV 块后置已装配，主机中转档 READ 直写共享 pinned 槽，R119）；块失败复用块失败打点，失败原因经 result 字段输出——crc_mismatch 记主机中转档源端 CRC 比对不符（R118）、no_slot 记落点槽缺席、post_failed 记 READ 提交失败、其余取值记段 READ 失败状态，任一段失败整块失败（D185）。QP 组按来源节点在装配衔接期建立并复用，QP 建立与逐 QP 撤读无独立打点，QP 数经装配打点 qp_count 字段输出（D185）。
+RDMA 数据通道打点（D185、D184、R118、R119）：RDMA 通道装配打点在装配期通道就绪时打一次，path 固定 rdma，qp_count 记每组 QP 数（rdma_qp_count 配置值），mr_slots 记对接收落点注册的 MR 数（每槽一次），landing 记接收落点档位（hbm 直落显存或 host 主机中转，装配期按拓扑与 ACS 状态判定一次，R119），stripe_threshold_bytes 记条带拆段阈值，result 固定 ready；装配期 verbs 探测或注册失败直接报错退出不回退 TCP（D121），无失败打点。读完成回执与撤读通知调用失败各打一条 warn，blocks 记回执或撤读块数，reason 记异常类型，result 固定 fallback_rkey_overdue，暂存由存储节点按 rkey 超期兜底回收（D184）。段完成按段聚合回块，不产段级打点：块完成复用数据面完成打点（直落显存档落点数据经设备内拷进 KV 块后置已装配，主机中转档 READ 直写共享 pinned 槽，R119）；块失败复用块失败打点，失败原因经 result 字段输出——crc_mismatch 记主机中转档源端 CRC 比对不符（R118）、no_slot 记落点槽缺席、post_failed 记 READ 提交失败、其余取值记段 READ 失败状态，任一段失败整块失败（D185）。QP 组在命中登记时按对端 exchange 地址建立并复用，QP 建立与逐 QP 撤读无独立打点，QP 数经装配打点 qp_count 字段输出（D185）。
 直连通道装配与判据打点（D245、D251）：装配期通道就绪打一条 info，mode 记定档三值 gds、compat 之一，slots 记显存中转池槽数，block_bytes 记块字节，pool_bytes 记池容量字节，result 固定 ready；装配期开关关闭、定档 unavailable、性能判据判无收益（D251）、池容量推导不出、设备分配、缓冲注册或校验 kernel 任一失败时打一条 warn，reason 记失败原因，result 固定 fallback_pinned，取回落既有 pinned 通路；判据只在装配期读产物一次，运行期不复评（R148），判据比对无独立打点，判定结果经装配打点 reason 字段输出。
 
 直连读打点（D247、D246）：每块直连读收尾打一条，mode 记定档取值，segment 记段文件名（段文件路径与块字节不落日志，D246 既有规定），crc_result 记读后校验结局，取 ok、short_read、crc_mismatch、open_failed、copy_failed 五值；duration_ms 记该块直连读耗时毫秒。校验不符与短读按块失败，块失败复用块失败打点；校验通过经读后校验回执通知存储节点释放段 pin（D246），回执调用失败复用 RDMA 回执与撤读通知失败打点形态，reason 记异常类型，result 固定 fallback_pin_overdue，段 pin 由存储节点按超期兜底释放（D254）。

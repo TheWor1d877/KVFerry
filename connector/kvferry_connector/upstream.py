@@ -236,8 +236,9 @@ _CONTROL_CFG_KEYS: dict[str, type] = {
 
 # 运输引擎配置键（D60）：与回路口径七键分开解析，生产装配失败不牵连 stats
 # 旁路；非法值在装配期报错，由装配方按依赖未就绪拒绝命中。RDMA 五键缺省
-# 取标定值，标定产出前 None 表示未标定，生效值回落 rdma 模块常量。GDS 直连
-# 两键（D244、D245）经 config.direct_config_from_extra 解析。
+# 取标定值，标定产出前 None 表示未标定，生效值回落 rdma 模块常量。RDMA
+# 设备与交换五键（D184、D185）从 extra 读取，取值校验在 validate_config。
+# GDS 直连两键（D244、D245）经 config.direct_config_from_extra 解析。
 _TRANSFER_CFG_KEYS: dict[str, type] = {
     "transfer_path": str,
     "inflight_blocks_cap": int,
@@ -251,6 +252,11 @@ _TRANSFER_CFG_KEYS: dict[str, type] = {
     "rdma_cq_poll_batch": int,
     "rdma_hbm_pool_mib": int,
     "rdma_ack_timeout_ms": int,
+    "rdma_device": str,
+    "rdma_port_num": int,
+    "rdma_gid_index": int,
+    "rdma_mtu_bytes": int,
+    "rdma_exchange_addr": str,
     "direct_read_enabled": bool,
     "direct_hbm_pool_mib": int,
     "non_contiguous_hit_enabled": bool,
@@ -1878,8 +1884,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 f"layered_prefill_enabled must be a bool, got {layered_prefill!r}"
             )
         self._layered_prefill = layered_prefill
-        # 数据通道路径装配（D60）：装配期调用路径选择；rdma 空实现在此抛
-        # RdmaUnavailable，取回组件装配失败，不留到运行期。
+        # 数据通道路径装配（D60）：装配期调用路径选择；rdma 路径按设备可用性
+        # 判定，设备缺失抛 RdmaUnavailable，取回组件装配失败，不留到运行期。
         self._transfer_path = select_path(
             TransferConfig(transfer_path=str(extra.get("transfer_path", "tcp")))
         )
@@ -2461,11 +2467,28 @@ class KVFerryConnector(KVConnectorBase_V1):
                 int(getattr(self._kv_cache_config, "num_blocks", 0) or 0),
             )
             engine_cls: Any = TransferEngine
+            engine_kwargs: dict[str, Any] = {}
             if cfg.transfer_path == "rdma":
-                # RDMA 路径装配独立引擎（D185）：数据面换成 RDMA READ，调度
-                # 与落点缓冲复用。装配失败上抛退出，不回退 TCP（D121）。
+                # RDMA 路径装配独立引擎并注入真实 pyverbs 通道（D185）：数据面
+                # 换成 RDMA READ，调度与落点缓冲复用。import 与设备缺失转
+                # RdmaUnavailable，装配失败上抛退出，不回退 TCP（D121）。
                 from .rdma import RdmaTransferEngine
+                from .rdma_pyverbs import PyverbsDevice
 
+                try:
+                    engine_kwargs["device"] = PyverbsDevice(
+                        device_name=cfg.rdma_device,
+                        port_num=cfg.rdma_port_num,
+                        gid_index=cfg.rdma_gid_index,
+                        mtu_bytes=cfg.rdma_mtu_bytes,
+                        cq_depth=max(int(cfg.rdma_cq_poll_batch) * 8, 256),
+                    )
+                except RdmaUnavailable:
+                    raise
+                except Exception as exc:
+                    raise RdmaUnavailable(
+                        f"rdma device assembly failed: {exc}"
+                    ) from exc
                 engine_cls = RdmaTransferEngine
             engine = engine_cls(
                 storage_addr=str(storage_addr),
@@ -2485,6 +2508,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 # 跨机段块数据面回源（D303）：登记期对本机无段的块经 GetBlock
                 # 自动转远端取回并回写段层，帧面装配复用既有通路。
                 datapath=self._build_datapath(extra),
+                **engine_kwargs,
             )
         except (RdmaUnavailable, RdmaError):
             # rdma 装配失败上抛退出：verbs 不可用与注册失败同一待遇，不回退

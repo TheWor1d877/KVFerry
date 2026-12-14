@@ -59,10 +59,12 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 | `min_ack` | `1` | 入口写判定成功的最少确认数，1 到 `replication_factor` |
 | `listen` | `:9100` | gRPC 监听地址，健康检查（grpc.health.v1）同端口 |
 | `transfer_listen` | `:9101` | 数据通道监听地址，与 gRPC 分开 |
-| `transfer_path` | `tcp` | 数据通道路径，取 `tcp` 或 `rdma`；`rdma` 当前是空实现，配置它启动失败 |
+| `transfer_path` | `tcp` | 数据通道路径，取 `tcp` 或 `rdma`；`rdma` 需节点挂载 verbs 设备、容器带 `IPC_LOCK` 能力且镜像安装 pyverbs |
 | `rate_limit_mbps` | `0` | 数据通道令牌桶限速，兆比特每秒；`0` 关闭，负值拒绝启动 |
 | `read_cache_bytes` | 64 GiB | DRAM 读缓存字节上限 |
 | `nvme_watermark_pct` | `90` | NVMe 占用水位百分比 |
+
+`transfer_path` 取 `rdma` 时，存储节点与引擎副本所在节点各需一块可用的 verbs 设备，部署满足三项前提：节点与容器挂载 `/dev/infiniband`；容器安全上下文加 `IPC_LOCK` 能力，verbs 注册内存需锁定页；镜像按角色拆开：replica 镜像装 `rdma-core`、`libibverbs`、`librdmacm` 与 `python3-pyverbs`；storage 镜像（Alpine）装 `rdma-core` 运行库，并以 `CGO_ENABLED=1` 构建。装配期探测不到设备时进程退出并记日志，不回退 TCP。
 
 `decision_endpoint` 填决策服务 Service 地址，部署清单默认 `kvferry-decision.kvferry.svc.cluster.local:9200`。`node_id` 在两角色模板里是占位符，Pod 渲染时由 initContainer 替换为调度节点名，取值落在决策服务 `-nodes` 名单内。`data_dir` 部署在 NVMe 挂载点内，清单用 hostPath 挂进 Pod。`remote_entry` 填远端存储入口地址，按顺序尝试；`members`、`replication_factor`、`min_ack` 只属于远端角色。
 

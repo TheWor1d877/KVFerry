@@ -64,6 +64,35 @@ docker build -f deploy/Dockerfile.storage \
 
 GPU 全流程属发版验收。集群按顺序配 GPU 透传：节点容器挂 /dev/nvidia* 与驱动库，装 nvidia device plugin，副本 Pod 声明 nvidia.com/gpu 资源，节点挂载传播用 rslave；配完 apply `install.yaml`，跑四组件 TCP/RDMA 全流程。集群 mock 副本 overlay 的四组件全流程为日常验证口径，不占发版门禁。
 
+## RDMA 组网验收
+
+真实 RoCE 组网验收在两台及以上节点执行，逐项记录读数。
+
+### 前提
+
+- 两台节点各有一块 RoCE 网卡，接入同一二层域或可路由网段，`ibv_devices` 能列出设备。
+- 每台节点 `show_gids` 能看到 IPv4-mapped GID，记录设备名、端口号与该 GID 的 index。
+- 引擎副本与存储节点镜像装齐 `rdma-core`、`libibverbs`、`librdmacm` 与 `python3-pyverbs`，存储镜像以 `CGO_ENABLED=1` 构建。
+- 工作负载挂载 `/dev/infiniband` 并带 `IPC_LOCK` 能力，`transfer_path` 取 `rdma`。
+
+### 步骤
+
+1. 两台节点分别部署 storage 与引擎副本。storage 侧只配三项设备定位键：`rdma_device` 填 `ibv_devices` 列出的设备名，`rdma_port_num` 填 `show_gids` 记录的端口号，`rdma_gid_index` 填该 IPv4-mapped GID 的 index；storage 侧没有 MTU 与交换地址配置项，目标端 path MTU 固定为 1024，也不主动拨号。引擎副本侧配五项：`rdma_device`、`rdma_port_num`、`rdma_gid_index` 按同一口径填本端设备；`rdma_mtu_bytes` 可留空（取端口 active MTU）或填期望字节数，生效值取它与端口 active MTU 的较小者；`rdma_exchange_addr` 填 storage 节点的数据面可达地址（即 storage 的 `transfer_listen`，留空则回落数据面 `transfer_addr`）。启动后由引擎副本发起交换，path MTU 取两端交换帧中的较小者；storage 侧固定 1024，因此最终 MTU 不超过 1024，把 `rdma_mtu_bytes` 调到 1024 以上不会改变结果。
+2. 启动后核对装配日志：`path=rdma`、`qp_count`、`gid_index`、`mtu`、`landing` 与 `result=ready`；两端 `qp_count` 与 `gid_index` 一致。
+3. 记录引擎副本装配日志的 `mtu` 读数，应为端口 active MTU 与 `rdma_mtu_bytes`（若配置）的较小值；该值再与 storage 侧交换帧的 1024 取小才是最终 path MTU。`mtu` 读数大于 1024 时实际仍为 1024，且交换未失败时最终 path MTU 两端一致。
+4. 跑取回负载，记录带宽与单块时延：带宽取窗口内传输字节除以时长，时延取请求帧发出到数据面完成；两台节点分别记录。
+5. 核对数据面完成与装配完成两级事件条数相等，且与指令块总数一致。
+6. 失败路径：停掉一台存储节点，确认在飞块按失败并入失败集合、请求改重算，另一节点取回不受影响；恢复后重新取回成功。
+7. 撤读路径：把期限压到取回耗时以下，确认撤读事件携带完成块集合与已传字节，整组 QP 重建后下一次取回成功。
+8. 暂存回收：分别触发读完成回执、撤读通知与 rkey 超期，确认三条路径都释放暂存，注册计数回到零。
+
+### 判据
+
+- 第 2、3 步读数与配置一致。
+- 第 4 步带宽与时延有数，两次复跑偏差有记录。
+- 第 5 步两级事件条数对齐。
+- 第 6 至 8 步失败与回收路径各产生预期事件，无残留注册。
+
 ## 重号检查（DR）
 
 每次 push 任意分支触发 `.github/workflows/check-dr.yml`，独立于三层流水线，不进 `CI / gate` 汇总；检查实体是 `scripts/check_dr.py`，检查不通过则 workflow 失败。
