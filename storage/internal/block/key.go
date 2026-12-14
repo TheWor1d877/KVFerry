@@ -9,7 +9,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/api"
 )
 
-// 三段键各段的格式口径（D295）：layout_id 取布局指纹 SHA-256 前 16 位十六进制，
+// 三段键各段的格式口径（D312）：layout_id 取布局指纹 SHA-256 前 16 位十六进制，
 // block_hash 沿用现有 64 位十六进制口径，均限小写；大小写混用会让同一布局或
 // 同一块落进两个键空间，入口一律拒绝而不是归一化，避免猜测调用方意图。
 const (
@@ -19,7 +19,7 @@ const (
 	HashHexLen = 64
 )
 
-// 三段键校验的哨兵错误：gRPC 入口据此回 InvalidArgument 并带明确 reason（D295）。
+// 三段键校验的哨兵错误：gRPC 入口据此回 InvalidArgument 并带明确 reason（D312）。
 var (
 	// ErrMissingBlockKey 表示请求未携带 block_key。
 	ErrMissingBlockKey = errors.New("block_key is required")
@@ -45,7 +45,7 @@ type Shard struct {
 	TPRank  uint32
 }
 
-// Key 是块三段键（layout_id，shard_id，block_hash）的内部表示（D295）。
+// Key 是块三段键（layout_id，shard_id，block_hash）的内部表示（D312）。
 // 段层映射、读缓存、pin 表、清单与环放置全部以本结构或其 Canonical()
 // 规范化字符串为键；同一 block_hash 在不同布局或不同分片下键不相等，
 // 任何路径都互不可见。
@@ -92,7 +92,7 @@ func (k Key) Valid() error {
 	return nil
 }
 
-// KeyFromProto 把 proto BlockKey 转成内部三段键并校验（D295）。
+// KeyFromProto 把 proto BlockKey 转成内部三段键并校验（D312）。
 // 任一段未携带或格式非法直接回错误，调用点按 InvalidArgument 拒绝，
 // 不回退裸哈希、不做兼容分支。
 func KeyFromProto(bk *api.BlockKey) (Key, error) {

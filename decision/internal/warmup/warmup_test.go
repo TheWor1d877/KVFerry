@@ -4,8 +4,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 )
+
+// ak 构造测试三段键（D312）：布局取固定值，分片取零，块哈希取标签；升温算例按
+// 键区分块序与来源节点。
+func ak(label string) index.Key {
+	return index.Key{LayoutID: "0123456789abcdef", BlockHash: label}
+}
 
 // fakeClock 是可手动推进的时钟（R54 口径的测试替身）。
 type fakeClock struct{ t time.Time }
@@ -50,10 +57,10 @@ func baseInput() Input {
 		Session:  "sess-1",
 		HitDepth: 4,
 		Blocks: []RemoteBlock{
-			{Hash: "h1", Node: "node-a"},
-			{Hash: "h2", Node: "node-b"},
-			{Hash: "h3", Node: "node-a"},
-			{Hash: "h4", Node: "node-b"},
+			{Key: ak("h1"), Node: "node-a"},
+			{Key: ak("h2"), Node: "node-b"},
+			{Key: ak("h3"), Node: "node-a"},
+			{Key: ak("h4"), Node: "node-b"},
 		},
 	}
 }
@@ -352,11 +359,11 @@ func TestInstructionSplitBySourceNode(t *testing.T) {
 	if ins[0].SourceNode != "node-a" || ins[1].SourceNode != "node-b" {
 		t.Errorf("nodes = %s/%s, want node-a/node-b in ascending order", ins[0].SourceNode, ins[1].SourceNode)
 	}
-	if len(ins[0].BlockHashes) != 2 || ins[0].BlockHashes[0] != "h1" || ins[0].BlockHashes[1] != "h3" {
-		t.Errorf("node-a hashes = %v, want [h1 h3] in prefix order", ins[0].BlockHashes)
+	if len(ins[0].Keys) != 2 || ins[0].Keys[0] != ak("h1") || ins[0].Keys[1] != ak("h3") {
+		t.Errorf("node-a hashes = %v, want [h1 h3] in prefix order", ins[0].Keys)
 	}
-	if len(ins[1].BlockHashes) != 2 || ins[1].BlockHashes[0] != "h2" || ins[1].BlockHashes[1] != "h4" {
-		t.Errorf("node-b hashes = %v, want [h2 h4] in prefix order", ins[1].BlockHashes)
+	if len(ins[1].Keys) != 2 || ins[1].Keys[0] != ak("h2") || ins[1].Keys[1] != ak("h4") {
+		t.Errorf("node-b hashes = %v, want [h2 h4] in prefix order", ins[1].Keys)
 	}
 	if ins[0].RateLimitMbps != 100 || ins[1].RateLimitMbps != 100 {
 		t.Errorf("rates = %d/%d, want 100/100", ins[0].RateLimitMbps, ins[1].RateLimitMbps)
@@ -365,7 +372,7 @@ func TestInstructionSplitBySourceNode(t *testing.T) {
 	for i := range in.Blocks {
 		in.Blocks[i].Node = "node-a"
 	}
-	if ins := d.Judge(in); len(ins) != 1 || len(ins[0].BlockHashes) != 4 {
+	if ins := d.Judge(in); len(ins) != 1 || len(ins[0].Keys) != 4 {
 		t.Errorf("single-node instructions = %+v, want one instruction with 4 hashes", ins)
 	}
 }

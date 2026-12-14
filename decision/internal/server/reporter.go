@@ -53,10 +53,10 @@ func WithLog(l *telemetry.Logger) Option {
 }
 
 // nodeReconcile 记录单节点心跳对账的分片收集状态（D48、D54）：片 0 开新周期，
-// 全部片收齐后做登记有而清单无的注销。
+// 全部片收齐后做登记有而清单无的注销；分片集合以三段键为成员（D312）。
 type nodeReconcile struct {
 	total  int64
-	shards map[int64]map[string]struct{}
+	shards map[int64]map[index.Key]struct{}
 }
 
 // Reporter 实现 kvferry.decision.v1.StorageReporter（D41）：ReportManifest 逐片接收交给
@@ -87,8 +87,9 @@ func NewReporter(rebuild *index.Rebuild, opts ...Option) *Reporter {
 	return r
 }
 
-// ReportManifest 逐片接收清单并交给重建（D41、D49）：
-// 分片形态非法按 InvalidArgument 拒绝，逐片收齐后由重建替换该节点登记。
+// ReportManifest 逐片接收清单并交给重建（D41、D49、D312）：
+// 分片形态非法或块条目三段键缺段、格式非法按 InvalidArgument 拒绝，逐片收齐后
+// 由重建替换该节点登记。
 func (r *Reporter) ReportManifest(ctx context.Context, req *api.ReportManifestRequest) (*api.ReportManifestResponse, error) {
 	node := req.GetNodeId()
 	if node == "" {
@@ -101,13 +102,13 @@ func (r *Reporter) ReportManifest(ctx context.Context, req *api.ReportManifestRe
 	if shardIdx < 0 || shardIdx >= total {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("shard_index %d out of range [0, %d)", shardIdx, total))
 	}
-	records := make(map[string]index.Record, len(req.GetEntries()))
+	records := make(map[index.Key]index.Record, len(req.GetEntries()))
 	for _, e := range req.GetEntries() {
-		hash := e.GetBlockHash()
-		if hash == "" {
-			return nil, status.Error(codes.InvalidArgument, "entry block_hash is required")
+		key, reason := index.ParseKey(e.GetBlockKey())
+		if reason != "" {
+			return nil, status.Error(codes.InvalidArgument, "entry "+reason)
 		}
-		records[hash] = index.Record{
+		records[key] = index.Record{
 			Layer:  e.GetLayer(),
 			Offset: e.GetOffset(),
 			Length: e.GetBlockBytes(),
@@ -241,21 +242,22 @@ func (r *Reporter) Heartbeat(ctx context.Context, req *api.HeartbeatRequest) (*a
 	return resp, nil
 }
 
-// reconcile 做心跳对账（D54）：补登按片即时进行，注销等该节点全部片收齐后按完整清单
-// 差集执行，避免单片清空其余片的登记。
+// reconcile 做心跳对账（D54、D312）：补登按片即时进行，注销等该节点全部片收齐后
+// 按完整清单差集执行，避免单片清空其余片的登记；对账集合以三段键为成员，条目三段
+// 缺段或格式非法时跳过该条、不动映射（不回退裸哈希）。
 func (r *Reporter) reconcile(node string, req *api.HeartbeatRequest) {
 	if r.ix == nil {
 		return
 	}
-	seen := make(map[string]struct{}, len(req.GetEntries()))
+	seen := make(map[index.Key]struct{}, len(req.GetEntries()))
 	for _, e := range req.GetEntries() {
-		hash := e.GetBlockHash()
-		if hash == "" {
+		key, reason := index.ParseKey(e.GetBlockKey())
+		if reason != "" {
 			continue
 		}
-		seen[hash] = struct{}{}
-		if _, ok := r.ix.Lookup(node, hash); !ok {
-			r.ix.Insert(node, hash, index.Record{
+		seen[key] = struct{}{}
+		if _, ok := r.ix.Lookup(node, key); !ok {
+			r.ix.Insert(node, key, index.Record{
 				Layer:  e.GetLayer(),
 				Offset: e.GetOffset(),
 				Length: e.GetBlockBytes(),
@@ -270,22 +272,22 @@ func (r *Reporter) reconcile(node string, req *api.HeartbeatRequest) {
 	defer r.mu.Unlock()
 	rc := r.rc[node]
 	if idx == 0 || rc == nil || rc.total != total {
-		rc = &nodeReconcile{total: total, shards: make(map[int64]map[string]struct{})}
+		rc = &nodeReconcile{total: total, shards: make(map[int64]map[index.Key]struct{})}
 		r.rc[node] = rc
 	}
 	rc.shards[idx] = seen
 	if int64(len(rc.shards)) < total {
 		return
 	}
-	full := make(map[string]struct{})
+	full := make(map[index.Key]struct{})
 	for _, shard := range rc.shards {
-		for hash := range shard {
-			full[hash] = struct{}{}
+		for key := range shard {
+			full[key] = struct{}{}
 		}
 	}
-	for _, hash := range r.ix.Hashes(node) {
-		if _, ok := full[hash]; !ok {
-			r.ix.Delete(node, hash)
+	for _, key := range r.ix.Keys(node) {
+		if _, ok := full[key]; !ok {
+			r.ix.Delete(node, key)
 		}
 	}
 	delete(r.rc, node)

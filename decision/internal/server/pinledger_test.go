@@ -13,6 +13,12 @@ import (
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
 
+// pinChange 构造账本下发的 pin 变更期望（D312）：三段键与裸哈希字段并行回填，
+// 与 PinLedger 登记口径一致。
+func pinChange(label string, pinned bool, ttlS int64) *storageapi.PinChange {
+	return &storageapi.PinChange{BlockKey: testBlockKey(label), BlockHash: testHash(label), Pinned: pinned, PinTtlS: ttlS}
+}
+
 // TestPinLedgerPendingReflectsLatestState 覆盖账本登记与快照（D41、R25）：Pin 与
 // Unpin 更新同块期望状态，Pending 返回按哈希排序的当前清单。
 func TestPinLedgerPendingReflectsLatestState(t *testing.T) {
@@ -20,12 +26,12 @@ func TestPinLedgerPendingReflectsLatestState(t *testing.T) {
 	if got := l.Pending(); len(got) != 0 {
 		t.Fatalf("empty ledger pending = %v, want none", got)
 	}
-	l.Pin("hash-b", 30)
-	l.Pin("hash-a", 60)
-	l.Unpin("hash-b")
+	l.Pin(testKey("hash-b"), 30)
+	l.Pin(testKey("hash-a"), 60)
+	l.Unpin(testKey("hash-b"))
 	want := []*storageapi.PinChange{
-		{BlockHash: "hash-a", Pinned: true, PinTtlS: 60},
-		{BlockHash: "hash-b", Pinned: false},
+		pinChange("hash-a", true, 60),
+		pinChange("hash-b", false, 0),
 	}
 	if got := l.Pending(); !reflect.DeepEqual(got, want) {
 		t.Errorf("pending = %v, want %v", got, want)
@@ -41,8 +47,8 @@ func TestPinLedgerConcurrentAccess(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for n := 0; n < 100; n++ {
-				l.Pin("hash-a", int64(n))
-				l.Unpin("hash-b")
+				l.Pin(testKey("hash-a"), int64(n))
+				l.Unpin(testKey("hash-b"))
 				_ = l.Pending()
 			}
 		}()
@@ -59,8 +65,8 @@ func TestHeartbeatDeliversPinLedgerChanges(t *testing.T) {
 	ix := index.New()
 	rb := index.StartRebuild(ix, []string{"node-1"})
 	ledger := NewPinLedger()
-	ledger.Pin("hash-p", 60)
-	ledger.Unpin("hash-q")
+	ledger.Pin(testKey("hash-p"), 60)
+	ledger.Unpin(testKey("hash-q"))
 	client, _ := startReporter(t, rb, WithPins(ledger))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -70,8 +76,8 @@ func TestHeartbeatDeliversPinLedgerChanges(t *testing.T) {
 		t.Fatalf("heartbeat: %v", err)
 	}
 	want := []*storageapi.PinChange{
-		{BlockHash: "hash-p", Pinned: true, PinTtlS: 60},
-		{BlockHash: "hash-q", Pinned: false},
+		pinChange("hash-p", true, 60),
+		pinChange("hash-q", false, 0),
 	}
 	if !reflect.DeepEqual(resp.GetPinChanges(), want) {
 		t.Errorf("pin changes = %v, want %v", resp.GetPinChanges(), want)
@@ -96,7 +102,7 @@ func TestQueryRegistersSessionPinChanges(t *testing.T) {
 	local := func(hashes ...string) *decisionapi.LayerBlocks {
 		blocks := make([]*decisionapi.BlockEntry, 0, len(hashes))
 		for _, hash := range hashes {
-			blocks = append(blocks, &decisionapi.BlockEntry{BlockHash: hash, NodeId: "node-1"})
+			blocks = append(blocks, &decisionapi.BlockEntry{BlockKey: testBlockKey(hash), BlockHash: testHash(hash), NodeId: "node-1"})
 		}
 		return &decisionapi.LayerBlocks{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Blocks: blocks}
 	}
@@ -109,16 +115,16 @@ func TestQueryRegistersSessionPinChanges(t *testing.T) {
 	// 首轮取回命中两块：差分登记两条 pin。
 	s.registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-a", "hash-b")))
 	want := []*storageapi.PinChange{
-		{BlockHash: "hash-a", Pinned: true},
-		{BlockHash: "hash-b", Pinned: true},
+		pinChange("hash-a", true, 0),
+		pinChange("hash-b", true, 0),
 	}
 	waitFor(t, "first round pins", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
 
 	// 次轮取回只命中一块：快照缩水差分登记 release。
 	s.registerPins(req, resp(decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE, local("hash-a")))
 	want = []*storageapi.PinChange{
-		{BlockHash: "hash-a", Pinned: true},
-		{BlockHash: "hash-b", Pinned: false},
+		pinChange("hash-a", true, 0),
+		pinChange("hash-b", false, 0),
 	}
 	waitFor(t, "shrink diff", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
 
@@ -148,7 +154,7 @@ func TestReleaseUnpinsSnapshotAndClearsSnapshot(t *testing.T) {
 	local := func(hashes ...string) *decisionapi.LayerBlocks {
 		blocks := make([]*decisionapi.BlockEntry, 0, len(hashes))
 		for _, hash := range hashes {
-			blocks = append(blocks, &decisionapi.BlockEntry{BlockHash: hash, NodeId: "node-1"})
+			blocks = append(blocks, &decisionapi.BlockEntry{BlockKey: testBlockKey(hash), BlockHash: testHash(hash), NodeId: "node-1"})
 		}
 		return &decisionapi.LayerBlocks{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Blocks: blocks}
 	}
@@ -168,8 +174,8 @@ func TestReleaseUnpinsSnapshotAndClearsSnapshot(t *testing.T) {
 	s.registerPins(releaseReq, &decisionapi.DecisionQueryResponse{Action: decisionapi.DecisionAction_DECISION_ACTION_RECOMPUTE})
 	// 账本按哈希去重保当前期望状态（D41）：release 后两块都是 Unpin。
 	want := []*storageapi.PinChange{
-		{BlockHash: "hash-a", Pinned: false},
-		{BlockHash: "hash-b", Pinned: false},
+		pinChange("hash-a", false, 0),
+		pinChange("hash-b", false, 0),
 	}
 	waitFor(t, "release unpins all", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
 	s.pinMu.Lock()
@@ -205,12 +211,12 @@ func TestPinLedgerAliveEntriesStillDelivered(t *testing.T) {
 	base := time.Unix(0, 0)
 	cur := base
 	l.now = func() time.Time { return cur }
-	l.Pin("hash-a", 60)
-	l.Unpin("hash-b")
+	l.Pin(testKey("hash-a"), 60)
+	l.Unpin(testKey("hash-b"))
 	cur = base.Add(29 * time.Minute)
 	want := []*storageapi.PinChange{
-		{BlockHash: "hash-a", Pinned: true, PinTtlS: 60},
-		{BlockHash: "hash-b", Pinned: false},
+		pinChange("hash-a", true, 60),
+		pinChange("hash-b", false, 0),
 	}
 	if got := l.Pending(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("pending within retention = %v, want %v", got, want)
@@ -224,8 +230,8 @@ func TestPinLedgerExpiredEntriesCleared(t *testing.T) {
 	base := time.Unix(0, 0)
 	cur := base
 	l.now = func() time.Time { return cur }
-	l.Pin("hash-a", 60)
-	l.Unpin("hash-b")
+	l.Pin(testKey("hash-a"), 60)
+	l.Unpin(testKey("hash-b"))
 	cur = base.Add(31 * time.Minute)
 	if got := l.Pending(); len(got) != 0 {
 		t.Fatalf("pending after retention = %v, want none", got)
@@ -245,13 +251,13 @@ func TestPinLedgerRenewPreventsClear(t *testing.T) {
 	base := time.Unix(0, 0)
 	cur := base
 	l.now = func() time.Time { return cur }
-	l.Pin("hash-a", 60)
+	l.Pin(testKey("hash-a"), 60)
 	cur = base.Add(31 * time.Minute)
 	_ = l.Pending()
-	l.Pin("hash-a", 60)
+	l.Pin(testKey("hash-a"), 60)
 	waitFor(t, "renewed entry deliverable", func() bool {
 		got := l.Pending()
-		return len(got) == 1 && got[0].GetBlockHash() == "hash-a" && got[0].GetPinned()
+		return len(got) == 1 && got[0].GetBlockHash() == testHash("hash-a") && got[0].GetPinned()
 	})
 }
 
@@ -262,8 +268,8 @@ func TestPinSnapshotTTLSweep(t *testing.T) {
 	base := time.Unix(0, 0)
 	cur := base
 	s.pinNow = func() time.Time { return cur }
-	s.pinSnapshots["sess-old"] = &pinSnapshotEntry{blocks: map[string]struct{}{"hash-a": {}}, seen: base}
-	s.pinSnapshots["sess-new"] = &pinSnapshotEntry{blocks: map[string]struct{}{"hash-b": {}}, seen: base.Add(9 * time.Minute)}
+	s.pinSnapshots["sess-old"] = &pinSnapshotEntry{blocks: map[index.Key]struct{}{testKey("hash-a"): {}}, seen: base}
+	s.pinSnapshots["sess-new"] = &pinSnapshotEntry{blocks: map[index.Key]struct{}{testKey("hash-b"): {}}, seen: base.Add(9 * time.Minute)}
 	cur = base.Add(11 * time.Minute)
 	s.sweepPinSnapshots()
 	if _, ok := s.pinSnapshots["sess-old"]; ok {
@@ -284,7 +290,7 @@ func TestPinSnapshotCapSweepOldest(t *testing.T) {
 	for i := 0; i < pinSnapshotCap+5; i++ {
 		session := fmt.Sprintf("sess-%05d", i)
 		s.pinSnapshots[session] = &pinSnapshotEntry{
-			blocks: map[string]struct{}{},
+			blocks: map[index.Key]struct{}{},
 			seen:   base.Add(time.Duration(i) * time.Second),
 		}
 	}
@@ -322,7 +328,7 @@ func TestPinSnapshotSweepTriggeredByRegisterPins(t *testing.T) {
 	local := func(hash string) *decisionapi.LayerBlocks {
 		return &decisionapi.LayerBlocks{
 			Layer:  storageapi.BlockLayer_BLOCK_LAYER_LOCAL,
-			Blocks: []*decisionapi.BlockEntry{{BlockHash: hash, NodeId: "node-1"}},
+			Blocks: []*decisionapi.BlockEntry{{BlockKey: testBlockKey(hash), BlockHash: testHash(hash), NodeId: "node-1"}},
 		}
 	}
 	retrieve := func(hash string) *decisionapi.DecisionQueryResponse {
@@ -353,8 +359,8 @@ func TestPinSnapshotSweepTriggeredByRegisterPins(t *testing.T) {
 		t.Fatalf("fresh snapshot removed")
 	}
 	want := []*storageapi.PinChange{
-		{BlockHash: "hash-a", Pinned: true},
-		{BlockHash: "hash-b", Pinned: true},
+		pinChange("hash-a", true, 0),
+		pinChange("hash-b", true, 0),
 	}
 	waitFor(t, "ledger alive entries", func() bool { return reflect.DeepEqual(s.pins.Pending(), want) })
 }
@@ -367,7 +373,7 @@ func TestPinSnapshotFromSegmentResponse(t *testing.T) {
 	req := &decisionapi.DecisionQueryRequest{
 		Session:       "sess-seg",
 		SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_PIN,
-		PrefixHashes:  []string{"h0", "h1", "h2", "h3"},
+		PrefixHashes:  []string{"h0", "h1", "h2", "h3"}, BlockKeys: keysFor([]string{"h0", "h1", "h2", "h3"}),
 	}
 	resp := &decisionapi.DecisionQueryResponse{
 		Action: decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE,
@@ -380,8 +386,8 @@ func TestPinSnapshotFromSegmentResponse(t *testing.T) {
 	s.registerPins(req, resp)
 	waitFor(t, "segment snapshot pins", func() bool {
 		got := s.pins.Pending()
-		return len(got) == 2 && got[0].GetBlockHash() == "h0" && got[0].GetPinned() &&
-			got[1].GetBlockHash() == "h1" && got[1].GetPinned()
+		return len(got) == 2 && got[0].GetBlockHash() == testHash("h0") && got[0].GetPinned() &&
+			got[1].GetBlockHash() == testHash("h1") && got[1].GetPinned()
 	})
 	s.pinMu.Lock()
 	snap := s.pinSnapshots["sess-seg"]

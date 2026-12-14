@@ -24,7 +24,7 @@ func TestReportProbeDriftFeedsFallbackTrigger(t *testing.T) {
 	defer cancel()
 	query := func() *api.DecisionQueryResponse {
 		t.Helper()
-		resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}})
+		resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, BlockKeys: keysFor([]string{"hash-a"})})
 		if err != nil {
 			t.Fatalf("query decision: %v", err)
 		}
@@ -91,7 +91,7 @@ func TestReportProbeDriftWritesFallbackEvents(t *testing.T) {
 	defer cancel()
 	query := func() *api.DecisionQueryResponse {
 		t.Helper()
-		resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}})
+		resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, BlockKeys: keysFor([]string{"hash-a"})})
 		if err != nil {
 			t.Fatalf("query decision: %v", err)
 		}
@@ -143,7 +143,7 @@ func TestNoProbeReportSkipsDriftTrigger(t *testing.T) {
 		t.Fatalf("Drifted = true, want false with empty slots")
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}}); err != nil {
+		if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, BlockKeys: keysFor([]string{"hash-a"})}); err != nil {
 			t.Fatalf("query decision: %v", err)
 		}
 	}

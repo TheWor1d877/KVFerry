@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -25,7 +26,54 @@ import (
 const (
 	testNodeID = "node-1"
 	testShards = 2
+	// testLayoutID 是集成用例的布局指纹（D312）：16 位小写十六进制。
+	testLayoutID = "0123456789abcdef"
 )
+
+// testHash 把标签映射成 64 位小写十六进制块哈希（D312）：取标签字节的十六进制后
+// 补零，供存储写入与决策三段键共用同一块哈希。
+func testHash(label string) string {
+	h := fmt.Sprintf("%x", label)
+	if len(h) >= 64 {
+		return h[:64]
+	}
+	return h + strings.Repeat("0", 64-len(h))
+}
+
+// testKey 按块哈希构造三段键（D312）：分片取零，布局取测试固定值。
+func testKey(hash string) index.Key {
+	return index.Key{LayoutID: testLayoutID, BlockHash: hash}
+}
+
+// testBlockKey 按块哈希构造协议三段键（D312），供清单与事件报文携带。
+func testBlockKey(hash string) *api.BlockKey {
+	return testKey(hash).ToBlockKey()
+}
+
+// manifestKeyReporter 给清单条目补三段键（D312）：存储节点的清单上报尚未携带
+// 三段键，集成用例在决策侧入口前按块哈希补齐，使清单按三段键登记；其余方法直接
+// 透传。
+type manifestKeyReporter struct {
+	api.StorageReporterClient
+}
+
+func (r manifestKeyReporter) ReportManifest(ctx context.Context, req *api.ReportManifestRequest, opts ...grpc.CallOption) (*api.ReportManifestResponse, error) {
+	out := &api.ReportManifestRequest{
+		NodeId:     req.GetNodeId(),
+		ShardIndex: req.GetShardIndex(),
+		ShardTotal: req.GetShardTotal(),
+	}
+	for _, e := range req.GetEntries() {
+		out.Entries = append(out.Entries, &api.ManifestEntry{
+			BlockKey:   testBlockKey(e.GetBlockHash()),
+			BlockHash:  e.GetBlockHash(),
+			Layer:      e.GetLayer(),
+			Offset:     e.GetOffset(),
+			BlockBytes: e.GetBlockBytes(),
+		})
+	}
+	return r.StorageReporterClient.ReportManifest(ctx, out, opts...)
+}
 
 func testKVSpec() api.KVSpec {
 	return api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8}
@@ -98,7 +146,7 @@ func TestRebuildWindowMissThenRelease(t *testing.T) {
 		CapacityBytes: 64 * 4096,
 		CacheBytes:    0,
 		ShardBlocks:   testShards,
-		Reporter:      api.NewStorageReporterClient(dconn),
+		Reporter:      manifestKeyReporter{api.NewStorageReporterClient(dconn)},
 	})
 	if err != nil {
 		t.Fatalf("start node: %v", err)
@@ -108,8 +156,8 @@ func TestRebuildWindowMissThenRelease(t *testing.T) {
 	// 重建窗口内：查询全部未命中，save 照常接收，计数继续增长（R32、D51）。
 	saves := 0
 	seqs := make(map[string]int64, 3)
-	for _, hash := range []string{"hash-a", "hash-b", "hash-c"} {
-		if _, ok := querier.Hit(hash, testFormSpec()); ok {
+	for _, hash := range []string{testHash("hash-a"), testHash("hash-b"), testHash("hash-c")} {
+		if _, ok := querier.Hit(testKey(hash), testFormSpec()); ok {
 			t.Fatalf("hit for %s inside rebuild window, want miss", hash)
 		}
 		resp := putBlock(t, n, hash, make([]byte, 64))
@@ -119,8 +167,8 @@ func TestRebuildWindowMissThenRelease(t *testing.T) {
 	if saves != 3 {
 		t.Fatalf("save count inside window = %d, want 3", saves)
 	}
-	for _, hash := range []string{"hash-a", "hash-b", "hash-c"} {
-		if _, ok := querier.Hit(hash, testFormSpec()); ok {
+	for _, hash := range []string{testHash("hash-a"), testHash("hash-b"), testHash("hash-c")} {
+		if _, ok := querier.Hit(testKey(hash), testFormSpec()); ok {
 			t.Fatalf("hit for %s inside rebuild window after saves, want miss", hash)
 		}
 	}
@@ -136,8 +184,8 @@ func TestRebuildWindowMissThenRelease(t *testing.T) {
 	}
 
 	// 命中查询返回正确层位与偏移（D53）。
-	for _, hash := range []string{"hash-a", "hash-b", "hash-c"} {
-		rec, ok := querier.Hit(hash, testFormSpec())
+	for _, hash := range []string{testHash("hash-a"), testHash("hash-b"), testHash("hash-c")} {
+		rec, ok := querier.Hit(testKey(hash), testFormSpec())
 		if !ok {
 			t.Fatalf("hit for %s after window closed, want hit", hash)
 		}
@@ -156,7 +204,7 @@ func TestRebuildWindowMissThenRelease(t *testing.T) {
 	}
 
 	// 放行后 save 计数继续增长（D51）。
-	putBlock(t, n, "hash-d", make([]byte, 64))
+	putBlock(t, n, testHash("hash-d"), make([]byte, 64))
 	saves++
 	if saves != 4 {
 		t.Errorf("save count after release = %d, want 4", saves)
@@ -194,7 +242,7 @@ func TestEndToEndWriteRead(t *testing.T) {
 		CapacityBytes: 64 * 4096,
 		CacheBytes:    0,
 		ShardBlocks:   testShards,
-		Reporter:      api.NewStorageReporterClient(dconn),
+		Reporter:      manifestKeyReporter{api.NewStorageReporterClient(dconn)},
 	})
 	if err != nil {
 		t.Fatalf("start node: %v", err)
@@ -205,21 +253,21 @@ func TestEndToEndWriteRead(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i)
 	}
-	putBlock(t, n, "hash-x", data)
+	putBlock(t, n, testHash("hash-x"), data)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := n.ReportManifest(ctx); err != nil {
 		t.Fatalf("report manifest: %v", err)
 	}
-	rec, ok := querier.Hit("hash-x", testFormSpec())
+	rec, ok := querier.Hit(testKey(testHash("hash-x")), testFormSpec())
 	if !ok {
 		t.Fatal("hit for hash-x after manifest, want hit")
 	}
 	if rec.Offset != n.SegmentOffset(0) || rec.Length != 64 || rec.Node != testNodeID {
 		t.Fatalf("record = %+v, want node %s offset %d length 64", rec, testNodeID, n.SegmentOffset(0))
 	}
-	if got := getBlock(t, n, "hash-x"); !bytes.Equal(got, data) {
+	if got := getBlock(t, n, testHash("hash-x")); !bytes.Equal(got, data) {
 		t.Error("read back bytes differ from written")
 	}
 }
@@ -274,7 +322,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := stream.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 1, BlockHash: "hash-live", Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+	if err := stream.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 1, BlockKey: testBlockKey(testHash("hash-live")), BlockHash: testHash("hash-live"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 		t.Fatalf("send seq 1: %v", err)
 	}
 	if _, err := stream.Recv(); err != nil {
@@ -286,7 +334,8 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 		ShardIndex: 0,
 		ShardTotal: 1,
 		Entries: []*api.ManifestEntry{{
-			BlockHash:  "hash-live",
+			BlockKey:   testBlockKey(testHash("hash-live")),
+			BlockHash:  testHash("hash-live"),
 			Layer:      api.BlockLayer_BLOCK_LAYER_LOCAL,
 			Offset:     71,
 			BlockBytes: 64,
@@ -294,7 +343,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("report manifest: %v", err)
 	}
-	if _, ok := querier.Hit("hash-live", testFormSpec()); !ok {
+	if _, ok := querier.Hit(testKey(testHash("hash-live")), testFormSpec()); !ok {
 		t.Fatal("hit while node connected, want hit")
 	}
 
@@ -303,7 +352,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 		t.Fatalf("close send: %v", err)
 	}
 	waitForCond(t, "suspect after disconnect", func() bool { return tracker.State(testNodeID) == health.StateSuspect })
-	if _, ok := querier.Hit("hash-live", testFormSpec()); ok {
+	if _, ok := querier.Hit(testKey(testHash("hash-live")), testFormSpec()); ok {
 		t.Fatal("hit for suspect node, want miss")
 	}
 
@@ -322,7 +371,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen stream: %v", err)
 	}
-	if err := stream2.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 2, BlockHash: "hash-live2", Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+	if err := stream2.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 2, BlockKey: testBlockKey(testHash("hash-live2")), BlockHash: testHash("hash-live2"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 		t.Fatalf("send seq 2: %v", err)
 	}
 	if _, err := stream2.Recv(); err != nil {
@@ -331,7 +380,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 	if got := tracker.State(testNodeID); got != health.StateHysteresis {
 		t.Fatalf("state after reconnect = %s, want hysteresis", got)
 	}
-	if _, ok := querier.Hit("hash-live", testFormSpec()); ok {
+	if _, ok := querier.Hit(testKey(testHash("hash-live")), testFormSpec()); ok {
 		t.Fatal("hit during hysteresis, want miss")
 	}
 	nowNS.Store(time.Unix(0, 0).Add(downAfter + hysteresis - time.Second).UnixNano())
@@ -342,7 +391,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 	if got := tracker.State(testNodeID); got != health.StateNormal {
 		t.Fatalf("state at hysteresis = %s, want normal", got)
 	}
-	if _, ok := querier.Hit("hash-live", testFormSpec()); !ok {
+	if _, ok := querier.Hit(testKey(testHash("hash-live")), testFormSpec()); !ok {
 		t.Fatal("hit after recovery, want hit")
 	}
 

@@ -8,10 +8,20 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// 三段键各段的格式口径（D312）：layout_id 取布局指纹 SHA-256 前 16 位十六进制，
+// block_hash 取 64 位十六进制，均限小写；shard_id 三段为 uint32。大小写混用会让
+// 同一布局或同一块落进两个键空间，入口一律拒绝而不归一化。
+const (
+	// layoutHexLen 是 layout_id 的定长十六进制位数（D312）。
+	layoutHexLen = 16
+	// hashHexLen 是 block_hash 的定长十六进制位数（D312）。
+	hashHexLen = 64
+)
+
 // Key 是命中索引的三段键（布局，分片，块哈希）：vLLM 的块哈希只含 token 前缀，
 // 不含模型、并行宽度、精度与块大小，同一块哈希在不同布局或不同分片下字节排布
 // 不同，故索引键必须带布局与分片；同 block_hash 不同 layout_id 或不同 shard_id
-// 的条目在索引内互不可见。值类型可直接作 map 键。
+// 的条目在索引内互不可见。值类型可直接作 map 键（D312）。
 type Key struct {
 	LayoutID  string // 布局指纹，十六进制字符串
 	PPRank    uint32 // 流水线并行秩
@@ -20,9 +30,10 @@ type Key struct {
 	BlockHash string // 块哈希
 }
 
-// ParseKey 从协议三段键构造索引键（键空间升级口径）：layout_id、shard_id、
-// block_hash 三段任一缺失即为非法，返回零值键与明确 reason，不回退裸哈希；
-// 调用方据此拒绝请求或跳过条目。
+// ParseKey 从协议三段键构造索引键（D312）：layout_id、shard_id、block_hash 三段
+// 任一缺失或格式非法即为非法，返回零值键与明确 reason，不回退裸哈希；调用方据此
+// 拒绝请求或跳过条目。格式口径与存储侧一致：layout_id 为 16 位小写十六进制，
+// block_hash 为 64 位小写十六进制。
 func ParseKey(k *storageapi.BlockKey) (Key, string) {
 	if k == nil {
 		return Key{}, "block_key is required"
@@ -30,11 +41,17 @@ func ParseKey(k *storageapi.BlockKey) (Key, string) {
 	if k.GetLayoutId() == "" {
 		return Key{}, "block_key.layout_id is required"
 	}
+	if !isLowerHex(k.GetLayoutId()) || len(k.GetLayoutId()) != layoutHexLen {
+		return Key{}, "block_key.layout_id must be 16 lowercase hex chars"
+	}
 	if k.GetShardId() == nil {
 		return Key{}, "block_key.shard_id is required"
 	}
 	if k.GetBlockHash() == "" {
 		return Key{}, "block_key.block_hash is required"
+	}
+	if !isLowerHex(k.GetBlockHash()) || len(k.GetBlockHash()) != hashHexLen {
+		return Key{}, "block_key.block_hash must be 64 lowercase hex chars"
 	}
 	sh := k.GetShardId()
 	return Key{
@@ -44,6 +61,17 @@ func ParseKey(k *storageapi.BlockKey) (Key, string) {
 		TPRank:    sh.GetTpRank(),
 		BlockHash: k.GetBlockHash(),
 	}, ""
+}
+
+// isLowerHex 判定字符串是否只含小写十六进制字符（D312）。
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // ParseKeys 逐条解析协议三段键列表：任一条非法即返回 false 与该条的 reason，
@@ -89,24 +117,32 @@ func (k Key) IsZero() bool {
 	return k == Key{}
 }
 
-// String 是索引键的日志与导出形态：layout/pp:dcp:tp/hash，分隔字节取协议解析
-// 不可能出现的组合，供打点、管理端点与测试比对。
+// String 是索引键的日志与导出形态：`layout-pp.dcp.tp-hash`，与存储侧
+// storage/internal/block/key.go 的 Canonical 同形（D312），供打点、管理端点与
+// 测试比对。
 func (k Key) String() string {
-	return k.LayoutID + "/" +
-		strconv.FormatUint(uint64(k.PPRank), 10) + ":" +
-		strconv.FormatUint(uint64(k.DCPRank), 10) + ":" +
-		strconv.FormatUint(uint64(k.TPRank), 10) + "/" +
+	return k.LayoutID + "-" +
+		strconv.FormatUint(uint64(k.PPRank), 10) + "." +
+		strconv.FormatUint(uint64(k.DCPRank), 10) + "." +
+		strconv.FormatUint(uint64(k.TPRank), 10) + "-" +
 		k.BlockHash
 }
 
-// ParseKeyString 从 String() 形态还原索引键，供管理端点入参解析；格式非法返回
-// false。
+// ParseKeyString 从 String() 形态还原索引键，供管理端点入参解析（D312）：形态与
+// 存储侧 storage/internal/block/key.go 的 Canonical 同形，按 `-` 切三段、分片段
+// 按 `.` 切三段，三段缺段或格式非法返回 false。
 func ParseKeyString(s string) (Key, bool) {
-	parts := strings.Split(s, "/")
+	parts := strings.Split(s, "-")
 	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
 		return Key{}, false
 	}
-	ranks := strings.Split(parts[1], ":")
+	if !isLowerHex(parts[0]) || len(parts[0]) != layoutHexLen {
+		return Key{}, false
+	}
+	if !isLowerHex(parts[2]) || len(parts[2]) != hashHexLen {
+		return Key{}, false
+	}
+	ranks := strings.Split(parts[1], ".")
 	if len(ranks) != 3 {
 		return Key{}, false
 	}

@@ -55,8 +55,14 @@ func newArbiterServiceWith(t *testing.T, ix *index.Index, arbOpts ...arbitrate.O
 	return NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}, arbOpts...))
 }
 
+// arbReq 按标签构造决策查询请求（D312）：裸哈希链与三段键链同序并行，仲裁按三段
+// 键查索引定位。
 func arbReq(hashes ...string) *api.DecisionQueryRequest {
-	return &api.DecisionQueryRequest{PrefixHashes: hashes}
+	req := &api.DecisionQueryRequest{PrefixHashes: hashes}
+	for _, hash := range hashes {
+		req.BlockKeys = append(req.BlockKeys, testBlockKey(hash))
+	}
+	return req
 }
 
 // TestArbiterServiceFormNotChunkedOutputsNotRetrievable 覆盖形态不支持分块取回时
@@ -80,8 +86,8 @@ func TestArbiterServiceFormNotChunkedOutputsNotRetrievable(t *testing.T) {
 // 行（D89、D183），动作输出取回且块列表按层分组携带来源节点（D68）。
 func TestArbiterServiceLocatesBlocksOutputsRetrieve(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-2", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 8, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", testKey("hash-b"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 8, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	resp := s.Decide(context.Background(), arbReq("hash-a", "hash-b"))
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
@@ -176,8 +182,8 @@ func TestArbiterServicePathRowsFollowReplicaNode(t *testing.T) {
 // （replica_id 非空）映射 tcp-remote 行，登记节点名随候选透传。
 func TestArbiterServiceLocateMapsReplicaLayerByNode(t *testing.T) {
 	ix := index.New()
-	ix.Insert("kvferry-dev-worker", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("kvferry-dev-worker2", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 8, Length: 64})
+	ix.Insert("kvferry-dev-worker", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("kvferry-dev-worker2", testKey("hash-b"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 8, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	req := arbReq("hash-a", "hash-b")
 	req.ReplicaId = "kvferry-dev-worker"
@@ -240,7 +246,7 @@ func TestArbiterServiceDirectModeSelectsLocalRow(t *testing.T) {
 // tcp-loopback 行计（2e-4 + 64 ÷ 4e8），两档账目各行其行。
 func TestArbiterServiceDirectModeBillsNVMeDirectRow(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
 	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
 	s := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}), WithDirectMode(arbitrate.DirectGDS))
 	resp := s.Decide(context.Background(), arbReq("hash-a"))
@@ -267,7 +273,7 @@ func TestArbiterServiceDirectModeBillsNVMeDirectRow(t *testing.T) {
 // 缺行按 D92 输出重算，不产出无表值依据的账。
 func TestArbiterServiceRDMARowMissingFallsBackToRecompute(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-2", "hash-r", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 0, Length: 64})
+	ix.Insert("node-2", testKey("hash-r"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 0, Length: 64})
 	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
 	s := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}), WithTransferPath(arbitrate.TransferRDMA, arbitrate.TopologyHBM))
 	resp := s.Decide(context.Background(), arbReq("hash-r"))
@@ -306,7 +312,7 @@ func TestArbiterServiceAllMissedOutputsRecompute(t *testing.T) {
 // 未命中，请求按缺行口径输出重算（D49、R32、D92）。
 func TestArbiterServiceRebuildWindowOutputsRecompute(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
 	windowOpen := true
 	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return windowOpen }, nil)
 	s := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}))
@@ -321,7 +327,7 @@ func TestArbiterServiceRebuildWindowOutputsRecompute(t *testing.T) {
 // 算账读数对账。
 func TestArbiterServiceGearReadsThroughReportGear(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
 	gears := NewGearSlots()
 	s := newArbiterServiceWith(t, ix, arbitrate.WithGearSource(gears))
 	svc := NewDecisionService(WithGearSlots(gears))
@@ -350,8 +356,8 @@ func TestArbiterServiceGearReadsThroughReportGear(t *testing.T) {
 // 正常裁决读数（D125 估计耗时不经旁路记录）。
 func TestArbiterServiceEnumerateRetrieveMatchesDecide(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-2", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 8, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", testKey("hash-b"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 8, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	resp := s.Decide(context.Background(), arbReq("hash-a", "hash-b"))
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
@@ -410,7 +416,7 @@ func TestArbiterServiceEnumerateRetrieveMissedUnlisted(t *testing.T) {
 // 2e-4 + 64 ÷ 3.996e8 ≈ 2.0016016e-4，账变大且与手算一致；零值用例锁定现状口径。
 func TestArbiterServiceInflightRateShiftsCosts(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	resp := s.Decide(context.Background(), arbReq("hash-a"))
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
@@ -442,8 +448,8 @@ func TestArbiterServiceInflightRateShiftsCosts(t *testing.T) {
 // 登记 2 项时 hit_depth=2，不再记请求全长。
 func TestArbiterServiceHitDepthCountsHitBlocks(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-1", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("hash-b"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	resp := s.Decide(context.Background(), arbReq("hash-a", "hash-miss", "hash-b"))
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
@@ -460,7 +466,7 @@ func TestArbiterServiceHitDepthCountsHitBlocks(t *testing.T) {
 func TestArbiterServiceConcurrentCostsNoCrossTalk(t *testing.T) {
 	ix := index.New()
 	for i := 0; i < 8; i++ {
-		ix.Insert("node-1", fmt.Sprintf("hash-%d", i), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i) * 64, Length: 64})
+		ix.Insert("node-1", testKey(fmt.Sprintf("hash-%d", i)), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i) * 64, Length: 64})
 	}
 	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
 	ab := NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}))
@@ -552,7 +558,7 @@ func TestArbiterServiceKnownAnswerProbeRecompute(t *testing.T) {
 	hashes := make([]string, 31)
 	for i := range hashes {
 		hashes[i] = fmt.Sprintf("hash-%02d", i)
-		ix.Insert("node-1", hashes[i], index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i) * 65536, Length: 65536})
+		ix.Insert("node-1", testKey(hashes[i]), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: int64(i) * 65536, Length: 65536})
 	}
 	form := index.FormConfig{
 		ChunkedRetrieval: true,
@@ -589,13 +595,13 @@ func TestArbiterServiceKnownAnswerProbeRecompute(t *testing.T) {
 func TestArbiterServiceSegmentsLocateResidentOnly(t *testing.T) {
 	ix := index.New()
 	for _, hash := range []string{"h0", "h1", "h2", "h3"} {
-		ix.Insert("node-1", hash, index.Record{
+		ix.Insert("node-1", testKey(hash), index.Record{
 			Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64,
 		})
 	}
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"h0", "h1", "h2", "h3"},
+		PrefixHashes: []string{"h0", "h1", "h2", "h3"}, BlockKeys: keysFor([]string{"h0", "h1", "h2", "h3"}),
 		HitBitmap:     []byte{0x0d}, // 块 0、2、3 驻留
 		BitmapBlocks:  4,
 		BitmapVersion: 9,
@@ -636,12 +642,12 @@ func TestArbiterServiceSegmentsLocateResidentOnly(t *testing.T) {
 // 行为（D264）：段字段不触发段模式，响应仍按块列表输出。
 func TestArbiterServiceEmptyBitmapKeepsContinuous(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-1", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ix.Insert("node-1", testKey("h0"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	resp := s.Decide(context.Background(), &api.DecisionQueryRequest{
-		PrefixHashes: []string{"h0", "h1"},
-		Segments:     []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
+		Segments: []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
 	})
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
 		t.Fatalf("action = %v, want retrieve", resp.GetAction())
@@ -653,6 +659,7 @@ func TestArbiterServiceEmptyBitmapKeepsContinuous(t *testing.T) {
 		t.Errorf("layer_blocks empty, want continuous block list")
 	}
 }
+
 // TestArbiterServiceSegmentsAdmitRemoteMissedBlocks 覆盖位图缺失块的跨机候选进
 // 段裁决（D303）：块被 sink 下沉远端后本机副本已驱逐，位图 miss、索引登记只剩
 // 远端节点，replica_id 非空时跨机候选进段裁决并按 tcp-remote 账，段输出取回与
@@ -660,13 +667,13 @@ func TestArbiterServiceEmptyBitmapKeepsContinuous(t *testing.T) {
 func TestArbiterServiceSegmentsAdmitRemoteMissedBlocks(t *testing.T) {
 	ix := index.New()
 	for _, hash := range []string{"h0", "h1"} {
-		ix.Insert("node-2", hash, index.Record{
+		ix.Insert("node-2", testKey(hash), index.Record{
 			Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64,
 		})
 	}
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"h0", "h1"},
+		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
 		ReplicaId:     "node-1",
 		HitBitmap:     []byte{0x00}, // 两块本机位图 miss（本机副本已驱逐）
 		BitmapBlocks:  2,
@@ -703,11 +710,11 @@ func TestArbiterServiceSegmentsAdmitRemoteMissedBlocks(t *testing.T) {
 // 取回，来源层取首组本机路径标签。
 func TestArbiterServiceSegmentsMixedResidentAndRemoteMiss(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-2", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ix.Insert("node-1", testKey("h0"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"h0", "h1"},
+		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
 		ReplicaId:     "node-1",
 		HitBitmap:     []byte{0x01}, // 块 0 驻留，块 1 位图 miss（sink 远端）
 		BitmapBlocks:  2,
@@ -741,11 +748,11 @@ func TestArbiterServiceSegmentsMixedResidentAndRemoteMiss(t *testing.T) {
 // 输出重算。
 func TestArbiterServiceSegmentsDropStaleLocalMisses(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-1", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ix.Insert("node-1", testKey("h0"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"h0", "h1"},
+		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
 		ReplicaId:     "node-1",
 		HitBitmap:     []byte{0x01}, // 块 1 位图 miss 且索引只剩本机登记
 		BitmapBlocks:  2,
@@ -767,11 +774,11 @@ func TestArbiterServiceSegmentsDropStaleLocalMisses(t *testing.T) {
 // 候选的现状口径），段按缺失段丢弃。
 func TestArbiterServiceSegmentsMissedBlocksNeedReplicaID(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "h0", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-2", "h1", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ix.Insert("node-1", testKey("h0"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"h0", "h1"},
+		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
 		HitBitmap:     []byte{0x01}, // 块 1 位图 miss，无 replica_id
 		BitmapBlocks:  2,
 		BitmapVersion: 3,

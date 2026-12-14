@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
@@ -92,14 +93,14 @@ func TestSinkDispatcherRoutesHashesByNode(t *testing.T) {
 		map[string]SinkClient{"node-a": nodeA, "node-b": nodeB},
 		WithSinkLog(telemetry.NewWithHook(logs.hook)),
 	)
-	d.dispatch(context.Background(), "sess-s", []string{"hash-a", "hash-b"})
+	d.dispatch(context.Background(), "sess-s", []index.Key{testKey("hash-a"), testKey("hash-b")})
 
 	for node, stub := range map[string]*sinkStub{"node-a": nodeA, "node-b": nodeB} {
 		got := stub.requests()
 		if len(got) != 2 {
 			t.Fatalf("node %s requests = %d, want 2", node, len(got))
 		}
-		for i, want := range []string{"hash-a", "hash-b"} {
+		for i, want := range []string{testHash("hash-a"), testHash("hash-b")} {
 			if got[i].GetBlockHash() != want {
 				t.Errorf("node %s request[%d] hash = %s, want %s", node, i, got[i].GetBlockHash(), want)
 			}
@@ -134,7 +135,7 @@ func TestSinkDispatcherFailureLogsNotBlocked(t *testing.T) {
 		WithSinkTimeout(50*time.Millisecond),
 		WithSinkLog(telemetry.NewWithHook(logs.hook)),
 	)
-	d.dispatch(context.Background(), "sess-f", []string{"hash-a", "hash-b"})
+	d.dispatch(context.Background(), "sess-f", []index.Key{testKey("hash-a"), testKey("hash-b")})
 
 	if got := stub.requests(); len(got) != 2 {
 		t.Fatalf("requests = %d, want 2 (failure must not stop remaining blocks)", len(got))
@@ -143,7 +144,9 @@ func TestSinkDispatcherFailureLogsNotBlocked(t *testing.T) {
 	warns := 0
 	for i, f := range fields {
 		if levels[i] == "warn" && f.NodeID == "node-a" && f.Session == "sess-f" &&
-			f.Result == "error" && strings.Contains(f.Reason, "hash-") {
+			f.Result == "error" &&
+			(strings.Contains(f.Reason, testKey("hash-a").String()) ||
+				strings.Contains(f.Reason, testKey("hash-b").String())) {
 			warns++
 		}
 	}
@@ -156,7 +159,7 @@ func TestSinkDispatcherFailureLogsNotBlocked(t *testing.T) {
 // 空客户端注册表均不派发，不产生下发请求。
 func TestSinkDispatcherSkipsEmpty(t *testing.T) {
 	var nilDispatcher *SinkDispatcher
-	nilDispatcher.Dispatch("sess-e", []string{"hash-a"}) // nil 接收方不 panic
+	nilDispatcher.Dispatch("sess-e", []index.Key{testKey("hash-a")}) // nil 接收方不 panic
 
 	stub := &sinkStub{}
 	logs := &logCapture{}
@@ -165,9 +168,9 @@ func TestSinkDispatcherSkipsEmpty(t *testing.T) {
 		WithSinkLog(telemetry.NewWithHook(logs.hook)),
 	)
 	d.Dispatch("sess-e", nil)
-	d.Dispatch("sess-e", []string{})
+	d.Dispatch("sess-e", []index.Key{testKey("hash-a")})
 	empty := NewSinkDispatcher("decision-self", nil, WithSinkLog(telemetry.NewWithHook(logs.hook)))
-	empty.Dispatch("sess-e", []string{"hash-a"})
+	empty.Dispatch("sess-e", []index.Key{testKey("hash-a")})
 	if got := stub.requests(); len(got) != 0 {
 		t.Errorf("requests = %d, want 0", len(got))
 	}
@@ -184,16 +187,16 @@ func TestSinkDispatcherSkipsEmpty(t *testing.T) {
 func retentionDecideStub(_ context.Context, req retention.Request, _ retention.IntervalStats, _ float64) (retention.Decision, error) {
 	d := retention.Decision{
 		Session:    req.Session,
-		BlockHash:  req.BlockHash,
+		Key:        req.Key,
 		Action:     retention.ActionKeep,
 		Confidence: retention.ConfidenceHigh,
 		Layer:      retention.LayerLocal,
 	}
-	switch req.BlockHash {
-	case "hash-sink":
+	switch req.Key.BlockHash {
+	case testHash("hash-sink"):
 		d.Action = retention.ActionSink
 		d.Layer = retention.LayerRemote
-	case "hash-drop":
+	case testHash("hash-drop"):
 		d.Action = retention.ActionDrop
 		d.Layer = ""
 	}
@@ -214,7 +217,7 @@ func TestQueryRetentionDispatchesSinkRemote(t *testing.T) {
 	defer cancel()
 	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
 		Session:     "sess-q",
-		BlockHashes: []string{"hash-keep", "hash-sink", "hash-drop"},
+		BlockHashes: []string{"hash-keep", "hash-sink", "hash-drop"}, BlockKeys: keysFor([]string{"hash-keep", "hash-sink", "hash-drop"}),
 	})
 	if err != nil {
 		t.Fatalf("retention query: %v", err)
@@ -231,12 +234,12 @@ func TestQueryRetentionDispatchesSinkRemote(t *testing.T) {
 		{"hash-drop", api.RetentionAction_RETENTION_ACTION_DROP},
 	} {
 		d := resp.GetDirectives()[i]
-		if d.GetBlockHash() != want.hash || d.GetAction() != want.action {
+		if d.GetBlockHash() != testHash(want.hash) || d.GetAction() != want.action {
 			t.Errorf("directive[%d] = %s/%v, want %s/%v", i, d.GetBlockHash(), d.GetAction(), want.hash, want.action)
 		}
 	}
 	got := waitForArrivals(t, stub, 1)
-	if got[0].GetBlockHash() != "hash-sink" {
+	if got[0].GetBlockHash() != testHash("hash-sink") {
 		t.Errorf("dispatched hash = %s, want hash-sink only", got[0].GetBlockHash())
 	}
 	if got[0].GetNodeId() != "decision-self" {
@@ -267,7 +270,7 @@ func TestQueryRetentionDispatchFailureNotBlockResponse(t *testing.T) {
 	defer cancel()
 	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
 		Session:     "sess-q",
-		BlockHashes: []string{"hash-keep", "hash-sink"},
+		BlockHashes: []string{"hash-keep", "hash-sink"}, BlockKeys: keysFor([]string{"hash-keep", "hash-sink"}),
 	})
 	if err != nil {
 		t.Fatalf("retention query must not fail on dispatch error: %v", err)
@@ -280,7 +283,7 @@ func TestQueryRetentionDispatchFailureNotBlockResponse(t *testing.T) {
 	found := false
 	for i, f := range fields {
 		if levels[i] == "warn" && f.NodeID == "node-a" && f.Session == "sess-q" &&
-			f.Result == "error" && strings.Contains(f.Reason, "hash-sink") {
+			f.Result == "error" && strings.Contains(f.Reason, testKey("hash-sink").String()) {
 			found = true
 		}
 	}

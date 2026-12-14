@@ -334,7 +334,7 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 		t.Errorf("healthz code = %d, want 200", rec.Code)
 	}
 	// 索引导出端点随 admin 开关挂载（D280）：返回节点登记哈希。
-	ix.Insert("node-1", "hash-a", index.Record{})
+	ix.Insert("node-1", index.Key{LayoutID: "0123456789abcdef", BlockHash: "hash-a"}, index.Record{})
 	rec = httptest.NewRecorder()
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/index?node=node-1", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hash-a") {
@@ -347,7 +347,7 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 func TestAdminMuxRequiresBearerToken(t *testing.T) {
 	ready := func() bool { return true }
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{})
+	ix.Insert("node-1", index.Key{LayoutID: "0123456789abcdef", BlockHash: "hash-a"}, index.Record{})
 	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", nil)
 
 	rec := httptest.NewRecorder()

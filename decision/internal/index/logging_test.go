@@ -57,13 +57,13 @@ func TestRebuildLoggingCoversFourPoints(t *testing.T) {
 	}
 
 	// 第二处：分片接收，乱序两条，含 0 号片。
-	if err := rb.Shard("node-1", 1, 2, map[string]Record{
-		"hash-b": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, Length: 64},
+	if err := rb.Shard("node-1", 1, 2, map[Key]Record{
+		testKey("hash-b"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, Length: 64},
 	}); err != nil {
 		t.Fatalf("shard 1: %v", err)
 	}
-	if err := rb.Shard("node-1", 0, 2, map[string]Record{
-		"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64},
+	if err := rb.Shard("node-1", 0, 2, map[Key]Record{
+		testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64},
 	}); err != nil {
 		t.Fatalf("shard 0: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestRebuildLoggingCoversFourPoints(t *testing.T) {
 	}
 
 	// 第三处：最后一片收齐关窗，记录节点数、分片数与条目数。
-	if err := rb.Shard("node-2", 0, 1, map[string]Record{}); err != nil {
+	if err := rb.Shard("node-2", 0, 1, map[Key]Record{}); err != nil {
 		t.Fatalf("node-2 shard: %v", err)
 	}
 	if rb.Open() {
@@ -124,7 +124,7 @@ func TestRebuildLoggingCoversFourPoints(t *testing.T) {
 	ix2 := New()
 	rb2 := StartRebuild(ix2, []string{"node-3"}, log)
 	q := NewQuerier(ix2, BuildForm(FormConfig{Spec: spec}), rb2.Open, nil, log)
-	if _, ok := q.Hit("hash-a", spec); ok {
+	if _, ok := q.Hit(testKey("hash-a"), spec); ok {
 		t.Error("hit inside rebuild window, want miss")
 	}
 	misses := capture.byMsg("lookup missed in rebuild window")
@@ -157,10 +157,10 @@ func TestRebuildLoggingCoversFourPoints(t *testing.T) {
 // TestQuerierWithoutLoggerUsesDefault 覆盖未注入日志器时查询行为不变（D53）。
 func TestQuerierWithoutLoggerUsesDefault(t *testing.T) {
 	ix := New()
-	ix.Insert("node-1", "hash-a", Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64})
 	StartRebuild(ix, []string{"node-1"})
 	q := NewQuerier(ix, BuildForm(FormConfig{Spec: Spec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 0}}), func() bool { return false }, nil)
-	if _, ok := q.Hit("hash-a", Spec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 0}); !ok {
+	if _, ok := q.Hit(testKey("hash-a"), Spec{BlockBytes: 64, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 0}); !ok {
 		t.Error("hit after window closed, want hit")
 	}
 }
@@ -172,17 +172,17 @@ func TestEnqueueRereportLogging(t *testing.T) {
 	log := telemetry.NewWithHook(capture.hook)
 	ix := New()
 	rb := StartRebuild(ix, []string{"node-0"}, log)
-	if err := rb.Shard("node-0", 0, 1, map[string]Record{}); err != nil {
+	if err := rb.Shard("node-0", 0, 1, map[Key]Record{}); err != nil {
 		t.Fatalf("close window: %v", err)
 	}
 	rb.Enqueue("node-1")
-	if err := rb.Shard("node-1", 0, 2, map[string]Record{
-		"hash-a": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64},
+	if err := rb.Shard("node-1", 0, 2, map[Key]Record{
+		testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64},
 	}); err != nil {
 		t.Fatalf("rereport shard 0: %v", err)
 	}
-	if err := rb.Shard("node-1", 1, 2, map[string]Record{
-		"hash-b": {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, Length: 64},
+	if err := rb.Shard("node-1", 1, 2, map[Key]Record{
+		testKey("hash-b"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, Length: 64},
 	}); err != nil {
 		t.Fatalf("rereport shard 1: %v", err)
 	}

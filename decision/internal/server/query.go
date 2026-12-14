@@ -15,6 +15,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/passive"
 	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
@@ -423,6 +424,12 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 			return nil, status.Error(codes.InvalidArgument, "segment exceeds prefix length")
 		}
 	}
+	// 逐块三段键校验（D312）：block_keys 与 prefix_hashes 同序并行，条数不一致或
+	// 任一条缺段、格式非法按 InvalidArgument 拒绝；release 信号查询的空前缀链与
+	// 空键链同为 0 条，照常放行（D296）。
+	if _, err := validateBlockKeys(req.GetBlockKeys(), req.GetPrefixHashes(), "prefix_hashes"); err != nil {
+		return nil, err
+	}
 	// force_action 枚举值校验（D125）：只接受未指定与旁路两值，未知值非法拒绝。
 	switch req.GetForceAction() {
 	case api.ForceAction_FORCE_ACTION_UNSPECIFIED, api.ForceAction_FORCE_ACTION_RETRIEVE, api.ForceAction_FORCE_ACTION_RECOMPUTE:
@@ -574,13 +581,20 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 				continue
 			}
 			for _, e := range lb.GetBlocks() {
-				in.Blocks = append(in.Blocks, warmup.RemoteBlock{Hash: e.GetBlockHash(), Node: e.GetNodeId()})
+				// 升温输入按三段键组装（D312）：响应条目回填三段键，缺段或非法
+				// 条目不进升温判定，不回退裸哈希。
+				key, reason := index.ParseKey(e.GetBlockKey())
+				if reason != "" {
+					continue
+				}
+				in.Blocks = append(in.Blocks, warmup.RemoteBlock{Key: key, Node: e.GetNodeId()})
 			}
 		}
 		for _, ins := range s.warm.Judge(in) {
 			resp.Warmup = append(resp.Warmup, &api.WarmupInstruction{
 				SourceNode:    ins.SourceNode,
-				BlockHashes:   ins.BlockHashes,
+				BlockHashes:   blockHashesOf(ins.Keys),
+				BlockKeys:     blockKeysOf(ins.Keys),
 				RateLimitMbps: ins.RateLimitMbps,
 			})
 		}
@@ -849,15 +863,25 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 		return nil, status.Error(codes.InvalidArgument, "near_usage must be within 0 and 1")
 	}
 	resp := &api.RetentionQueryResponse{}
-	var sinkHashes []string
-	for _, hash := range req.GetBlockHashes() {
+	// 逐块三段键校验（D312）：block_keys 与 block_hashes 同序并行，条数不一致或
+	// 任一条缺段、格式非法按 InvalidArgument 拒绝。
+	keys, err := validateBlockKeys(req.GetBlockKeys(), req.GetBlockHashes(), "block_hashes")
+	if err != nil {
+		s.rejectArg("retention query rejected", telemetry.Fields{
+			Session: req.GetSession(),
+			Reason:  status.Convert(err).Message(),
+		})
+		return nil, err
+	}
+	var sinkKeys []index.Key
+	for _, key := range keys {
 		d := s.ret.DecideWith(retention.Request{
-			Session:   req.GetSession(),
-			BlockHash: hash,
+			Session: req.GetSession(),
+			Key:     key,
 		}, usage)
 		dir := directiveFromRetention(d)
 		if dir.GetAction() == api.RetentionAction_RETENTION_ACTION_SINK_REMOTE {
-			sinkHashes = append(sinkHashes, dir.GetBlockHash())
+			sinkKeys = append(sinkKeys, d.Key)
 		}
 		resp.Directives = append(resp.Directives, dir)
 		s.emitRetentionEvent(d)
@@ -872,7 +896,7 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 	// sink_remote 指令在响应返回之外触发下发（D76、D129）：沉远层块哈希经下发
 	// 模块异步派发到存储节点 SinkBlock 端点，下发失败记日志不阻塞响应；下发
 	// 模块未注入时不下发。
-	s.sink.Dispatch(req.GetSession(), sinkHashes)
+	s.sink.Dispatch(req.GetSession(), sinkKeys)
 	return resp, nil
 }
 
@@ -880,7 +904,8 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 // 映射，层位沿 D47 口径，丢弃输出不落层级记 unspecified。
 func directiveFromRetention(d retention.Decision) *api.RetentionDirective {
 	dir := &api.RetentionDirective{
-		BlockHash:  d.BlockHash,
+		BlockHash:  d.Key.BlockHash,
+		BlockKey:   d.Key.ToBlockKey(),
 		Action:     actionFromRetention(d.Action),
 		Confidence: confidenceFromRetention(d.Confidence),
 	}
@@ -928,7 +953,11 @@ func (s *DecisionService) emitRetentionEvent(d retention.Decision) {
 		TimestampMs: triggerMs(),
 		Kind:        retention.KindRetention,
 		SessionID:   d.Session,
-		BlockHash:   d.BlockHash,
+		LayoutID:    d.Key.LayoutID,
+		PPRank:      d.Key.PPRank,
+		DCPRank:     d.Key.DCPRank,
+		TPRank:      d.Key.TPRank,
+		BlockHash:   d.Key.BlockHash,
 		Action:      d.Action.String(),
 		Layer:       d.Layer,
 		Confidence:  d.Confidence.String(),
@@ -1008,9 +1037,10 @@ const pinSnapshotCap = 10000
 const pinSnapshotSweepInterval = time.Minute
 
 // pinSnapshotEntry 是单会话快照：期望 pin 块集合与最后登记时刻（D256 的 TTL 与
-// 上限清理按该时刻判定，差分登记每轮刷新）。
+// 上限清理按该时刻判定，差分登记每轮刷新）。集合成员为三段键（D312），不同布局
+// 或分片的同块哈希互不可见。
 type pinSnapshotEntry struct {
-	blocks map[string]struct{}
+	blocks map[index.Key]struct{}
 	seen   time.Time
 }
 
@@ -1035,19 +1065,19 @@ func (s *DecisionService) registerPins(req *api.DecisionQueryRequest, resp *api.
 		prev := s.pinSnapshots[session]
 		delete(s.pinSnapshots, session)
 		s.pinMu.Unlock()
-		var hashes []string
+		var keys []index.Key
 		if prev != nil {
-			for hash := range prev.blocks {
-				hashes = append(hashes, hash)
+			for key := range prev.blocks {
+				keys = append(keys, key)
 			}
 		}
 		go func() {
-			for _, hash := range hashes {
-				s.pins.Unpin(hash)
+			for _, key := range keys {
+				s.pins.Unpin(key)
 			}
 			s.log.Info("pin session release", telemetry.Fields{
 				Session: session,
-				Entries: int64(len(hashes)),
+				Entries: int64(len(keys)),
 				Result:  "released",
 			})
 		}()
@@ -1059,29 +1089,37 @@ func (s *DecisionService) registerPins(req *api.DecisionQueryRequest, resp *api.
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
 		return
 	}
-	snapshot := make(map[string]struct{})
+	snapshot := make(map[index.Key]struct{})
 	for _, lb := range resp.GetLayerBlocks() {
 		if lb.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
 			continue
 		}
 		for _, e := range lb.GetBlocks() {
-			snapshot[e.GetBlockHash()] = struct{}{}
+			key, reason := index.ParseKey(e.GetBlockKey())
+			if reason != "" {
+				continue
+			}
+			snapshot[key] = struct{}{}
 		}
 	}
 	if len(resp.GetLayerBlocks()) == 0 {
 		// 段级决策形态（D262-D264）：命中位图与段范围随请求携带时，响应按段
-		// 输出动作与来源层，无逐块列表；取回段内块哈希按请求前缀链与段范围
-		// 定位，来源层 local 的取回段进快照（D255）。
+		// 输出动作与来源层，无逐块列表；取回段内块按请求三段键链与段范围定位，
+		// 来源层 local 的取回段进快照（D255、D312）。
 		for _, seg := range resp.GetSegments() {
 			if seg.GetAction() != api.SegmentAction_SEGMENT_ACTION_RETRIEVE || seg.GetLayer() != "local" {
 				continue
 			}
 			start, count := int(seg.GetStartBlock()), int(seg.GetBlockCount())
-			if start < 0 || count <= 0 || start+count > len(req.GetPrefixHashes()) {
+			if start < 0 || count <= 0 || start+count > len(req.GetBlockKeys()) {
 				continue
 			}
-			for _, hash := range req.GetPrefixHashes()[start : start+count] {
-				snapshot[hash] = struct{}{}
+			for _, raw := range req.GetBlockKeys()[start : start+count] {
+				key, reason := index.ParseKey(raw)
+				if reason != "" {
+					continue
+				}
+				snapshot[key] = struct{}{}
 			}
 		}
 	}
@@ -1089,19 +1127,19 @@ func (s *DecisionService) registerPins(req *api.DecisionQueryRequest, resp *api.
 	now := s.pinNow()
 	s.pinMu.Lock()
 	prev := s.pinSnapshots[session]
-	var prevBlocks map[string]struct{}
+	var prevBlocks map[index.Key]struct{}
 	if prev != nil {
 		prevBlocks = prev.blocks
 	}
-	var added, removed []string
-	for hash := range snapshot {
-		if _, ok := prevBlocks[hash]; !ok {
-			added = append(added, hash)
+	var added, removed []index.Key
+	for key := range snapshot {
+		if _, ok := prevBlocks[key]; !ok {
+			added = append(added, key)
 		}
 	}
-	for hash := range prevBlocks {
-		if _, ok := snapshot[hash]; !ok {
-			removed = append(removed, hash)
+	for key := range prevBlocks {
+		if _, ok := snapshot[key]; !ok {
+			removed = append(removed, key)
 		}
 	}
 	s.pinSnapshots[session] = &pinSnapshotEntry{blocks: snapshot, seen: now}
@@ -1116,11 +1154,11 @@ func (s *DecisionService) registerPins(req *api.DecisionQueryRequest, resp *api.
 	// 响应下发（R25）。PinTtlS 取 0，节点按 pin_ttl_s 缺省口径给有效期。快照
 	// 清扫同在异步路径执行（D256），不阻塞决策响应。
 	go func() {
-		for _, hash := range added {
-			s.pins.Pin(hash, 0)
+		for _, key := range added {
+			s.pins.Pin(key, 0)
 		}
-		for _, hash := range removed {
-			s.pins.Unpin(hash)
+		for _, key := range removed {
+			s.pins.Unpin(key)
 		}
 		if sweep {
 			s.sweepPinSnapshots()
@@ -1331,10 +1369,10 @@ func SnapshotFromRequest(req *api.DecisionQueryRequest) arbitrate.Snapshot {
 	}
 }
 
-// FromArbitration 把仲裁输出转成决策查询响应（D68）：来源层块列表按（层路径，来源节点）
-// 分组，组内块序即前缀深度顺序，每块携带来源节点标识（D68），每块期限取同值（D71、D56、R54）。
-// 两笔账随响应携带（D84），决策记录行直取当次值；动作非取回时无块列表，原因随仲裁
-// 输出透传（D68）。
+// FromArbitration 把仲裁输出转成决策查询响应（D68、D312）：来源层块列表按（层路径，来源节点）
+// 分组，组内块序即前缀深度顺序，每块携带来源节点标识（D68）与三段键（D312），每块期限取同值
+// （D71、D56、R54）。两笔账随响应携带（D84），决策记录行直取当次值；动作非取回时无块列表，
+// 原因随仲裁输出透传（D68）。
 func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 	resp := &api.DecisionQueryResponse{
 		Action:       actionFromArbitration(d.Action),
@@ -1347,9 +1385,10 @@ func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 	}
 	for _, group := range d.Layers {
 		lb := &api.LayerBlocks{Layer: layerFromArbitration(group.Layer)}
-		for _, hash := range group.Hashes {
+		for _, key := range group.Keys {
 			lb.Blocks = append(lb.Blocks, &api.BlockEntry{
-				BlockHash:  hash,
+				BlockKey:   key.ToBlockKey(),
+				BlockHash:  key.BlockHash,
 				DeadlineMs: d.DeadlineMs,
 				NodeId:     group.Node,
 			})
@@ -1357,6 +1396,44 @@ func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 		resp.LayerBlocks = append(resp.LayerBlocks, lb)
 	}
 	return resp
+}
+
+// validateBlockKeys 校验逐块三段键与裸哈希链同序等长（D312）：条数不一致或任一条
+// 缺段、格式非法即回 InvalidArgument，不归一化、不回退裸哈希；通过时返回与裸哈希
+// 链同序的索引键，供下发与登记按位置对齐。
+func validateBlockKeys(keys []*storageapi.BlockKey, hashes []string, hashField string) ([]index.Key, error) {
+	if len(keys) != len(hashes) {
+		return nil, status.Errorf(codes.InvalidArgument, "block_keys count must match %s count", hashField)
+	}
+	out := make([]index.Key, 0, len(keys))
+	for _, raw := range keys {
+		key, reason := index.ParseKey(raw)
+		if reason != "" {
+			return nil, status.Error(codes.InvalidArgument, reason)
+		}
+		out = append(out, key)
+	}
+	return out, nil
+}
+
+// blockKeysOf 把索引键链转成协议三段键链（D312）：与裸哈希链同序并行回填，供
+// 调用方按三段键对齐响应条目。
+func blockKeysOf(keys []index.Key) []*storageapi.BlockKey {
+	out := make([]*storageapi.BlockKey, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, key.ToBlockKey())
+	}
+	return out
+}
+
+// blockHashesOf 取索引键链的块哈希段（D312）：旧调用方按裸哈希对齐响应用，与
+// 三段键链同序并行。
+func blockHashesOf(keys []index.Key) []string {
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, key.BlockHash)
+	}
+	return out
 }
 
 // recomputeResponse 构造整批重算响应（D264）：携带段范围时按驻留位图过滤，

@@ -34,7 +34,8 @@ func TestStreamEventsBulkReplayThroughput(t *testing.T) {
 				Kind:      index.KindRegister,
 				NodeId:    "node-1",
 				Seq:       int64(i),
-				BlockHash: fmt.Sprintf("hash-%d", i),
+				BlockKey:  testBlockKey(fmt.Sprintf("hash-%d", i)),
+				BlockHash: testHash(fmt.Sprintf("hash-%d", i)),
 				Layer:     api.BlockLayer_BLOCK_LAYER_LOCAL,
 			}
 			if err := stream.Send(ev); err != nil {
