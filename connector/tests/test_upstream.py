@@ -910,6 +910,20 @@ def test_factory_loads_by_module_path():
     assert connector_cls.__name__ == "KVFerryConnector"
 
 
+def test_importing_upstream_registers_factory_name():
+    """按模块路径装配时工厂只取模块属性、不写注册表，而 MultiConnector 前端会
+    按子 connector 的类名回查工厂重建 stats，未注册即 ValueError。"""
+    assert "KVFerryConnector" in KVConnectorFactory._registry
+    assert (
+        KVConnectorFactory.get_connector_class_by_name("KVFerryConnector")
+        is upstream.KVFerryConnector
+    )
+
+
+def test_factory_name_registration_is_idempotent():
+    upstream._register_connector_factory_name()
+
+
 def test_miss_lookup_records_calls():
     from kvferry_connector.upstream import _MissLookup
 

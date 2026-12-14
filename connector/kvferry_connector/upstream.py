@@ -42,6 +42,7 @@ from typing import Any, Protocol
 import grpc
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -49,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 
 from .baseline import (
@@ -106,6 +108,7 @@ from .hooks import (
     report_enabled,
 )
 from .layer import LayerAggregator
+from .layout import describe_runtime
 from .ledger import get_ledger
 from . import storage_pb2
 from .lookup import GrpcLookupClient, LookupResult
@@ -2026,6 +2029,26 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         if role == KVConnectorRole.SCHEDULER:
             self._hub.note_scheduler_connector(self)
+
+        # 布局指纹接线：调度角色在构造期推导一次，块键三段式
+        # (layout_id, shard_id, block_hash) 的前两段由此供给；LayoutError 直接向上
+        # 抛，算不出指纹就拒绝启动。推导时机即此处——vLLM 把解析后的 KVCacheConfig
+        # 随构造函数交下，是调度侧第一个拿到逐层规格的时刻；kv_cache_config 缺省
+        # 为 None（非引擎对象，不含布局字段）时无从推导，不另设入口。
+        if (
+            role == KVConnectorRole.SCHEDULER
+            and isinstance(self._kv_cache_config, KVCacheConfig)
+        ):
+            runtime = describe_runtime(vllm_config, self._kv_cache_config)
+            logger.info(
+                "kvferry runtime layout mode=%s layout_id=%s tp=%d pp=%d dcp=%d replicas=%d",
+                runtime.mode,
+                runtime.layout_id,
+                runtime.tp_size,
+                runtime.pp_size,
+                runtime.dcp_size,
+                runtime.replicas,
+            )
 
         # R74 分段捕获声明：等待回调是 host 侧阻塞，进图会在捕获期挂起或
         # 重放时丢失，挂载组件在引擎配置声明分段捕获把等待点固定在段间。
@@ -5233,3 +5256,19 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 上传池等在飞任务收尾，delay_free 块对应的请求 id 进完成集合。
             uploader.shutdown()
         self._hub.unbind_worker()
+
+
+# 工厂名注册：MultiConnector 在前端进程按子 connector 的类名回查工厂重建 stats
+# （multi_connector.build_kv_connector_stats），未注册即抛 ValueError 让引擎在
+# 首个请求上 500 并退出。经 kv_connector_module_path 装配时工厂只取模块属性、
+# 不写注册表，故由本模块在导入期补注册；同进程重复导入按已注册吞掉。
+def _register_connector_factory_name() -> None:
+    try:
+        KVConnectorFactory.register_connector(
+            "KVFerryConnector", __name__, "KVFerryConnector"
+        )
+    except ValueError:
+        pass
+
+
+_register_connector_factory_name()
