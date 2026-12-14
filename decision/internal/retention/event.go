@@ -15,12 +15,17 @@ import (
 const KindRetention = "retention"
 
 // Event 是驱逐事件表的一行（D86、D129）：逐出的保留动作、层级与置信档，另携
-// 会话编号与块哈希定位行，动作与置信档取决策输出的日志口径；timestamp_ms 是
-// 清单行通用时刻列（D86 各表同口径），丢弃输出不落层级（D76）。
+// 会话编号与块三段键（布局、分片三元组、块哈希）定位行，动作与置信档取决策
+// 输出的日志口径；timestamp_ms 是清单行通用时刻列（D86 各表同口径），丢弃输出
+// 不落层级（D76）。三段键进事件表供跨布局、跨分片对账，裸哈希不再单独成列。
 type Event struct {
 	TimestampMs int64  `json:"timestamp_ms"`
 	Kind        string `json:"kind"` // retention（D129）
 	SessionID   string `json:"session_id"`
+	LayoutID    string `json:"layout_id"`
+	PPRank      uint32 `json:"pp_rank"`
+	DCPRank     uint32 `json:"dcp_rank"`
+	TPRank      uint32 `json:"tp_rank"`
 	BlockHash   string `json:"block_hash"`
 	Action      string `json:"action"`
 	Layer       string `json:"layer"`

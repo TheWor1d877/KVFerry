@@ -12,14 +12,34 @@ message KVSpec {
   int64 alignment_pad = 4;
 }
 
+// 块布局分片号，与连接器侧推导的分片三元组一一对应。
+message ShardId {
+  uint32 pp_rank = 1;   // 流水线并行秩
+  uint32 dcp_rank = 2;  // 解码上下文并行秩
+  uint32 tp_rank = 3;   // 张量并行秩，已是除副本宽度归并后的分片号（tp_rank // replicas）
+}
+
+// 块三段键（布局，分片，块哈希）。vLLM 的块哈希只含 token 前缀、LoRA、多模态
+// 与 cache_salt，不含模型、TP、精度与 block_size；同一块哈希在不同布局下字节
+// 排布不同，挂载到布局不一致的块会读到错字节，故键空间必须带上布局与分片。
+// layout_id 用字符串：连接器侧取布局指纹 SHA-256 前 16 位十六进制，与
+// block_hash 的十六进制字符串同族表示，日志与跨语言对账直接可读。
+// 三段均为 proto3 显式存在性字段，调用点可区分「未携带」与「零值」。
+message BlockKey {
+  optional string layout_id = 1;  // 布局指纹，十六进制字符串
+  optional ShardId shard_id = 2;  // 分片号三元组
+  optional string block_hash = 3; // 块哈希，沿用现有字符串表示
+}
+
 // D40
 message PutBlockRequest {
   string node_id = 1;
-  string block_hash = 2;
+  string block_hash = 2;  // 调用点切到三段键后删除
   KVSpec spec = 3;
   bytes block_data = 4;
   bool pin = 5;
   int64 pin_ttl_s = 6;
+  BlockKey block_key = 7;  // 三段键，与 block_hash 并行携带
 }
 
 // D40
@@ -30,8 +50,9 @@ message PutBlockResponse {
 
 // D40
 message GetBlockRequest {
-  string block_hash = 1;
+  string block_hash = 1;  // 调用点切到三段键后删除
   KVSpec spec = 2;
+  BlockKey block_key = 3;  // 三段键，与 block_hash 并行携带
 }
 
 // D52：bytes 承载块字节，file_descriptor 与 registered_memory 预留置零。
@@ -50,15 +71,17 @@ enum BlockLayer {
 
 // D48：清单块条目。
 message BlockEntry {
-  string block_hash = 1;
+  string block_hash = 1;  // 调用点切到三段键后删除
   BlockLayer layer = 2;
   int64 offset = 3;
   int64 block_bytes = 4;
+  BlockKey block_key = 5;  // 三段键，与 block_hash 并行携带
 }
 
 // D57：一次请求的全部块哈希，响应 entries 与请求同序。
 message LookupBlocksRequest {
-  repeated string block_hashes = 1;
+  repeated string block_hashes = 1;  // 调用点切到三段键后删除
+  repeated BlockKey block_keys = 2;  // 三段键列表，与 block_hashes 同序并行携带
 }
 
 // D57：未命中项 found 为 false，segment_offset 与 block_bytes 置零。
@@ -66,7 +89,7 @@ message LookupBlocksRequest {
 // D200：source_crc 是暂存完成时算出的整块 CRC32C，随地址交换捎带（R118）。
 // D246：直读定档下命中项另携 segment_path（R147），存储节点对命中段加读 pin。
 message LookupEntry {
-  string block_hash = 1;
+  string block_hash = 1;  // 调用点切到三段键后删除
   bool found = 2;
   int64 segment_offset = 3;
   int64 block_bytes = 4;
@@ -74,6 +97,7 @@ message LookupEntry {
   uint32 rkey = 6;
   uint32 source_crc = 7;
   string segment_path = 8;
+  BlockKey block_key = 9;  // 三段键，与 block_hash 并行携带
 }
 
 // D57：批量查询响应。
@@ -84,8 +108,9 @@ message LookupBlocksResponse {
 // D184：接收端读完全部段后的读完成回执，存储节点据此解暂存 pin。
 message CompleteReadRequest {
   string request_id = 1;
-  repeated string block_ids = 2;
+  repeated string block_ids = 2;  // 调用点切到三段键后删除
   string status = 3;
+  repeated BlockKey block_keys = 4;  // 三段键列表，与 block_ids 同序并行携带
 }
 
 message CompleteReadResponse {}
@@ -93,7 +118,8 @@ message CompleteReadResponse {}
 // D184：撤读通知，与回执同源释放暂存；字段口径沿用撤读事件（D59）。
 message AbortReadRequest {
   string request_id = 1;
-  repeated string block_ids = 2;
+  repeated string block_ids = 2;  // 调用点切到三段键后删除
+  repeated BlockKey block_keys = 3;  // 三段键列表，与 block_ids 同序并行携带
 }
 
 message AbortReadResponse {}
@@ -101,7 +127,8 @@ message AbortReadResponse {}
 // D76：保留决策指定的下沉触发请求，块哈希必携，节点标识随请求携带供链路排查。
 message SinkBlockRequest {
   string node_id = 1;
-  string block_hash = 2;
+  string block_hash = 2;  // 调用点切到三段键后删除
+  BlockKey block_key = 3;  // 三段键，与 block_hash 并行携带
 }
 
 // D76：下沉受理响应。受理即同步执行完节点侧下沉流程（D50），本地无该块或下沉
@@ -111,9 +138,10 @@ message SinkBlockResponse {}
 // D281：入口下沉写请求，入口按块哈希环选副本目标并并行 PutBlock。
 message StoreBlockRequest {
   string node_id = 1;
-  string block_hash = 2;
+  string block_hash = 2;  // 调用点切到三段键后删除
   KVSpec spec = 3;
   bytes block_data = 4;
+  BlockKey block_key = 5;  // 三段键，与 block_hash 并行携带
 }
 
 // D281：入口回成功与已确认副本数；成功数不小于 min_ack 时 success 为 true。
@@ -125,7 +153,8 @@ message StoreBlockResponse {
 // D281：入口读请求，入口先查环第一目标，未命中按成员逐个回退。
 message FetchBlockRequest {
   string node_id = 1;
-  string block_hash = 2;
+  string block_hash = 2;  // 调用点切到三段键后删除
+  BlockKey block_key = 3;  // 三段键，与 block_hash 并行携带
 }
 
 // D281：入口读响应，命中时 hit 为 true 并携块字节。

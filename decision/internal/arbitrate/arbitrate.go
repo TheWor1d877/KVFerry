@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync/atomic"
 	"time"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 )
 
 // Path 是 T1 取回带宽表的来源路径行键（D27），取值与标定产出的路径键逐字一致；
@@ -193,21 +195,23 @@ type Replica struct {
 	Node  string
 }
 
-// HitBlock 是一个命中块：块字节由形态口径换算，同块多份副本进来源层选路（D89）。
+// HitBlock 是一个命中块：定位键为三段键（布局，分片，块哈希），块字节由形态
+// 口径换算，同键多份副本进来源层选路（D89）。
 type HitBlock struct {
-	Hash     string
+	Key      index.Key
 	Bytes    int64
 	Replicas []Replica
 }
 
-// Input 是一次决策算术的输入（D67）：前缀哈希链既定迟滞键也定块顺序，
+// Input 是一次决策算术的输入（D67）：前缀三段键链既定迟滞键也定块顺序，
+// 迟滞键混入布局与分片，布局或分片不一致的前缀互不沿用旧动作；
 // 命中块由调用方定位后传入，能否分块取回取自形态索引（D70）。副本标识随请求
 // 携带（D67），仲裁按它取对应槽的档位读数（D117），空标识按满额缺省（D116）。
 // InflightBytesPerMs 是在途取回的窗口聚合搬运速率（字节/毫秒，D100 窗口实测
 // 口径），随决策查询请求携带（D88 快照随查询携带）；零值表示无数据或无在途
 // 传输，换算不生效保持现状口径（D173 的 keep 项取快照原值）。
 type Input struct {
-	PrefixHashes       []string
+	PrefixKeys         []index.Key
 	Blocks             []HitBlock
 	Snapshot           Snapshot
 	FormChunked        bool
@@ -217,11 +221,11 @@ type Input struct {
 }
 
 // SourceBlocks 是来源层块列表的一个分组（D68）：按来源层路径与来源节点分组，
-// 组内块哈希按前缀深度顺序排列，跨来源节点的指令拆分以此为界。
+// 组内块按三段键以前缀深度顺序排列，跨来源节点的指令拆分以此为界。
 type SourceBlocks struct {
-	Layer  Path
-	Node   string
-	Hashes []string
+	Layer Path
+	Node  string
+	Keys  []index.Key
 }
 
 // Decision 是决策算术的输出，字段对齐决策查询响应（D68）。
@@ -293,7 +297,7 @@ func (a *Arbiter) Decide(in Input) Decision {
 	}
 	// 两笔账同口径（D92 部分取回）：取回与重算都按截断段计，尾部缺行块
 	// 不进比较，剩余段无论如何本地算，不进决策账。
-	action := a.hyst.resolve(prefixKey(in.PrefixHashes), retrieve, recompute, a.tables.HysteresisBand())
+	action := a.hyst.resolve(prefixKey(in.PrefixKeys), retrieve, recompute, a.tables.HysteresisBand())
 	d := Decision{
 		Action:           action,
 		RetrieveSec:      retrieve,
@@ -553,11 +557,11 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		layer Path
 		node  string
 	}
-	grouped := make(map[groupKey][]string)
+	grouped := make(map[groupKey][]index.Key)
 	for i := range usable {
 		b := in.Blocks[i]
 		key := groupKey{layer: picks[i].layer, node: picks[i].node}
-		grouped[key] = append(grouped[key], b.Hash)
+		grouped[key] = append(grouped[key], b.Key)
 	}
 
 	nodeByPath := make(map[Path][]string)
@@ -568,7 +572,7 @@ func (a *Arbiter) retrieveCost(in Input, gearRatioVal float64) (totalSec float64
 		nodes := nodeByPath[path]
 		sort.Strings(nodes)
 		for _, node := range nodes {
-			groups = append(groups, SourceBlocks{Layer: path, Node: node, Hashes: grouped[groupKey{layer: path, node: node}]})
+			groups = append(groups, SourceBlocks{Layer: path, Node: node, Keys: grouped[groupKey{layer: path, node: node}]})
 		}
 	}
 	return totalSec, groups, usable, true

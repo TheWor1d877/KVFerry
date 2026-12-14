@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rstorage.proto\x12\x12kvferry.storage.v1\"c\n\x06KVSpec\x12\x13\n\x0b\x62lock_bytes\x18\x01 \x01(\x03\x12\x14\n\x0ckv_precision\x18\x02 \x01(\t\x12\x17\n\x0f\x62ytes_per_token\x18\x03 \x01(\x03\x12\x15\n\ralignment_pad\x18\x04 \x01(\x03\"\x94\x01\n\x0fPutBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\x12(\n\x04spec\x18\x03 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\x12\x12\n\nblock_data\x18\x04 \x01(\x0c\x12\x0b\n\x03pin\x18\x05 \x01(\x08\x12\x11\n\tpin_ttl_s\x18\x06 \x01(\x03\"=\n\x10PutBlockResponse\x12\x13\n\x0bsegment_seq\x18\x01 \x01(\x03\x12\x14\n\x0cis_new_write\x18\x02 \x01(\x08\"O\n\x0fGetBlockRequest\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12(\n\x04spec\x18\x02 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\"Z\n\x10GetBlockResponse\x12\x12\n\nblock_data\x18\x01 \x01(\x0c\x12\x17\n\x0f\x66ile_descriptor\x18\x02 \x01(\x05\x12\x19\n\x11registered_memory\x18\x03 \x01(\x03\"t\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12-\n\x05layer\x18\x02 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12\x0e\n\x06offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\"+\n\x13LookupBlocksRequest\x12\x14\n\x0c\x62lock_hashes\x18\x01 \x03(\t\"\xa7\x01\n\x0bLookupEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\r\n\x05\x66ound\x18\x02 \x01(\x08\x12\x16\n\x0esegment_offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\x12\x10\n\x08mem_addr\x18\x05 \x01(\x04\x12\x0c\n\x04rkey\x18\x06 \x01(\r\x12\x12\n\nsource_crc\x18\x07 \x01(\r\x12\x14\n\x0csegment_path\x18\x08 \x01(\t\"H\n\x14LookupBlocksResponse\x12\x30\n\x07\x65ntries\x18\x01 \x03(\x0b\x32\x1f.kvferry.storage.v1.LookupEntry\"L\n\x13\x43ompleteReadRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x11\n\tblock_ids\x18\x02 \x03(\t\x12\x0e\n\x06status\x18\x03 \x01(\t\"\x16\n\x14\x43ompleteReadResponse\"9\n\x10\x41\x62ortReadRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x11\n\tblock_ids\x18\x02 \x03(\t\"\x13\n\x11\x41\x62ortReadResponse\"7\n\x10SinkBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\"\x13\n\x11SinkBlockResponse*X\n\nBlockLayer\x12\x1b\n\x17\x42LOCK_LAYER_UNSPECIFIED\x10\x00\x12\x15\n\x11\x42LOCK_LAYER_LOCAL\x10\x01\x12\x16\n\x12\x42LOCK_LAYER_REMOTE\x10\x02\x32\xb4\x04\n\nBlockStore\x12U\n\x08PutBlock\x12#.kvferry.storage.v1.PutBlockRequest\x1a$.kvferry.storage.v1.PutBlockResponse\x12U\n\x08GetBlock\x12#.kvferry.storage.v1.GetBlockRequest\x1a$.kvferry.storage.v1.GetBlockResponse\x12\x61\n\x0cLookupBlocks\x12\'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponse\x12\x61\n\x0c\x43ompleteRead\x12\'.kvferry.storage.v1.CompleteReadRequest\x1a(.kvferry.storage.v1.CompleteReadResponse\x12X\n\tAbortRead\x12$.kvferry.storage.v1.AbortReadRequest\x1a%.kvferry.storage.v1.AbortReadResponse\x12X\n\tSinkBlock\x12$.kvferry.storage.v1.SinkBlockRequest\x1a%.kvferry.storage.v1.SinkBlockResponseB,Z*github.com/TheWor1d877/KVFerry/storage/apib\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rstorage.proto\x12\x12kvferry.storage.v1\"c\n\x06KVSpec\x12\x13\n\x0b\x62lock_bytes\x18\x01 \x01(\x03\x12\x14\n\x0ckv_precision\x18\x02 \x01(\t\x12\x17\n\x0f\x62ytes_per_token\x18\x03 \x01(\x03\x12\x15\n\ralignment_pad\x18\x04 \x01(\x03\"=\n\x07ShardId\x12\x0f\n\x07pp_rank\x18\x01 \x01(\r\x12\x10\n\x08\x64\x63p_rank\x18\x02 \x01(\r\x12\x0f\n\x07tp_rank\x18\x03 \x01(\r\"\x99\x01\n\x08\x42lockKey\x12\x16\n\tlayout_id\x18\x01 \x01(\tH\x00\x88\x01\x01\x12\x32\n\x08shard_id\x18\x02 \x01(\x0b\x32\x1b.kvferry.storage.v1.ShardIdH\x01\x88\x01\x01\x12\x17\n\nblock_hash\x18\x03 \x01(\tH\x02\x88\x01\x01\x42\x0c\n\n_layout_idB\x0b\n\t_shard_idB\r\n\x0b_block_hash\"\xc5\x01\n\x0fPutBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\x12(\n\x04spec\x18\x03 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\x12\x12\n\nblock_data\x18\x04 \x01(\x0c\x12\x0b\n\x03pin\x18\x05 \x01(\x08\x12\x11\n\tpin_ttl_s\x18\x06 \x01(\x03\x12/\n\tblock_key\x18\x07 \x01(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"=\n\x10PutBlockResponse\x12\x13\n\x0bsegment_seq\x18\x01 \x01(\x03\x12\x14\n\x0cis_new_write\x18\x02 \x01(\x08\"\x80\x01\n\x0fGetBlockRequest\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12(\n\x04spec\x18\x02 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\x12/\n\tblock_key\x18\x03 \x01(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"Z\n\x10GetBlockResponse\x12\x12\n\nblock_data\x18\x01 \x01(\x0c\x12\x17\n\x0f\x66ile_descriptor\x18\x02 \x01(\x05\x12\x19\n\x11registered_memory\x18\x03 \x01(\x03\"\xa5\x01\n\nBlockEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12-\n\x05layer\x18\x02 \x01(\x0e\x32\x1e.kvferry.storage.v1.BlockLayer\x12\x0e\n\x06offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\x12/\n\tblock_key\x18\x05 \x01(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"]\n\x13LookupBlocksRequest\x12\x14\n\x0c\x62lock_hashes\x18\x01 \x03(\t\x12\x30\n\nblock_keys\x18\x02 \x03(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"\xd8\x01\n\x0bLookupEntry\x12\x12\n\nblock_hash\x18\x01 \x01(\t\x12\r\n\x05\x66ound\x18\x02 \x01(\x08\x12\x16\n\x0esegment_offset\x18\x03 \x01(\x03\x12\x13\n\x0b\x62lock_bytes\x18\x04 \x01(\x03\x12\x10\n\x08mem_addr\x18\x05 \x01(\x04\x12\x0c\n\x04rkey\x18\x06 \x01(\r\x12\x12\n\nsource_crc\x18\x07 \x01(\r\x12\x14\n\x0csegment_path\x18\x08 \x01(\t\x12/\n\tblock_key\x18\t \x01(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"H\n\x14LookupBlocksResponse\x12\x30\n\x07\x65ntries\x18\x01 \x03(\x0b\x32\x1f.kvferry.storage.v1.LookupEntry\"~\n\x13\x43ompleteReadRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x11\n\tblock_ids\x18\x02 \x03(\t\x12\x0e\n\x06status\x18\x03 \x01(\t\x12\x30\n\nblock_keys\x18\x04 \x03(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"\x16\n\x14\x43ompleteReadResponse\"k\n\x10\x41\x62ortReadRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x11\n\tblock_ids\x18\x02 \x03(\t\x12\x30\n\nblock_keys\x18\x03 \x03(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"\x13\n\x11\x41\x62ortReadResponse\"h\n\x10SinkBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\x12/\n\tblock_key\x18\x03 \x01(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"\x13\n\x11SinkBlockResponse\"\xa7\x01\n\x11StoreBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\x12(\n\x04spec\x18\x03 \x01(\x0b\x32\x1a.kvferry.storage.v1.KVSpec\x12\x12\n\nblock_data\x18\x04 \x01(\x0c\x12/\n\tblock_key\x18\x05 \x01(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"3\n\x12StoreBlockResponse\x12\x0f\n\x07success\x18\x01 \x01(\x08\x12\x0c\n\x04\x61\x63ks\x18\x02 \x01(\x05\"i\n\x11\x46\x65tchBlockRequest\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nblock_hash\x18\x02 \x01(\t\x12/\n\tblock_key\x18\x03 \x01(\x0b\x32\x1c.kvferry.storage.v1.BlockKey\"5\n\x12\x46\x65tchBlockResponse\x12\x12\n\nblock_data\x18\x01 \x01(\x0c\x12\x0b\n\x03hit\x18\x02 \x01(\x08*X\n\nBlockLayer\x12\x1b\n\x17\x42LOCK_LAYER_UNSPECIFIED\x10\x00\x12\x15\n\x11\x42LOCK_LAYER_LOCAL\x10\x01\x12\x16\n\x12\x42LOCK_LAYER_REMOTE\x10\x02\x32\xee\x05\n\nBlockStore\x12U\n\x08PutBlock\x12#.kvferry.storage.v1.PutBlockRequest\x1a$.kvferry.storage.v1.PutBlockResponse\x12U\n\x08GetBlock\x12#.kvferry.storage.v1.GetBlockRequest\x1a$.kvferry.storage.v1.GetBlockResponse\x12\x61\n\x0cLookupBlocks\x12\'.kvferry.storage.v1.LookupBlocksRequest\x1a(.kvferry.storage.v1.LookupBlocksResponse\x12\x61\n\x0c\x43ompleteRead\x12\'.kvferry.storage.v1.CompleteReadRequest\x1a(.kvferry.storage.v1.CompleteReadResponse\x12X\n\tAbortRead\x12$.kvferry.storage.v1.AbortReadRequest\x1a%.kvferry.storage.v1.AbortReadResponse\x12X\n\tSinkBlock\x12$.kvferry.storage.v1.SinkBlockRequest\x1a%.kvferry.storage.v1.SinkBlockResponse\x12[\n\nStoreBlock\x12%.kvferry.storage.v1.StoreBlockRequest\x1a&.kvferry.storage.v1.StoreBlockResponse\x12[\n\nFetchBlock\x12%.kvferry.storage.v1.FetchBlockRequest\x1a&.kvferry.storage.v1.FetchBlockResponseB,Z*github.com/TheWor1d877/KVFerry/storage/apib\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,38 +32,50 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'storage_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'Z*github.com/TheWor1d877/KVFerry/storage/api'
-  _globals['_BLOCKLAYER']._serialized_start=1192
-  _globals['_BLOCKLAYER']._serialized_end=1280
+  _globals['_BLOCKLAYER']._serialized_start=2193
+  _globals['_BLOCKLAYER']._serialized_end=2281
   _globals['_KVSPEC']._serialized_start=37
   _globals['_KVSPEC']._serialized_end=136
-  _globals['_PUTBLOCKREQUEST']._serialized_start=139
-  _globals['_PUTBLOCKREQUEST']._serialized_end=287
-  _globals['_PUTBLOCKRESPONSE']._serialized_start=289
-  _globals['_PUTBLOCKRESPONSE']._serialized_end=350
-  _globals['_GETBLOCKREQUEST']._serialized_start=352
-  _globals['_GETBLOCKREQUEST']._serialized_end=431
-  _globals['_GETBLOCKRESPONSE']._serialized_start=433
-  _globals['_GETBLOCKRESPONSE']._serialized_end=523
-  _globals['_BLOCKENTRY']._serialized_start=525
-  _globals['_BLOCKENTRY']._serialized_end=641
-  _globals['_LOOKUPBLOCKSREQUEST']._serialized_start=643
-  _globals['_LOOKUPBLOCKSREQUEST']._serialized_end=686
-  _globals['_LOOKUPENTRY']._serialized_start=689
-  _globals['_LOOKUPENTRY']._serialized_end=856
-  _globals['_LOOKUPBLOCKSRESPONSE']._serialized_start=858
-  _globals['_LOOKUPBLOCKSRESPONSE']._serialized_end=930
-  _globals['_COMPLETEREADREQUEST']._serialized_start=932
-  _globals['_COMPLETEREADREQUEST']._serialized_end=1008
-  _globals['_COMPLETEREADRESPONSE']._serialized_start=1010
-  _globals['_COMPLETEREADRESPONSE']._serialized_end=1032
-  _globals['_ABORTREADREQUEST']._serialized_start=1034
-  _globals['_ABORTREADREQUEST']._serialized_end=1091
-  _globals['_ABORTREADRESPONSE']._serialized_start=1093
-  _globals['_ABORTREADRESPONSE']._serialized_end=1112
-  _globals['_SINKBLOCKREQUEST']._serialized_start=1114
-  _globals['_SINKBLOCKREQUEST']._serialized_end=1169
-  _globals['_SINKBLOCKRESPONSE']._serialized_start=1171
-  _globals['_SINKBLOCKRESPONSE']._serialized_end=1190
-  _globals['_BLOCKSTORE']._serialized_start=1283
-  _globals['_BLOCKSTORE']._serialized_end=1847
+  _globals['_SHARDID']._serialized_start=138
+  _globals['_SHARDID']._serialized_end=199
+  _globals['_BLOCKKEY']._serialized_start=202
+  _globals['_BLOCKKEY']._serialized_end=355
+  _globals['_PUTBLOCKREQUEST']._serialized_start=358
+  _globals['_PUTBLOCKREQUEST']._serialized_end=555
+  _globals['_PUTBLOCKRESPONSE']._serialized_start=557
+  _globals['_PUTBLOCKRESPONSE']._serialized_end=618
+  _globals['_GETBLOCKREQUEST']._serialized_start=621
+  _globals['_GETBLOCKREQUEST']._serialized_end=749
+  _globals['_GETBLOCKRESPONSE']._serialized_start=751
+  _globals['_GETBLOCKRESPONSE']._serialized_end=841
+  _globals['_BLOCKENTRY']._serialized_start=844
+  _globals['_BLOCKENTRY']._serialized_end=1009
+  _globals['_LOOKUPBLOCKSREQUEST']._serialized_start=1011
+  _globals['_LOOKUPBLOCKSREQUEST']._serialized_end=1104
+  _globals['_LOOKUPENTRY']._serialized_start=1107
+  _globals['_LOOKUPENTRY']._serialized_end=1323
+  _globals['_LOOKUPBLOCKSRESPONSE']._serialized_start=1325
+  _globals['_LOOKUPBLOCKSRESPONSE']._serialized_end=1397
+  _globals['_COMPLETEREADREQUEST']._serialized_start=1399
+  _globals['_COMPLETEREADREQUEST']._serialized_end=1525
+  _globals['_COMPLETEREADRESPONSE']._serialized_start=1527
+  _globals['_COMPLETEREADRESPONSE']._serialized_end=1549
+  _globals['_ABORTREADREQUEST']._serialized_start=1551
+  _globals['_ABORTREADREQUEST']._serialized_end=1658
+  _globals['_ABORTREADRESPONSE']._serialized_start=1660
+  _globals['_ABORTREADRESPONSE']._serialized_end=1679
+  _globals['_SINKBLOCKREQUEST']._serialized_start=1681
+  _globals['_SINKBLOCKREQUEST']._serialized_end=1785
+  _globals['_SINKBLOCKRESPONSE']._serialized_start=1787
+  _globals['_SINKBLOCKRESPONSE']._serialized_end=1806
+  _globals['_STOREBLOCKREQUEST']._serialized_start=1809
+  _globals['_STOREBLOCKREQUEST']._serialized_end=1976
+  _globals['_STOREBLOCKRESPONSE']._serialized_start=1978
+  _globals['_STOREBLOCKRESPONSE']._serialized_end=2029
+  _globals['_FETCHBLOCKREQUEST']._serialized_start=2031
+  _globals['_FETCHBLOCKREQUEST']._serialized_end=2136
+  _globals['_FETCHBLOCKRESPONSE']._serialized_start=2138
+  _globals['_FETCHBLOCKRESPONSE']._serialized_end=2191
+  _globals['_BLOCKSTORE']._serialized_start=2284
+  _globals['_BLOCKSTORE']._serialized_end=3034
 # @@protoc_insertion_point(module_scope)

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/retention"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 )
@@ -49,15 +50,16 @@ type Event struct {
 }
 
 // Instruction 是升温指令（D103、D65）：按来源节点拆条（D56），限速值随指令携带（D66）。
+// 块清单按三段键（布局，分片，块哈希）给出，与决策查询请求的块键同序同值。
 type Instruction struct {
 	SourceNode    string
-	BlockHashes   []string
+	Keys          []index.Key
 	RateLimitMbps int64
 }
 
-// RemoteBlock 是一个待升温的远端块：块哈希与远端块服务节点（D65）。
+// RemoteBlock 是一个待升温的远端块：三段键与远端块服务节点（D65）。
 type RemoteBlock struct {
-	Hash string
+	Key  index.Key
 	Node string
 }
 
@@ -241,7 +243,7 @@ func (d *Decider) Judge(in Input) []Instruction {
 		if !budget.TryTake(bytes) { // D82：预算用尽即停止搬运
 			break
 		}
-		ins = append(ins, Instruction{SourceNode: node, BlockHashes: byNode[node], RateLimitMbps: budgetMbps})
+		ins = append(ins, Instruction{SourceNode: node, Keys: byNode[node], RateLimitMbps: budgetMbps})
 		issued++
 		issuedBytes += bytes
 	}
@@ -361,11 +363,12 @@ func (d *Decider) emit(ev Event) {
 	}
 }
 
-// groupByNode 按来源节点归并待升温块（D56、D103）：组内保持前缀深度顺序。
-func groupByNode(blocks []RemoteBlock) map[string][]string {
-	m := make(map[string][]string)
+// groupByNode 按来源节点归并待升温块（D56、D103）：组内保持前缀深度顺序，
+// 块以三段键携带，同哈希不同布局或分片的块互不混排。
+func groupByNode(blocks []RemoteBlock) map[string][]index.Key {
+	m := make(map[string][]index.Key)
 	for _, b := range blocks {
-		m[b.Node] = append(m[b.Node], b.Hash)
+		m[b.Node] = append(m[b.Node], b.Key)
 	}
 	return m
 }

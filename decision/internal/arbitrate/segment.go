@@ -64,7 +64,7 @@ func (a *Arbiter) DecideSegments(in SegmentInput) []SegmentDecision {
 			InflightBytesPerMs: in.InflightBytesPerMs,
 		}
 		for _, b := range blocks {
-			sub.PrefixHashes = append(sub.PrefixHashes, b.Hash)
+			sub.PrefixKeys = append(sub.PrefixKeys, b.Key)
 		}
 		sub.Snapshot.InflightRatio = a.inflightRatio(sub, sub.Snapshot.InflightRatio)
 		retrieve, groups, _, ok := a.retrieveCost(sub, gearRatio(a.gearOf(sub.ReplicaID)))
@@ -112,7 +112,7 @@ func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool 
 				return false
 			}
 		}
-		if b.Hash == "" || len(b.Replicas) == 0 {
+		if b.Key.IsZero() || len(b.Replicas) == 0 {
 			return false
 		}
 	}

@@ -22,7 +22,7 @@ var (
 // entries 累计该节点已收条目数；fromWindow 区分窗口初始集合成员与重报加入的节点。
 type nodeShards struct {
 	total      int64
-	shards     map[int64]map[string]Record
+	shards     map[int64]map[Key]Record
 	entries    int64
 	fromWindow bool
 }
@@ -57,7 +57,7 @@ func (rb *Rebuild) Enqueue(node string) {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	if _, ok := rb.nodes[node]; !ok {
-		rb.nodes[node] = &nodeShards{shards: make(map[int64]map[string]Record)}
+		rb.nodes[node] = &nodeShards{shards: make(map[int64]map[Key]Record)}
 	}
 }
 
@@ -77,7 +77,7 @@ func StartRebuild(ix *Index, nodes []string, logs ...*telemetry.Logger) *Rebuild
 		log:         log,
 	}
 	for _, node := range nodes {
-		rb.nodes[node] = &nodeShards{shards: make(map[int64]map[string]Record), fromWindow: true}
+		rb.nodes[node] = &nodeShards{shards: make(map[int64]map[Key]Record), fromWindow: true}
 	}
 	log.Info("rebuild started", telemetry.Fields{
 		NodeID: "decision",
@@ -91,7 +91,7 @@ func StartRebuild(ix *Index, nodes []string, logs ...*telemetry.Logger) *Rebuild
 // Shard 接收某节点某片（D49）：片数据按片暂存，节点全部片收齐后整体替换该节点登记；
 // 全部登记节点的最后一片处理完才关闭重建窗口，部分节点先就绪不提前开闸（R32）。
 // 分片接收打点记录 node_id、分片序号、条目数与耗时；最后一片关窗时打重建完成打点。
-func (rb *Rebuild) Shard(node string, shardIndex, shardTotal int64, records map[string]Record) error {
+func (rb *Rebuild) Shard(node string, shardIndex, shardTotal int64, records map[Key]Record) error {
 	received := time.Now()
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
@@ -124,10 +124,10 @@ func (rb *Rebuild) Shard(node string, shardIndex, shardTotal int64, records map[
 	if int64(len(ns.shards)) < ns.total {
 		return nil
 	}
-	merged := make(map[string]Record)
+	merged := make(map[Key]Record)
 	for _, shard := range ns.shards {
-		for hash, r := range shard {
-			merged[hash] = r
+		for key, r := range shard {
+			merged[key] = r
 		}
 	}
 	rb.ix.Replace(node, merged)
