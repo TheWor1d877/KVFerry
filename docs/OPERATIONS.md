@@ -1,6 +1,6 @@
 # 服务端启动与存储块操作
 
-KVFerry 服务端无客户端 CLI。三个服务端组件读一份 YAML 配置或一组环境变量，部署清单在 `deploy/`。本文覆盖服务端启动参数、存储块操作命令与实验夹具做法：服务端启动按组件列 flag 与配置键；存储块操作经 `kvferry-storagectl` 与管理面完成，覆盖导出、导入、复制、删除、强制下沉、分层定位与环参数；实验夹具按序号到哈希建块、按 mask 删块、按需 sink、再用 where 确认。
+KVFerry 服务端无客户端 CLI。三个服务端组件读一份 YAML 配置或一组环境变量，部署清单在 `deploy/`。本文覆盖服务端启动参数、存储块操作命令与实验夹具做法：服务端启动按组件列 flag 与配置键；存储块操作经 `kvferry-storagectl` 与管理面完成，覆盖导出、导入、复制、删除、强制下沉、分层定位与环参数；实验夹具按序号到三段键建块、按 mask 删块、按需 sink、再用 where 确认。
 
 | 组件 | 二进制 | 默认监听 | 部署形态 | 配置载体 |
 |---|---|---|---|---|
@@ -112,45 +112,49 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 
 管理面复用 `--admin-listen` 的 HTTP 服务，`auth_required` 取 `true` 时校验 `Authorization: Bearer`，token 须在 `auth_tokens` 或 `auth_tokens_file` 白名单内。远端角色同样开放管理面，块操作对两种角色都可用。
 
+块标识一律用三段键规范形态 `layout-pp.dcp.tp-hash`：`layout` 为 16 位小写十六进制布局指纹，三个分片号为十进制无前置零，`hash` 为 64 位小写十六进制块哈希。路径段与查询参数都只认这个形态，缺段、大写或长度不符回 400，不做归一化也不回退裸哈希（D312）。
+
 | 接口 | 作用 |
 |---|---|
-| `GET /admin/blocks` | 列出块哈希、段序号与块字节，支持 prefix、after、limit |
-| `GET /admin/blocks/{hash}/bytes` | 导出原始块字节，不存在回 404 |
-| `PUT /admin/blocks/{hash}` | 按调用方给出的块哈希写入原始块字节 |
-| `DELETE /admin/blocks/{hash}` | 删除单个块，重复删除回 deleted=false |
-| `POST /admin/sink?block_hash=` | 强制走本地到入口的下沉路径，远端角色回 409；202 表示请求已受理，完成结果看 `where` 与存储日志 |
+| `GET /admin/blocks` | 列出块，逐项回 block_key、layout_id、三个分片号、段序号与块字节；支持 layout_id、pp_rank、dcp_rank、tp_rank、prefix、after、limit 过滤 |
+| `GET /admin/blocks/{block_key}/bytes` | 导出原始块字节，不存在回 404，键不成三段回 400 |
+| `PUT /admin/blocks/{block_key}` | 按调用方给出的三段键写入原始块字节 |
+| `DELETE /admin/blocks/{block_key}` | 删除单个块并清读缓存，重复删除回 deleted=false |
+| `POST /admin/sink?block_key=` | 强制走本地到入口的下沉路径，远端角色回 409；202 表示请求已受理，完成结果看 `where` 与存储日志 |
 | `GET /admin/ring` | 返回 role、members、replication_factor、min_ack、remote_entry_count |
 | `GET /admin/stats` | 容量、水位、块数、进程内计数、驱逐分桶与迁移统计 |
-| `GET /admin/verify?block_hash=` | 逐块校验，status 取 ok、crc_mismatch、missing |
+| `GET /admin/verify?block_key=` | 逐块校验，status 取 ok、crc_mismatch、missing |
 | `GET /admin/config` | 配置键的生效值与来源，返回 `{"entries":[{"key","value","layer","source"}...]}` |
 | `POST /admin/reset` | 清回空态，实验装置复位用 |
 
-命令行 `kvferry-storagectl` 覆盖同一组操作：
+段头按版本 2 落布局指纹与三个分片号，版本 1 的段文件按 `ErrBadVersion` 拒绝读取。键空间升级后旧块不可读，升级前须清空各存储节点的 `data_dir` 与 pin 清单，不做迁移也不保留双读。
+
+命令行 `kvferry-storagectl` 覆盖同一组操作，块参数一律填三段键规范形态：
 
 | 命令 | 用法 |
 |---|---|
-| `list` | `--addr <地址> [--prefix <前缀>] [--after <游标>] [--limit <条数>]` |
-| `get` | `--addr <地址> --hash <块哈希> --out <文件>` |
-| `put` | `--addr <地址> --hash <块哈希> --file <文件>` |
-| `copy` | `--from <源地址> --to <目标地址> --hash <块哈希>` |
-| `delete` | `--addr <地址> (--hash <哈希> ... \| --block <哈希> ... \| --hash-file <文件> \| <哈希> ...)` |
-| `sink` | `--addr <地址> --hash <块哈希> [--hash <块哈希> ...]` |
-| `where` | `--hash <块哈希> --addr <地址> [--addr <地址> ...]` |
+| `list` | `--addr <地址> [--layout-id <布局>] [--pp-rank <号>] [--dcp-rank <号>] [--tp-rank <号>] [--prefix <前缀>] [--after <游标>] [--limit <条数>]` |
+| `get` | `--addr <地址> --hash <三段键> --out <文件>` |
+| `put` | `--addr <地址> --hash <三段键> --file <文件>` |
+| `copy` | `--from <源地址> --to <目标地址> --hash <三段键>` |
+| `delete` | `--addr <地址> (--hash <三段键> ... \| --block <三段键> ... \| --hash-file <文件> \| <三段键> ...)` |
+| `sink` | `--addr <地址> --hash <三段键> [--hash <三段键> ...]` |
+| `where` | `--hash <三段键> --addr <地址> [--addr <地址> ...]` |
 | `stats` | `--addr <地址>` |
-| `verify` | `--addr <地址> --block <块哈希>` |
+| `verify` | `--addr <地址> --block <三段键>` |
 | `ring` | `--addr <地址>` |
 
 公共参数 `--token` 附 Bearer 令牌，`--ca` 用 HTTPS 并校验服务端证书。成功退出 0，远端或 HTTP 错误退出 1，参数错误退出 2。
 
 ### 实验夹具做法
 
-1. 用真实请求按块边界递增建块，实验脚本维护序号到块哈希的映射表。
-2. 按 mask 删块：脚本按 mask 取需置零的序号集合，查表得到哈希，逐个执行 `delete`。
+1. 用真实请求按块边界递增建块，实验脚本维护序号到三段键的映射表。
+2. 按 mask 删块：脚本按 mask 取需置零的序号集合，查表得到三段键，逐个执行 `delete`。
 3. 对需要位于远端的块执行 `sink`，仅本地角色可执行；远端角色返回 409。
 4. 用 `where` 对本地与全部远端地址逐个查询，确认块所在层与节点。
 5. 跑请求，比对命中位图与段日志。
 
-存储不引入序号概念，序号到哈希的映射只存在实验脚本里。
+存储不引入序号概念，序号到三段键的映射只存在实验脚本里。
 
 ## kvferry-decision
 
