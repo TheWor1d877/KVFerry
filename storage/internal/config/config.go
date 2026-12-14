@@ -280,8 +280,9 @@ func defaults() Config {
 		// 段 pin 超期宽限缺省 30s（D254），零与负值在校验处拒绝。
 		PinGracePeriod: DefaultPinGracePeriod,
 		TransferPath:   "tcp",
-		// 数据通道缺省监听与 gRPC 的 :9100 相邻，双实例各自改端口不冲突。
-		TransferListen: ":9101",
+		// 数据通道监听缺省留空，按 gRPC 监听端口加一推导（D60）：连接器按
+		// storage_addr 的端口加一推数据面地址，两者必须相邻。显式配置优先。
+		TransferListen: "",
 		RateLimitMbps:  0,
 		// RDMA 暂存缺省占读缓存一半，到达上限时延迟回地址（D182）。
 		RDMAStagingPinPct: DefaultRDMAStagingPinPct,
@@ -676,7 +677,32 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 		return Config{}, nil, fmt.Errorf("auth_required requires at least one entry in auth_tokens or auth_tokens_file")
 	}
 
+	// 数据通道监听未显式配置时按 gRPC 监听端口加一推导（D60）：连接器不读本
+	// 配置，按 storage_addr 端口加一推数据面地址，写死缺省端口在换端口时必然
+	// 对不上，表现为取回连接被拒。
+	if cfg.TransferListen == "" {
+		derived, err := deriveTransferListen(cfg.Listen)
+		if err != nil {
+			return Config{}, nil, err
+		}
+		cfg.TransferListen = derived
+	}
+
 	return cfg, resolvedEntries(cfg, path, present, overrideHit), nil
+}
+
+// deriveTransferListen 按 gRPC 监听地址推出数据通道监听：同主机、端口加一。
+// 端口越界或地址不含端口时报错，不做猜测。
+func deriveTransferListen(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", fmt.Errorf("listen %q cannot derive transfer_listen, set transfer_listen explicitly: %w", listen, err)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n <= 0 || n >= 65535 {
+		return "", fmt.Errorf("listen port %q cannot derive transfer_listen, set transfer_listen explicitly", port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(n+1)), nil
 }
 
 // overrideKeys 是 --set 覆盖白名单的全集，键名与 YAML 键一致，按字母序排列；

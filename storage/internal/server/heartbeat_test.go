@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
@@ -81,7 +82,7 @@ func hbEntries(n int) []manifest.Entry {
 	entries := make([]manifest.Entry, n)
 	for i := range entries {
 		entries[i] = manifest.Entry{
-			BlockHash:  "hash",
+			BlockHash:  blocktest.Key("hash"),
 			SegmentSeq: int64(i),
 			Layer:      api.BlockLayer_BLOCK_LAYER_LOCAL,
 			Offset:     int64(100 + i),
@@ -116,7 +117,8 @@ func TestHeartbeatRequestFields(t *testing.T) {
 		t.Fatalf("entries = %d, want 2", len(req.GetEntries()))
 	}
 	e := req.GetEntries()[0]
-	if e.GetBlockHash() != "hash" || e.GetLayer() != api.BlockLayer_BLOCK_LAYER_LOCAL || e.GetOffset() != 100 || e.GetBlockBytes() != 64 {
+	if e.GetBlockKey() == nil || blocktest.Canonical(e.GetBlockKey()) != blocktest.Key("hash") ||
+		e.GetLayer() != api.BlockLayer_BLOCK_LAYER_LOCAL || e.GetOffset() != 100 || e.GetBlockBytes() != 64 {
 		t.Fatalf("entry = %+v", e)
 	}
 }
@@ -155,8 +157,8 @@ func TestHeartbeatSharding(t *testing.T) {
 // TestHeartbeatPinChanges 覆盖响应 pin 变更下发消费回调（D41、R25）。
 func TestHeartbeatPinChanges(t *testing.T) {
 	f := &fakeReporter{pins: []*api.PinChange{
-		{BlockHash: "hash-a", Pinned: true, PinTtlS: 60},
-		{BlockHash: "hash-b", Pinned: false},
+		{BlockKey: blocktest.Obj("hash-a").ToProto(), Pinned: true, PinTtlS: 60},
+		{BlockKey: blocktest.Obj("hash-b").ToProto(), Pinned: false},
 	}}
 	var got []*api.PinChange
 	h := NewHeartbeat(HeartbeatDeps{
@@ -171,10 +173,10 @@ func TestHeartbeatPinChanges(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("consumed %d pin changes, want 2", len(got))
 	}
-	if got[0].GetBlockHash() != "hash-a" || !got[0].GetPinned() || got[0].GetPinTtlS() != 60 {
+	if blocktest.Canonical(got[0].GetBlockKey()) != blocktest.Key("hash-a") || !got[0].GetPinned() || got[0].GetPinTtlS() != 60 {
 		t.Errorf("pin change 0 = %+v", got[0])
 	}
-	if got[1].GetBlockHash() != "hash-b" || got[1].GetPinned() {
+	if blocktest.Canonical(got[1].GetBlockKey()) != blocktest.Key("hash-b") || got[1].GetPinned() {
 		t.Errorf("pin change 1 = %+v", got[1])
 	}
 }

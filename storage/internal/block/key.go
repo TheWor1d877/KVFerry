@@ -123,8 +123,8 @@ func KeyFromProto(bk *api.BlockKey) (Key, error) {
 	return k, nil
 }
 
-// ToProto 把内部三段键转回 proto BlockKey，供出站请求与上报并行携带
-// （三段键与旧裸哈希同发，旧字段只作过渡期兼容观察）。
+// ToProto 把内部三段键转回 proto BlockKey，供出站请求与上报携带（D312）：
+// 协议里的块标识只有这一个字段。
 func (k Key) ToProto() *api.BlockKey {
 	return &api.BlockKey{
 		LayoutId:  &k.LayoutID,

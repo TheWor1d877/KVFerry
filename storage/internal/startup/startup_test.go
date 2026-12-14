@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
@@ -85,10 +86,10 @@ func TestSpecMatchPreservesBlocks(t *testing.T) {
 	if verdict != VerdictFresh {
 		t.Fatalf("first verdict = %v, want fresh", verdict)
 	}
-	if _, _, err := store.Put("hash-a", blockData("hash-a")); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-a"), blockData(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("put hash-a: %v", err)
 	}
-	if _, _, err := store.Put("hash-b", blockData("hash-b")); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-b"), blockData(blocktest.Key("hash-b"))); err != nil {
 		t.Fatalf("put hash-b: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -106,7 +107,7 @@ func TestSpecMatchPreservesBlocks(t *testing.T) {
 	if reopened.UsedSegments() != 2 {
 		t.Errorf("used segments = %d, want 2", reopened.UsedSegments())
 	}
-	for _, hash := range []string{"hash-a", "hash-b"} {
+	for _, hash := range []string{blocktest.Key("hash-a"), blocktest.Key("hash-b")} {
 		data, _, err := reopened.Get(hash)
 		if err != nil {
 			t.Fatalf("get %s: %v", hash, err)
@@ -124,7 +125,7 @@ func TestFileHeaderCorruptRebuilds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first open: %v", err)
 	}
-	if _, _, err := store.Put("hash-a", blockData("hash-a")); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-a"), blockData(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("put hash-a: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -146,7 +147,7 @@ func TestFileHeaderCorruptRebuilds(t *testing.T) {
 	if rebuilt.UsedSegments() != 0 {
 		t.Errorf("used segments after rebuild = %d, want 0", rebuilt.UsedSegments())
 	}
-	if _, _, err := rebuilt.Get("hash-a"); !errors.Is(err, segment.ErrNotFound) {
+	if _, _, err := rebuilt.Get(blocktest.Key("hash-a")); !errors.Is(err, segment.ErrNotFound) {
 		t.Errorf("get after rebuild err = %v, want ErrNotFound", err)
 	}
 }
@@ -158,7 +159,7 @@ func TestSpecMismatchRebuilds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first open: %v", err)
 	}
-	if _, _, err := store.Put("hash-a", blockData("hash-a")); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-a"), blockData(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("put hash-a: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -179,7 +180,7 @@ func TestSpecMismatchRebuilds(t *testing.T) {
 	if rebuilt.UsedSegments() != 0 {
 		t.Errorf("used segments after rebuild = %d, want 0", rebuilt.UsedSegments())
 	}
-	if _, _, err := rebuilt.Get("hash-a"); !errors.Is(err, segment.ErrNotFound) {
+	if _, _, err := rebuilt.Get(blocktest.Key("hash-a")); !errors.Is(err, segment.ErrNotFound) {
 		t.Errorf("get after rebuild err = %v, want ErrNotFound", err)
 	}
 }
@@ -191,7 +192,7 @@ func TestRebuildRequestsFullRereport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first open: %v", err)
 	}
-	if _, _, err := store.Put("hash-a", blockData("hash-a")); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-a"), blockData(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("put hash-a: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -236,7 +237,7 @@ func TestStartupLogging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fresh open: %v", err)
 	}
-	if _, _, err := store.Put("hash-a", blockData("hash-a")); err != nil {
+	if _, _, err := store.Put(blocktest.Key("hash-a"), blockData(blocktest.Key("hash-a"))); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	if err := store.Close(); err != nil {

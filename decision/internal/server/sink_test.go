@@ -101,8 +101,8 @@ func TestSinkDispatcherRoutesHashesByNode(t *testing.T) {
 			t.Fatalf("node %s requests = %d, want 2", node, len(got))
 		}
 		for i, want := range []string{testHash("hash-a"), testHash("hash-b")} {
-			if got[i].GetBlockHash() != want {
-				t.Errorf("node %s request[%d] hash = %s, want %s", node, i, got[i].GetBlockHash(), want)
+			if got[i].GetBlockKey().GetBlockHash() != want {
+				t.Errorf("node %s request[%d] hash = %s, want %s", node, i, got[i].GetBlockKey().GetBlockHash(), want)
 			}
 			if got[i].GetNodeId() != "decision-self" {
 				t.Errorf("node %s request[%d] node_id = %s, want decision-self", node, i, got[i].GetNodeId())
@@ -216,8 +216,8 @@ func TestQueryRetentionDispatchesSinkRemote(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
-		Session:     "sess-q",
-		BlockHashes: []string{"hash-keep", "hash-sink", "hash-drop"}, BlockKeys: keysFor([]string{"hash-keep", "hash-sink", "hash-drop"}),
+		Session:   "sess-q",
+		BlockKeys: keysFor([]string{"hash-keep", "hash-sink", "hash-drop"}),
 	})
 	if err != nil {
 		t.Fatalf("retention query: %v", err)
@@ -234,13 +234,13 @@ func TestQueryRetentionDispatchesSinkRemote(t *testing.T) {
 		{"hash-drop", api.RetentionAction_RETENTION_ACTION_DROP},
 	} {
 		d := resp.GetDirectives()[i]
-		if d.GetBlockHash() != testHash(want.hash) || d.GetAction() != want.action {
-			t.Errorf("directive[%d] = %s/%v, want %s/%v", i, d.GetBlockHash(), d.GetAction(), want.hash, want.action)
+		if d.GetBlockKey().GetBlockHash() != testHash(want.hash) || d.GetAction() != want.action {
+			t.Errorf("directive[%d] = %s/%v, want %s/%v", i, d.GetBlockKey().GetBlockHash(), d.GetAction(), want.hash, want.action)
 		}
 	}
 	got := waitForArrivals(t, stub, 1)
-	if got[0].GetBlockHash() != testHash("hash-sink") {
-		t.Errorf("dispatched hash = %s, want hash-sink only", got[0].GetBlockHash())
+	if got[0].GetBlockKey().GetBlockHash() != testHash("hash-sink") {
+		t.Errorf("dispatched hash = %s, want hash-sink only", got[0].GetBlockKey().GetBlockHash())
 	}
 	if got[0].GetNodeId() != "decision-self" {
 		t.Errorf("dispatched node_id = %s, want decision-self", got[0].GetNodeId())
@@ -269,8 +269,8 @@ func TestQueryRetentionDispatchFailureNotBlockResponse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
-		Session:     "sess-q",
-		BlockHashes: []string{"hash-keep", "hash-sink"}, BlockKeys: keysFor([]string{"hash-keep", "hash-sink"}),
+		Session:   "sess-q",
+		BlockKeys: keysFor([]string{"hash-keep", "hash-sink"}),
 	})
 	if err != nil {
 		t.Fatalf("retention query must not fail on dispatch error: %v", err)

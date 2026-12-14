@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/TheWor1d877/KVFerry/decision/api"
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/record"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
@@ -87,6 +88,13 @@ func (s stubOverhead) LookupBaselineMs() (float64, bool) {
 }
 func (s stubOverhead) RPCBaselineMs() (float64, bool) { return s.rpcBaseMs, s.hasBase }
 
+// testBlockKey 造合法三段键（D312），块哈希取标签重复铺满 64 位小写十六进制。
+func testBlockKey(label string) *storageapi.BlockKey {
+	const hashHexLen = 64
+	h := strings.Repeat(label, hashHexLen/len(label)+1)[:hashHexLen]
+	return index.Key{LayoutID: "0123456789abcdef", BlockHash: h}.ToBlockKey()
+}
+
 // retrieveResponse 造一条取回动作的仲裁输出（D68）。
 func retrieveResponse() *api.DecisionQueryResponse {
 	return &api.DecisionQueryResponse{
@@ -94,7 +102,7 @@ func retrieveResponse() *api.DecisionQueryResponse {
 		LayerBlocks: []*api.LayerBlocks{{
 			Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL,
 			Blocks: []*api.BlockEntry{
-				{BlockHash: "hash-a", DeadlineMs: 5000, NodeId: "node-1"},
+				{BlockKey: testBlockKey("hash-a"), DeadlineMs: 5000, NodeId: "node-1"},
 			},
 		}},
 	}

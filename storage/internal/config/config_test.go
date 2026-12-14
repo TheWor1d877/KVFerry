@@ -171,6 +171,26 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
+// TestTransferListenDerivedFromListen 覆盖数据通道监听（D60）：未显式配置时
+// 按 gRPC 监听端口加一推导，连接器按 storage_addr 端口加一推数据面地址才能对上。
+func TestTransferListenDerivedFromListen(t *testing.T) {
+	cfg, _, err := Load(writeConfig(t, fullRequired+"\nlisten: 127.0.0.1:19100\n"), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TransferListen != "127.0.0.1:19101" {
+		t.Errorf("transfer_listen = %q, want 127.0.0.1:19101", cfg.TransferListen)
+	}
+
+	cfg, _, err = Load(writeConfig(t, fullRequired+"\nlisten: 127.0.0.1:19100\ntransfer_listen: 127.0.0.1:20101\n"), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TransferListen != "127.0.0.1:20101" {
+		t.Errorf("显式 transfer_listen 被覆盖成 %q", cfg.TransferListen)
+	}
+}
+
 // TestBlockTTLSExplicitAndInvalid 覆盖 block_ttl_s（D278）：显式正值生效，
 // 负值在 Load 阶段按键名报错。
 func TestBlockTTLSExplicitAndInvalid(t *testing.T) {

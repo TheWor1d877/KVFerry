@@ -36,6 +36,7 @@ from kvferry_connector.buffer import PinnedPool
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.conn import connect, send_auth, send_frame
 from kvferry_connector.frame import FRAME_REQUEST, Frame
+from kvferry_connector.layout import BlockKeyScope
 from kvferry_connector.lookup import GrpcLookupClient
 from kvferry_connector.rdma import (
     LANDING_HOST,
@@ -62,6 +63,9 @@ AUTH_REQUIRED = os.environ.get("KVFERRY_DEMO_AUTH_REQUIRED", "1").lower() not in
     "0",
     "false",
 )
+# 三段键布局与分片（D312）：演练里的实例与客户端共用同一布局指纹与分片，
+# 预置块、查块、取块与两个客户端按它展开块键。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 0))
 
 
 def _block_payload(block_bytes: int, seq: int) -> bytes:
@@ -124,7 +128,10 @@ def _put_block(channel, spec, block_hash: str, data: bytes, node_id: str) -> Non
     )
     stub(
         storage_pb2.PutBlockRequest(
-            node_id=node_id, block_hash=block_hash, spec=spec, block_data=data
+            node_id=node_id,
+            spec=spec,
+            block_data=data,
+            block_key=SCOPE.key(block_hash).to_proto(),
         ),
         timeout=GRPC_TIMEOUT_S,
         metadata=AUTH_METADATA,
@@ -139,12 +146,13 @@ def _lookup_blocks(channel, hashes: list[str]):
         storage_pb2.LookupBlocksResponse,
     )
     resp = stub(
-        storage_pb2.LookupBlocksRequest(block_hashes=hashes),
+        storage_pb2.LookupBlocksRequest(block_keys=SCOPE.protos(hashes)),
         timeout=GRPC_TIMEOUT_S,
         metadata=AUTH_METADATA,
     )
     return [
-        (e.block_hash, e.found, e.segment_offset, e.block_bytes) for e in resp.entries
+        (e.block_key.block_hash, e.found, e.segment_offset, e.block_bytes)
+        for e in resp.entries
     ]
 
 
@@ -689,7 +697,10 @@ def _get_block(channel, spec, block_hash: str) -> bytes:
         channel, "GetBlock", storage_pb2.GetBlockRequest, storage_pb2.GetBlockResponse
     )
     resp = stub(
-        storage_pb2.GetBlockRequest(block_hash=block_hash, spec=spec),
+        storage_pb2.GetBlockRequest(
+            spec=spec,
+            block_key=SCOPE.key(block_hash).to_proto(),
+        ),
         timeout=GRPC_TIMEOUT_S,
         metadata=AUTH_METADATA,
     )
@@ -746,7 +757,10 @@ def _run_rdma_round(handle, channel, request_id: str, count: int) -> dict:
     hashes = _seed_blocks(handle, channel, count)
     ledger = _AddrLedger(
         GrpcLookupClient(
-            channel, timeout_ms=GRPC_TIMEOUT_S * 1000, metadata=AUTH_METADATA
+            channel,
+            timeout_ms=GRPC_TIMEOUT_S * 1000,
+            metadata=AUTH_METADATA,
+            scope=SCOPE,
         )
     )
     spec = storage_pb2.KVSpec(
@@ -777,6 +791,7 @@ def _run_rdma_round(handle, channel, request_id: str, count: int) -> dict:
             handle.grpc_addr,
             timeout_ms=2000,
             cfg=TransferConfig(storage_token=AUTH_TOKEN),
+            scope=SCOPE,
         ),
         on_request_done=done_events.append,
     )

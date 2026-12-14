@@ -114,12 +114,20 @@ func (s *Server) rejectFields(hash string, bytes int64, reason string, traceID s
 	}
 }
 
+// resolveKey 解析请求携带的三段键（D312）：block_key 缺失、任一段缺失、布局指纹
+// 或块哈希格式不符直接回错误，调用点按 InvalidArgument 拒绝。块标识只有这一条
+// 来源，不读其他字段、不做裸哈希兜底。
+func resolveKey(bk *api.BlockKey) (block.Key, error) {
+	return block.KeyFromProto(bk)
+}
+
 // PutBlock 写入一个满块：入口三项校验（口径一致、字节超限、节点就绪）后走段层完整路径（D40、D46）。
+// 键以 block_key 为准（D312），缺段或格式非法按 InvalidArgument 拒绝，不读其他字段。
 // 请求带 pin 时块写入完成后把键写进 pin 表并落盘，pin 添加失败只记日志，
 // 不改变写入成功的事实与响应（R34）。水位驱逐由段层 Put 内部触发（D42）。
 // 入口生成请求级 trace_id，完成与拒收打点同源（D47）。
 func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.PutBlockResponse, error) {
-	hash := req.GetBlockHash()
+	hash := req.GetBlockKey().GetBlockHash()
 	data := req.GetBlockData()
 	traceID := telemetry.NewTraceID("put", hash, time.Now().String())
 
@@ -129,7 +137,15 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 		return nil, status.Error(codes.Unavailable, block.ErrNotReady.Error())
 	}
 
-	err := block.ValidatePut(hash, data, specFromProto(req.GetSpec()), s.deps.NodeSpec, s.deps.MaxMessageBytes, func(bh string) {
+	key, err := resolveKey(req.GetBlockKey())
+	if err != nil {
+		s.log.Warn("putblock rejected", s.rejectFields(hash, int64(len(data)), err.Error(), traceID))
+		s.deps.Metrics.IncPut("rejected")
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	hash = key.Canonical()
+
+	err = block.ValidatePut(hash, data, specFromProto(req.GetSpec()), s.deps.NodeSpec, s.deps.MaxMessageBytes, func(bh string) {
 		if s.deps.Emit != nil {
 			s.deps.Emit(segment.Event{
 				Kind:      "oversized",
@@ -191,12 +207,12 @@ func (s *Server) PutBlock(ctx context.Context, req *api.PutBlockRequest) (*api.P
 	return &api.PutBlockResponse{SegmentSeq: seq, IsNewWrite: isNew}, nil
 }
 
-// GetBlock 按块哈希读回块字节；先查读缓存，未命中走段层，读回后进读缓存（D40、D52）。
+// GetBlock 按三段键读回块字节；先查读缓存，未命中走段层，读回后进读缓存（D40、D52、D312）。
 // 响应 bytes 字段承载块字节，file_descriptor 与 registered_memory 预留恒为零（D52、R30）。
 // 入口生成请求级 trace_id，返回与失败打点同源（D47）。
 func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.GetBlockResponse, error) {
 	start := time.Now()
-	hash := req.GetBlockHash()
+	hash := req.GetBlockKey().GetBlockHash()
 	traceID := telemetry.NewTraceID("get", hash, time.Now().String())
 
 	if !s.ready() {
@@ -211,6 +227,21 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 		s.deps.Metrics.IncGet("failed")
 		return nil, status.Error(codes.Unavailable, block.ErrNotReady.Error())
 	}
+
+	key, err := resolveKey(req.GetBlockKey())
+	if err != nil {
+		s.log.Warn("getblock failed", telemetry.Fields{
+			TraceID:    traceID,
+			NodeID:     s.deps.NodeID,
+			BlockHash:  hash,
+			Result:     "failed",
+			Reason:     err.Error(),
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+		s.deps.Metrics.IncGet("failed")
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	hash = key.Canonical()
 
 	if !specFromProto(req.GetSpec()).Equal(s.deps.NodeSpec) {
 		err := fmt.Errorf("%w: getblock request spec differs from node spec", spec.ErrSpecMismatch)
@@ -318,37 +349,64 @@ func (s *Server) GetBlock(ctx context.Context, req *api.GetBlockRequest) (*api.G
 	return &api.GetBlockResponse{BlockData: data, FileDescriptor: 0, RegisteredMemory: 0}, nil
 }
 
-// SinkBlock 触发节点侧下沉流程（D76）：入口把请求携带的块哈希交给下沉编排（D50），
+// SinkBlock 触发节点侧下沉流程（D76）：入口以三段键为准解析后交给下沉编排（D50、D312），
 // 同步执行完成后按受理完成返回；本地无该块或下沉失败不回传错误，结果经既有事件
 // 链路上报（D47、D51）。编排未接线时同样按受理完成返回（D42）。
 func (s *Server) SinkBlock(ctx context.Context, req *api.SinkBlockRequest) (*api.SinkBlockResponse, error) {
 	start := time.Now()
-	hash := req.GetBlockHash()
+	hash := req.GetBlockKey().GetBlockHash()
 	traceID := telemetry.NewTraceID("sink", hash, time.Now().String())
 
+	key, err := resolveKey(req.GetBlockKey())
+	if err != nil {
+		s.log.Warn("sinkblock rejected", telemetry.Fields{
+			TraceID:    traceID,
+			NodeID:     s.deps.NodeID,
+			BlockHash:  hash,
+			Result:     "rejected",
+			Reason:     err.Error(),
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
 	if s.deps.Sink != nil {
-		s.deps.Sink(hash)
+		s.deps.Sink(key.Canonical())
 	}
 
 	s.log.Info("sinkblock accepted", telemetry.Fields{
 		TraceID:    traceID,
 		NodeID:     s.deps.NodeID,
-		BlockHash:  hash,
+		BlockHash:  key.Canonical(),
 		Result:     "accepted",
 		DurationMs: time.Since(start).Milliseconds(),
 	})
 	return &api.SinkBlockResponse{}, nil
 }
 
-// StoreBlock 是远端角色的入口写（D281）：按环取副本目标并行 PutBlock，成功数
-// 不小于 min_ack 时回成功并带 acks；不足时回 success=false 与已确认数，由本地
-// 保留块，不回传错误。
+// StoreBlock 是远端角色的入口写（D281）：键以三段键为准（D312），按环取副本目标并行
+// 写入，成功数不小于 min_ack 时回成功并带 acks；不足时回 success=false 与已确认数，
+// 由本地保留块，不回传错误。
 func (s *Server) StoreBlock(ctx context.Context, req *api.StoreBlockRequest) (*api.StoreBlockResponse, error) {
 	start := time.Now()
-	hash := req.GetBlockHash()
+	hash := req.GetBlockKey().GetBlockHash()
 	if s.deps.Entry == nil {
 		return &api.StoreBlockResponse{Success: false}, nil
 	}
+	key, err := resolveKey(req.GetBlockKey())
+	if err != nil {
+		s.log.Warn("storeblock rejected", telemetry.Fields{
+			TraceID:    telemetry.NewTraceID("store", hash, time.Now().String()),
+			NodeID:     s.deps.NodeID,
+			BlockHash:  hash,
+			Result:     "rejected",
+			Reason:     err.Error(),
+			Layer:      "remote",
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	hash = key.Canonical()
 	acks, err := s.deps.Entry.PlaceBlock(ctx, hash, req.GetBlockData())
 	if err != nil {
 		s.log.Warn("storeblock failed", telemetry.Fields{
@@ -375,13 +433,17 @@ func (s *Server) StoreBlock(ctx context.Context, req *api.StoreBlockRequest) (*a
 	return &api.StoreBlockResponse{Success: true, Acks: int32(acks)}, nil
 }
 
-// FetchBlock 是远端角色的入口读（D281）：先查环第一目标，未命中向其余成员逐个
-// 回退，首个命中即返回；全部未命中回 hit=false。
+// FetchBlock 是远端角色的入口读（D281、D312）：键以三段键为准，先查环第一目标，
+// 未命中向其余成员逐个回退，首个命中即返回；全部未命中回 hit=false。
 func (s *Server) FetchBlock(ctx context.Context, req *api.FetchBlockRequest) (*api.FetchBlockResponse, error) {
 	if s.deps.Entry == nil {
 		return &api.FetchBlockResponse{Hit: false}, nil
 	}
-	data, hit := s.deps.Entry.FetchRing(ctx, req.GetBlockHash())
+	key, err := resolveKey(req.GetBlockKey())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	data, hit := s.deps.Entry.FetchRing(ctx, key.Canonical())
 	if !hit {
 		return &api.FetchBlockResponse{Hit: false}, nil
 	}

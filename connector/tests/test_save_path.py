@@ -14,6 +14,7 @@ from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
 import kvferry_connector.upstream as upstream
+from kvferry_connector.layout import BlockKey, BlockKeyScope, LayoutError
 from kvferry_connector.putblock import GrpcPutBlockClient, KVSpec, SaveUploader
 from kvferry_connector.upstream import (
     KVFerryConnector,
@@ -293,6 +294,51 @@ def test_wait_for_save_uploads_blocks_from_regions(hub, no_transfer):
     assert spec.alignment_pad == 0
 
 
+def test_save_plan_with_foreign_layout_is_rejected(hub, no_transfer):
+    """布局不符拒绝保存（D312）：块键布局段不一致整计划不上传，请求照常收尾。"""
+    put = FakePutClient()
+    connector = _worker_connector(put)
+    connector._scope = BlockKeyScope("0123456789abcdef", (0, 0, 0))
+    _bind_regions(hub)
+    plan = SavePlan(
+        request_id="r1",
+        block_hashes=("h0", "h1"),
+        vllm_block_ids=(7, 8),
+        block_keys=(
+            BlockKey("ffffffffffffffff", (0, 0, 0), "h0"),
+            BlockKey("ffffffffffffffff", (0, 0, 0), "h1"),
+        ),
+    )
+    connector.bind_connector_metadata(KVFerryConnectorMetadata(saves=(plan,)))
+
+    connector.wait_for_save()
+
+    # 不上传任何块，请求仍进 saving 回流，delay_free 的块不滞留。
+    assert _wait_saving(connector) == {"r1"}
+    assert put.calls == []
+
+
+def test_save_plan_with_matching_layout_uploads(hub, no_transfer):
+    """布局一致照常保存（D312）：三段键齐且布局段相同即逐块上传。"""
+    put = FakePutClient()
+    connector = _worker_connector(put)
+    scope = BlockKeyScope("0123456789abcdef", (0, 0, 0))
+    connector._scope = scope
+    _bind_regions(hub)
+    plan = SavePlan(
+        request_id="r1",
+        block_hashes=("h0", "h1"),
+        vllm_block_ids=(7, 8),
+        block_keys=scope.keys(("h0", "h1")),
+    )
+    connector.bind_connector_metadata(KVFerryConnectorMetadata(saves=(plan,)))
+
+    connector.wait_for_save()
+
+    assert _wait_saving(connector) == {"r1"}
+    assert [call[1] for call in put.calls] == ["h0", "h1"]
+
+
 def test_put_failure_skips_block_and_finalizes(hub, no_transfer):
     put = FakePutClient(fail_hashes=("h0",))
     connector = _worker_connector(put)
@@ -441,19 +487,51 @@ def test_grpc_put_client_attaches_token_metadata():
     """存储调用附 token metadata（D283）：有 token 带 Bearer 头，无 token 不带。"""
     spec = KVSpec(block_bytes=BLOCK_SPAN, kv_precision="fp16", bytes_per_token=16, alignment_pad=0)
     calls = []
+    requests = []
 
     def fake_call(request, timeout=None, metadata=None):
         calls.append(metadata)
+        requests.append(request)
         return SimpleNamespace(ok=True, error="")
 
     with_token = GrpcPutBlockClient(
         None,
         call=fake_call,
         metadata=(("authorization", "Bearer token-a"),),
+        scope=BlockKeyScope("0123456789abcdef", (0, 0, 1)),
     )
     assert with_token.put("node-1", "hash-1", spec, b"data") is True
     assert calls[-1] == (("authorization", "Bearer token-a"),)
+    # 写块请求只带三段键（D312）。
+    assert request_block_key(requests[-1]) == ("0123456789abcdef", (0, 0, 1), "hash-1")
 
-    without_token = GrpcPutBlockClient(None, call=fake_call)
+    without_token = GrpcPutBlockClient(
+        None, call=fake_call, scope=BlockKeyScope("0123456789abcdef", (0, 0, 1))
+    )
     assert without_token.put("node-1", "hash-2", spec, b"data") is True
     assert calls[-1] is None
+    assert request_block_key(requests[-1]) == ("0123456789abcdef", (0, 0, 1), "hash-2")
+
+
+def test_grpc_put_client_without_layout_refuses_to_send():
+    """布局未推导时不发写块请求（D312）：缺三段键拒绝出网。"""
+    spec = KVSpec(block_bytes=BLOCK_SPAN, kv_precision="fp16", bytes_per_token=16, alignment_pad=0)
+    calls = []
+
+    client = GrpcPutBlockClient(
+        None, call=lambda request, timeout=None, metadata=None: calls.append(request)
+    )
+
+    with pytest.raises(LayoutError):
+        client.put("node-1", "hash-1", spec, b"data")
+    assert calls == []
+
+
+def request_block_key(request):
+    """出网请求里的三段键，按 (layout_id, shard, block_hash) 展开供断言。"""
+    key = request.block_key
+    return (
+        key.layout_id,
+        (key.shard_id.pp_rank, key.shard_id.dcp_rank, key.shard_id.tp_rank),
+        key.block_hash,
+    )

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import grpc
 
 from . import decision_pb2, storage_pb2
+from .layout import BlockKeyScope, LayoutMismatchError, require_scope
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +182,21 @@ class DecisionOutcome:
     segments: tuple[DecisionSegment, ...] = ()
 
 
+def _warmup_hash(key: storage_pb2.BlockKey) -> str:
+    """升温指令逐块取裸块哈希（D312）：缺块哈希段按错误拒绝，不回落。"""
+    if not key.HasField("block_hash"):
+        raise LayoutMismatchError("升温指令缺块键：拒绝取回")
+    return key.block_hash
+
+
+def _directive_hash(directive: storage_pb2.BlockKey | object) -> str:
+    """保留处置指令取裸块哈希（D312）：缺块键按错误拒绝，不回落。"""
+    key = getattr(directive, "block_key", None)
+    if key is None or not key.HasField("block_hash"):
+        raise LayoutMismatchError("保留处置指令缺块键：拒绝执行")
+    return key.block_hash
+
+
 def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
     action = _ACTIONS.get(response.action)
     if action is None:
@@ -191,10 +207,15 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
     for group in response.layer_blocks:
         layer = _LAYERS.get(group.layer, "unspecified")
         for entry in group.blocks:
+            # 逐块条目只认三段键（D312）：裸哈希从 block_key.block_hash 取，
+            # 缺键即按错误拒绝，不回落。
+            if not entry.HasField("block_key"):
+                raise LayoutMismatchError("决策响应逐块条目缺块键：拒绝取回")
+            block_hash = entry.block_key.block_hash
             blocks.append(
-                DecisionBlock(entry.block_hash, int(entry.deadline_ms), entry.node_id)
+                DecisionBlock(block_hash, int(entry.deadline_ms), entry.node_id)
             )
-            layers.append((entry.block_hash, layer))
+            layers.append((block_hash, layer))
     segments = tuple(
         DecisionSegment(
             start_block=int(seg.start_block),
@@ -209,7 +230,12 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
     if action == ACTION_RETRIEVE and not blocks and not segments:
         return DecisionOutcome(ACTION_RECOMPUTE, reason="empty_block_list")
     warmup = tuple(
-        DecisionWarmup(i.source_node, tuple(i.block_hashes), int(i.rate_limit_mbps))
+        # 升温指令同样只认三段键（D312），按前缀深度顺序逐条取裸哈希。
+        DecisionWarmup(
+            i.source_node,
+            tuple(_warmup_hash(key) for key in i.block_keys),
+            int(i.rate_limit_mbps),
+        )
         for i in response.warmup
     )
     return DecisionOutcome(
@@ -222,7 +248,8 @@ class DecisionClient:
 
     timeout_ms 取配置键 decision_rpc_timeout_ms，缺省 100（D69）；replica_id
     是本副本标识（D67），组装时随请求携带（D117），缺省空标识按满额缺省口径
-    （D116）。
+    （D116）。scope 是本实例的块键两段（D312），决策查询与保留查询都按它与
+    prefix_hashes/block_hashes 同序同行数补齐三段键；未装配即缺三段键拒绝出网。
     """
 
     def __init__(
@@ -239,6 +266,7 @@ class DecisionClient:
             decision_pb2.RetentionQueryResponse,
         ]
         | None = None,
+        scope: BlockKeyScope | None = None,
     ) -> None:
         self._call = call
         self._retention_call = retention_call
@@ -246,6 +274,7 @@ class DecisionClient:
         self._clock = clock or _monotonic_ms
         self._last_callback_ms = 0.0
         self._replica_id = replica_id
+        self._scope = scope
 
     @property
     def last_callback_ms(self) -> float:
@@ -292,11 +321,14 @@ class DecisionClient:
         bitmap_version 是命中位图与版本（D262），segments 是驻留段范围
         （D263），逐段携带起始块号与块数；默认空值保持连续前缀查询口径。
         """
+        hashes = list(prefix_hashes)
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
             request_id=request_id,
             session=session,
-            prefix_hashes=list(prefix_hashes),
+            # 块标识只带三段键（D312）：决策侧缺段或非法直接拒绝，本侧不补
+            # 裸哈希口径。
+            block_keys=require_scope(self._scope, "decision query").protos(hashes),
             queue_length=int(queue_length),
             last_callback_ms=self._last_callback_ms,
             last_avg_step_ms=max(0, int(last_avg_step_ms)),
@@ -410,7 +442,11 @@ class DecisionClient:
         request = decision_pb2.RetentionQueryRequest(
             trace_id=trace_id,
             session=session,
-            block_hashes=list(block_hashes),
+            # 逐出块的标识只带三段键（D312），逐块展开；少一段则下沉入口拿不到
+            # 完整键，按同一口径拒绝出网。
+            block_keys=require_scope(self._scope, "retention query").protos(
+                block_hashes
+            ),
             near_usage=float(near_usage),
         )
         try:
@@ -428,7 +464,8 @@ class DecisionClient:
             return self._retention_sink(session, block_hashes)
         directives = tuple(
             RetentionDirective(
-                d.block_hash,
+                # 处置指令只认三段键（D312），缺键即按错误拒绝，不回落。
+                _directive_hash(d),
                 _RETENTION_ACTIONS.get(d.action, RETENTION_SINK_REMOTE),
                 _RETENTION_CONFIDENCE.get(d.confidence, "low"),
                 _RETENTION_LAYERS.get(d.layer, "remote"),
@@ -468,6 +505,7 @@ class GrpcDecisionClient(DecisionClient):
         timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
         replica_id: str = "",
         token: str = "",
+        scope: BlockKeyScope | None = None,
     ) -> None:
         # 决策 RPC 鉴权（D315）：token 非空时每次调用附 Bearer metadata。
         self._metadata = (
@@ -489,6 +527,7 @@ class GrpcDecisionClient(DecisionClient):
             timeout_ms,
             replica_id=replica_id,
             retention_call=self._grpc_retention_call,
+            scope=scope,
         )
 
     def _grpc_call(

@@ -500,7 +500,7 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
                 f"{path}: auth_tokens_file 为 {found.group(1)}，期望 {auth_tokens_file}"
             )
 
-    # 引擎 kv-transfer-config.json（D306、D283、D313 落点）：模型身份键在位、
+    # 引擎 kv-transfer-config.json（D306、D283、D322 落点）：模型身份键在位、
     # 名字段取部署引擎模型、修订号非空；直连开关写 false；storage_token 键在位
     # （空值合法，部署经 Secret 回填）。
     path = (

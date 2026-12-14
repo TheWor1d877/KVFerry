@@ -3,11 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
@@ -15,9 +18,14 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
 
-// adminBlockItem 是管理面块列表的单条记录（D276）。
+// adminBlockItem 是管理面块列表的单条记录（D276、D312）：逐块只给三段键规范形态，
+// 并把布局指纹与分片号各自成列，便于按布局与分片核对。
 type adminBlockItem struct {
-	BlockHash  string `json:"block_hash"`
+	BlockKey   string `json:"block_key"`
+	LayoutID   string `json:"layout_id"`
+	PPRank     uint32 `json:"pp_rank"`
+	DCPRank    uint32 `json:"dcp_rank"`
+	TPRank     uint32 `json:"tp_rank"`
 	SegmentSeq int64  `json:"segment_seq"`
 	BlockBytes int64  `json:"block_bytes"`
 }
@@ -97,21 +105,21 @@ type adminStats struct {
 
 // adminVerify 是 GET /admin/verify 的响应体（D276）。
 type adminVerify struct {
-	BlockHash string `json:"block_hash"`
-	Status    string `json:"status"`
+	BlockKey string `json:"block_key"`
+	Status   string `json:"status"`
 }
 
-// adminPutResult 是 PUT /admin/blocks/{hash} 的响应体。
+// adminPutResult 是 PUT /admin/blocks/{block_key} 的响应体（M4、D312）。
 type adminPutResult struct {
-	BlockHash  string `json:"block_hash"`
+	BlockKey   string `json:"block_key"`
 	SegmentSeq int64  `json:"segment_seq"`
 	BlockBytes int64  `json:"block_bytes"`
 }
 
-// adminSinkResult 是 POST /admin/sink 的响应体。
+// adminSinkResult 是 POST /admin/sink 的响应体（M4、D312）。
 type adminSinkResult struct {
-	BlockHash string `json:"block_hash"`
-	Result    string `json:"result"`
+	BlockKey string `json:"block_key"`
+	Result   string `json:"result"`
 }
 
 // adminRing 是 GET /admin/ring 的响应体。
@@ -224,7 +232,8 @@ func allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 	return false
 }
 
-// handleAdminBlocks 按前缀、游标与条数返回块列表（D276）。
+// handleAdminBlocks 按布局、分片、前缀、游标与条数返回块列表（D276、D312）。
+// layout_id 非空时只列该布局的块；pp/dcp/tp 三个分片号任一带上即按该分片过滤。
 func handleAdminBlocks(w http.ResponseWriter, r *http.Request, store *segment.Store) {
 	q := r.URL.Query()
 	limit := 0
@@ -236,7 +245,23 @@ func handleAdminBlocks(w http.ResponseWriter, r *http.Request, store *segment.St
 		}
 		limit = n
 	}
-	blocks, err := store.ListByPrefix(q.Get("prefix"), q.Get("after"), limit)
+	layoutID := q.Get("layout_id")
+	if layoutID != "" {
+		if err := (block.Key{LayoutID: layoutID, Hash: strings.Repeat("0", block.HashHexLen)}).Valid(); err != nil {
+			http.Error(w, "layout_id must be 16 lowercase hex chars", http.StatusBadRequest)
+			return
+		}
+	}
+	var shard *block.Shard
+	if hasShardFilter(q) {
+		s, err := shardFilter(q)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		shard = &s
+	}
+	blocks, err := store.ListByPrefix(layoutID, shard, q.Get("prefix"), q.Get("after"), limit)
 	if err != nil {
 		http.Error(w, "list blocks failed", http.StatusInternalServerError)
 		return
@@ -244,7 +269,11 @@ func handleAdminBlocks(w http.ResponseWriter, r *http.Request, store *segment.St
 	items := make([]adminBlockItem, 0, len(blocks))
 	for _, b := range blocks {
 		items = append(items, adminBlockItem{
-			BlockHash:  b.BlockHash,
+			BlockKey:   b.Key,
+			LayoutID:   b.LayoutID,
+			PPRank:     b.PPRank,
+			DCPRank:    b.DCPRank,
+			TPRank:     b.TPRank,
 			SegmentSeq: b.SegmentSeq,
 			BlockBytes: b.BlockBytes,
 		})
@@ -252,8 +281,43 @@ func handleAdminBlocks(w http.ResponseWriter, r *http.Request, store *segment.St
 	writeJSON(w, http.StatusOK, adminBlockList{Blocks: items, Count: len(items)})
 }
 
-// handleAdminBlockRoute 按路径与请求方法分派单块端点：`/bytes` 只读原始
-// 字节，裸哈希支持 PUT 导入与 DELETE 释放。
+// hasShardFilter 判定查询串是否带任一分片号过滤参数（D312）。
+func hasShardFilter(q url.Values) bool {
+	for _, name := range []string{"pp_rank", "dcp_rank", "tp_rank"} {
+		if q.Get(name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// shardFilter 解析 pp/dcp/tp 三个分片号，缺项按零处理（D312）。
+func shardFilter(q url.Values) (block.Shard, error) {
+	var shard block.Shard
+	targets := []struct {
+		name string
+		dst  *uint32
+	}{
+		{"pp_rank", &shard.PPRank},
+		{"dcp_rank", &shard.DCPRank},
+		{"tp_rank", &shard.TPRank},
+	}
+	for _, t := range targets {
+		raw := q.Get(t.name)
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return block.Shard{}, fmt.Errorf("%s must be a non-negative integer", t.name)
+		}
+		*t.dst = uint32(v)
+	}
+	return shard, nil
+}
+
+// handleAdminBlockRoute 按路径与请求方法分派单块端点（M4、D312）：`/bytes` 只读原始
+// 字节，三段键规范形态支持 PUT 导入与 DELETE 释放；路径里不再接受裸块哈希。
 func handleAdminBlockRoute(w http.ResponseWriter, r *http.Request, store *segment.Store, log *telemetry.Logger, readCache *cache.LRU) {
 	if strings.HasSuffix(r.URL.Path, "/bytes") {
 		if !allowMethod(w, r, http.MethodGet) {
@@ -273,15 +337,15 @@ func handleAdminBlockRoute(w http.ResponseWriter, r *http.Request, store *segmen
 	}
 }
 
-// handleAdminBlockBytes 返回原始块字节：Content-Type 为
-// application/octet-stream，块不存在回 404。
+// handleAdminBlockBytes 返回原始块字节（M4、D312）：Content-Type 为
+// application/octet-stream，块不存在回 404，键不成三段回 400。
 func handleAdminBlockBytes(w http.ResponseWriter, r *http.Request, store *segment.Store) {
-	hash := blockHashFromPath(r.URL.Path, "/bytes")
-	if hash == "" {
-		http.Error(w, "block hash is required", http.StatusBadRequest)
+	key, err := blockKeyFromPath(r.URL.Path, "/bytes")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	data, _, err := store.Get(hash)
+	data, _, err := store.Get(key)
 	if err != nil {
 		if errors.Is(err, segment.ErrNotFound) {
 			http.NotFound(w, r)
@@ -295,12 +359,12 @@ func handleAdminBlockBytes(w http.ResponseWriter, r *http.Request, store *segmen
 	_, _ = w.Write(data)
 }
 
-// handleAdminPutBlock 把请求体按原始块字节落盘：块哈希由调用方给出，引擎
-// 侧是块序哈希，不按块字节内容重算；该端点只供实验夹具复制块，日志标 debug。
+// handleAdminPutBlock 把请求体按原始块字节落盘（M4、D312）：三段键由调用方给出，
+// 引擎侧是块序哈希，不按块字节内容重算；该端点只供实验夹具复制块，日志标 debug。
 func handleAdminPutBlock(w http.ResponseWriter, r *http.Request, store *segment.Store, log *telemetry.Logger) {
-	hash := blockHashFromPath(r.URL.Path, "")
-	if hash == "" {
-		http.Error(w, "block hash is required", http.StatusBadRequest)
+	key, err := blockKeyFromPath(r.URL.Path, "")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	data, err := io.ReadAll(r.Body)
@@ -308,9 +372,9 @@ func handleAdminPutBlock(w http.ResponseWriter, r *http.Request, store *segment.
 		http.Error(w, "read block body failed", http.StatusBadRequest)
 		return
 	}
-	seq, _, err := store.Put(hash, data)
+	seq, _, err := store.Put(key, data)
 	if err != nil {
-		if errors.Is(err, segment.ErrBadPutLength) {
+		if errors.Is(err, segment.ErrBadPutLength) || errors.Is(err, segment.ErrBadKey) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -318,23 +382,23 @@ func handleAdminPutBlock(w http.ResponseWriter, r *http.Request, store *segment.
 		return
 	}
 	log.Info("admin block put debug=true", telemetry.Fields{
-		BlockHash:  hash,
 		SegmentSeq: seq,
 		Bytes:      int64(len(data)),
 		Result:     "debug_put",
 		Layer:      "local",
 	})
-	writeJSON(w, http.StatusOK, adminPutResult{BlockHash: hash, SegmentSeq: seq, BlockBytes: int64(len(data))})
+	writeJSON(w, http.StatusOK, adminPutResult{BlockKey: key, SegmentSeq: seq, BlockBytes: int64(len(data))})
 }
 
-// handleAdminSink 触发本地角色的下沉入口：sink 未接线（远端角色或未配置
-// 入口）时回 409 并说明角色不允许。
+// handleAdminSink 触发本地角色的下沉入口（M4、D312）：block_key 取三段键规范形态，
+// sink 未接线（远端角色或未配置入口）时回 409 并说明角色不允许。
 func handleAdminSink(w http.ResponseWriter, r *http.Request, opts adminOptions) {
-	hash := r.URL.Query().Get("block_hash")
-	if hash == "" {
-		http.Error(w, "block_hash is required", http.StatusBadRequest)
+	raw := r.URL.Query().Get("block_key")
+	if _, err := block.ParseKey(raw); err != nil {
+		http.Error(w, "block_key must be a canonical block key: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	key := raw
 	if opts.sink == nil {
 		role := opts.role
 		if role == "" {
@@ -343,8 +407,8 @@ func handleAdminSink(w http.ResponseWriter, r *http.Request, opts adminOptions) 
 		http.Error(w, "sink not allowed for role "+role, http.StatusConflict)
 		return
 	}
-	opts.sink(hash)
-	writeJSON(w, http.StatusAccepted, adminSinkResult{BlockHash: hash, Result: "accepted"})
+	opts.sink(key)
+	writeJSON(w, http.StatusAccepted, adminSinkResult{BlockKey: key, Result: "accepted"})
 }
 
 // handleAdminRing 返回角色与环参数：本地角色 members 为空、rf 与 min_ack 为 0。
@@ -366,28 +430,35 @@ func handleAdminRing(w http.ResponseWriter, opts adminOptions) {
 	})
 }
 
-// blockHashFromPath 取 `/admin/blocks/` 与可选后缀之间的块哈希。
-func blockHashFromPath(path, suffix string) string {
-	hash := strings.TrimPrefix(path, "/admin/blocks/")
+// blockKeyFromPath 取 `/admin/blocks/` 与可选后缀之间的三段键规范形态（M4、D312），
+// 路径里的键已由 net/http 解码，解不出三段时回错误由调用方按 400 拒绝。
+func blockKeyFromPath(path, suffix string) (string, error) {
+	key := strings.TrimPrefix(path, "/admin/blocks/")
 	if suffix != "" {
-		hash = strings.TrimSuffix(hash, suffix)
+		key = strings.TrimSuffix(key, suffix)
 	}
-	return hash
+	if key == "" {
+		return "", errors.New("block key is required")
+	}
+	if _, err := block.ParseKey(key); err != nil {
+		return "", err
+	}
+	return key, nil
 }
 
-// handleAdminDelete 按块哈希显式释放，重复删除返回 deleted=false（D276、D277）；
+// handleAdminDelete 按三段键显式释放（D276、D277、D312），重复删除返回 deleted=false；
 // 释放成功后同步清读缓存（D293），后续读不再命中旧数据。
 func handleAdminDelete(w http.ResponseWriter, r *http.Request, store *segment.Store, readCache *cache.LRU) {
-	hash := strings.TrimPrefix(r.URL.Path, "/admin/blocks/")
-	if hash == "" {
-		http.Error(w, "block hash is required", http.StatusBadRequest)
+	key, err := blockKeyFromPath(r.URL.Path, "")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	seq, deleted := store.DropBlock(hash, segment.ReasonExplicitRelease)
-	// 显式释放后同一哈希不再服务：段文件没有该块、缓存可能持有回源读回的字节，
+	seq, deleted := store.DropBlock(key, segment.ReasonExplicitRelease)
+	// 显式释放后同一键不再服务：段文件没有该块、缓存可能持有回源读回的字节，
 	// 两种情况都从读缓存移除（D293）。
 	if readCache != nil {
-		readCache.Remove(hash)
+		readCache.Remove(key)
 	}
 	writeJSON(w, http.StatusOK, adminDeleteResult{Deleted: deleted, SegmentSeq: seq})
 }
@@ -419,15 +490,15 @@ func handleAdminStats(w http.ResponseWriter, store *segment.Store, migration mig
 	})
 }
 
-// handleAdminVerify 逐块校验并返回状态（D276）。
+// handleAdminVerify 逐块校验并返回状态（D276、D312）：block_key 取三段键规范形态。
 func handleAdminVerify(w http.ResponseWriter, r *http.Request, store *segment.Store) {
-	hash := r.URL.Query().Get("block_hash")
-	if hash == "" {
-		http.Error(w, "block_hash is required", http.StatusBadRequest)
+	key := r.URL.Query().Get("block_key")
+	if _, err := block.ParseKey(key); err != nil {
+		http.Error(w, "block_key must be a canonical block key: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	res := store.VerifyBlock(hash)
-	writeJSON(w, http.StatusOK, adminVerify{BlockHash: res.BlockHash, Status: res.Status})
+	res := store.VerifyBlock(key)
+	writeJSON(w, http.StatusOK, adminVerify{BlockKey: res.BlockHash, Status: res.Status})
 }
 
 // handleAdminConfig 返回配置键生效值与来源条目：entries 由装配方在启动期构造

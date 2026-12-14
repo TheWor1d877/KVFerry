@@ -20,6 +20,7 @@ import grpc
 
 from . import storage_pb2
 from .config import build_storage_channel
+from .layout import BlockKeyScope, require_scope
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,11 @@ def build_channel(address: str) -> grpc.Channel:
 
 
 class GrpcPutBlockClient:
-    """基于 gRPC channel 的 PutBlock 客户端（D144），call 可注入便于测试。"""
+    """基于 gRPC channel 的 PutBlock 客户端（D144），call 可注入便于测试。
+
+    scope 是本实例的块键两段（D312）：写块请求按它逐块展开三段键出网；
+    未装配即缺三段键，请求拒绝出网。
+    """
 
     def __init__(
         self,
@@ -51,9 +56,11 @@ class GrpcPutBlockClient:
         timeout_ms: int = 5000,
         call: Callable[..., object] | None = None,
         metadata: Sequence[tuple[str, str]] | None = None,
+        scope: BlockKeyScope | None = None,
     ) -> None:
         self._timeout = timeout_ms / 1000.0
         self._metadata = tuple(metadata or ())
+        self._scope = scope
         if call is not None:
             self._stub = call
         else:
@@ -65,9 +72,9 @@ class GrpcPutBlockClient:
 
     def put(self, node_id: str, block_hash: str, spec: KVSpec, data: bytes) -> bool:
         """上传一个块；RPC 失败记 warn 返回 false，不抛错不重试（D144）。"""
+        scope = require_scope(self._scope, "put_block")
         request = storage_pb2.PutBlockRequest(
             node_id=node_id,
-            block_hash=block_hash,
             spec=storage_pb2.KVSpec(
                 block_bytes=spec.block_bytes,
                 kv_precision=spec.kv_precision,
@@ -76,6 +83,7 @@ class GrpcPutBlockClient:
             ),
             block_data=data,
             pin=False,
+            block_key=scope.key(block_hash).to_proto(),
         )
         try:
             if self._metadata:

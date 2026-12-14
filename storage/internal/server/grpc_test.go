@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
@@ -142,20 +144,39 @@ func serverRecvSize(maxMessageBytes int64) int {
 	return int(maxMessageBytes + (1 << 20))
 }
 
-func putReq(hash string, data []byte, s spec.KVCacheSpec) *api.PutBlockRequest {
+func putReq(key string, data []byte, s spec.KVCacheSpec) *api.PutBlockRequest {
 	return &api.PutBlockRequest{
 		NodeId:    "node-1",
-		BlockHash: hash,
+		BlockKey:  keyProtoOf(key),
 		Spec:      &api.KVSpec{BlockBytes: s.BlockBytes, KvPrecision: s.KVPrecision, BytesPerToken: s.BytesPerToken, AlignmentPad: s.AlignmentPad},
 		BlockData: data,
 	}
 }
 
-func getReq(hash string, s spec.KVCacheSpec) *api.GetBlockRequest {
+func getReq(key string, s spec.KVCacheSpec) *api.GetBlockRequest {
 	return &api.GetBlockRequest{
-		BlockHash: hash,
-		Spec:      &api.KVSpec{BlockBytes: s.BlockBytes, KvPrecision: s.KVPrecision, BytesPerToken: s.BytesPerToken, AlignmentPad: s.AlignmentPad},
+		BlockKey: keyProtoOf(key),
+		Spec:     &api.KVSpec{BlockBytes: s.BlockBytes, KvPrecision: s.KVPrecision, BytesPerToken: s.BytesPerToken, AlignmentPad: s.AlignmentPad},
 	}
+}
+
+// keyProtoOf 把三段键规范形态转成 proto BlockKey（D312）：解不出时返回 nil，
+// 由服务端入口按 InvalidArgument 拒绝。
+func keyProtoOf(key string) *api.BlockKey {
+	k, err := block.ParseKey(key)
+	if err != nil {
+		return nil
+	}
+	return k.ToProto()
+}
+
+// bareHashOf 取三段键里的裸块哈希；解不出时原样返回。
+func bareHashOf(key string) string {
+	k, err := block.ParseKey(key)
+	if err != nil {
+		return key
+	}
+	return k.Hash
 }
 
 // TestTraceIDPerRequest 覆盖请求级 trace_id：完成与拒收打点同源且非空，
@@ -163,10 +184,10 @@ func getReq(hash string, s spec.KVCacheSpec) *api.GetBlockRequest {
 func TestTraceIDPerRequest(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 0)
 	data := make([]byte, 64)
-	if _, err := e.Client.PutBlock(context.Background(), putReq("hash-a", data, baseSpec())); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), data, baseSpec())); err != nil {
 		t.Fatalf("put a: %v", err)
 	}
-	if _, err := e.Client.PutBlock(context.Background(), putReq("hash-b", data, baseSpec())); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-b"), data, baseSpec())); err != nil {
 		t.Fatalf("put b: %v", err)
 	}
 	if _, err := e.Client.PutBlock(context.Background(), putReq("", data, baseSpec())); status.Code(err) != codes.InvalidArgument {
@@ -194,14 +215,14 @@ func TestTraceIDPerRequest(t *testing.T) {
 func TestPutBlockMessageShape(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 1<<20)
 	data := make([]byte, 64)
-	resp, err := e.Client.PutBlock(context.Background(), putReq("hash-a", data, baseSpec()))
+	resp, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), data, baseSpec()))
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	if resp.SegmentSeq != 0 || !resp.IsNewWrite {
 		t.Errorf("resp = seq %d isNew %v, want 0 true", resp.SegmentSeq, resp.IsNewWrite)
 	}
-	resp2, err := e.Client.PutBlock(context.Background(), putReq("hash-a", data, baseSpec()))
+	resp2, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), data, baseSpec()))
 	if err != nil {
 		t.Fatalf("overwrite: %v", err)
 	}
@@ -216,10 +237,10 @@ func TestGetBlockCarriesBytesAndReservedZero(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i)
 	}
-	if _, err := e.Client.PutBlock(context.Background(), putReq("hash-a", data, baseSpec())); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), data, baseSpec())); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	resp, err := e.Client.GetBlock(context.Background(), getReq("hash-a", baseSpec()))
+	resp, err := e.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-a"), baseSpec()))
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -233,7 +254,7 @@ func TestGetBlockCarriesBytesAndReservedZero(t *testing.T) {
 
 func TestNotFound(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 0)
-	_, err := e.Client.GetBlock(context.Background(), getReq("missing", baseSpec()))
+	_, err := e.Client.GetBlock(context.Background(), getReq(blocktest.Key("missing"), baseSpec()))
 	if status.Code(err) != codes.NotFound {
 		t.Errorf("missing key = %v, want NotFound", err)
 	}
@@ -243,11 +264,11 @@ func TestInvalidArgumentOnSpecMismatch(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 0)
 	other := baseSpec()
 	other.KVPrecision = "bf16"
-	_, err := e.Client.GetBlock(context.Background(), getReq("hash-a", other))
+	_, err := e.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-a"), other))
 	if status.Code(err) != codes.InvalidArgument {
 		t.Errorf("spec mismatch get = %v, want InvalidArgument", err)
 	}
-	_, err = e.Client.PutBlock(context.Background(), putReq("hash-a", make([]byte, 64), other))
+	_, err = e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), make([]byte, 64), other))
 	if status.Code(err) != codes.InvalidArgument {
 		t.Errorf("spec mismatch put = %v, want InvalidArgument", err)
 	}
@@ -259,10 +280,10 @@ func TestInvalidArgumentOnSpecMismatch(t *testing.T) {
 
 func TestResourceExhausted(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256, true, 0)
-	if _, err := e.Client.PutBlock(context.Background(), putReq("hash-a", make([]byte, 64), baseSpec())); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), make([]byte, 64), baseSpec())); err != nil {
 		t.Fatalf("first put: %v", err)
 	}
-	_, err := e.Client.PutBlock(context.Background(), putReq("hash-b", make([]byte, 64), baseSpec()))
+	_, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-b"), make([]byte, 64), baseSpec()))
 	if status.Code(err) != codes.ResourceExhausted {
 		t.Errorf("exhausted put = %v, want ResourceExhausted", err)
 	}
@@ -270,11 +291,11 @@ func TestResourceExhausted(t *testing.T) {
 
 func TestUnavailable(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256*4, false, 0)
-	_, err := e.Client.PutBlock(context.Background(), putReq("hash-a", make([]byte, 64), baseSpec()))
+	_, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), make([]byte, 64), baseSpec()))
 	if status.Code(err) != codes.Unavailable {
 		t.Errorf("put not ready = %v, want Unavailable", err)
 	}
-	_, err = e.Client.GetBlock(context.Background(), getReq("hash-a", baseSpec()))
+	_, err = e.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-a"), baseSpec()))
 	if status.Code(err) != codes.Unavailable {
 		t.Errorf("get not ready = %v, want Unavailable", err)
 	}
@@ -284,7 +305,7 @@ func TestDataLossOnTamperedSegment(t *testing.T) {
 	// 读缓存关闭，读请求直接走 NVMe。
 	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 0)
 	data := make([]byte, 64)
-	if _, err := e.Client.PutBlock(context.Background(), putReq("hash-a", data, baseSpec())); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), data, baseSpec())); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	f, err := os.OpenFile(filepath.Join(e.DataDir, "blocks.dat"), os.O_RDWR, 0o644)
@@ -295,7 +316,7 @@ func TestDataLossOnTamperedSegment(t *testing.T) {
 		t.Fatalf("tamper: %v", err)
 	}
 	f.Close()
-	_, err = e.Client.GetBlock(context.Background(), getReq("hash-a", baseSpec()))
+	_, err = e.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-a"), baseSpec()))
 	if status.Code(err) != codes.DataLoss {
 		t.Errorf("tampered get = %v, want DataLoss", err)
 	}
@@ -306,14 +327,14 @@ func TestOversizedMessageRejected(t *testing.T) {
 	bigSpec := spec.KVCacheSpec{BlockBytes: (3 << 20) / 2, KVPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 0}
 	e := startServer(t, bigSpec, 1<<20, ((3<<20)/2+256)*4, true, 0)
 	data := make([]byte, (3<<20)/2)
-	_, err := e.Client.PutBlock(context.Background(), putReq("hash-big", data, bigSpec))
+	_, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-big"), data, bigSpec))
 	if status.Code(err) != codes.InvalidArgument {
 		t.Errorf("oversized put = %v, want InvalidArgument (not grpc ResourceExhausted)", err)
 	}
 	// 端到端断言：oversized 事件经 Deps.Emit 到达钩子（D46、D47）。
 	found := false
 	for _, ev := range e.Events.snapshot() {
-		if ev.Kind == "oversized" && ev.BlockHash == "hash-big" {
+		if ev.Kind == "oversized" && ev.BlockHash == blocktest.Key("hash-big") {
 			found = true
 		}
 	}
@@ -326,7 +347,7 @@ func TestDeadlinePropagation(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := e.Client.GetBlock(ctx, getReq("missing", baseSpec())); status.Code(err) != codes.NotFound {
+	if _, err := e.Client.GetBlock(ctx, getReq(blocktest.Key("missing"), baseSpec())); status.Code(err) != codes.NotFound {
 		t.Errorf("call within deadline = %v, want NotFound", err)
 	}
 }
@@ -400,16 +421,16 @@ func putReqPinned(hash string, data []byte, s spec.KVCacheSpec, pin bool, ttlS i
 func TestPutBlockWithPinWritesPinTable(t *testing.T) {
 	e, table := startPinnedServer(t, 0)
 	data := make([]byte, 64)
-	if _, err := e.Client.PutBlock(context.Background(), putReqPinned("hash-pin", data, baseSpec(), true, 120)); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReqPinned(blocktest.Key("hash-pin"), data, baseSpec(), true, 120)); err != nil {
 		t.Fatalf("pinned put: %v", err)
 	}
-	if !table.Pinned("hash-pin") {
+	if !table.Pinned(blocktest.Key("hash-pin")) {
 		t.Error("pinned put must write the key into the pin table")
 	}
-	if _, err := e.Client.PutBlock(context.Background(), putReqPinned("hash-plain", data, baseSpec(), false, 120)); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReqPinned(blocktest.Key("hash-plain"), data, baseSpec(), false, 120)); err != nil {
 		t.Fatalf("plain put: %v", err)
 	}
-	if table.Pinned("hash-plain") {
+	if table.Pinned(blocktest.Key("hash-plain")) {
 		t.Error("put without pin must not enter the pin table")
 	}
 	if _, err := os.Stat(filepath.Join(e.DataDir, "pin.manifest")); err != nil {
@@ -420,17 +441,17 @@ func TestPutBlockWithPinWritesPinTable(t *testing.T) {
 func TestPinQuotaExceededKeepsPutSuccess(t *testing.T) {
 	// 配额 32 字节装不下 64 字节单块：pin 添加失败，写入成功的事实与响应不变（R34）。
 	e, table := startPinnedServer(t, 32)
-	resp, err := e.Client.PutBlock(context.Background(), putReqPinned("hash-big", make([]byte, 64), baseSpec(), true, 120))
+	resp, err := e.Client.PutBlock(context.Background(), putReqPinned(blocktest.Key("hash-big"), make([]byte, 64), baseSpec(), true, 120))
 	if err != nil {
 		t.Fatalf("put with unaffordable pin = %v, want success", err)
 	}
 	if resp.SegmentSeq != 0 || !resp.IsNewWrite {
 		t.Errorf("resp = seq %d isNew %v, want 0 true", resp.SegmentSeq, resp.IsNewWrite)
 	}
-	if table.Pinned("hash-big") {
+	if table.Pinned(blocktest.Key("hash-big")) {
 		t.Error("rejected pin must not be recorded")
 	}
-	if _, err := e.Client.GetBlock(context.Background(), getReq("hash-big", baseSpec())); err != nil {
+	if _, err := e.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-big"), baseSpec())); err != nil {
 		t.Errorf("block after rejected pin = %v, want readable", err)
 	}
 	if got := e.Logs.byMsg("pin add failed"); len(got) != 1 {
@@ -452,6 +473,15 @@ type fakePeer struct {
 	fetchCalls int
 }
 
+// peerKey 取请求的三段键规范形态（D312）：块标识只有这一条来源，解不出回空串。
+func peerKey(bk *api.BlockKey) string {
+	k, err := block.KeyFromProto(bk)
+	if err != nil {
+		return ""
+	}
+	return k.Canonical()
+}
+
 func (f *fakePeer) PutBlock(ctx context.Context, in *api.PutBlockRequest, opts ...grpc.CallOption) (*api.PutBlockResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -462,8 +492,9 @@ func (f *fakePeer) PutBlock(ctx context.Context, in *api.PutBlockRequest, opts .
 	if f.data == nil {
 		f.data = make(map[string][]byte)
 	}
-	_, exists := f.data[in.GetBlockHash()]
-	f.data[in.GetBlockHash()] = in.GetBlockData()
+	key := peerKey(in.GetBlockKey())
+	_, exists := f.data[key]
+	f.data[key] = in.GetBlockData()
 	return &api.PutBlockResponse{IsNewWrite: !exists}, nil
 }
 
@@ -474,7 +505,7 @@ func (f *fakePeer) GetBlock(ctx context.Context, in *api.GetBlockRequest, opts .
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
-	if d, ok := f.data[in.GetBlockHash()]; ok {
+	if d, ok := f.data[peerKey(in.GetBlockKey())]; ok {
 		return &api.GetBlockResponse{BlockData: d}, nil
 	}
 	return nil, status.Error(codes.NotFound, "block not found")
@@ -491,7 +522,7 @@ func (f *fakePeer) StoreBlock(ctx context.Context, in *api.StoreBlockRequest, op
 	if f.data == nil {
 		f.data = make(map[string][]byte)
 	}
-	f.data[in.GetBlockHash()] = in.GetBlockData()
+	f.data[peerKey(in.GetBlockKey())] = in.GetBlockData()
 	return &api.StoreBlockResponse{Success: true, Acks: 1}, nil
 }
 
@@ -502,7 +533,7 @@ func (f *fakePeer) FetchBlock(ctx context.Context, in *api.FetchBlockRequest, op
 	if f.fetchErr != nil {
 		return nil, f.fetchErr
 	}
-	if d, ok := f.data[in.GetBlockHash()]; ok {
+	if d, ok := f.data[peerKey(in.GetBlockKey())]; ok {
 		return &api.FetchBlockResponse{BlockData: d, Hit: true}, nil
 	}
 	return &api.FetchBlockResponse{Hit: false}, nil
@@ -583,7 +614,7 @@ func startServerWithClients(t *testing.T, nodeSpec spec.KVCacheSpec, rc, entry *
 // TestGetBlockRemoteHit 覆盖本地未命中按环取远端命中（D50）：远端读回字节进响应并进读缓存。
 func TestGetBlockRemoteHit(t *testing.T) {
 	nodeSpec := baseSpec()
-	peer := &fakePeer{data: map[string][]byte{"hash-remote": bytes.Repeat([]byte{0xCD}, 64)}}
+	peer := &fakePeer{data: map[string][]byte{blocktest.Key("hash-remote"): bytes.Repeat([]byte{0xCD}, 64)}}
 	rc := remote.New(remote.Options{
 		NodeID:   "node-1",
 		Entries:  []string{"remote-1"},
@@ -597,11 +628,11 @@ func TestGetBlockRemoteHit(t *testing.T) {
 	})
 	defer func() { _ = rc.Close() }()
 	e := startServerWithRemote(t, nodeSpec, rc, true, 1<<20)
-	resp, err := e.Client.GetBlock(context.Background(), getReq("hash-remote", nodeSpec))
+	resp, err := e.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-remote"), nodeSpec))
 	if err != nil {
 		t.Fatalf("remote hit: %v", err)
 	}
-	if !bytes.Equal(resp.BlockData, peer.data["hash-remote"]) {
+	if !bytes.Equal(resp.BlockData, peer.data[blocktest.Key("hash-remote")]) {
 		t.Error("remote hit bytes differ")
 	}
 	hits := e.Logs.byMsg("getblock returned")
@@ -625,7 +656,7 @@ func TestGetBlockRemoteFailureReturnsNotFound(t *testing.T) {
 	})
 	defer func() { _ = rc.Close() }()
 	e := startServerWithRemote(t, nodeSpec, rc, true, 0)
-	_, err := e.Client.GetBlock(context.Background(), getReq("hash-x", nodeSpec))
+	_, err := e.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-x"), nodeSpec))
 	if status.Code(err) != codes.NotFound {
 		t.Errorf("remote read failure = %v, want NotFound", err)
 	}
@@ -643,7 +674,7 @@ func TestGetBlockRemoteFailureReturnsNotFound(t *testing.T) {
 	})
 	defer func() { _ = dead.Close() }()
 	e2 := startServerWithRemote(t, nodeSpec, dead, true, 0)
-	_, err = e2.Client.GetBlock(context.Background(), getReq("hash-y", nodeSpec))
+	_, err = e2.Client.GetBlock(context.Background(), getReq(blocktest.Key("hash-y"), nodeSpec))
 	if status.Code(err) != codes.NotFound {
 		t.Errorf("unreachable remote = %v, want NotFound", err)
 	}
@@ -676,14 +707,14 @@ func TestStoreBlockPlacementTargets(t *testing.T) {
 	data := bytes.Repeat([]byte{0x41}, 64)
 	resp, err := e.Client.StoreBlock(context.Background(), &api.StoreBlockRequest{
 		NodeId:    "node-a",
-		BlockHash: "hash-placement",
+		BlockKey:  keyProtoOf(blocktest.Key("hash-placement")),
 		Spec:      getReq("", nodeSpec).Spec,
 		BlockData: data,
 	})
 	if err != nil || !resp.GetSuccess() || resp.GetAcks() != 1 {
 		t.Fatalf("store = %+v, %v; want success acks=1", resp, err)
 	}
-	targets := remote.NewRing(members, nil).Replicas("hash-placement", 1)
+	targets := remote.NewRing(members, nil).Replicas(blocktest.Key("hash-placement"), 1)
 	peers := map[string]*fakePeer{"remote-1": n1, "remote-2": n2}
 	for name, peer := range peers {
 		want := 0
@@ -719,7 +750,7 @@ func TestStoreBlockMinAckShortfall(t *testing.T) {
 	e := startServerWithEntry(t, nodeSpec, entry, true, 0)
 	resp, err := e.Client.StoreBlock(context.Background(), &api.StoreBlockRequest{
 		NodeId:    "node-a",
-		BlockHash: "hash-shortfall",
+		BlockKey:  keyProtoOf(blocktest.Key("hash-shortfall")),
 		Spec:      getReq("", nodeSpec).Spec,
 		BlockData: bytes.Repeat([]byte{0x42}, 64),
 	})
@@ -737,12 +768,12 @@ func TestFetchBlockFallbackHit(t *testing.T) {
 	nodeSpec := baseSpec()
 	members := []string{"fb-1", "fb-2"}
 	data := bytes.Repeat([]byte{0x43}, 64)
-	first := remote.NewRing(members, nil).Replicas("hash-fetch", 2)[0]
+	first := remote.NewRing(members, nil).Replicas(blocktest.Key("hash-fetch"), 2)[0]
 	second := members[0]
 	if second == first {
 		second = members[1]
 	}
-	peers := map[string]*fakePeer{first: {}, second: {data: map[string][]byte{"hash-fetch": data}}}
+	peers := map[string]*fakePeer{first: {}, second: {data: map[string][]byte{blocktest.Key("hash-fetch"): data}}}
 	entry := remote.New(remote.Options{
 		NodeID:   "fb-1",
 		Members:  members,
@@ -757,7 +788,7 @@ func TestFetchBlockFallbackHit(t *testing.T) {
 	})
 	defer func() { _ = entry.Close() }()
 	e := startServerWithEntry(t, nodeSpec, entry, true, 0)
-	resp, err := e.Client.FetchBlock(context.Background(), &api.FetchBlockRequest{NodeId: "node-a", BlockHash: "hash-fetch"})
+	resp, err := e.Client.FetchBlock(context.Background(), &api.FetchBlockRequest{NodeId: "node-a", BlockKey: keyProtoOf(blocktest.Key("hash-fetch"))})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -789,7 +820,7 @@ func TestFetchBlockAllMiss(t *testing.T) {
 	})
 	defer func() { _ = entry.Close() }()
 	e := startServerWithEntry(t, nodeSpec, entry, true, 0)
-	resp, err := e.Client.FetchBlock(context.Background(), &api.FetchBlockRequest{NodeId: "node-a", BlockHash: "hash-none"})
+	resp, err := e.Client.FetchBlock(context.Background(), &api.FetchBlockRequest{NodeId: "node-a", BlockKey: keyProtoOf(blocktest.Key("hash-none"))})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -879,8 +910,8 @@ func startServerWithSink(t *testing.T, nodeSpec spec.KVCacheSpec, sink *sinkStub
 	}
 }
 
-func sinkReq(hash string) *api.SinkBlockRequest {
-	return &api.SinkBlockRequest{NodeId: "decision-1", BlockHash: hash}
+func sinkReq(key string) *api.SinkBlockRequest {
+	return &api.SinkBlockRequest{NodeId: "decision-1", BlockKey: keyProtoOf(key)}
 }
 
 // TestSinkBlockInvokesSinkOrchestration 覆盖下沉端点触发编排（D76）：请求携带的
@@ -890,17 +921,17 @@ func TestSinkBlockInvokesSinkOrchestration(t *testing.T) {
 	stub := &sinkStub{}
 	e := startServerWithSink(t, nodeSpec, stub)
 	data := make([]byte, 64)
-	if _, err := e.Client.PutBlock(context.Background(), putReq("hash-a", data, nodeSpec)); err != nil {
+	if _, err := e.Client.PutBlock(context.Background(), putReq(blocktest.Key("hash-a"), data, nodeSpec)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	resp, err := e.Client.SinkBlock(context.Background(), sinkReq("hash-a"))
+	resp, err := e.Client.SinkBlock(context.Background(), sinkReq(blocktest.Key("hash-a")))
 	if err != nil {
 		t.Fatalf("sinkblock: %v", err)
 	}
 	if resp == nil {
 		t.Fatal("sinkblock response = nil, want acceptance")
 	}
-	if got := stub.taken(); len(got) != 1 || got[0] != "hash-a" {
+	if got := stub.taken(); len(got) != 1 || got[0] != blocktest.Key("hash-a") {
 		t.Fatalf("sink orchestration hashes = %v, want [hash-a]", got)
 	}
 	if accepted := e.Logs.byMsg("sinkblock accepted"); len(accepted) != 1 {
@@ -914,15 +945,15 @@ func TestSinkBlockAcceptsUnregisteredBlock(t *testing.T) {
 	nodeSpec := baseSpec()
 	stub := &sinkStub{}
 	e := startServerWithSink(t, nodeSpec, stub)
-	resp, err := e.Client.SinkBlock(context.Background(), sinkReq("missing"))
+	resp, err := e.Client.SinkBlock(context.Background(), sinkReq(blocktest.Key("missing")))
 	if err != nil {
 		t.Fatalf("sinkblock missing = %v, want acceptance", err)
 	}
 	if resp == nil {
 		t.Fatal("sinkblock response = nil, want acceptance")
 	}
-	if got := stub.taken(); len(got) != 1 || got[0] != "missing" {
-		t.Fatalf("sink orchestration hashes = %v, want [missing]", got)
+	if got := stub.taken(); len(got) != 1 || got[0] != blocktest.Key("missing") {
+		t.Fatalf("sink orchestration hashes = %v, want [%s]", got, blocktest.Key("missing"))
 	}
 }
 
@@ -930,7 +961,7 @@ func TestSinkBlockAcceptsUnregisteredBlock(t *testing.T) {
 // Deps.Sink 为 nil 时端点按受理完成返回，不触发下沉。
 func TestSinkBlockAcceptsWithoutOrchestration(t *testing.T) {
 	e := startServer(t, baseSpec(), 1<<20, 256*4, true, 0)
-	resp, err := e.Client.SinkBlock(context.Background(), sinkReq("hash-a"))
+	resp, err := e.Client.SinkBlock(context.Background(), sinkReq(blocktest.Key("hash-a")))
 	if err != nil {
 		t.Fatalf("sinkblock without sink = %v, want acceptance", err)
 	}

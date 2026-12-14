@@ -39,6 +39,10 @@ from .state import BlockState, BlockTable
 
 logger = logging.getLogger(__name__)
 
+# 数据面不可达冷却窗口：一次建连失败后这段时间内的准入直接判不可达，
+# 避免每个请求各付一次建连超时。
+_UNREACHABLE_COOLDOWN_NS = 1_000_000_000
+
 
 @dataclass(frozen=True)
 class _DirectAccount:
@@ -186,6 +190,9 @@ class TransferEngine:
         self._cancelled_blocks: set[str] = set()
         self._closed = threading.Event()
         self._sock: socket.socket | None = None
+        # 最近一次建连失败时刻（单调时钟纳秒）：准入在放行取回前探测可达性，
+        # 窗口内直接判不可达，请求改走整请求重算。
+        self._connect_failed_ns = 0
         self._recv_thread: threading.Thread | None = None
         self._payloads: dict[str, bytes] = {}
         self._offsets: dict[str, int] = {}
@@ -1385,6 +1392,9 @@ class TransferEngine:
                         with self._pending_lock:
                             if block.block_id in self._cancelled_blocks:
                                 continue
+                        # 帧块 id 槽定长 64 字节、与 Go 侧逐字节一致（D58），只放
+                        # 三段键的块哈希段（D312）：布局与分片两段在装载/保存计划
+                        # 与出网请求面校验，字节与 CRC 不含这两段。
                         send_frame(
                             sock,
                             Frame(
@@ -1448,12 +1458,27 @@ class TransferEngine:
                 else:
                     self._pending_sends.pop(request_id, None)
 
+    def probe(self) -> bool:
+        """数据面当前可达性（准入用）：已建连直接为真，未建连尝试一次建连。
+
+        不可达时准入拒绝放行本请求，调用方按未命中处理、整请求重算，不再
+        带着空块放行后在取回失败时补齐。建连失败记时刻，冷却窗口内后续
+        请求直接判不可达。
+        """
+        if self._sock is not None:
+            return True
+        failed_ns = self._connect_failed_ns
+        if failed_ns and time.monotonic_ns() - failed_ns <= _UNREACHABLE_COOLDOWN_NS:
+            return False
+        return self._ensure_connection() is not None
+
     def _ensure_connection(self) -> socket.socket | None:
         if self._sock is not None:
             return self._sock
         try:
             sock = connect(self._transfer_addr, timeout_s=DEFAULT_TIMEOUT_S)
         except (OSError, ValueError) as exc:
+            self._connect_failed_ns = time.monotonic_ns()
             logger.warning(
                 "kvferry transfer connect failed addr=%s reason=%s result=unreachable",
                 self._transfer_addr,
@@ -1467,6 +1492,7 @@ class TransferEngine:
             try:
                 send_auth(sock, token)
             except ConnectionError as exc:
+                self._connect_failed_ns = time.monotonic_ns()
                 logger.warning(
                     "kvferry transfer auth send failed addr=%s reason=%s "
                     "result=unauthenticated",
@@ -1475,6 +1501,7 @@ class TransferEngine:
                 )
                 sock.close()
                 return None
+        self._connect_failed_ns = 0
         self._sock = sock
         thread = threading.Thread(
             target=self._receive_loop,

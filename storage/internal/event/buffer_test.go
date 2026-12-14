@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 )
 
@@ -37,8 +38,8 @@ func TestFiveKindsSeqMonotonic(t *testing.T) {
 // TestConsumeMapsSegmentEvent 覆盖段层事件到节点事件的字段映射（D47）。
 func TestConsumeMapsSegmentEvent(t *testing.T) {
 	b := NewBuffer("node-1", 0, t.TempDir(), nil)
-	b.Consume(segment.Event{Kind: KindRegister, BlockHash: "hash-a", SegmentSeq: 7, Layer: "local", Reason: "", TsMs: 1234})
-	b.Consume(segment.Event{Kind: KindDemote, BlockHash: "hash-b", SegmentSeq: 8, Layer: "remote", TsMs: 2345})
+	b.Consume(segment.Event{Kind: KindRegister, BlockHash: blocktest.Key("hash-a"), SegmentSeq: 7, Layer: "local", Reason: "", TsMs: 1234})
+	b.Consume(segment.Event{Kind: KindDemote, BlockHash: blocktest.Key("hash-b"), SegmentSeq: 8, Layer: "remote", TsMs: 2345})
 	pending, _ := b.Take()
 	if len(pending) != 2 {
 		t.Fatalf("pending = %d events, want 2", len(pending))
@@ -49,7 +50,7 @@ func TestConsumeMapsSegmentEvent(t *testing.T) {
 	if pending[1].Layer != api.BlockLayer_BLOCK_LAYER_REMOTE {
 		t.Errorf("layer = %v, want remote", pending[1].Layer)
 	}
-	if pending[0].SegmentSeq != 7 || pending[0].BlockHash != "hash-a" || pending[0].TsMs != 1234 {
+	if pending[0].SegmentSeq != 7 || pending[0].GetBlockKey().GetBlockHash() != blocktest.Obj("hash-a").Hash || pending[0].TsMs != 1234 {
 		t.Errorf("event 0 = %+v", pending[0])
 	}
 }

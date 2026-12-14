@@ -41,6 +41,7 @@ from .config import (
     storage_metadata,
 )
 from .frame import crc32c
+from .layout import BlockKeyScope, require_scope
 from .path import select_path
 from .transfer import TransferEngine
 
@@ -768,7 +769,8 @@ class StagingReceiptClient:
     """读完成回执与撤读通知客户端（D184）：connector 作为客户端对接存储节点。
 
     回执与撤读是暂存三源释放的前两源；调用失败记日志返回 False，不重试，
-    存储节点按 rkey 超期兜底回收（D60）。
+    存储节点按 rkey 超期兜底回收（D60）。scope 是本实例的块键两段（D312），
+    回执与撤读的 block_keys 按它与 block_ids 同序同行数携带。
     """
 
     _COMPLETE_METHOD = "/kvferry.storage.v1.BlockStore/CompleteRead"
@@ -782,10 +784,12 @@ class StagingReceiptClient:
         complete_call: Callable[..., Any] | None = None,
         abort_call: Callable[..., Any] | None = None,
         metadata: Sequence[tuple[str, str]] | None = None,
+        scope: BlockKeyScope | None = None,
     ) -> None:
         self._timeout = timeout_ms / 1000.0
         self._metadata = tuple(metadata or ())
         self._channel = channel
+        self._scope = scope
         if complete_call is None or abort_call is None:
             if channel is None:
                 raise ValueError("channel is required without injected calls")
@@ -809,6 +813,7 @@ class StagingReceiptClient:
         *,
         timeout_ms: int = 500,
         cfg: TransferConfig | None = None,
+        scope: BlockKeyScope | None = None,
     ) -> StagingReceiptClient:
         """按存储节点地址建回执客户端，channel 生命周期由本类持有；cfg 非空时
         按存储安全三项建 mTLS 通道并附 token metadata（D283）。"""
@@ -816,12 +821,16 @@ class StagingReceiptClient:
             build_storage_channel(addr, cfg),
             timeout_ms=timeout_ms,
             metadata=storage_metadata(cfg),
+            scope=scope,
         )
 
     def complete_read(self, request_id: str, block_ids: list[str], status: str) -> bool:
         """发读完成回执：存储节点据此释放该请求全部块的暂存 pin（D184）。"""
         request = storage_pb2.CompleteReadRequest(
-            request_id=request_id, block_ids=block_ids, status=status
+            request_id=request_id,
+            status=status,
+            # 块标识只带三段键（D312），逐块展开，缺段直接拒绝出网。
+            block_keys=require_scope(self._scope, "complete_read").protos(block_ids),
         )
         try:
             if self._metadata:
@@ -844,7 +853,9 @@ class StagingReceiptClient:
     def abort_read(self, request_id: str, block_ids: list[str]) -> bool:
         """发撤读通知：与回执、rkey 超期并列的暂存释放来源（D184）。"""
         request = storage_pb2.AbortReadRequest(
-            request_id=request_id, block_ids=block_ids
+            request_id=request_id,
+            # 块标识只带三段键（D312），逐块展开。
+            block_keys=require_scope(self._scope, "abort_read").protos(block_ids),
         )
         try:
             if self._metadata:
@@ -897,6 +908,7 @@ class RdmaTransferEngine(TransferEngine):
         receipt: StagingReceiptClient | None = None,
         hbm_device_copy: Callable[[memoryview, str], None] | None = None,
         datapath: Any | None = None,
+        scope: BlockKeyScope | None = None,
     ) -> None:
         # 落点与通道状态在父类装配（_ensure_ready → _build_buffer）前就位。
         self._landing_mode = LANDING_HOST
@@ -906,6 +918,8 @@ class RdmaTransferEngine(TransferEngine):
         self._hbm_device_copy = hbm_device_copy
         self._channel: RdmaChannel | None = None
         self._receipt: StagingReceiptClient | None = None
+        # 块键两段（D312）：回执与撤读的 block_keys 由此展开。
+        self._scope = scope
         # 地址交换账本（D184）：块哈希到注册地址、rkey 与源端 CRC，请求到
         # 暂存块集合与来源节点，供 READ 寻址、按对端 exchange 地址选 QP 组与回执、
         # 撤读通知携带块列表。
@@ -1007,7 +1021,10 @@ class RdmaTransferEngine(TransferEngine):
             receipt
             if receipt is not None
             else StagingReceiptClient.with_addr(
-                self._storage_addr, timeout_ms=ack_timeout_ms, cfg=cfg
+                self._storage_addr,
+                timeout_ms=ack_timeout_ms,
+                cfg=cfg,
+                scope=self._scope,
             )
         )
         logger.info(

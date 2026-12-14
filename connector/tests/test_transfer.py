@@ -70,6 +70,50 @@ def _make_engine(num_layers: int = 1) -> TransferEngine:
     return engine
 
 
+def test_probe_false_when_no_listener(monkeypatch):
+    """数据面不可达时探测为假：准入据此让请求整请求重算，冷却窗口内不重试。"""
+    picker = socket.socket()
+    picker.bind(("127.0.0.1", 0))
+    port = picker.getsockname()[1]
+    picker.close()
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr=f"127.0.0.1:{port}",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=BLOCK_BYTES,
+    )
+    _engines.append(engine)
+    assert engine.probe() is False
+
+    def _no_connect(*args, **kwargs):
+        raise AssertionError("冷却窗口内不应重试建连")
+
+    monkeypatch.setattr(transfer_mod, "connect", _no_connect)
+    assert engine.probe() is False
+
+
+def test_probe_true_with_listener():
+    """数据面可建连时探测为真，重复探测复用同一连接。"""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    engine = TransferEngine(
+        storage_addr="127.0.0.1:9100",
+        transfer_addr=f"127.0.0.1:{port}",
+        lookup=SimpleNamespace(lookup=lambda hashes: []),
+        cfg=TransferConfig(recv_buffer_mib=1),
+        block_bytes=BLOCK_BYTES,
+    )
+    _engines.append(engine)
+    try:
+        assert engine.probe() is True
+        assert engine.probe() is True
+    finally:
+        listener.close()
+
+
 def test_engine_inflight_bytes_per_ms_transfers_scheduler_window():
     """在途速率出口透传调度器速率窗口读数（D100 窗口实测）：调度器就绪、窗口
     无样本时返回 0（无数据口径），随决策查询上报（D88 快照随查询携带）。"""

@@ -30,6 +30,7 @@ from kvferry_connector.layout import (
     describe_runtime,
     detect_runtime_mode,
     tp_replicas,
+    worker_rank,
 )
 
 BLOCK_SIZE = 16
@@ -439,3 +440,148 @@ def test_describe_runtime_reports_mode():
         1,
     )
     assert layout.layout_id
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config,tp_size,expected",
+    [
+        (
+            _multi_connector(
+                [
+                    {"kv_connector": "KVFerryConnector", "kv_role": "kv_both"},
+                    {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                ]
+            ),
+            1,
+            "pd_producer",
+        ),
+        (
+            _multi_connector(
+                [
+                    {"kv_connector": "KVFerryConnector", "kv_role": "kv_both"},
+                    {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                ]
+            ),
+            TP,
+            "pd_producer",
+        ),
+        (
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
+            1,
+            "pd_consumer",
+        ),
+        (
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
+            TP,
+            "pd_consumer",
+        ),
+        (
+            KVTransferConfig(kv_connector="KVFerryConnector", kv_role="kv_both"),
+            1,
+            "single_tp1",
+        ),
+        (
+            KVTransferConfig(kv_connector="KVFerryConnector", kv_role="kv_both"),
+            TP,
+            "single_sharded",
+        ),
+    ],
+    ids=[
+        "pd_producer_tp1",
+        "pd_producer_tp8",
+        "pd_consumer_tp1",
+        "pd_consumer_tp8",
+        "single_tp1",
+        "single_sharded",
+    ],
+)
+def test_detect_runtime_mode_pd_and_single_pool(kv_transfer_config, tp_size, expected):
+    """两种 PD 形态与单池两档（D312）：KVFerry 子项 kv_both 不吞掉 Nixl 角色，
+    kv_both 的 Nixl 单装两侧都算有。"""
+    parallel_config = SimpleNamespace(
+        tensor_parallel_size=tp_size,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+
+    assert detect_runtime_mode(kv_transfer_config, parallel_config) == expected
+
+
+def test_describe_runtime_mode_uses_assembly_config():
+    """MultiConnector 子项按父项配置判定（D312）：子项只见自身 kv_both 配置时
+    会退成单池档，装配处传入父配置即得 pd_producer。"""
+    parent = _multi_connector(
+        [
+            {"kv_connector": "KVFerryConnector", "kv_role": "kv_both"},
+            {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+        ]
+    )
+    config = _vllm_config(
+        TP,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="KVFerryConnector", kv_role="kv_both"
+        ),
+    )
+    kv_cache_config = _kv_cache_config(_full_attention_spec(TP))
+
+    assert describe_runtime(config, kv_cache_config).mode == "single_sharded"
+    assert (
+        describe_runtime(config, kv_cache_config, transfer_config=parent).mode
+        == "pd_producer"
+    )
+
+
+def test_scope_carries_layout_and_zero_shard_on_scheduler():
+    """调度侧的块键两段（D312）：布局取指纹，分片取 (0, 0, 0)。"""
+    config = _vllm_config(TP)
+    kv_cache_config = _kv_cache_config(_full_attention_spec(TP))
+
+    layout = describe_runtime(config, kv_cache_config)
+
+    assert layout.scope.layout_id == layout.layout_id
+    assert layout.scope.shard_id == (0, 0, 0)
+    key = layout.scope.key("h0")
+    assert (key.layout_id, key.shard_id, key.block_hash) == (
+        layout.layout_id,
+        (0, 0, 0),
+        "h0",
+    )
+
+
+@pytest.mark.parametrize(
+    "global_rank,tp_size,pp_size,dcp_size,expected",
+    [
+        # 全局秩按 ExternalDP × DP × PP × PCP × TP 排布，TP 在最内层。
+        (0, 2, 1, 1, (0, 0, 0)),
+        (1, 2, 1, 1, (0, 0, 1)),
+        (2, 2, 2, 1, (1, 0, 0)),
+        (3, 2, 2, 1, (1, 0, 1)),
+        # DCP 跨 TP：组内下标按 (tp_rank, pcp_rank) 展平后对 dcp_size 取模。
+        (1, 2, 1, 2, (0, 1, 1)),
+        (3, 2, 2, 2, (1, 1, 1)),
+    ],
+)
+def test_worker_rank_folds_global_rank(
+    global_rank, tp_size, pp_size, dcp_size, expected
+):
+    """worker 侧分片入参按引擎全局秩折算（D312）。"""
+    parallel_config = SimpleNamespace(
+        rank=global_rank,
+        tensor_parallel_size=tp_size,
+        pipeline_parallel_size=pp_size,
+        decode_context_parallel_size=dcp_size,
+    )
+
+    assert worker_rank(parallel_config) == expected
+
+
+def test_worker_rank_reports_missing_field():
+    """秩字段取不到时报出字段名，不猜分片（D312）。"""
+    parallel_config = SimpleNamespace(
+        tensor_parallel_size=2,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+
+    with pytest.raises(LayoutError, match="parallel_config.rank"):
+        worker_rank(parallel_config)

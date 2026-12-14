@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/pin"
@@ -190,8 +191,8 @@ func TestPinChangeAppliesPinOnly(t *testing.T) {
 	s := newTestSinkRunner(segs, rem)
 	consumer := newPinConsumer("node-1", pins, telemetry.New())
 
-	consumer.ApplyPin(&api.PinChange{BlockHash: "b1", Pinned: true, PinTtlS: 60})
-	if !pins.Pinned("b1") {
+	consumer.ApplyPin(&api.PinChange{BlockKey: blocktest.Obj("b1").ToProto(), Pinned: true, PinTtlS: 60})
+	if !pins.Pinned(blocktest.Key("b1")) {
 		t.Fatal("pin change must mark block pinned")
 	}
 	if rem.calls() != 0 || len(segs.dropped()) != 0 {
@@ -199,8 +200,8 @@ func TestPinChangeAppliesPinOnly(t *testing.T) {
 			rem.calls(), segs.dropped())
 	}
 
-	consumer.ApplyPin(&api.PinChange{BlockHash: "b1", Pinned: false})
-	if pins.Pinned("b1") {
+	consumer.ApplyPin(&api.PinChange{BlockKey: blocktest.Obj("b1").ToProto(), Pinned: false})
+	if pins.Pinned(blocktest.Key("b1")) {
 		t.Fatal("unpin change must clear pin mark")
 	}
 	if rem.calls() != 0 || len(segs.dropped()) != 0 {
@@ -295,12 +296,21 @@ func adminQuietLogger() *telemetry.Logger {
 	return telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {})
 }
 
+// canonKey 把用例短标识映射成三段键规范形态（D312）：布局固定、分片为零。
+func canonKey(id string) string { return blocktest.Key(id) }
+
+// canonPrefix 取用例统一布局与分片的规范形态前缀，供列表前缀过滤使用（D312）。
+func canonPrefix() string {
+	k := blocktest.Key("x")
+	return k[:len(k)-64]
+}
+
 // TestAdminResetClearsStore 覆盖复位管理端点：POST /admin/reset 把已写段清回
 // 空态，Lookup 全 miss、占用段数归零，响应携带 ok 载荷。
 func TestAdminResetClearsStore(t *testing.T) {
 	s := openAdminStore(t)
 	data := make([]byte, 64)
-	for _, h := range []string{"hash-a", "hash-b"} {
+	for _, h := range []string{blocktest.Key("hash-a"), blocktest.Key("hash-b")} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
@@ -315,7 +325,7 @@ func TestAdminResetClearsStore(t *testing.T) {
 	if body := rec.Body.String(); !strings.Contains(body, "\"reset\":\"ok\"") {
 		t.Errorf("reset body = %q, want ok payload", body)
 	}
-	for _, h := range []string{"hash-a", "hash-b"} {
+	for _, h := range []string{blocktest.Key("hash-a"), blocktest.Key("hash-b")} {
 		if _, _, _, ok := s.Lookup(h); ok {
 			t.Errorf("lookup %s after reset = hit, want miss", h)
 		}
@@ -369,7 +379,7 @@ func TestAdminResetFailureReturns500(t *testing.T) {
 func TestAdminBlocksListAndDelete(t *testing.T) {
 	s := openAdminStore(t)
 	data := make([]byte, 64)
-	for _, h := range []string{"aa01", "aa02"} {
+	for _, h := range []string{canonKey("aa01"), canonKey("aa02")} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
@@ -377,29 +387,30 @@ func TestAdminBlocksListAndDelete(t *testing.T) {
 	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?prefix=aa", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?prefix="+canonPrefix(), nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "\"count\":2") || !strings.Contains(body, "\"block_hash\":\"aa01\"") {
-		t.Fatalf("list body = %q, want two blocks", body)
+	if !strings.Contains(body, "\"count\":2") || !strings.Contains(body, "\"block_key\":\""+canonKey("aa01")+"\"") ||
+		strings.Contains(body, "\"block_hash\"") {
+		t.Fatalf("list body = %q, want two blocks with canonical keys only", body)
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/"+canonKey("aa01"), nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"deleted\":true") {
 		t.Fatalf("delete status = %d body = %q, want deleted true", rec.Code, rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/"+canonKey("aa01"), nil))
 	if !strings.Contains(rec.Body.String(), "\"deleted\":false") {
 		t.Errorf("repeat delete body = %q, want deleted false", rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?prefix=aa", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?prefix="+canonPrefix(), nil))
 	if !strings.Contains(rec.Body.String(), "\"count\":1") {
 		t.Errorf("list after delete = %q, want count 1", rec.Body.String())
 	}
@@ -432,21 +443,22 @@ func TestBlockTTLSweepInterval(t *testing.T) {
 // 显式释放后 counters 与 evict_by_reason 按口径呈现。
 func TestAdminStatsCounters(t *testing.T) {
 	s := openAdminStore(t)
-	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+	key := canonKey("aa01")
+	if _, _, err := s.Put(key, make([]byte, 64)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+	if _, _, err := s.Put(key, make([]byte, 64)); err != nil {
 		t.Fatalf("put again: %v", err)
 	}
-	if _, _, err := s.Get("aa01"); err != nil {
+	if _, _, err := s.Get(key); err != nil {
 		t.Fatalf("get hit: %v", err)
 	}
-	if _, _, err := s.Get("bb01"); err == nil {
+	if _, _, err := s.Get(canonKey("bb01")); err == nil {
 		t.Fatal("get miss should fail")
 	}
-	s.VerifyBlock("aa01")
-	s.DropBlock("aa01", segment.ReasonExplicitRelease)
-	s.VerifyBlock("aa01")
+	s.VerifyBlock(key)
+	s.DropBlock(key, segment.ReasonExplicitRelease)
+	s.VerifyBlock(key)
 
 	handler := testAdminMux(s, "node-1", adminQuietLogger())
 	rec := httptest.NewRecorder()
@@ -487,20 +499,22 @@ func TestCountersMatchAdminAndMetrics(t *testing.T) {
 	})
 	specMsg := &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8, AlignmentPad: 128}
 	ctx := context.Background()
+	key := blocktest.Obj("aa01")
+	missKey := blocktest.Obj("bb01")
 	for i := 0; i < 2; i++ {
-		if _, err := srv.PutBlock(ctx, &api.PutBlockRequest{BlockHash: "aa01", Spec: specMsg, BlockData: make([]byte, 64)}); err != nil {
+		if _, err := srv.PutBlock(ctx, &api.PutBlockRequest{BlockKey: key.ToProto(), Spec: specMsg, BlockData: make([]byte, 64)}); err != nil {
 			t.Fatalf("put %d: %v", i, err)
 		}
 	}
-	if _, err := srv.GetBlock(ctx, &api.GetBlockRequest{BlockHash: "aa01", Spec: specMsg}); err != nil {
+	if _, err := srv.GetBlock(ctx, &api.GetBlockRequest{BlockKey: key.ToProto(), Spec: specMsg}); err != nil {
 		t.Fatalf("get hit: %v", err)
 	}
-	if _, err := srv.GetBlock(ctx, &api.GetBlockRequest{BlockHash: "bb01", Spec: specMsg}); err == nil {
+	if _, err := srv.GetBlock(ctx, &api.GetBlockRequest{BlockKey: missKey.ToProto(), Spec: specMsg}); err == nil {
 		t.Fatal("get miss should fail")
 	}
-	store.VerifyBlock("aa01")
-	store.DropBlock("aa01", segment.ReasonExplicitRelease)
-	store.VerifyBlock("aa01")
+	store.VerifyBlock(key.Canonical())
+	store.DropBlock(key.Canonical(), segment.ReasonExplicitRelease)
+	store.VerifyBlock(key.Canonical())
 
 	snap := store.Snapshot()
 	if snap.PutSaved != 1 || snap.PutExisting != 1 || snap.Hits != 1 || snap.Misses != 1 ||
@@ -538,7 +552,7 @@ func TestCountersMatchAdminAndMetrics(t *testing.T) {
 // 占用段数、登记块数与高水位齐全。
 func TestAdminStatsReportsCapacity(t *testing.T) {
 	s := openAdminStore(t)
-	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+	if _, _, err := s.Put(canonKey("aa01"), make([]byte, 64)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	handler := testAdminMux(s, "node-1", adminQuietLogger())
@@ -608,22 +622,23 @@ func TestAdminAuthMiddleware(t *testing.T) {
 // TestAdminVerifyStatuses 覆盖逐块校验端点（D276）：已写块返回 ok，删除后返回 missing。
 func TestAdminVerifyStatuses(t *testing.T) {
 	s := openAdminStore(t)
-	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
+	key := canonKey("aa01")
+	if _, _, err := s.Put(key, make([]byte, 64)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify?block_key="+key, nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"status\":\"ok\"") {
 		t.Fatalf("verify body = %q, want ok", rec.Body.String())
 	}
 
-	if _, ok := s.DropBlock("aa01", segment.ReasonExplicitRelease); !ok {
+	if _, ok := s.DropBlock(key, segment.ReasonExplicitRelease); !ok {
 		t.Fatal("drop aa01 = false, want true")
 	}
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify?block_key="+key, nil))
 	if !strings.Contains(rec.Body.String(), "\"status\":\"missing\"") {
 		t.Errorf("verify after delete = %q, want missing", rec.Body.String())
 	}
@@ -656,7 +671,7 @@ func TestAdminRejectsBadMethodAndParams(t *testing.T) {
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify", nil))
 	if rec.Code != http.StatusBadRequest {
-		t.Errorf("missing block_hash status = %d, want 400", rec.Code)
+		t.Errorf("missing block_key status = %d, want 400", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()

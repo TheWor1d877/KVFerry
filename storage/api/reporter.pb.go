@@ -27,13 +27,12 @@ type StorageEvent struct {
 	Kind          string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
 	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	SegmentSeq    int64                  `protobuf:"varint,3,opt,name=segment_seq,json=segmentSeq,proto3" json:"segment_seq,omitempty"`
-	BlockHash     string                 `protobuf:"bytes,4,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Layer         BlockLayer             `protobuf:"varint,5,opt,name=layer,proto3,enum=kvferry.storage.v1.BlockLayer" json:"layer,omitempty"`
 	Reason        string                 `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
 	Seq           int64                  `protobuf:"varint,7,opt,name=seq,proto3" json:"seq,omitempty"`
 	TsMs          int64                  `protobuf:"varint,8,opt,name=ts_ms,json=tsMs,proto3" json:"ts_ms,omitempty"`
 	Resync        bool                   `protobuf:"varint,9,opt,name=resync,proto3" json:"resync,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,10,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,10,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -87,13 +86,6 @@ func (x *StorageEvent) GetSegmentSeq() int64 {
 		return x.SegmentSeq
 	}
 	return 0
-}
-
-func (x *StorageEvent) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
 }
 
 func (x *StorageEvent) GetLayer() BlockLayer {
@@ -186,11 +178,10 @@ func (x *EventAck) GetLastConfirmedSeq() int64 {
 // D48：清单块条目。
 type ManifestEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Layer         BlockLayer             `protobuf:"varint,2,opt,name=layer,proto3,enum=kvferry.storage.v1.BlockLayer" json:"layer,omitempty"`
 	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
 	BlockBytes    int64                  `protobuf:"varint,4,opt,name=block_bytes,json=blockBytes,proto3" json:"block_bytes,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -223,13 +214,6 @@ func (x *ManifestEntry) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ManifestEntry.ProtoReflect.Descriptor instead.
 func (*ManifestEntry) Descriptor() ([]byte, []int) {
 	return file_reporter_proto_rawDescGZIP(), []int{2}
-}
-
-func (x *ManifestEntry) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
 }
 
 func (x *ManifestEntry) GetLayer() BlockLayer {
@@ -340,10 +324,9 @@ func (x *HeartbeatRequest) GetShardTotal() int64 {
 // D41：pin 变更，决策在心跳响应里下发（R25）。
 type PinChange struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Pinned        bool                   `protobuf:"varint,2,opt,name=pinned,proto3" json:"pinned,omitempty"`
 	PinTtlS       int64                  `protobuf:"varint,3,opt,name=pin_ttl_s,json=pinTtlS,proto3" json:"pin_ttl_s,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,4,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,4,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -376,13 +359,6 @@ func (x *PinChange) ProtoReflect() protoreflect.Message {
 // Deprecated: Use PinChange.ProtoReflect.Descriptor instead.
 func (*PinChange) Descriptor() ([]byte, []int) {
 	return file_reporter_proto_rawDescGZIP(), []int{4}
-}
-
-func (x *PinChange) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
 }
 
 func (x *PinChange) GetPinned() bool {
@@ -577,31 +553,29 @@ var File_reporter_proto protoreflect.FileDescriptor
 
 const file_reporter_proto_rawDesc = "" +
 	"\n" +
-	"\x0ereporter.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\xc3\x02\n" +
+	"\x0ereporter.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\xb6\x02\n" +
 	"\fStorageEvent\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vsegment_seq\x18\x03 \x01(\x03R\n" +
-	"segmentSeq\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x04 \x01(\tR\tblockHash\x124\n" +
+	"segmentSeq\x124\n" +
 	"\x05layer\x18\x05 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x12\x16\n" +
 	"\x06reason\x18\x06 \x01(\tR\x06reason\x12\x10\n" +
 	"\x03seq\x18\a \x01(\x03R\x03seq\x12\x13\n" +
 	"\x05ts_ms\x18\b \x01(\x03R\x04tsMs\x12\x16\n" +
 	"\x06resync\x18\t \x01(\bR\x06resync\x129\n" +
 	"\tblock_key\x18\n" +
-	" \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"8\n" +
+	" \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x04\x10\x05R\n" +
+	"block_hash\"8\n" +
 	"\bEventAck\x12,\n" +
-	"\x12last_confirmed_seq\x18\x01 \x01(\x03R\x10lastConfirmedSeq\"\xd8\x01\n" +
-	"\rManifestEntry\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x124\n" +
+	"\x12last_confirmed_seq\x18\x01 \x01(\x03R\x10lastConfirmedSeq\"\xcb\x01\n" +
+	"\rManifestEntry\x124\n" +
 	"\x05layer\x18\x02 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x1f\n" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
 	"blockBytes\x129\n" +
-	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"\xda\x01\n" +
+	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"\xda\x01\n" +
 	"\x10HeartbeatRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12-\n" +
 	"\x12capacity_watermark\x18\x02 \x01(\x01R\x11capacityWatermark\x12<\n" +
@@ -609,13 +583,12 @@ const file_reporter_proto_rawDesc = "" +
 	"\vshard_index\x18\x04 \x01(\x03R\n" +
 	"shardIndex\x12\x1f\n" +
 	"\vshard_total\x18\x05 \x01(\x03R\n" +
-	"shardTotal\"\x99\x01\n" +
-	"\tPinChange\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x12\x16\n" +
+	"shardTotal\"\x8c\x01\n" +
+	"\tPinChange\x12\x16\n" +
 	"\x06pinned\x18\x02 \x01(\bR\x06pinned\x12\x1a\n" +
 	"\tpin_ttl_s\x18\x03 \x01(\x03R\apinTtlS\x129\n" +
-	"\tblock_key\x18\x04 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"y\n" +
+	"\tblock_key\x18\x04 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"y\n" +
 	"\x11HeartbeatResponse\x12?\n" +
 	"\vpin_changes\x18\x01 \x03(\v2\x1e.kvferry.decision.v1.PinChangeR\n" +
 	"pinChanges\x12#\n" +

@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import pickle
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -25,8 +26,10 @@ import kvferry_connector.upstream as upstream
 from kvferry_connector import decision_pb2, storage_pb2
 from kvferry_connector.conn import StepStatsHub
 from kvferry_connector.decision import DecisionClient
+from kvferry_connector.layout import BlockKey, BlockKeyScope, LayoutError
 from kvferry_connector.lookup import LookupResult
 from kvferry_connector.path import RdmaUnavailable
+from kvferry_connector.rdma import StagingReceiptClient
 from kvferry_connector.report import (
     FETCH_FAILURE_KIND_BINDING_FAILED,
     FETCH_FAILURE_KIND_DEADLINE_MISSED,
@@ -45,6 +48,9 @@ from kvferry_connector.upstream import (
 
 BLOCK_SIZE = 4
 MODEL_IDENTITY = "Qwen/Qwen3-1.7B@r20261213"
+
+# 块键两段（D312）：决策查询与保留查询按它与逐块三段键同序展开。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 0))
 
 
 class FakeClock:
@@ -601,6 +607,41 @@ class FakeFetch:
         self.ticks += 1
 
 
+def test_staging_receipt_requests_carry_block_keys():
+    """回执与撤读的块标识只有三段键一条来源（D312），逐块展开不带裸哈希别名。"""
+    calls: list = []
+    client = StagingReceiptClient(
+        complete_call=lambda request, timeout=None: calls.append(request),
+        abort_call=lambda request, timeout=None: calls.append(request),
+        scope=SCOPE,
+    )
+
+    assert client.complete_read("r1", ["h0", "h1"], "ok") is True
+    assert client.abort_read("r1", ["h0", "h1"]) is True
+
+    assert len(calls) == 2
+    for request in calls:
+        assert [
+            (key.layout_id, key.shard_id.tp_rank, key.block_hash)
+            for key in request.block_keys
+        ] == [(SCOPE.layout_id, 0, "h0"), (SCOPE.layout_id, 0, "h1")]
+
+
+def test_staging_receipt_without_layout_refuses_to_send():
+    """布局未推导时不发回执与撤读（D312）：缺三段键拒绝出网。"""
+    calls: list = []
+    client = StagingReceiptClient(
+        complete_call=lambda request, timeout=None: calls.append(request),
+        abort_call=lambda request, timeout=None: calls.append(request),
+    )
+
+    with pytest.raises(LayoutError):
+        client.complete_read("r1", ["h0"], "ok")
+    with pytest.raises(LayoutError):
+        client.abort_read("r1", ["h0"])
+    assert calls == []
+
+
 def test_worker_assembles_blocks_into_kv_caches(hub):
     keys = [bytes([0]).hex(), bytes([1]).hex()]
     block_span = 64
@@ -637,6 +678,85 @@ def test_worker_assembles_blocks_into_kv_caches(hub):
     # 每 step 驱动一次传输引擎 tick（R41）：start_load_kv 一次 + get_finished
     # 一次（调度器每步经 KVOutputAggregator 调用，取回中请求的每步驱动口）。
     assert fetch.ticks == 2
+
+
+def test_worker_rejects_load_plan_with_foreign_layout(hub):
+    """布局不符拒绝挂载（D312）：计划块键布局段与本实例不一致即整计划失败，
+    不装配、不回退裸块哈希。"""
+    keys = [bytes([0]).hex(), bytes([1]).hex()]
+    block_span = 64
+    data = {k: bytes([0x5A]) * block_span for k in keys}
+    fetch = FakeFetch(block_span, {k: "done" for k in keys}, data)
+    _arm_hub(hub, fetch=fetch)
+
+    cache = torch.zeros(8, block_span, dtype=torch.uint8)
+    connector = _worker_connector(hub, _worker_kv_cache_config())
+    # 引擎形态的 kv_cache_config 在 CPU 用例里造不出来，布局推导由
+    # test_layout 覆盖；这里只验证挂载闸门，直接置位块键两段。
+    connector._scope = SCOPE
+    from kvferry_connector.upstream import KVFerryConnectorMetadata, LoadPlan
+
+    connector.register_kv_caches({"layer0": cache})
+    connector.bind_connector_metadata(
+        KVFerryConnectorMetadata(
+            loads=(
+                LoadPlan(
+                    request_id="r1",
+                    block_hashes=tuple(keys),
+                    vllm_block_ids=(2, 5),
+                    block_seq_start=0,
+                    block_size=BLOCK_SIZE,
+                    block_keys=(
+                        BlockKey("ffffffffffffffff", (0, 0, 0), keys[0]),
+                        BlockKey("ffffffffffffffff", (0, 0, 0), keys[1]),
+                    ),
+                ),
+            )
+        )
+    )
+    connector.start_load_kv(None)
+
+    assert cache[2][0].item() == 0x00
+    assert cache[5][-1].item() == 0x00
+    assert connector._failed_blocks == {2, 5}
+
+
+def test_worker_mounts_load_plan_with_matching_layout(hub):
+    """布局一致照常挂载（D312）：三段键齐且布局段相同即装配写 HBM。"""
+    keys = [bytes([0]).hex(), bytes([1]).hex()]
+    block_span = 64
+    data = {k: bytes([0x5A]) * block_span for k in keys}
+    fetch = FakeFetch(block_span, {k: "done" for k in keys}, data)
+    _arm_hub(hub, fetch=fetch)
+
+    cache = torch.zeros(8, block_span, dtype=torch.uint8)
+    connector = _worker_connector(hub, _worker_kv_cache_config())
+    connector._scope = SCOPE
+    from kvferry_connector.upstream import KVFerryConnectorMetadata, LoadPlan
+
+    connector.register_kv_caches({"layer0": cache})
+    connector.bind_connector_metadata(
+        KVFerryConnectorMetadata(
+            loads=(
+                LoadPlan(
+                    request_id="r1",
+                    block_hashes=tuple(keys),
+                    vllm_block_ids=(2, 5),
+                    block_seq_start=0,
+                    block_size=BLOCK_SIZE,
+                    block_keys=(
+                        BlockKey(SCOPE.layout_id, SCOPE.shard_id, keys[0]),
+                        BlockKey(SCOPE.layout_id, SCOPE.shard_id, keys[1]),
+                    ),
+                ),
+            )
+        )
+    )
+    connector.start_load_kv(None)
+
+    assert cache[2][0].item() == 0x5A
+    assert cache[5][-1].item() == 0x5A
+    assert connector._failed_blocks == set()
 
 
 def test_worker_writes_non_contiguous_resident_blocks_into_kv_caches(hub):
@@ -1329,7 +1449,7 @@ def _decision_response(action, groups=()):
         entry_group = resp.layer_blocks.add(layer=layer)
         for block_hash, deadline_ms in blocks:
             entry = entry_group.blocks.add()
-            entry.block_hash = block_hash
+            entry.block_key.CopyFrom(SCOPE.key(block_hash).to_proto())
             entry.deadline_ms = deadline_ms
     return resp
 
@@ -1349,7 +1469,7 @@ def test_hit_query_goes_through_decision_client(hub):
     connector, _ = _make_connector(
         set(),
         lookup=lookup,
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1361,7 +1481,8 @@ def test_hit_query_goes_through_decision_client(hub):
     )  # D112 层间流水同步放行口径
 
     assert lookup.calls == [keys]
-    assert call.requests[0].prefix_hashes == keys
+    # 块标识只有三段键一条来源（D312），前缀按序展开、不并行发裸哈希链。
+    assert [key.block_hash for key in call.requests[0].block_keys] == keys
 
 
 def test_hbm_hit_prefix_not_in_decision_query(hub):
@@ -1378,7 +1499,7 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup({h.hex() for h in hashes[1:3]}),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1389,7 +1510,8 @@ def test_hbm_hit_prefix_not_in_decision_query(hub):
         False,
     )  # D112 层间流水同步放行口径
 
-    assert call.requests[0].prefix_hashes == keys[1:]
+    # 块标识只有三段键一条来源（D312），前缀按序展开、不并行发裸哈希链。
+    assert [key.block_hash for key in call.requests[0].block_keys] == keys[1:]
 
 
 def test_admission_rejects_retrieve_when_own_blocks_cannot_drain(hub):
@@ -1427,7 +1549,7 @@ def test_admission_rejects_retrieve_when_own_blocks_cannot_drain(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1467,7 +1589,7 @@ def test_admission_allows_retrieve_when_queue_fits_deadline(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1505,7 +1627,7 @@ def test_admission_uses_configured_block_bytes_without_worker_binding(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
         extra={"block_bytes": 64},
@@ -1538,7 +1660,7 @@ def test_admission_counts_sibling_reservation_in_rate_demand(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1571,7 +1693,7 @@ def test_registration_reanchors_deadline_to_register_time(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=clock,
         registrar=lambda binding: None,
     )
@@ -1601,7 +1723,7 @@ def test_registration_rejects_budget_above_cap(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=clock,
         registrar=registered.append,
     )
@@ -1654,7 +1776,7 @@ def test_admission_reading_excludes_enqueue_interval(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=clock,
         registrar=lambda binding: None,
     )
@@ -1700,7 +1822,7 @@ def test_admission_rejects_expired_deadline_without_rate_sample(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1732,7 +1854,7 @@ def test_admission_reservation_released_on_finish_get_finished_and_abort(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1787,7 +1909,7 @@ def test_registered_request_keeps_reserved_rate_for_later_admission(
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1831,7 +1953,7 @@ def test_reserved_rate_returns_to_capacity_after_request_finishes(
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -1872,7 +1994,7 @@ def test_registration_refreshes_reservation_without_releasing(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=clock,
         registrar=lambda binding: None,
     )
@@ -1909,7 +2031,7 @@ def test_recompute_decision_queried_once_per_request(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         registrar=lambda binding: None,
     )
     request = _real_request("r1", hashes)
@@ -1932,7 +2054,7 @@ def test_recompute_decision_cleared_after_request_finished(hub):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         registrar=lambda binding: None,
     )
     request = _real_request("r1", hashes)
@@ -2098,13 +2220,15 @@ def test_deadline_abort_waits_at_least_one_transfer_step(hub):
     group = response.layer_blocks.add(layer=storage_pb2.BLOCK_LAYER_LOCAL)
     for key in keys:
         entry = group.blocks.add()
-        entry.block_hash = key
+        entry.block_key.CopyFrom(SCOPE.key(key).to_proto())
         entry.deadline_ms = 9900
     report = FakeReport()
     connector, _ = _make_connector(
         set(keys),
         clock=clock,
-        decision=DecisionClient(FakeDecisionCall(response), clock=FakeClock(1000)),
+        decision=DecisionClient(
+            FakeDecisionCall(response), scope=SCOPE, clock=FakeClock(1000)
+        ),
         report=report,
         deadline_ms=500,
     )
@@ -2192,7 +2316,7 @@ def test_assembly_rejects_rdma_path(hub):
 
 
 def test_model_identity_namespaces_lookup_and_save_ids(hub):
-    """模型身份参与块 ID（D313）：命中查询与保存计划同一映射，恒 64 hex。"""
+    """模型身份参与块 ID（D322）：命中查询与保存计划同一映射，恒 64 hex。"""
     _arm_hub(hub, registrar=lambda binding: None)
     hashes = _hashes(2)
     connector, lookup = _make_connector(
@@ -2218,7 +2342,7 @@ def test_model_identity_namespaces_lookup_and_save_ids(hub):
 
 
 def test_model_identity_missing_fails_assembly(hub):
-    """model_identity 缺失时装配期失败（D313），不给默认值。"""
+    """model_identity 缺失时装配期失败（D322），不给默认值。"""
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
@@ -2243,7 +2367,7 @@ def test_model_identity_missing_fails_assembly(hub):
     [123, "no-at", "@revision", "name@", "\x00name@revision", "na me@revision"],
 )
 def test_model_identity_invalid_fails_assembly(hub, identity):
-    """model_identity 非法时装配期失败（D313）：非字符串、缺段、空白。"""
+    """model_identity 非法时装配期失败（D322）：非字符串、缺段、空白。"""
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
@@ -2389,7 +2513,7 @@ def test_admission_reject_writes_ledger(hub, tmp_path, monkeypatch):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -2437,7 +2561,7 @@ def test_admission_admit_and_register_write_ledger(hub, tmp_path, monkeypatch):
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -2490,12 +2614,55 @@ def test_admission_rate_uses_table_capacity_minus_occupancy(hub):
     assert _rate_for(1000, 400) == (600, "table_remaining")
     # 占用超过能力时钳到 0.9，剩余至少一成。
     assert _rate_for(1000, 1500) == (99, "table_remaining")
-    # 表不可用：窗口有样本用窗口，无样本用低端兜底。
+    # 表不可用：窗口有样本用窗口，窗口也无样本返回 0 表示能力未知。
     assert _rate_for(None, 400) == (400, "window")
-    assert _rate_for(None, 0) == (
-        upstream._ADMISSION_RATE_FLOOR_BYTES_PER_MS,
-        "floor",
+    assert _rate_for(None, 0) == (0, "unknown")
+
+
+def test_admission_rate_unknown_skips_overrun(hub):
+    """能力未知时不判排空超期：不按编造的兜底速率拒绝取回。"""
+
+    class _EmptyFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 0
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_EmptyFetch())
+    connector, _ = _make_connector(set(), lookup=FakeLookup(set()))
+    connector._fetch_capacity_bytes_per_ms = None
+    assert connector._admission_rate() == 0
+    assert connector._admission_rate_source() == "unknown"
+    # 40 块、期限还剩 1s：速率未知时放行，不返回拒绝读数。
+    deadline = int(time.monotonic() * 1000) + 1000
+    assert connector._admission_overrun(40, (deadline,)) is None
+
+
+def test_admission_rejects_when_transfer_unreachable(hub, tmp_path, monkeypatch):
+    """数据面不可达时请求改走整请求重算：准入拒绝，返回未命中。"""
+
+    class _UnreachableFetch(_DummyFetch):
+        def probe(self) -> bool:
+            return False
+
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_UnreachableFetch())
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set(), all_when_empty=True),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
     )
+    request = _real_request("r1", _hashes(4))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    admission = [
+        event
+        for event in _ledger_events(ledger_path)
+        if event["event"] == "admission"
+    ]
+    assert len(admission) == 1
+    assert admission[0]["result"] == "reject"
+    assert admission[0]["reason"] == "transfer_unreachable"
 
 
 def test_admission_rate_counts_reserved_demand_when_window_empty(hub):
@@ -2551,7 +2718,7 @@ def test_admission_ledger_marks_reserved_rate_source(hub, tmp_path, monkeypatch)
     connector, _ = _make_connector(
         set(),
         lookup=FakeLookup(set(), all_when_empty=True),
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         clock=FakeClock(1000),
         registrar=lambda binding: None,
     )
@@ -2667,7 +2834,7 @@ class _StubReceiptClient:
 
     @classmethod
     def with_addr(
-        cls, addr: str, *, timeout_ms: int = 500, cfg=None
+        cls, addr: str, *, timeout_ms: int = 500, cfg=None, scope=None
     ) -> "_StubReceiptClient":
         cls.recorded_addr = addr
         return cls()

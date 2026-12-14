@@ -89,11 +89,10 @@ func (d *SinkDispatcher) dispatch(ctx context.Context, session string, keys []in
 		for _, key := range keys {
 			start := time.Now()
 			cctx, cancel := context.WithTimeout(ctx, d.timeout)
-			// 下发报文三段键必携，旧裸哈希字段并行回填供调用点切换期对账。
+			// 下发报文的块标识只有三段键一条来源（D312）。
 			_, err := d.clients[node].SinkBlock(cctx, &storageapi.SinkBlockRequest{
-				NodeId:    d.nodeID,
-				BlockKey:  key.ToBlockKey(),
-				BlockHash: key.BlockHash,
+				NodeId:   d.nodeID,
+				BlockKey: key.ToBlockKey(),
 			})
 			cancel()
 			f := telemetry.Fields{

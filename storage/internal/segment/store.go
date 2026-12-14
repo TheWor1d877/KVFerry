@@ -60,6 +60,8 @@ var (
 	ErrBadBlockLength = &segError{code: codes.DataLoss, msg: "segment block size differs from spec"}
 	// ErrBadPutLength 表示写入块字节长度与口径不符，含半块（D44、R31）。
 	ErrBadPutLength = &segError{code: codes.InvalidArgument, msg: "put size differs from spec"}
+	// ErrBadKey 表示块键不是三段键规范形态，段头放不下该键（D312、D313）。
+	ErrBadKey = &segError{code: codes.InvalidArgument, msg: "block key is not canonical"}
 	// ErrFileHeader 表示文件头缺失、损坏或格式不符（D43）。
 	ErrFileHeader = &segError{code: codes.DataLoss, msg: "file header invalid"}
 	// ErrFileHeaderMismatch 表示文件头口径与节点口径不一致；本层按错误返回，
@@ -87,6 +89,7 @@ func (e *segError) Is(target error) bool {
 
 // Event 是发给事件回调的结构，种类与 D47 五类命名一致。
 // seq 由事件环形缓冲后续分配，本结构不带。
+// BlockHash 携带三段键的规范形态（D312），出网时按 block_key 逐条填。
 type Event struct {
 	Kind       string
 	NodeID     string
@@ -107,6 +110,7 @@ type PinView interface {
 }
 
 // Orphan 是盘上已写而内存映射无登记的孤儿段（D54）。
+// Hash 取三段键的规范形态（D312）。
 type Orphan struct {
 	Hash       string
 	SegmentSeq int64
@@ -142,14 +146,16 @@ type Store struct {
 	totalSegments int64
 	segmentSize   int64
 	bm            *Bitmap
-	index         map[string]int64
-	inflight      map[int64]*atomic.Int32
-	emit          EmitFunc
-	afterSync     func()
-	log           *telemetry.Logger
-	nodeID        string
-	pins          PinView
-	watermarkPct  int
+	// index 是三段键规范形态到段号的映射（D312）：同一 block_hash 在不同布局或
+	// 不同分片下键不相等，任何读写路径都互不可见。
+	index        map[string]int64
+	inflight     map[int64]*atomic.Int32
+	emit         EmitFunc
+	afterSync    func()
+	log          *telemetry.Logger
+	nodeID       string
+	pins         PinView
+	watermarkPct int
 	// access 记录块哈希到最后访问的逻辑序号，驱逐候选按它从旧到新排序；
 	// 用进程内单调序号而非墙钟，排序确定且不受时钟精度影响。
 	access    map[string]int64
@@ -360,9 +366,9 @@ func ReconcileBitmap(bm *Bitmap, heads []Header, bad []bool) map[string]int64 {
 			bm.Release(int64(seq))
 		case !occupied && valid:
 			bm.Mark(int64(seq))
-			index[heads[seq].Hash] = int64(seq)
+			index[heads[seq].Key.Canonical()] = int64(seq)
 		case valid:
-			index[heads[seq].Hash] = int64(seq)
+			index[heads[seq].Key.Canonical()] = int64(seq)
 		}
 	}
 	return index
@@ -393,13 +399,14 @@ func (s *Store) reconcile() {
 }
 
 // Put 写入一个满块，返回段序号与是否新写（D43）。
+// key 取三段键规范形态（D312），解析失败按 ErrBadKey 拒绝，段头按三段键记录。
 // 写入顺序硬约束：块字节进写缓冲、位图取段、写块字节、写段头（写入中）、算 CRC 置已写、
 // fsync 数据文件、更新内存映射、发 register 事件；fsync 必须发生在事件发射之前。
 // 同键覆写复用原段号整段重写，位图不变；无空闲段时按 ErrNoFreeSegment 拒绝（D46）。
 // 写入完成后读水位，超过阈值触发驱逐，占用回落到水位以下（D42）。
-func (s *Store) Put(blockHash string, data []byte) (int64, bool, error) {
+func (s *Store) Put(key string, data []byte) (int64, bool, error) {
 	s.mu.Lock()
-	seq, isNew, err := s.putLocked(blockHash, data)
+	seq, isNew, err := s.putLocked(key, data)
 	need := err == nil && s.watermarkExceededLocked()
 	s.mu.Unlock()
 	if need {
@@ -408,9 +415,13 @@ func (s *Store) Put(blockHash string, data []byte) (int64, bool, error) {
 	return seq, isNew, err
 }
 
-func (s *Store) putLocked(blockHash string, data []byte) (int64, bool, error) {
-	if blockHash == "" {
-		return 0, false, fmt.Errorf("%w: empty block hash", ErrBadPutLength)
+func (s *Store) putLocked(key string, data []byte) (int64, bool, error) {
+	if key == "" {
+		return 0, false, fmt.Errorf("%w: empty block key", ErrBadPutLength)
+	}
+	k, err := block.ParseKey(key)
+	if err != nil {
+		return 0, false, fmt.Errorf("%w: %v", ErrBadKey, err)
 	}
 	if int64(len(data)) != s.kvSpec.BlockBytes {
 		return 0, false, fmt.Errorf("%w: want %d bytes, got %d", ErrBadPutLength, s.kvSpec.BlockBytes, len(data))
@@ -418,7 +429,7 @@ func (s *Store) putLocked(blockHash string, data []byte) (int64, bool, error) {
 
 	var seq int64
 	isNew := true
-	if old, ok := s.index[blockHash]; ok {
+	if old, ok := s.index[key]; ok {
 		seq = old
 		isNew = false
 	} else {
@@ -435,7 +446,7 @@ func (s *Store) putLocked(blockHash string, data []byte) (int64, bool, error) {
 	copy(buf, data)
 
 	hdr := Header{
-		Hash:       blockHash,
+		Key:        k,
 		SegmentSeq: seq,
 		BlockBytes: int64(len(buf)),
 		State:      StateWriting,
@@ -473,16 +484,16 @@ func (s *Store) putLocked(blockHash string, data []byte) (int64, bool, error) {
 		s.afterSync()
 	}
 
-	s.index[blockHash] = seq
-	s.writtenAt[blockHash] = s.now()
-	s.touchLocked(blockHash)
+	s.index[key] = seq
+	s.writtenAt[key] = s.now()
+	s.touchLocked(key)
 	s.incPut(isNew)
 
 	if s.emit != nil {
 		s.emit(Event{
 			Kind:       "register",
 			NodeID:     s.nodeID,
-			BlockHash:  blockHash,
+			BlockHash:  key,
 			SegmentSeq: seq,
 			Layer:      "local",
 			TsMs:       time.Now().UnixMilli(),
@@ -491,19 +502,19 @@ func (s *Store) putLocked(blockHash string, data []byte) (int64, bool, error) {
 	return seq, isNew, nil
 }
 
-// Get 按块哈希读回块字节，返回数据与段序号（D43）。
-// 比段头块字节与节点口径，再验 CRC32C；长度不符按丢弃处理并记日志，CRC 不符回 DataLoss，
-// 段头哈希与请求键不符回 NotFound。读开始加一、读完减一，计数保护期内段号不被复用。
+// Get 按三段键读回块字节，返回数据与段序号（D43、D312）。
+// 比段头块键与节点口径，再验 CRC32C；长度不符按丢弃处理并记日志，CRC 不符回 DataLoss，
+// 段头键与请求键不符回 NotFound。读开始加一、读完减一，计数保护期内段号不被复用。
 // 命中算一次访问，刷新驱逐候选排序（D42）。
-func (s *Store) Get(blockHash string) ([]byte, int64, error) {
+func (s *Store) Get(key string) ([]byte, int64, error) {
 	s.mu.Lock()
-	seq, ok := s.index[blockHash]
+	seq, ok := s.index[key]
 	if !ok {
 		s.incMiss()
 		s.mu.Unlock()
-		return nil, 0, fmt.Errorf("%w: %s", ErrNotFound, blockHash)
+		return nil, 0, fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
-	s.touchLocked(blockHash)
+	s.touchLocked(key)
 	cnt := s.inflight[seq]
 	if cnt == nil {
 		cnt = &atomic.Int32{}
@@ -520,48 +531,48 @@ func (s *Store) Get(blockHash string) ([]byte, int64, error) {
 	off := s.offset(seq)
 	hbuf := make([]byte, HeaderSize)
 	if _, err := s.f.ReadAt(hbuf, off); err != nil {
-		s.log.Error("segment header read failed", Fields(err, s.nodeID, blockHash, seq, "header_read_failed"))
+		s.log.Error("segment header read failed", Fields(err, s.nodeID, key, seq, "header_read_failed"))
 		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
 	h, err := Decode(hbuf)
 	if err != nil {
-		s.log.Error("segment header decode failed", Fields(err, s.nodeID, blockHash, seq, "header_decode_failed"))
+		s.log.Error("segment header decode failed", Fields(err, s.nodeID, key, seq, "header_decode_failed"))
 		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
 	if h.State != StateWritten {
 		err := fmt.Errorf("%w: state %s", ErrCorrupt, h.State)
-		s.log.Error("segment state invalid", Fields(err, s.nodeID, blockHash, seq, "state_"+h.State.String()))
+		s.log.Error("segment state invalid", Fields(err, s.nodeID, key, seq, "state_"+h.State.String()))
 		return nil, 0, err
 	}
-	if h.Hash != blockHash {
-		return nil, 0, fmt.Errorf("%w: want %s got %s", ErrHashMismatch, blockHash, h.Hash)
+	if h.Key.Canonical() != key {
+		return nil, 0, fmt.Errorf("%w: want %s got %s", ErrHashMismatch, key, h.Key.Canonical())
 	}
 	if h.BlockBytes != s.kvSpec.BlockBytes {
 		err := fmt.Errorf("%w: want %d got %d", ErrBadBlockLength, s.kvSpec.BlockBytes, h.BlockBytes)
-		s.log.Error("segment block size mismatch, drop", Fields(err, s.nodeID, blockHash, seq, "length_mismatch"))
+		s.log.Error("segment block size mismatch, drop", Fields(err, s.nodeID, key, seq, "length_mismatch"))
 		return nil, 0, err
 	}
 	data := make([]byte, h.BlockBytes)
 	if _, err := s.f.ReadAt(data, off+HeaderSize); err != nil {
-		s.log.Error("segment data read failed", Fields(err, s.nodeID, blockHash, seq, "data_read_failed"))
+		s.log.Error("segment data read failed", Fields(err, s.nodeID, key, seq, "data_read_failed"))
 		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
 	if !block.VerifyCRC32C(data, h.DataCRC) {
 		err := fmt.Errorf("%w: segment %d crc mismatch", ErrCRCMismatch, seq)
-		s.log.Error("segment crc verify failed", Fields(err, s.nodeID, blockHash, seq, "crc_mismatch"))
+		s.log.Error("segment crc verify failed", Fields(err, s.nodeID, key, seq, "crc_mismatch"))
 		return nil, 0, err
 	}
 	s.incHit()
 	return data, seq, nil
 }
 
-// Lookup 按块哈希查数据区偏移与块字节数，只读不改状态，供控制面批量查询（D57）。
+// Lookup 按三段键查数据区偏移与块字节数，只读不改状态，供控制面批量查询（D57、D312）。
 // 数据偏移取段基址加段头长度；写入时块字节已按节点口径校验，长度直接取口径，不读段头。
 // 未命中返回 ok=false，其余值置零；加锁方式与 Get 的映射查询一致。
-func (s *Store) Lookup(blockHash string) (segmentSeq int64, dataOffset int64, blockBytes int64, ok bool) {
+func (s *Store) Lookup(key string) (segmentSeq int64, dataOffset int64, blockBytes int64, ok bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	seq, found := s.index[blockHash]
+	seq, found := s.index[key]
 	if !found {
 		return 0, 0, 0, false
 	}
@@ -593,9 +604,9 @@ func (s *Store) SegmentDataCRC(segmentSeq int64) (uint32, bool) {
 	return h.DataCRC, true
 }
 
-// SegmentBlockHash 返回已写段段头记录的块哈希，供发送端在按段偏移直发前做
-// 归属校验：段被回收复用后同一段头会换成新块哈希。段号越界、段头不可读、
-// 解码失败或状态非已写时返回 ok=false。
+// SegmentBlockHash 返回已写段段头记录的三段键规范形态，供发送端在按段偏移直发前做
+// 归属校验：段被回收复用后同一段头会换成新键。段号越界、段头不可读、
+// 解码失败或状态非已写时返回 ok=false（D312）。
 func (s *Store) SegmentBlockHash(segmentSeq int64) (string, bool) {
 	if segmentSeq < 0 || segmentSeq >= s.totalSegments {
 		return "", false
@@ -610,13 +621,42 @@ func (s *Store) SegmentBlockHash(segmentSeq int64) (string, bool) {
 	if err != nil || h.State != StateWritten {
 		return "", false
 	}
-	return h.Hash, true
+	return h.Key.Canonical(), true
+}
+
+// KeyAt 返回块数据偏移所在段的三段键规范形态与段头裸块哈希（D313）。
+// 数据通道帧头的块 id 槽定长 64 字节，容不下三段键；发送端按请求携带的
+// 段偏移定位段头取键，再用规范形态查段层与读缓存。偏移不在已写段的
+// 数据区、段头不可读或解码失败时 ok=false。
+func (s *Store) KeyAt(dataOffset int64) (key string, blockHash string, ok bool) {
+	if dataOffset < 0 {
+		return "", "", false
+	}
+	seq := (dataOffset - FileHeaderSize) / s.segmentSize
+	if seq < 0 || seq >= s.totalSegments {
+		return "", "", false
+	}
+	start := s.offset(seq)
+	if dataOffset < start || dataOffset >= start+s.segmentSize {
+		return "", "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	buf := make([]byte, HeaderSize)
+	if _, err := s.f.ReadAt(buf, start); err != nil {
+		return "", "", false
+	}
+	h, err := Decode(buf)
+	if err != nil || h.State != StateWritten {
+		return "", "", false
+	}
+	return h.Key.Canonical(), h.Key.Hash, true
 }
 
 // touchLocked 刷新块的最后访问逻辑序号，调用方须持写锁。
-func (s *Store) touchLocked(blockHash string) {
+func (s *Store) touchLocked(key string) {
 	s.accessGen++
-	s.access[blockHash] = s.accessGen
+	s.access[key] = s.accessGen
 }
 
 // watermarkExceededLocked 返回占用是否超过水位百分比（D42），调用方须持锁。
@@ -742,20 +782,20 @@ func (s *Store) evictOldest(reason string) bool {
 	return true
 }
 
-// DropBlock 按指定原因驱逐单个块，顺序与水位驱逐一致（D54、R34）：
+// DropBlock 按指定原因驱逐单个块，顺序与水位驱逐一致（D54、R34、D312）：
 // 摘键、等在途读归零、发 evict 事件、段号回位图。映射无该键时返回 false。
 // pin 配额回收路径经装配回调进入本方法，按 ReasonPinQuota 打回收日志。
-func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
+func (s *Store) DropBlock(key, reason string) (int64, bool) {
 	start := time.Now()
 	s.mu.Lock()
-	seq, ok := s.index[blockHash]
+	seq, ok := s.index[key]
 	if !ok {
 		s.mu.Unlock()
 		return 0, false
 	}
-	delete(s.index, blockHash)
-	delete(s.access, blockHash)
-	delete(s.writtenAt, blockHash)
+	delete(s.index, key)
+	delete(s.access, key)
+	delete(s.writtenAt, key)
 	cnt := s.inflight[seq]
 	s.evicting[seq] = true
 	s.mu.Unlock()
@@ -768,7 +808,7 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 		s.emit(Event{
 			Kind:       "evict",
 			NodeID:     s.nodeID,
-			BlockHash:  blockHash,
+			BlockHash:  key,
 			SegmentSeq: seq,
 			Layer:      "local",
 			Reason:     reason,
@@ -778,7 +818,7 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 	if reason == ReasonPinQuota {
 		s.log.Info("pin reclaimed", telemetry.Fields{
 			NodeID:     s.nodeID,
-			BlockHash:  blockHash,
+			BlockHash:  key,
 			SegmentSeq: seq,
 			Result:     "pin_reclaimed",
 			Reason:     reason,
@@ -787,7 +827,7 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 	}
 	s.log.Info("block evicted", telemetry.Fields{
 		NodeID:     s.nodeID,
-		BlockHash:  blockHash,
+		BlockHash:  key,
 		SegmentSeq: seq,
 		Result:     "evicted",
 		Reason:     reason,
@@ -801,7 +841,7 @@ func (s *Store) DropBlock(blockHash, reason string) (int64, bool) {
 	if err := s.clearHeaderLocked(seq); err != nil {
 		s.log.Warn("segment header clear failed", telemetry.Fields{
 			NodeID:     s.nodeID,
-			BlockHash:  blockHash,
+			BlockHash:  key,
 			SegmentSeq: seq,
 			Reason:     err.Error(),
 			Result:     "clear_failed",
@@ -898,11 +938,12 @@ func (s *Store) AuditScan() ([]Orphan, []int64, error) {
 			continue
 		}
 		h, err := Decode(hbuf)
-		if err != nil || h.State != StateWritten || h.Hash == "" || h.BlockBytes != s.kvSpec.BlockBytes {
+		if err != nil || h.State != StateWritten || h.Key.Hash == "" || h.BlockBytes != s.kvSpec.BlockBytes {
 			corrupt = append(corrupt, seq)
 			continue
 		}
-		if cur, mapped := s.index[h.Hash]; mapped && cur == seq {
+		key := h.Key.Canonical()
+		if cur, mapped := s.index[key]; mapped && cur == seq {
 			continue
 		}
 		data := make([]byte, h.BlockBytes)
@@ -914,26 +955,26 @@ func (s *Store) AuditScan() ([]Orphan, []int64, error) {
 			corrupt = append(corrupt, seq)
 			continue
 		}
-		if _, mapped := s.index[h.Hash]; mapped {
+		if _, mapped := s.index[key]; mapped {
 			// 同键冗余段：权威登记指向别的段，本段释放回位图防容量泄漏。
 			corrupt = append(corrupt, seq)
 			continue
 		}
-		orphans = append(orphans, Orphan{Hash: h.Hash, SegmentSeq: seq})
+		orphans = append(orphans, Orphan{Hash: key, SegmentSeq: seq})
 	}
 	return orphans, corrupt, nil
 }
 
 // Adopt 把对账补登的孤儿段写进内存映射并补位图标记（D54）。
-// 段号越界、正被驱逐摘键、或已被其他键占用时拒绝，返回是否采纳；
-// 位图漏标（盘上有段而位图未标）的孤儿段在本方法补标。
-func (s *Store) Adopt(blockHash string, seq int64) bool {
+// key 取三段键规范形态（D312）；段号越界、正被驱逐摘键、或已被其他键占用时拒绝，
+// 返回是否采纳；位图漏标（盘上有段而位图未标）的孤儿段在本方法补标。
+func (s *Store) Adopt(key string, seq int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if seq < 0 || seq >= s.totalSegments || s.evicting[seq] {
 		return false
 	}
-	if cur, ok := s.index[blockHash]; ok {
+	if cur, ok := s.index[key]; ok {
 		return cur == seq
 	}
 	for _, sq := range s.index {
@@ -942,14 +983,14 @@ func (s *Store) Adopt(blockHash string, seq int64) bool {
 		}
 	}
 	s.bm.Mark(seq)
-	s.index[blockHash] = seq
-	s.writtenAt[blockHash] = s.now()
-	s.touchLocked(blockHash)
+	s.index[key] = seq
+	s.writtenAt[key] = s.now()
+	s.touchLocked(key)
 	return true
 }
 
 // ReleaseCorrupt 释放损坏段：摘除映射到该段的键并把段号写回位图（D54），
-// 返回被摘除的块哈希，无键时返回空串。
+// 返回被摘除的三段键规范形态，无键时返回空串（D312）。
 func (s *Store) ReleaseCorrupt(seq int64) string {
 	s.mu.Lock()
 	var removed string
@@ -973,7 +1014,7 @@ func (s *Store) ReleaseCorrupt(seq int64) string {
 	return removed
 }
 
-// RegisteredHashes 返回内存映射全部块哈希快照，抽读候选与清单如实上报共用（D54）。
+// RegisteredHashes 返回内存映射全部三段键快照（规范形态），抽读候选与清单如实上报共用（D54、D312）。
 func (s *Store) RegisteredHashes() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

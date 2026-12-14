@@ -13,7 +13,7 @@ import grpc
 # 按装配失败拒绝，不回退 TCP（D121、D185）。
 VALID_PATHS = ("tcp", "rdma")
 
-# 模型身份配置键（D313）：取值 name@revision，必填，缺省或非法在装配期拒绝。
+# 模型身份配置键（D322）：取值 name@revision，必填，缺省或非法在装配期拒绝。
 MODEL_IDENTITY_KEY = "model_identity"
 
 
@@ -23,7 +23,7 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class ModelIdentity:
-    """模型身份（D313）：名字与修订号，文本形式为 name@revision。"""
+    """模型身份（D322）：名字与修订号，文本形式为 name@revision。"""
 
     name: str
     revision: str
@@ -35,7 +35,7 @@ class ModelIdentity:
 def parse_model_identity(
     raw: object, *, key: str = MODEL_IDENTITY_KEY
 ) -> ModelIdentity:
-    """解析 name@revision（D313）：取最后一个 @ 分段，两段非空且不含空白。
+    """解析 name@revision（D322）：取最后一个 @ 分段，两段非空且不含空白。
 
     非字符串、缺 @、名字或修订号为空、含 NUL 或空白字符时抛 ConfigError，
     错误信息带配置键名。
@@ -51,7 +51,7 @@ def parse_model_identity(
 
 
 def model_identity_from_extra(extra: Mapping[str, Any]) -> ModelIdentity:
-    """从 kv_connector_extra_config 读取并解析模型身份（D313），缺失即拒绝。"""
+    """从 kv_connector_extra_config 读取并解析模型身份（D322），缺失即拒绝。"""
     if MODEL_IDENTITY_KEY not in extra:
         raise ConfigError(f"{MODEL_IDENTITY_KEY} is required")
     return parse_model_identity(extra[MODEL_IDENTITY_KEY])
@@ -152,7 +152,7 @@ class TransferConfig:
     """
 
     transfer_path: str = "tcp"
-    # 模型身份（D313）：块 ID 按模型命名空间，装配期必填。
+    # 模型身份（D322）：块 ID 按模型命名空间，装配期必填。
     model_identity: ModelIdentity | None = None
     inflight_blocks_cap: int | None = None
     rate_limit_mbps: int = 0

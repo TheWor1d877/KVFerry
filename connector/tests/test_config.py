@@ -321,7 +321,7 @@ def test_build_storage_channel_dispatch(tmp_path, monkeypatch):
 
 
 def test_parse_model_identity_valid():
-    """name@revision 按最后一个 @ 分段（D313）。"""
+    """name@revision 按最后一个 @ 分段（D322）。"""
     identity = parse_model_identity("Qwen/Qwen3-1.7B@r20261213")
     assert identity == ModelIdentity(name="Qwen/Qwen3-1.7B", revision="r20261213")
     assert str(identity) == "Qwen/Qwen3-1.7B@r20261213"
@@ -335,13 +335,13 @@ def test_parse_model_identity_valid():
     [None, 123, "", "no-at", "@revision", "name@", "na me@revision", "name@rev ision"],
 )
 def test_parse_model_identity_invalid(raw):
-    """缺失分段、非字符串或含空白时拒绝（D313），错误信息带配置键名。"""
+    """缺失分段、非字符串或含空白时拒绝（D322），错误信息带配置键名。"""
     with pytest.raises(ConfigError, match=MODEL_IDENTITY_KEY):
         parse_model_identity(raw)
 
 
 def test_model_identity_from_extra_required():
-    """extra_config 缺 model_identity 时拒绝（D313），不给默认值。"""
+    """extra_config 缺 model_identity 时拒绝（D322），不给默认值。"""
     with pytest.raises(ConfigError, match="model_identity is required"):
         model_identity_from_extra({})
     identity = model_identity_from_extra({"model_identity": "Qwen/Qwen3-1.7B@r1"})
@@ -349,7 +349,7 @@ def test_model_identity_from_extra_required():
 
 
 def test_transfer_config_model_identity_type():
-    """TransferConfig 字段只接受 ModelIdentity 或 None（D313）。"""
+    """TransferConfig 字段只接受 ModelIdentity 或 None（D322）。"""
     identity = ModelIdentity(name="Qwen/Qwen3-1.7B", revision="r1")
     validate_config(TransferConfig(model_identity=identity))
     with pytest.raises(ConfigError, match="model_identity"):

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
@@ -167,8 +168,19 @@ func (c *Client) peer(target string) (*peerConn, error) {
 	return pc, nil
 }
 
+// keyProto 把三段键规范形态转成 proto BlockKey（D312）：出站请求只带 block_key，
+// 不另发裸哈希；解不出三段时返回 nil，由对端按 InvalidArgument 拒绝。
+func keyProto(key string) *api.BlockKey {
+	k, err := block.ParseKey(key)
+	if err != nil {
+		return nil
+	}
+	return k.ToProto()
+}
+
 // StoreEntry 是本地角色的下沉入口（D281）：按 RemoteEntry 顺序尝试入口的 StoreBlock，
 // 首个成功即返回入口回传的 acks；全部入口不可达或回失败时返回最后一条错误，块留本地。
+// key 取三段键规范形态（D312）。
 func (c *Client) StoreEntry(ctx context.Context, blockHash string, data []byte) (int, error) {
 	if len(c.entries) == 0 {
 		return 0, ErrNoEntry
@@ -176,6 +188,7 @@ func (c *Client) StoreEntry(ctx context.Context, blockHash string, data []byte) 
 	start := time.Now()
 	bestAcks := 0
 	var lastErr error
+	pk := keyProto(blockHash)
 	for _, entry := range c.entries {
 		pc, err := c.peer(entry)
 		if err != nil {
@@ -184,7 +197,7 @@ func (c *Client) StoreEntry(ctx context.Context, blockHash string, data []byte) 
 		}
 		resp, err := pc.client.StoreBlock(c.authContext(ctx), &api.StoreBlockRequest{
 			NodeId:    c.nodeID,
-			BlockHash: blockHash,
+			BlockKey:  pk,
 			Spec:      toProtoSpec(c.spec),
 			BlockData: data,
 		})
@@ -233,14 +246,15 @@ func (c *Client) FetchEntry(ctx context.Context, blockHash string) ([]byte, bool
 		return nil, false
 	}
 	start := time.Now()
+	pk := keyProto(blockHash)
 	for _, entry := range c.entries {
 		pc, err := c.peer(entry)
 		if err != nil {
 			continue
 		}
 		resp, err := pc.client.FetchBlock(c.authContext(ctx), &api.FetchBlockRequest{
-			NodeId:    c.nodeID,
-			BlockHash: blockHash,
+			NodeId:   c.nodeID,
+			BlockKey: pk,
 		})
 		if err != nil || !resp.GetHit() {
 			continue
@@ -389,7 +403,8 @@ func (c *Client) getBlockFrom(ctx context.Context, target, blockHash string) ([]
 	if err != nil {
 		return nil, false
 	}
-	resp, err := pc.client.GetBlock(c.authContext(ctx), &api.GetBlockRequest{BlockHash: blockHash, Spec: toProtoSpec(c.spec)})
+	pk := keyProto(blockHash)
+	resp, err := pc.client.GetBlock(c.authContext(ctx), &api.GetBlockRequest{BlockKey: pk, Spec: toProtoSpec(c.spec)})
 	if err != nil {
 		return nil, false
 	}
@@ -403,9 +418,10 @@ func (c *Client) PutBlock(ctx context.Context, target, blockHash string, data []
 	if err != nil {
 		return err
 	}
+	pk := keyProto(blockHash)
 	_, err = pc.client.PutBlock(c.authContext(ctx), &api.PutBlockRequest{
 		NodeId:    c.nodeID,
-		BlockHash: blockHash,
+		BlockKey:  pk,
 		Spec:      toProtoSpec(c.spec),
 		BlockData: data,
 	})

@@ -82,7 +82,7 @@ MODEL_NAME_BY_TIER = {
     "M": "Qwen/Qwen3-4B",
     "L": "Qwen/Qwen3-8B",
 }
-# 模型身份（D313）：块 ID 按该名与修订号命名空间，基准组统一使用 S 档模型。
+# 模型身份（D322）：块 ID 按该名与修订号命名空间，基准组统一使用 S 档模型。
 MODEL_IDENTITY = "Qwen/Qwen3-1.7B@r20261213"
 MODEL_DIR_BY_TIER = {
     "S": "qwen3-1.7b",

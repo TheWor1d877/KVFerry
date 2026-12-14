@@ -42,13 +42,13 @@ func NewPinLedger() *PinLedger {
 	}
 }
 
-// Pin 登记一块的 pin 期望，键是三段键，ttlS 是节点侧 pin 有效期秒数。变更
-// 条目三段键与旧裸哈希字段并行回填，旧字段在调用点切换后随协议删除。
+// Pin 登记一块的 pin 期望，键是三段键，ttlS 是节点侧 pin 有效期秒数。变更条目
+// 的块标识只回填三段键（D312）。
 func (l *PinLedger) Pin(key index.Key, ttlS int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.changes[key] = &pinLedgerEntry{
-		change:  &api.PinChange{BlockKey: key.ToBlockKey(), BlockHash: key.BlockHash, Pinned: true, PinTtlS: ttlS},
+		change:  &api.PinChange{BlockKey: key.ToBlockKey(), Pinned: true, PinTtlS: ttlS},
 		changed: l.now(),
 	}
 }
@@ -58,7 +58,7 @@ func (l *PinLedger) Unpin(key index.Key) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.changes[key] = &pinLedgerEntry{
-		change:  &api.PinChange{BlockKey: key.ToBlockKey(), BlockHash: key.BlockHash, Pinned: false},
+		change:  &api.PinChange{BlockKey: key.ToBlockKey(), Pinned: false},
 		changed: l.now(),
 	}
 }

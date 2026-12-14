@@ -142,7 +142,7 @@ def _block_hashes(count: int) -> list[bytes]:
 
 
 def _hit_hashes() -> set[str]:
-    # 块 ID 按模型身份命名空间（D313）：查询桩收到的键是命名空间后的 64 hex。
+    # 块 ID 按模型身份命名空间（D322）：查询桩收到的键是命名空间后的 64 hex。
     prefix = f"{MODEL_IDENTITY}\x00".encode()
     return {
         hashlib.sha256(prefix + block_hash).hexdigest()

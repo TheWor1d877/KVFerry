@@ -53,7 +53,6 @@ func shardReq(node string, idx, total int64, entries ...*api.ManifestEntry) *api
 func entry(hash string, offset, blockBytes int64) *api.ManifestEntry {
 	return &api.ManifestEntry{
 		BlockKey:   testBlockKey(hash),
-		BlockHash:  testHash(hash),
 		Layer:      api.BlockLayer_BLOCK_LAYER_LOCAL,
 		Offset:     offset,
 		BlockBytes: blockBytes,
@@ -228,7 +227,7 @@ func TestStreamEventsAckAndDisconnect(t *testing.T) {
 	}
 	send := func(seq int64, hash string) int64 {
 		t.Helper()
-		if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: seq, BlockKey: testBlockKey(hash), BlockHash: testHash(hash), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+		if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: seq, BlockKey: testBlockKey(hash), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 			t.Fatalf("send seq %d: %v", seq, err)
 		}
 		ack, err := stream.Recv()
@@ -258,7 +257,7 @@ func TestStreamEventsAckAndDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen stream: %v", err)
 	}
-	if err := stream2.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 3, BlockKey: testBlockKey("hash-c"), BlockHash: testHash("hash-c"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+	if err := stream2.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 3, BlockKey: testBlockKey("hash-c"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 		t.Fatalf("send seq 3: %v", err)
 	}
 	ack, err := stream2.Recv()
@@ -282,7 +281,7 @@ func TestHeartbeatReconcileAndRespond(t *testing.T) {
 	rb := index.StartRebuild(ix, []string{"node-1"})
 	// 悬空登记：盘上已无对应段，等心跳收齐后注销（D54）。
 	ix.Insert("node-1", testKey("hash-stale"), index.Record{Layer: api.BlockLayer_BLOCK_LAYER_LOCAL})
-	pins := &fakePins{pends: []*api.PinChange{{BlockKey: testBlockKey("hash-p"), BlockHash: testHash("hash-p"), Pinned: true, PinTtlS: 30}}}
+	pins := &fakePins{pends: []*api.PinChange{{BlockKey: testBlockKey("hash-p"), Pinned: true, PinTtlS: 30}}}
 	client, _ := startReporter(t, rb, WithIndex(ix), WithPins(pins))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -290,7 +289,7 @@ func TestHeartbeatReconcileAndRespond(t *testing.T) {
 	mk := func(idx, total int64, hashes ...string) *api.HeartbeatRequest {
 		req := &api.HeartbeatRequest{NodeId: "node-1", CapacityWatermark: 0.4, ShardIndex: idx, ShardTotal: total}
 		for _, h := range hashes {
-			req.Entries = append(req.Entries, &api.ManifestEntry{BlockKey: testBlockKey(h), BlockHash: testHash(h), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, BlockBytes: 64})
+			req.Entries = append(req.Entries, &api.ManifestEntry{BlockKey: testBlockKey(h), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, BlockBytes: 64})
 		}
 		return req
 	}
@@ -314,7 +313,7 @@ func TestHeartbeatReconcileAndRespond(t *testing.T) {
 	if !resp.GetFullRereport() {
 		t.Error("full rereport must be true while rebuild window is open")
 	}
-	if len(resp.GetPinChanges()) != 1 || resp.GetPinChanges()[0].GetBlockHash() != testHash("hash-p") {
+	if len(resp.GetPinChanges()) != 1 || resp.GetPinChanges()[0].GetBlockKey().GetBlockHash() != testHash("hash-p") {
 		t.Errorf("pin changes = %+v, want one change for hash-p", resp.GetPinChanges())
 	}
 	// 下一周期单片：收齐即注销，清单里没有的 hash-b 被删除（D54）。
@@ -369,7 +368,7 @@ func TestResyncEventTriggersFullRereportFlow(t *testing.T) {
 	}
 	send := func(kind string, seq int64, hash string, resync bool) int64 {
 		t.Helper()
-		if err := stream.Send(&api.StorageEvent{Kind: kind, NodeId: "node-1", Seq: seq, BlockKey: testBlockKey(hash), BlockHash: testHash(hash), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Resync: resync}); err != nil {
+		if err := stream.Send(&api.StorageEvent{Kind: kind, NodeId: "node-1", Seq: seq, BlockKey: testBlockKey(hash), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Resync: resync}); err != nil {
 			t.Fatalf("send seq %d: %v", seq, err)
 		}
 		ack, err := stream.Recv()
@@ -415,13 +414,13 @@ func TestResyncEventTriggersFullRereportFlow(t *testing.T) {
 	// 节点全量重报逐片上报，收齐后 resync 清除、MarkRebuilt 生效（D47、D49）。
 	if _, err := client.ReportManifest(ctx, &api.ReportManifestRequest{
 		NodeId: "node-1", ShardIndex: 0, ShardTotal: 2,
-		Entries: []*api.ManifestEntry{{BlockKey: testBlockKey("hash-a"), BlockHash: testHash("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, BlockBytes: 64}},
+		Entries: []*api.ManifestEntry{{BlockKey: testBlockKey("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, BlockBytes: 64}},
 	}); err != nil {
 		t.Fatalf("rereport shard 0: %v", err)
 	}
 	if _, err := client.ReportManifest(ctx, &api.ReportManifestRequest{
 		NodeId: "node-1", ShardIndex: 1, ShardTotal: 2,
-		Entries: []*api.ManifestEntry{{BlockKey: testBlockKey("hash-b"), BlockHash: testHash("hash-b"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, BlockBytes: 64}},
+		Entries: []*api.ManifestEntry{{BlockKey: testBlockKey("hash-b"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 298, BlockBytes: 64}},
 	}); err != nil {
 		t.Fatalf("rereport shard 1: %v", err)
 	}
@@ -515,7 +514,7 @@ func TestHeartbeatReconnectThenStreamBreakReturnsSuspect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 1, BlockKey: testBlockKey("hash-a"), BlockHash: testHash("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+	if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 1, BlockKey: testBlockKey("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 		t.Fatalf("send event: %v", err)
 	}
 	if err := stream.CloseSend(); err != nil {
@@ -544,7 +543,7 @@ func TestHeartbeatFullRereportOnGap(t *testing.T) {
 		t.Fatalf("open stream: %v", err)
 	}
 	for _, seq := range []int64{1, 3} {
-		if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: seq, BlockKey: testBlockKey("hash-a"), BlockHash: testHash("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+		if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: seq, BlockKey: testBlockKey("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 			t.Fatalf("send seq %d: %v", seq, err)
 		}
 		ack, err := stream.Recv()
@@ -608,7 +607,7 @@ func TestWhitespaceMetadataFallsBackToFirstEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 1, BlockKey: testBlockKey("hash-a"), BlockHash: testHash("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+	if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 1, BlockKey: testBlockKey("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 		t.Fatalf("send event: %v", err)
 	}
 	ack, err := stream.Recv()

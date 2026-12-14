@@ -103,7 +103,7 @@ func SameLayoutChain(keys []Key) (string, bool) {
 	return "", true
 }
 
-// ToBlockKey 把索引键还原成协议三段键，供响应与下发报文并行回填。
+// ToBlockKey 把索引键还原成协议三段键，供响应与下发报文回填（D312）。
 func (k Key) ToBlockKey() *storageapi.BlockKey {
 	return &storageapi.BlockKey{
 		LayoutId:  proto.String(k.LayoutID),

@@ -8,7 +8,7 @@ CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
 - gateway 路由改为 rendezvous 哈希：同一会话固定选中同一引擎副本，引擎增删只迁移必要会话（D19、R11）
 - 存储节点删除租户与配额半成品：移除 tenant_quotas、token 到租户映射、配额与快照实现，token 只做鉴权；auth_tokens 改为 token 列表（D283），空或重复报错
-- connector 新增必填配置 model_identity（name@revision），缺失或非法时装配失败；块 ID 按模型身份命名空间（D313）
+- connector 新增必填配置 model_identity（name@revision），缺失或非法时装配失败；块 ID 按模型身份命名空间（D322）
 - 鉴权默认收紧（D314、D315、D316）：gateway、decision、storage 默认要求 token，仅健康检查与 /metrics 豁免；connector 携带 token
 - 决策服务滚动发布不中断（D317、D318、R173），就绪判据为进程装配与监听完成；存储节点断联后自动重连
 - gateway 新增 /metrics 端点，与 /health 同端口、免鉴权（D20、D21）

@@ -112,7 +112,15 @@ from .hooks import (
     report_enabled,
 )
 from .layer import LayerAggregator
-from .layout import describe_runtime
+from .layout import (
+    BlockKey,
+    BlockKeyScope,
+    LayoutError,
+    LayoutMismatchError,
+    RuntimeLayout,
+    describe_runtime,
+    worker_rank,
+)
 from .ledger import get_ledger
 from . import storage_pb2
 from .lookup import GrpcLookupClient, LookupResult
@@ -160,10 +168,9 @@ _ADMISSION_RESERVED_LIMIT = 8192
 # 余量，宁可少取回也不让请求卡在期限出口。
 _ADMISSION_SAFETY_NUM = 5
 _ADMISSION_SAFETY_DEN = 4
-# 速率兜底（字节/毫秒）：代价表不可用且窗口也没有样本时，准入仍需一个正速率
-# 才能算排空时间。该值只在两级依据都缺失时使用（P13：有表时按静态能力减占用
-# 估算，不再用单请求低端值顶替整条路径能力）。
-_ADMISSION_RATE_FLOOR_BYTES_PER_MS = 15 * 1024 * 1024 // 1000
+# 速率未知（字节/毫秒）：代价表不可用且窗口也没有样本时，准入没有可用的
+# 静态能力读数，按未知处理并不判排空超期（历史按 15MiB/s 兜底会把 loopback
+# 取回误判成 queue_overrun，然后静默改走重算，比不判更差）。
 # 在途占用比例上限（P13，对齐决策侧 inflightRatioCap）：剩余能力保留至少
 # 一成，避免实测聚合速率瞬时超过表值 p25 时 1−ratio 归零或为负，把准入
 # 除数压到零。
@@ -297,7 +304,7 @@ def _hash_to_text(block_hash: object) -> str:
 def _namespaced_hash_to_id(
     identity: ModelIdentity,
 ) -> Callable[[object], str]:
-    """按模型身份派生块 ID（D313）：SHA-256(身份 + 0x00 + 原始块哈希)。
+    """按模型身份派生块 ID（D322）：SHA-256(身份 + 0x00 + 原始块哈希)。
 
     返回 64 个小写十六进制字符，与数据帧块 id 定长槽上限一致（D58）。
     """
@@ -384,7 +391,7 @@ def _build_transfer_config(
     # 存储安全四项（D283）：token 与 TLS 文件路径随传输配置携带，供直连与
     # RDMA 回执通道共用。
     values.update(storage_security_from_extra(extra))
-    # 模型身份（D313）：必填，缺失或非法在装配期抛 ConfigError。
+    # 模型身份（D322）：必填，缺失或非法在装配期抛 ConfigError。
     values["model_identity"] = model_identity_from_extra(extra)
     # 非连续命中开关（D268）：env 优先于 extra_config，缺省 true。
     values["non_contiguous_hit_enabled"] = non_contiguous_hit_from_extra(extra)
@@ -403,6 +410,7 @@ def _assemble_direct_channel(
     storage_addr: str,
     block_bytes: int,
     num_blocks: int,
+    scope: BlockKeyScope | None = None,
 ) -> Any | None:
     """装配直连读通道与段 pin 回执客户端（D245、D246、D247、D251）。
 
@@ -438,7 +446,7 @@ def _assemble_direct_channel(
         reader, pool = assembled
         from .rdma import StagingReceiptClient
 
-        receipt = StagingReceiptClient.with_addr(storage_addr, cfg=cfg)
+        receipt = StagingReceiptClient.with_addr(storage_addr, cfg=cfg, scope=scope)
         return DirectChannel(mode=mode, reader=reader, pool=pool, receipt=receipt)
     except Exception as exc:
         logger.warning(
@@ -446,6 +454,28 @@ def _assemble_direct_channel(
             exc,
         )
         return None
+
+
+def _assembly_transfer_config(vllm_config: Any) -> Any:
+    """运行时模式判定用的连接项配置（D312）。
+
+    MultiConnector 的子项只拿到自身配置（vLLM 复制父配置后替换
+    kv_transfer_config），同装的 Nixl 角色留在父配置里。装配期能取到同进程当前
+    vllm_config 时按父配置判定，否则用自身配置：看不到父项时 PD 形态会退成
+    单池档。
+    """
+    own = getattr(vllm_config, "kv_transfer_config", None)
+    if str(getattr(own, "kv_connector", "") or "") != "KVFerryConnector":
+        return own
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:  # pragma: no cover - 旧版 vLLM 无该入口
+        return own
+    current = get_current_vllm_config_or_none()
+    parent = getattr(current, "kv_transfer_config", None)
+    if str(getattr(parent, "kv_connector", "") or "") == "MultiConnector":
+        return parent
+    return own
 
 
 def _cache_block_bytes(kv_cache_config: Any) -> int:
@@ -895,6 +925,10 @@ class LoadPlan:
     bitmap: bytes = b""
     bitmap_blocks: int = 0
     bitmap_version: int = 0
+    # 块键三段（D312）：与 block_hashes 同序同长，块哈希段与 block_hashes 一致；
+    # 布局与分片两段在一次请求内相同。空表示调度侧未推导出布局（离线装配），
+    # worker 侧布局不符闸门跳过该计划，按既有装配路径挂载。
+    block_keys: tuple[BlockKey, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -909,6 +943,10 @@ class SavePlan:
     request_id: str
     block_hashes: tuple[str, ...]
     vllm_block_ids: tuple[int, ...]
+    # 块键三段（D312）：与 block_hashes 同序同长，写块请求按它展开 block_key；
+    # 空表示调度侧未推导出布局（离线装配），worker 侧保存前的布局不符闸门
+    # 跳过该计划。
+    block_keys: tuple[BlockKey, ...] = ()
 
 
 @dataclass
@@ -1874,7 +1912,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         extra: dict[str, Any] = merge_save_env(
             getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
         )
-        # 模型身份（D313）：必填，两个角色都在构造期解析，缺失或非法即失败。
+        # 模型身份（D322）：必填，两个角色都在构造期解析，缺失或非法即失败。
         self._model_identity = model_identity_from_extra(extra)
         self._clock = clock or _monotonic_ms
         # stats 聚合点（10.1 引擎内接线与 decode 步时间挂点）：显式注入
@@ -1929,9 +1967,24 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
         # 准入静态能力上限（P13）：取代价表 T1 tcp-loopback p25 带宽，与决策
         # 侧期限同一行（local 映射 tcp-loopback，D91）。表不可用时为 None，
-        # 准入退回窗口实测与低端兜底（既有降级路径）。
+        # 准入退回窗口实测；窗口也无样本时不判排空超期并在此显式告警，避免
+        # 表库根漏配时准入悄悄按编造速率拒绝取回。
         self._fetch_capacity_bytes_per_ms = self._load_fetch_capacity()
+        if self._fetch_capacity_bytes_per_ms is None:
+            logger.error(
+                "kvferry admission capacity root=%s result=unknown_overrun_disabled",
+                os.environ.get("KVFERRY_CONNECTOR_COST_TABLE_ROOT", ""),
+            )
+        # 布局指纹与分片接线（D312）：块键 (layout_id, shard_id, block_hash) 的
+        # 前两段在构造期推导一次，出网请求、装载与保存计划共用同一个 scope。
+        # 调度侧不持分片取 (0, 0, 0)，worker 侧按引擎全局秩折算真实分片；
+        # LayoutError 直接上抛，算不出指纹就拒绝启动，不猜、不回退裸哈希。
+        self._runtime = self._resolve_runtime_layout(vllm_config, role)
+        self._scope: BlockKeyScope | None = (
+            None if self._runtime is None else self._runtime.scope
+        )
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
+
         # force_action 旁路动作（D125）：强制对照组由 bench 装配层经
         # kv_connector_extra_config 的 force_action 键下发，vLLM 加载路径与显式
         # 参数两通道，显式参数优先；0（UNSPECIFIED）即不旁路，决策查询走真实
@@ -2012,6 +2065,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 build_storage_channel(save_storage_addr, storage_cfg),
                 timeout_ms=self._save_cfg.timeout_ms,
                 metadata=storage_metadata(storage_cfg),
+                # 写块请求的块键两段（D312），worker 侧填真实分片。
+                scope=self._scope,
             )
             self._uploader = self._build_uploader(self._save_cfg)
         # 保存计划登记（D141）：scheduler 角色在 request_finished 登记，
@@ -2062,26 +2117,6 @@ class KVFerryConnector(KVConnectorBase_V1):
         if role == KVConnectorRole.SCHEDULER:
             self._hub.note_scheduler_connector(self)
 
-        # 布局指纹接线：调度角色在构造期推导一次，块键三段式
-        # (layout_id, shard_id, block_hash) 的前两段由此供给；LayoutError 直接向上
-        # 抛，算不出指纹就拒绝启动。推导时机即此处——vLLM 把解析后的 KVCacheConfig
-        # 随构造函数交下，是调度侧第一个拿到逐层规格的时刻；kv_cache_config 缺省
-        # 为 None（非引擎对象，不含布局字段）时无从推导，不另设入口。
-        if (
-            role == KVConnectorRole.SCHEDULER
-            and isinstance(self._kv_cache_config, KVCacheConfig)
-        ):
-            runtime = describe_runtime(vllm_config, self._kv_cache_config)
-            logger.info(
-                "kvferry runtime layout mode=%s layout_id=%s tp=%d pp=%d dcp=%d replicas=%d",
-                runtime.mode,
-                runtime.layout_id,
-                runtime.tp_size,
-                runtime.pp_size,
-                runtime.dcp_size,
-                runtime.replicas,
-            )
-
         # R74 分段捕获声明：等待回调是 host 侧阻塞，进图会在捕获期挂起或
         # 重放时丢失，挂载组件在引擎配置声明分段捕获把等待点固定在段间。
         self._declare_piecewise_capture(vllm_config)
@@ -2101,6 +2136,61 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
 
     # ---------------------------------------------------------- 配置解析
+
+    def _resolve_runtime_layout(
+        self, vllm_config: Any, role: KVConnectorRole
+    ) -> RuntimeLayout | None:
+        """构造期推导布局指纹、分片号与运行时模式（D312）。
+
+        kv_cache_config 必须是引擎解析后的 KVCacheConfig：逐层规格、块粒度与
+        哈希粒度都在其中，取不到即抛 LayoutError 拒绝启动，不猜指纹。非引擎
+        对象（离线装配与测试替身）不含布局字段，无从推导，返回 None，出网请求
+        按缺三段键拒绝。推导时机即此处——vLLM 把解析后的 KVCacheConfig 随构造
+        函数交下，是两侧第一个拿到逐层规格的时刻。
+
+        调度侧按整请求口径统计，分片取 (0, 0, 0)；worker 侧按引擎全局秩折算
+        真实分片，两者布局指纹相同、分片不同。
+        """
+        if not isinstance(self._kv_cache_config, KVCacheConfig):
+            logger.warning(
+                "kvferry runtime layout unavailable reason=kv_cache_config_not_engine "
+                "result=reject_requests"
+            )
+            return None
+        rank = None
+        if role != KVConnectorRole.SCHEDULER:
+            parallel_config = getattr(vllm_config, "parallel_config", None)
+            if parallel_config is None:
+                raise LayoutError("布局指纹字段缺失：parallel_config")
+            rank = worker_rank(parallel_config)
+        runtime = describe_runtime(
+            vllm_config,
+            self._kv_cache_config,
+            rank=rank,
+            transfer_config=_assembly_transfer_config(vllm_config),
+        )
+        logger.info(
+            "kvferry runtime layout mode=%s layout_id=%s shard=%s tp=%d pp=%d "
+            "dcp=%d replicas=%d",
+            runtime.mode,
+            runtime.layout_id,
+            runtime.shard_id,
+            runtime.tp_size,
+            runtime.pp_size,
+            runtime.dcp_size,
+            runtime.replicas,
+        )
+        return runtime
+
+    def _keys_of(self, hashes: tuple[str, ...]) -> tuple[BlockKey, ...]:
+        """按本实例 scope 展开同序块键（D312），条数与入参一致。
+
+        布局未推导（离线装配）时返回空：调用点据空列判缺三段键，按拒绝处理，
+        不回退裸块哈希。
+        """
+        if self._scope is None:
+            return ()
+        return self._scope.keys(hashes)
 
     @staticmethod
     def _resolve_block_size(
@@ -2241,8 +2331,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         )
         self._layered_prefill = False
 
-    @staticmethod
-    def _build_lookup(extra: dict[str, Any]) -> LookupProtocol:
+    def _build_lookup(self, extra: dict[str, Any]) -> LookupProtocol:
         """有 storage 地址时走 gRPC 批量查询，否则降级为全未命中。"""
         address = extra.get("storage_addr")
         if not address:
@@ -2256,6 +2345,8 @@ class KVFerryConnector(KVConnectorBase_V1):
             build_storage_channel(str(address), storage_cfg),
             timeout_ms=timeout_ms,
             metadata=storage_metadata(storage_cfg),
+            # 查询、回源与回写三条请求的块键两段（D312）。
+            scope=self._scope,
         )
 
     def _build_datapath(self, extra: dict[str, Any]) -> Any:
@@ -2287,8 +2378,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             timeout_ms=save_cfg.timeout_ms,
         )
 
-    @staticmethod
-    def _build_decision(extra: dict[str, Any]) -> DecisionClient | None:
+    def _build_decision(self, extra: dict[str, Any]) -> DecisionClient | None:
         """配置 decision_addr 时建决策客户端；未配置返回 None。
 
         decision_rpc_timeout_ms 缺省 100（D69），键与地址同在 extra_config。
@@ -2308,6 +2398,8 @@ class KVFerryConnector(KVConnectorBase_V1):
             timeout_ms=timeout_ms,
             replica_id=replica_id,
             token=decision_token_from_extra(extra),
+            # 决策查询与保留查询的块键两段（D312）。
+            scope=self._scope,
         )
 
     @staticmethod
@@ -2496,6 +2588,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 str(storage_addr),
                 block_bytes,
                 int(getattr(self._kv_cache_config, "num_blocks", 0) or 0),
+                scope=self._scope,
             )
             engine_cls: Any = TransferEngine
             engine_kwargs: dict[str, Any] = {}
@@ -2522,6 +2615,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                         f"rdma device assembly failed: {exc}"
                     ) from exc
                 engine_cls = RdmaTransferEngine
+                # 回执与撤读的 block_keys 由装配期推得的块键两段展开（D312）。
+                engine_kwargs["scope"] = self._scope
             engine = engine_cls(
                 storage_addr=str(storage_addr),
                 transfer_addr=transfer_addr,
@@ -2667,6 +2762,24 @@ class KVFerryConnector(KVConnectorBase_V1):
         扫描越过缺失块直到前缀末尾（D262），位图覆盖 [start_block, 末尾)；
         查询失败、超时或异常产出全零位图且版本为 0，计数器不推进。
         """
+        if self._force_action == 0 and self._transfer_unreachable():
+            # 数据面不可达（与决策路径同口径）：不放行取回，按未命中整请求重算。
+            get_ledger().record(
+                "admission",
+                request_id=request_id,
+                result="reject",
+                blocks=len(hashes),
+                rate_source=self._admission_rate_source(),
+                reason="transfer_unreachable",
+            )
+            logger.warning(
+                "kvferry upstream decision request_id=%s blocks=%d "
+                "prefix_depth=%d result=transfer_unreachable",
+                request_id,
+                len(hashes),
+                start_block,
+            )
+            return None
         try:
             results = list(self._lookup.lookup(hashes))
         except Exception as exc:  # 查询失败按全未命中处理（D262）。
@@ -3088,6 +3201,23 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 预留与本请求块字节折算排空时间，超过期限即改走重算，避免层间等待
         # 被超期取回拖住。强制动作与承诺取回不受此限（D125、D126）。
         if self._force_action == 0 and not must_fetch:
+            if self._transfer_unreachable():
+                get_ledger().record(
+                    "admission",
+                    request_id=request_id,
+                    result="reject",
+                    blocks=count,
+                    rate_source=self._admission_rate_source(),
+                    reason="transfer_unreachable",
+                )
+                logger.warning(
+                    "kvferry upstream decision request_id=%s blocks=%d "
+                    "prefix_depth=%d result=transfer_unreachable",
+                    request_id,
+                    count,
+                    start_block,
+                )
+                return None
             overrun = self._admission_overrun(count, deadlines)
             if overrun is not None:
                 queue_blocks, est_ms, remaining_ms, rate_bytes_per_ms = overrun
@@ -3170,6 +3300,10 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 过期不看速率样本，日志侧速率读数记 0。
             return queue_blocks, 0, remaining_ms, 0
         rate = self._admission_rate()
+        if rate <= 0:
+            # 能力未知（表库与窗口都无样本）不判排空超期：用编造的速率拒绝
+            # 取回会把正常路径误判成拥塞。
+            return None
         block_bytes = self._admission_block_bytes()
         if block_bytes <= 0:
             return None
@@ -3198,7 +3332,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         if remaining_ms <= 0:
             return queue_blocks, 0, remaining_ms, rate
         block_bytes = self._admission_block_bytes()
-        if block_bytes <= 0:
+        if block_bytes <= 0 or rate <= 0:
             return queue_blocks, None, remaining_ms, rate
         scaled = blocks * block_bytes * _ADMISSION_SAFETY_NUM
         transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
@@ -3320,8 +3454,8 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         其他请求的能力占用全部在这里按速率份额扣减：`_admission_overrun`
         与 `_admission_reading` 的分子只算本请求块数，同一块只算一次。
-        表不可用时退回窗口实测（有预留需求按同一比例扣减），窗口也无样本
-        再退回低端兜底（保持既有降级路径）。
+        表不可用时退回窗口实测（有预留需求按同一比例扣减）；窗口也无样本
+        时返回 0 表示能力未知，调用方不判排空超期。
         """
         capacity = self._fetch_capacity_bytes_per_ms
         window = int(self._inflight_bytes_per_ms())
@@ -3341,13 +3475,13 @@ class KVFerryConnector(KVConnectorBase_V1):
                 remaining = int(window * (1.0 - ratio))
                 return remaining if remaining > 0 else 1
             return window
-        return _ADMISSION_RATE_FLOOR_BYTES_PER_MS
+        return 0
 
     def _admission_rate_source(self) -> str:
         """准入速率来源（P13、P15）：table_capacity 空载表值、table_remaining
         表值减窗口占用、table_reserved 表值减「窗口加预留需求」占用、window
-        表不可用退回窗口、window_reserved 表不可用时窗口扣预留需求、floor
-        两级都缺。"""
+        表不可用退回窗口、window_reserved 表不可用时窗口扣预留需求、unknown
+        两级都缺（不判排空超期）。"""
         capacity = self._fetch_capacity_bytes_per_ms
         window = int(self._inflight_bytes_per_ms())
         demand = self._reserved_rate_demand()
@@ -3357,7 +3491,19 @@ class KVFerryConnector(KVConnectorBase_V1):
             return "table_remaining" if window > 0 else "table_capacity"
         if window > 0:
             return "window_reserved" if demand > 0 else "window"
-        return "floor"
+        return "unknown"
+
+    def _transfer_unreachable(self) -> bool:
+        """数据面可达性（准入门禁）：不可达时本请求改走整请求重算。
+
+        取回失败若发生在放行之后，引擎只按块截断已计的外部 token，前缀可能
+        带着缺口出结果；通道不可达在放行前就能判定，在这里拦下让请求从零
+        重算。传输未装配或组件不支持探测时按可达处理。
+        """
+        probe = getattr(self._fetch_view(), "probe", None)
+        if probe is None:
+            return False
+        return not probe()
 
     def _scheduler_queue_length(self) -> int:
         """期限等待项的队列长度代理（D212）：调度器积压块数。
@@ -4044,6 +4190,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             bitmap=bitmap_words,
             bitmap_blocks=bitmap_blocks,
             bitmap_version=int(getattr(binding, "bitmap_version", 0) or 0),
+            block_keys=self._keys_of(hashes),
         )
 
     def _block_offsets_of(self, hashes: tuple[str, ...]) -> tuple[int, ...]:
@@ -4413,6 +4560,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 request_id=request_id,
                 block_hashes=hashes[:count],
                 vllm_block_ids=slots[:count],
+                block_keys=self._keys_of(hashes[:count]),
             )
         self._delay_freed.add(request_id)
         return True
@@ -4593,9 +4741,34 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 事件式执行器按 step 轮询完成情况，驱动拷贝回调。
             poll()
 
+    def _reject_layout_mismatch(self, plan: LoadPlan) -> tuple[str, ...] | None:
+        """布局不符拒绝挂载（D312）：计划块键的布局段与本实例不一致即整计划拒绝。
+
+        返回按 plan.block_hashes 口径的失败块列，交给终态路径上报重算；布局一致
+        或计划未携带块键（离线装配）返回 None。不静默跳过、不回退裸块哈希。
+        """
+        if not plan.block_keys or self._scope is None:
+            return None
+        for key in plan.block_keys:
+            try:
+                self._scope.check(key, "load plan")
+            except LayoutMismatchError:
+                return plan.block_hashes
+        return None
+
     def _process_plan(self, plan: LoadPlan) -> None:
         request_id = plan.request_id
         if request_id in self._reported:
+            return
+        rejected = self._reject_layout_mismatch(plan)
+        if rejected is not None:
+            logger.warning(
+                "kvferry load plan rejected request_id=%s blocks=%d "
+                "reason=layout_mismatch result=recompute",
+                request_id,
+                len(rejected),
+            )
+            self._finalize(plan, rejected)
             return
         if self._hub.copy_executor is not None:
             self._process_plan_async(plan)
@@ -5195,9 +5368,31 @@ class KVFerryConnector(KVConnectorBase_V1):
         if not isinstance(meta, KVFerryConnectorMetadata):
             return
         for plan in getattr(meta, "saves", ()) or ():
+            if self._save_plan_rejected(plan):
+                # 布局不符拒绝保存（D312）：整计划不上传，仍按收尾回报请求，
+                # 调度侧 delay_free 的块照常释放，不留滞留块。
+                logger.warning(
+                    "kvferry save plan rejected request_id=%s blocks=%d "
+                    "reason=layout_mismatch result=skipped",
+                    plan.request_id,
+                    len(plan.block_hashes),
+                )
+                uploader.submit(plan.request_id, (), self._hub.read_block)
+                continue
             blocks = tuple(zip(plan.block_hashes, plan.vllm_block_ids, strict=False))
             if blocks:
                 uploader.submit(plan.request_id, blocks, self._hub.read_block)
+
+    def _save_plan_rejected(self, plan: SavePlan) -> bool:
+        """保存计划的块键布局与本实例不一致即拒绝（D312），口径同挂载闸门。"""
+        if not plan.block_keys or self._scope is None:
+            return False
+        for key in plan.block_keys:
+            try:
+                self._scope.check(key, "save plan")
+            except LayoutMismatchError:
+                return True
+        return False
 
     def on_blocks_evicted(
         self,
