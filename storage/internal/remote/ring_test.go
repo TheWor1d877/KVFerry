@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 )
 
@@ -14,7 +15,7 @@ import (
 // 不建环，Pick 无目标，放置报 ErrNoRing，回退读按未命中；无入口时下沉报 ErrNoEntry。
 func TestRingEmptyHasNoTarget(t *testing.T) {
 	ring := remote.NewRing(nil, nil)
-	if got := ring.Pick("hash-a"); got != "" {
+	if got := ring.Pick(blocktest.Key("hash-a")); got != "" {
 		t.Errorf("empty ring pick = %q, want empty", got)
 	}
 	if got := ring.Nodes(); len(got) != 0 {
@@ -25,13 +26,13 @@ func TestRingEmptyHasNoTarget(t *testing.T) {
 	if cl.HasRing() {
 		t.Error("client without members built a ring, want none")
 	}
-	if _, err := cl.PlaceBlock(context.Background(), "hash-a", make([]byte, testBlockBytes)); !errors.Is(err, remote.ErrNoRing) {
+	if _, err := cl.PlaceBlock(context.Background(), blocktest.Key("hash-a"), make([]byte, testBlockBytes)); !errors.Is(err, remote.ErrNoRing) {
 		t.Errorf("place on empty ring = %v, want ErrNoRing", err)
 	}
-	if _, ok := cl.FetchRing(context.Background(), "hash-a"); ok {
+	if _, ok := cl.FetchRing(context.Background(), blocktest.Key("hash-a")); ok {
 		t.Error("remote read on empty ring = hit, want miss")
 	}
-	if _, err := cl.StoreEntry(context.Background(), "hash-a", make([]byte, testBlockBytes)); !errors.Is(err, remote.ErrNoEntry) {
+	if _, err := cl.StoreEntry(context.Background(), blocktest.Key("hash-a"), make([]byte, testBlockBytes)); !errors.Is(err, remote.ErrNoEntry) {
 		t.Errorf("store without entries = %v, want ErrNoEntry", err)
 	}
 }
@@ -52,7 +53,7 @@ func TestRingReplicasSingleMatchesPick(t *testing.T) {
 // TestRingReplicasTwoDistinct 覆盖 RF=2 取两个不同物理节点（D281）。
 func TestRingReplicasTwoDistinct(t *testing.T) {
 	ring := remote.NewRing([]string{"r1", "r2", "r3"}, nil)
-	got := ring.Replicas("hash-rf2", 2)
+	got := ring.Replicas(blocktest.Key("hash-rf2"), 2)
 	if len(got) != 2 || got[0] == got[1] {
 		t.Fatalf("replicas(hash, 2) = %v, want two distinct nodes", got)
 	}
@@ -62,7 +63,7 @@ func TestRingReplicasTwoDistinct(t *testing.T) {
 // 结果长度等于节点数，且与 Nodes 集合一致。
 func TestRingReplicasCapsAtNodeCount(t *testing.T) {
 	ring := remote.NewRing([]string{"r1", "r2", "r3"}, nil)
-	got := ring.Replicas("hash-all", 8)
+	got := ring.Replicas(blocktest.Key("hash-all"), 8)
 	if len(got) != 3 {
 		t.Fatalf("replicas(hash, 8) = %v, want 3 nodes", got)
 	}
@@ -83,7 +84,7 @@ func TestRingReplicasCapsAtNodeCount(t *testing.T) {
 // TestRingReplicasEmpty 覆盖空环（D281）：副本选择返回空。
 func TestRingReplicasEmpty(t *testing.T) {
 	ring := remote.NewRing(nil, nil)
-	if got := ring.Replicas("hash-a", 3); len(got) != 0 {
+	if got := ring.Replicas(blocktest.Key("hash-a"), 3); len(got) != 0 {
 		t.Errorf("replicas on empty ring = %v, want empty", got)
 	}
 }
@@ -103,16 +104,16 @@ func TestRingSameKeySingleSegmentOnPeer(t *testing.T) {
 	ctx := context.Background()
 	first := bytes.Repeat([]byte{0x11}, testBlockBytes)
 	second := bytes.Repeat([]byte{0x22}, testBlockBytes)
-	if acks, err := cl.PlaceBlock(ctx, "hash-sink", first); err != nil || acks != 1 {
+	if acks, err := cl.PlaceBlock(ctx, blocktest.Key("hash-sink"), first); err != nil || acks != 1 {
 		t.Fatalf("first place = acks %d, %v; want 1, nil", acks, err)
 	}
-	if acks, err := cl.PlaceBlock(ctx, "hash-sink", second); err != nil || acks != 1 {
+	if acks, err := cl.PlaceBlock(ctx, blocktest.Key("hash-sink"), second); err != nil || acks != 1 {
 		t.Fatalf("second place = acks %d, %v; want 1, nil", acks, err)
 	}
 	if used := peer.Store.UsedSegments(); used != 1 {
 		t.Fatalf("peer segments = %d, want 1 (idempotent overwrite keeps one copy)", used)
 	}
-	got, ok := cl.FetchRing(ctx, "hash-sink")
+	got, ok := cl.FetchRing(ctx, blocktest.Key("hash-sink"))
 	if !ok {
 		t.Fatal("read back after overwrite = miss, want hit")
 	}

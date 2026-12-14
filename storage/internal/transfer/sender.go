@@ -44,8 +44,11 @@ const batchIdleGap = 100 * time.Millisecond
 type SegmentSource interface {
 	// File 返回段数据文件句柄，只读使用，调用方不得关闭。
 	File() *os.File
-	// Lookup 返回段号、数据偏移与块字节数。
-	Lookup(blockHash string) (segmentSeq int64, dataOffset int64, blockBytes int64, ok bool)
+	// Lookup 按三段键规范形态返回段号、数据偏移与块字节数。
+	Lookup(blockKey string) (segmentSeq int64, dataOffset int64, blockBytes int64, ok bool)
+	// KeyAt 返回块数据偏移所在段的三段键规范形态与段头裸块哈希（D313）。
+	// 帧头块 id 槽只有 64 字节，发送端据请求偏移取回三段键再查段层。
+	KeyAt(dataOffset int64) (key string, blockHash string, ok bool)
 	// SegmentDataCRC 返回已写段的块数据 CRC32C。
 	SegmentDataCRC(segmentSeq int64) (uint32, bool)
 	// SegmentBlockHash 返回已写段段头记录的块哈希；段号越界、段头不可读、
@@ -234,9 +237,22 @@ func (s *Sender) handleRequest(connID string, req Frame) error {
 func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 	hash := req.BlockID
 	start := time.Now()
+	// 帧头块 id 槽只有 64 字节，放不下三段键；按请求偏移所在段头取回
+	// 三段键规范形态（D313），段头裸哈希与请求不一致按段复用失败。
+	key, headHash, ok := s.segments.KeyAt(req.SegmentOffset)
+	if !ok {
+		err := fmt.Errorf("%w: %s", ErrBlockNotFound, hash)
+		s.logSendFailed(connID, hash, 0, int64(req.Length), start, err, 0)
+		return err
+	}
+	if headHash != hash {
+		err := fmt.Errorf("%w: segment head hash %q", ErrSegmentReused, headHash)
+		s.logSendFailed(connID, hash, 0, int64(req.Length), start, err, 0)
+		return err
+	}
 	// 请求帧带块内范围：SegmentOffset 取段层数据起点文件偏移加块内相对偏移，
 	// Length 取范围字节数；Length 为零仍表示整块的既有形态。
-	seq, off, blockBytes, ok := s.segments.Lookup(hash)
+	seq, off, blockBytes, ok := s.segments.Lookup(key)
 	if !ok {
 		err := fmt.Errorf("%w: %s", ErrBlockNotFound, hash)
 		s.logSendFailed(connID, hash, 0, int64(req.Length), start, err, 0)
@@ -277,7 +293,7 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 	// 页引用；块内范围请求在缓存持有整块数据时取子范围普通写，帧 CRC 对范围
 	// 字节现算，不回退 sendfile 重复读盘。缓存数据长度既不是发送长度也不是
 	// 块字节口径时不能发帧头声明长度与载荷不一致的帧，回退 sendfile 直发。
-	if data, hit := s.lru.Get(hash); hit {
+	if data, hit := s.lru.Get(key); hit {
 		switch {
 		case rel == 0 && int64(len(data)) == length:
 			crc := crc32.Checksum(data, crc32cTable)
@@ -287,7 +303,7 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 				return err
 			}
 			if zc := s.zeroCopyFor(connID, conn); zc != nil {
-				if err := zc.Send(hash, header, data); err == nil {
+				if err := zc.Send(key, header, data); err == nil {
 					s.logSendDone(connID, hash, seq, length, start, "dram", rateWait)
 					return nil
 				} else if errors.Is(err, ErrZeroCopyPinMiss) {
@@ -348,7 +364,7 @@ func (s *Sender) sendBlock(conn net.Conn, connID string, req Frame) error {
 	// 字节之前读段头块哈希做归属校验，不符按失败处理。校验与 sendfile 之间
 	// 仍留毫秒级窗口，按显著缩小窗口加失败兜底处理；DRAM 命中且长度匹配的
 	// zerocopy 路径数据来自带 Pin 保护的 LRU 内存，不经过本分支。
-	if headHash, ok := s.segments.SegmentBlockHash(seq); !ok || headHash != hash {
+	if headHash, ok := s.segments.SegmentBlockHash(seq); !ok || headHash != key {
 		err := fmt.Errorf("%w: segment %d head hash %q", ErrSegmentReused, seq, headHash)
 		s.logSendFailed(connID, hash, seq, length, start, err, rateWait)
 		return err

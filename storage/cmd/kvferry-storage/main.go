@@ -20,6 +20,7 @@ import (
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/audit"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/config"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
@@ -797,27 +798,37 @@ func (r *sinkRunner) Sink(blockHash string) {
 	r.drop(blockHash)
 }
 
-// newPinConsumer 建立心跳响应 pin 变更消费者（R25、R34）：pin 变更仅走 pin 语义
-// 本身——写进 pin 表并落盘，不触发下沉。
+// newPinConsumer 建立心跳响应 pin 变更消费者（R25、R34）：pin 变更只认三段键（D312），
+// 键缺失或格式非法按无效变更记日志跳过，不以裸哈希兜底；变更仅走 pin 语义本身——
+// 写进 pin 表并落盘，不触发下沉。
 func newPinConsumer(nodeID string, pins *pin.Table, log *telemetry.Logger) server.PinConsumer {
 	return server.PinConsumerFunc(func(change *api.PinChange) {
+		key, err := block.KeyFromProto(change.GetBlockKey())
+		if err != nil {
+			log.Warn("pin change rejected", telemetry.Fields{
+				NodeID: nodeID,
+				Result: "pin_key_invalid",
+				Reason: err.Error(),
+			})
+			return
+		}
+		canonical := key.Canonical()
 		log.Info("pin change received", telemetry.Fields{
 			NodeID:    nodeID,
-			BlockHash: change.GetBlockHash(),
+			BlockHash: canonical,
 			PinnedSet: true,
 			Pinned:    change.GetPinned(),
 			Result:    "pin_received",
 		})
-		var err error
 		if change.GetPinned() {
-			err = pins.Add(change.GetBlockHash(), time.Duration(change.GetPinTtlS())*time.Second)
+			err = pins.Add(canonical, time.Duration(change.GetPinTtlS())*time.Second)
 		} else {
-			err = pins.Remove(change.GetBlockHash())
+			err = pins.Remove(canonical)
 		}
 		if err != nil {
 			log.Warn("pin change apply failed", telemetry.Fields{
 				NodeID:    nodeID,
-				BlockHash: change.GetBlockHash(),
+				BlockHash: canonical,
 				Result:    "pin_apply_failed",
 				Reason:    err.Error(),
 			})

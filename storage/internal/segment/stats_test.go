@@ -27,19 +27,19 @@ func TestSnapshotCounters(t *testing.T) {
 
 	putBlock(t, s, "aa01")
 	putBlock(t, s, "aa01")
-	if _, _, err := s.Get("aa01"); err != nil {
+	if _, _, err := s.Get(testKeyStr("aa01")); err != nil {
 		t.Fatalf("get hit: %v", err)
 	}
-	if _, _, err := s.Get("bb01"); err == nil {
+	if _, _, err := s.Get(testKeyStr("bb01")); err == nil {
 		t.Fatal("get miss should fail")
 	}
-	if res := s.VerifyBlock("aa01"); res.Status != VerifyOK {
+	if res := s.VerifyBlock(testKeyStr("aa01")); res.Status != VerifyOK {
 		t.Fatalf("verify = %s, want ok", res.Status)
 	}
-	if _, ok := s.DropBlock("aa01", ReasonExplicitRelease); !ok {
+	if _, ok := s.DropBlock(testKeyStr("aa01"), ReasonExplicitRelease); !ok {
 		t.Fatal("drop should succeed")
 	}
-	if res := s.VerifyBlock("aa01"); res.Status != VerifyMissing {
+	if res := s.VerifyBlock(testKeyStr("aa01")); res.Status != VerifyMissing {
 		t.Fatalf("verify after drop = %s, want missing", res.Status)
 	}
 

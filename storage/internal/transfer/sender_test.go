@@ -12,11 +12,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
+
+// canon 把裸块哈希拼成三段键规范形态（D313）：数据通道帧头放裸哈希，
+// 段层与读缓存按三段键存取。
+func canon(hash string) string {
+	return block.Key{LayoutID: blocktest.LayoutID, Hash: hash}.Canonical()
+}
 
 // newSegmentFixture 建一个只有一个已写段的最小存储，返回段文件、块哈希、
 // 块字节、数据偏移与块长度。块取 4 KiB，便于页对齐断言。
@@ -33,11 +41,11 @@ func newSegmentFixture(t *testing.T) (*segment.Store, string, []byte, int64, int
 	for i := range data {
 		data[i] = byte(i % 251)
 	}
-	hash := "block-1"
-	if _, _, err := st.Put(hash, data); err != nil {
+	hash := blocktest.Obj("block-1").Hash
+	if _, _, err := st.Put(canon(hash), data); err != nil {
 		t.Fatalf("put block: %v", err)
 	}
-	_, off, n, ok := st.Lookup(hash)
+	_, off, n, ok := st.Lookup(canon(hash))
 	if !ok {
 		t.Fatalf("lookup block after put")
 	}
@@ -252,7 +260,7 @@ func (f *fakeZeroCopy) Close()           {}
 func TestSendfileDispatchDramUsesZeroCopy(t *testing.T) {
 	st, hash, data, off, n := newSegmentFixture(t)
 	lru := cache.New(int64(n) * 4)
-	lru.Put(hash, data)
+	lru.Put(canon(hash), data)
 	snd := NewSender(st, lru, 1<<20, telemetry.New())
 
 	zeroCopyCalls, sendfileCalls := 0, 0
@@ -380,7 +388,7 @@ func TestDramHitLengthMismatchFallsBackToSendfile(t *testing.T) {
 		mu.Unlock()
 	})
 	lru := cache.New(int64(n) * 4)
-	lru.Put(hash, data[:len(data)-1])
+	lru.Put(canon(hash), data[:len(data)-1])
 	snd := NewSender(st, lru, 1<<20, log)
 
 	sendfileCalls, zeroCopyCalls := 0, 0
@@ -422,7 +430,7 @@ func TestDramHitLengthMismatchFallsBackToSendfile(t *testing.T) {
 // 已进入 pending 的引用保留到 Close，未进入 pending 的不留残留。
 func TestZeroCopyPartialSendFailurePairsRefCount(t *testing.T) {
 	lru := cache.New(1024)
-	hash := "dram-partial"
+	hash := canon(blocktest.Obj("dram-partial").Hash)
 	data := bytes.Repeat([]byte{0x5a}, 512)
 	lru.Put(hash, data)
 
@@ -476,7 +484,7 @@ func TestZeroCopyPartialSendFailurePairsRefCount(t *testing.T) {
 // 的引用立即回收，不留永久 Pin。
 func TestZeroCopyFirstSendFailureReleasesPin(t *testing.T) {
 	lru := cache.New(1024)
-	hash := "dram-first-fail"
+	hash := canon(blocktest.Obj("dram-first-fail").Hash)
 	data := bytes.Repeat([]byte{0x33}, 16)
 	lru.Put(hash, data)
 
@@ -506,7 +514,7 @@ func TestZeroCopyFirstSendFailureReleasesPin(t *testing.T) {
 // 通知回收，且 Close 后不重复扣减。
 func TestZeroCopyCompletionReleasesPending(t *testing.T) {
 	lru := cache.New(1024)
-	hash := "dram-complete"
+	hash := canon(blocktest.Obj("dram-complete").Hash)
 	data := make([]byte, 128)
 	lru.Put(hash, data)
 
@@ -554,11 +562,11 @@ func TestSendDataSlowReaderTimesOut(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i % 251)
 	}
-	hash := "block-slow-read"
-	if _, _, err := st.Put(hash, data); err != nil {
+	hash := blocktest.Obj("block-slow-read").Hash
+	if _, _, err := st.Put(canon(hash), data); err != nil {
 		t.Fatalf("put block: %v", err)
 	}
-	_, off, n, ok := st.Lookup(hash)
+	_, off, n, ok := st.Lookup(canon(hash))
 	if !ok {
 		t.Fatalf("lookup block after put")
 	}
@@ -567,7 +575,7 @@ func TestSendDataSlowReaderTimesOut(t *testing.T) {
 	}
 
 	lru := cache.New(int64(len(data)) * 2)
-	lru.Put(hash, data)
+	lru.Put(canon(hash), data)
 	snd := NewSender(st, lru, 4<<20, telemetry.New())
 	// 禁用 zerocopy 会话，DRAM 命中确定性地走 writeDataFrame 普通写路径。
 	snd.newZeroCopyFn = func(*net.TCPConn, *cache.LRU) (zeroCopySession, error) {
@@ -666,26 +674,26 @@ func newReuseFixture(t *testing.T) (*segment.Store, string, []byte, int64, strin
 	for i := range dataA {
 		dataA[i] = byte(i % 251)
 	}
-	hashA := "block-a"
-	if _, _, err := st.Put(hashA, dataA); err != nil {
+	hashA := blocktest.Obj("block-a").Hash
+	if _, _, err := st.Put(canon(hashA), dataA); err != nil {
 		t.Fatalf("put block a: %v", err)
 	}
-	_, off, _, ok := st.Lookup(hashA)
+	_, off, _, ok := st.Lookup(canon(hashA))
 	if !ok {
 		t.Fatalf("lookup block a after put")
 	}
-	return st, hashA, dataA, off, "block-b", bytes.Repeat([]byte{0xBB}, int(sp.BlockBytes))
+	return st, hashA, dataA, off, blocktest.Obj("block-b").Hash, bytes.Repeat([]byte{0xBB}, int(sp.BlockBytes))
 }
 
 // reuseSegmentA 在 Lookup 之后驱逐块 A 并写入块 B，强制复用 A 的段；
 // 返回 B 是否确实落在了 A 的原段上。
 func reuseSegmentA(t *testing.T, st *segment.Store, hashA string, seqA int64, hashB string, dataB []byte) bool {
 	t.Helper()
-	if _, ok := st.DropBlock(hashA, "test_reuse"); !ok {
+	if _, ok := st.DropBlock(canon(hashA), "test_reuse"); !ok {
 		t.Errorf("drop block a: not found")
 		return false
 	}
-	seqB, _, err := st.Put(hashB, dataB)
+	seqB, _, err := st.Put(canon(hashB), dataB)
 	if err != nil {
 		t.Errorf("put block b: %v", err)
 		return false
@@ -710,7 +718,7 @@ func assertPeerGetsNoBytes(t *testing.T, c net.Conn) {
 // 发出之前按 ErrSegmentReused 失败，对端收不到块 B 的字节。
 func TestSendBlockRejectsSegmentReused(t *testing.T) {
 	st, hashA, _, offA, hashB, dataB := newReuseFixture(t)
-	seqA, _, _, ok := st.Lookup(hashA)
+	seqA, _, _, ok := st.Lookup(canon(hashA))
 	if !ok {
 		t.Fatalf("lookup block a")
 	}
@@ -740,7 +748,7 @@ func TestSendBlockRejectsSegmentReused(t *testing.T) {
 // 发出字节前做归属校验并按 ErrSegmentReused 失败。
 func TestSendBlockRejectsSegmentReusedOnDramFallback(t *testing.T) {
 	st, hashA, dataA, offA, hashB, dataB := newReuseFixture(t)
-	seqA, _, _, ok := st.Lookup(hashA)
+	seqA, _, _, ok := st.Lookup(canon(hashA))
 	if !ok {
 		t.Fatalf("lookup block a")
 	}
@@ -752,7 +760,7 @@ func TestSendBlockRejectsSegmentReusedOnDramFallback(t *testing.T) {
 	}
 
 	lru := cache.New(int64(len(dataA)) * 4)
-	lru.Put(hashA, dataA[:len(dataA)-1])
+	lru.Put(canon(hashA), dataA[:len(dataA)-1])
 	snd := NewSender(src, lru, 1<<20, telemetry.New())
 
 	serverConn, clientConn := startBlockConn(t)
@@ -839,10 +847,10 @@ func newSlowReadSender(t *testing.T, hash string, writeTimeout time.Duration) (*
 	for i := range data {
 		data[i] = byte(i % 251)
 	}
-	if _, _, err := st.Put(hash, data); err != nil {
+	if _, _, err := st.Put(canon(hash), data); err != nil {
 		t.Fatalf("put block: %v", err)
 	}
-	_, off, n, ok := st.Lookup(hash)
+	_, off, n, ok := st.Lookup(canon(hash))
 	if !ok {
 		t.Fatalf("lookup block after put")
 	}
@@ -851,7 +859,7 @@ func newSlowReadSender(t *testing.T, hash string, writeTimeout time.Duration) (*
 	}
 
 	lru := cache.New(int64(len(data)) * 2)
-	lru.Put(hash, data)
+	lru.Put(canon(hash), data)
 	snd := NewSender(st, lru, 4<<20, telemetry.New())
 	snd.newZeroCopyFn = func(*net.TCPConn, *cache.LRU) (zeroCopySession, error) {
 		return nil, ErrZeroCopyUnsupported
@@ -917,7 +925,8 @@ func waitRegisteredConn(t *testing.T, snd *Sender) net.Conn {
 // Server.ActiveConns 归零、client 侧感知连接关闭，且之后 Server.Close
 // 正常返回（serve goroutine 退出，wg.Wait 不悬挂）。
 func TestSendTimeoutDisconnectFullChain(t *testing.T) {
-	snd, off := newSlowReadSender(t, "block-disconnect", 200*time.Millisecond)
+	id := blocktest.Obj("block-disconnect").Hash
+	snd, off := newSlowReadSender(t, id, 200*time.Millisecond)
 	srv, ln, serveDone := startTestServer(t, 4<<20, snd)
 	client := dialTestServer(t, ln)
 	tcp, ok := client.(*net.TCPConn)
@@ -930,7 +939,7 @@ func TestSendTimeoutDisconnectFullChain(t *testing.T) {
 	waitRegisteredConn(t, snd)
 
 	// client 写请求帧后不再读，服务端发送阻塞至写期限。
-	if _, err := client.Write(mustEncode(t, Frame{Type: FrameRequest, BlockID: "block-disconnect", SegmentOffset: off})); err != nil {
+	if _, err := client.Write(mustEncode(t, Frame{Type: FrameRequest, BlockID: id, SegmentOffset: off})); err != nil {
 		t.Fatalf("write request frame: %v", err)
 	}
 
@@ -963,7 +972,8 @@ func TestSendTimeoutDisconnectFullChain(t *testing.T) {
 // 会话在发送开始时注册进 zcs，Send 恒 Pin 失败回退普通写并超时，断链处置
 // 时 UnregisterConn 必须调用会话 Close 并清空 zcs 与 conns。
 func TestSendTimeoutReclaimsZeroCopySession(t *testing.T) {
-	snd, off := newSlowReadSender(t, "block-zc-reclaim", 200*time.Millisecond)
+	id := blocktest.Obj("block-zc-reclaim").Hash
+	snd, off := newSlowReadSender(t, id, 200*time.Millisecond)
 	sess := newPinMissZeroCopy()
 	snd.newZeroCopyFn = func(*net.TCPConn, *cache.LRU) (zeroCopySession, error) {
 		return sess, nil
@@ -979,7 +989,7 @@ func TestSendTimeoutReclaimsZeroCopySession(t *testing.T) {
 	}
 	waitRegisteredConn(t, snd)
 
-	if _, err := client.Write(mustEncode(t, Frame{Type: FrameRequest, BlockID: "block-zc-reclaim", SegmentOffset: off})); err != nil {
+	if _, err := client.Write(mustEncode(t, Frame{Type: FrameRequest, BlockID: id, SegmentOffset: off})); err != nil {
 		t.Fatalf("write request frame: %v", err)
 	}
 
@@ -1067,7 +1077,7 @@ func TestSendBlockRejectsOutOfRange(t *testing.T) {
 func TestSendBlockDramServesRangeFromCache(t *testing.T) {
 	st, hash, data, off, n := newSegmentFixture(t)
 	lru := cache.New(int64(n) * 4)
-	lru.Put(hash, data)
+	lru.Put(canon(hash), data)
 	snd := NewSender(st, lru, 1<<20, telemetry.New())
 
 	zeroCopyCalls, sendfileCalls := 0, 0

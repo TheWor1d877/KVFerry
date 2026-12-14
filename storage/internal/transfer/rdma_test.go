@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 )
 
@@ -93,14 +94,14 @@ func TestRDMAAssemblyStagesViaRegistrar(t *testing.T) {
 		Registrar:  verbs,
 	})
 	data := make([]byte, 40)
-	region, err := lru.Stage("hash-a", data)
+	region, err := lru.Stage(blocktest.Key("hash-a"), data)
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	if region.Addr == 0 || region.RKey == 0 {
 		t.Fatalf("stage region = %+v, want non-zero addr and rkey", region)
 	}
-	if got, ok := lru.Region("hash-a"); !ok || got.Addr != region.Addr || got.RKey != region.RKey {
+	if got, ok := lru.Region(blocktest.Key("hash-a")); !ok || got.Addr != region.Addr || got.RKey != region.RKey {
 		t.Fatalf("cached region = %+v ok=%v, want %+v", got, ok, region)
 	}
 }
@@ -116,11 +117,11 @@ func TestRDMAStagingRegistersBlockOnce(t *testing.T) {
 		Registrar:  verbs,
 	})
 	data := make([]byte, 40)
-	first, err := lru.Stage("hash-a", data)
+	first, err := lru.Stage(blocktest.Key("hash-a"), data)
 	if err != nil {
 		t.Fatalf("stage first: %v", err)
 	}
-	second, err := lru.Stage("hash-a", data)
+	second, err := lru.Stage(blocktest.Key("hash-a"), data)
 	if err != nil {
 		t.Fatalf("stage second: %v", err)
 	}
@@ -147,22 +148,22 @@ func TestRDMAStagingReplyCarriesSourceCRC(t *testing.T) {
 	for i := range data {
 		data[i] = byte(0x5A + i)
 	}
-	if _, err := lru.Stage("hash-a", data); err != nil {
+	if _, err := lru.Stage(blocktest.Key("hash-a"), data); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	want := crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
-	got, ok := lru.StagingCRC("hash-a")
+	got, ok := lru.StagingCRC(blocktest.Key("hash-a"))
 	if !ok || got != want {
 		t.Fatalf("staging crc = %d ok=%v, want %d", got, ok, want)
 	}
-	if _, err := lru.Stage("hash-a", data); err != nil {
+	if _, err := lru.Stage(blocktest.Key("hash-a"), data); err != nil {
 		t.Fatalf("stage second: %v", err)
 	}
-	if again, ok := lru.StagingCRC("hash-a"); !ok || again != want {
+	if again, ok := lru.StagingCRC(blocktest.Key("hash-a")); !ok || again != want {
 		t.Fatalf("staging crc after restage = %d ok=%v, want %d", again, ok, want)
 	}
 	// 未暂存的块不回 CRC。
-	if _, ok := lru.StagingCRC("hash-b"); ok {
+	if _, ok := lru.StagingCRC(blocktest.Key("hash-b")); ok {
 		t.Fatal("unstaged block must not carry a staging crc")
 	}
 }
@@ -181,7 +182,7 @@ func TestRDMAStagingReleasesRegionOnSweep(t *testing.T) {
 		Clock:      func() time.Time { return now },
 	})
 	data := make([]byte, 40)
-	if _, err := lru.Stage("hash-a", data); err != nil {
+	if _, err := lru.Stage(blocktest.Key("hash-a"), data); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	now = now.Add(9 * time.Second)
@@ -190,13 +191,13 @@ func TestRDMAStagingReleasesRegionOnSweep(t *testing.T) {
 	}
 	now = now.Add(2 * time.Second)
 	released := lru.SweepStaging()
-	if len(released) != 1 || released[0] != "hash-a" {
+	if len(released) != 1 || released[0] != blocktest.Key("hash-a") {
 		t.Fatalf("released = %v, want [hash-a]", released)
 	}
-	if _, ok := lru.StagingCRC("hash-a"); ok {
+	if _, ok := lru.StagingCRC(blocktest.Key("hash-a")); ok {
 		t.Fatal("released staging entry must not carry a crc")
 	}
-	if rc := lru.RefCount("hash-a"); rc != 0 {
+	if rc := lru.RefCount(blocktest.Key("hash-a")); rc != 0 {
 		t.Fatalf("refcount after expiry = %d, want 0", rc)
 	}
 	if bytes_, blocks, _ := lru.StagingStats(); bytes_ != 0 || blocks != 0 {

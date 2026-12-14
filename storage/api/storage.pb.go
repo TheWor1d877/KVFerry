@@ -271,12 +271,11 @@ func (x *BlockKey) GetBlockHash() string {
 type PutBlockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	BlockHash     string                 `protobuf:"bytes,2,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Spec          *KVSpec                `protobuf:"bytes,3,opt,name=spec,proto3" json:"spec,omitempty"`
 	BlockData     []byte                 `protobuf:"bytes,4,opt,name=block_data,json=blockData,proto3" json:"block_data,omitempty"`
 	Pin           bool                   `protobuf:"varint,5,opt,name=pin,proto3" json:"pin,omitempty"`
 	PinTtlS       int64                  `protobuf:"varint,6,opt,name=pin_ttl_s,json=pinTtlS,proto3" json:"pin_ttl_s,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,7,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,7,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -314,13 +313,6 @@ func (*PutBlockRequest) Descriptor() ([]byte, []int) {
 func (x *PutBlockRequest) GetNodeId() string {
 	if x != nil {
 		return x.NodeId
-	}
-	return ""
-}
-
-func (x *PutBlockRequest) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
 	}
 	return ""
 }
@@ -416,9 +408,8 @@ func (x *PutBlockResponse) GetIsNewWrite() bool {
 // D40
 type GetBlockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Spec          *KVSpec                `protobuf:"bytes,2,opt,name=spec,proto3" json:"spec,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,3,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,3,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -451,13 +442,6 @@ func (x *GetBlockRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use GetBlockRequest.ProtoReflect.Descriptor instead.
 func (*GetBlockRequest) Descriptor() ([]byte, []int) {
 	return file_storage_proto_rawDescGZIP(), []int{5}
-}
-
-func (x *GetBlockRequest) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
 }
 
 func (x *GetBlockRequest) GetSpec() *KVSpec {
@@ -538,11 +522,10 @@ func (x *GetBlockResponse) GetRegisteredMemory() int64 {
 // D48：清单块条目。
 type BlockEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Layer         BlockLayer             `protobuf:"varint,2,opt,name=layer,proto3,enum=kvferry.storage.v1.BlockLayer" json:"layer,omitempty"`
 	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
 	BlockBytes    int64                  `protobuf:"varint,4,opt,name=block_bytes,json=blockBytes,proto3" json:"block_bytes,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -577,13 +560,6 @@ func (*BlockEntry) Descriptor() ([]byte, []int) {
 	return file_storage_proto_rawDescGZIP(), []int{7}
 }
 
-func (x *BlockEntry) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
-}
-
 func (x *BlockEntry) GetLayer() BlockLayer {
 	if x != nil {
 		return x.Layer
@@ -615,8 +591,7 @@ func (x *BlockEntry) GetBlockKey() *BlockKey {
 // D57：一次请求的全部块哈希，响应 entries 与请求同序。
 type LookupBlocksRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHashes   []string               `protobuf:"bytes,1,rep,name=block_hashes,json=blockHashes,proto3" json:"block_hashes,omitempty"` // 调用点切到三段键后删除
-	BlockKeys     []*BlockKey            `protobuf:"bytes,2,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"`       // 三段键列表，与 block_hashes 同序并行携带
+	BlockKeys     []*BlockKey            `protobuf:"bytes,2,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"` // 块标识唯一来源，按前缀深度顺序（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -651,13 +626,6 @@ func (*LookupBlocksRequest) Descriptor() ([]byte, []int) {
 	return file_storage_proto_rawDescGZIP(), []int{8}
 }
 
-func (x *LookupBlocksRequest) GetBlockHashes() []string {
-	if x != nil {
-		return x.BlockHashes
-	}
-	return nil
-}
-
 func (x *LookupBlocksRequest) GetBlockKeys() []*BlockKey {
 	if x != nil {
 		return x.BlockKeys
@@ -671,7 +639,6 @@ func (x *LookupBlocksRequest) GetBlockKeys() []*BlockKey {
 // D246：直读定档下命中项另携 segment_path（R147），存储节点对命中段加读 pin。
 type LookupEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Found         bool                   `protobuf:"varint,2,opt,name=found,proto3" json:"found,omitempty"`
 	SegmentOffset int64                  `protobuf:"varint,3,opt,name=segment_offset,json=segmentOffset,proto3" json:"segment_offset,omitempty"`
 	BlockBytes    int64                  `protobuf:"varint,4,opt,name=block_bytes,json=blockBytes,proto3" json:"block_bytes,omitempty"`
@@ -679,7 +646,7 @@ type LookupEntry struct {
 	Rkey          uint32                 `protobuf:"varint,6,opt,name=rkey,proto3" json:"rkey,omitempty"`
 	SourceCrc     uint32                 `protobuf:"varint,7,opt,name=source_crc,json=sourceCrc,proto3" json:"source_crc,omitempty"`
 	SegmentPath   string                 `protobuf:"bytes,8,opt,name=segment_path,json=segmentPath,proto3" json:"segment_path,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,9,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,9,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源，与请求同序（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -712,13 +679,6 @@ func (x *LookupEntry) ProtoReflect() protoreflect.Message {
 // Deprecated: Use LookupEntry.ProtoReflect.Descriptor instead.
 func (*LookupEntry) Descriptor() ([]byte, []int) {
 	return file_storage_proto_rawDescGZIP(), []int{9}
-}
-
-func (x *LookupEntry) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
 }
 
 func (x *LookupEntry) GetFound() bool {
@@ -826,9 +786,8 @@ func (x *LookupBlocksResponse) GetEntries() []*LookupEntry {
 type CompleteReadRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	BlockIds      []string               `protobuf:"bytes,2,rep,name=block_ids,json=blockIds,proto3" json:"block_ids,omitempty"` // 调用点切到三段键后删除
 	Status        string                 `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
-	BlockKeys     []*BlockKey            `protobuf:"bytes,4,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"` // 三段键列表，与 block_ids 同序并行携带
+	BlockKeys     []*BlockKey            `protobuf:"bytes,4,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"` // 块标识唯一来源，与暂存登记同序（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -868,13 +827,6 @@ func (x *CompleteReadRequest) GetRequestId() string {
 		return x.RequestId
 	}
 	return ""
-}
-
-func (x *CompleteReadRequest) GetBlockIds() []string {
-	if x != nil {
-		return x.BlockIds
-	}
-	return nil
 }
 
 func (x *CompleteReadRequest) GetStatus() string {
@@ -931,8 +883,7 @@ func (*CompleteReadResponse) Descriptor() ([]byte, []int) {
 type AbortReadRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	BlockIds      []string               `protobuf:"bytes,2,rep,name=block_ids,json=blockIds,proto3" json:"block_ids,omitempty"`    // 调用点切到三段键后删除
-	BlockKeys     []*BlockKey            `protobuf:"bytes,3,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"` // 三段键列表，与 block_ids 同序并行携带
+	BlockKeys     []*BlockKey            `protobuf:"bytes,3,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"` // 块标识唯一来源，与暂存登记同序（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -972,13 +923,6 @@ func (x *AbortReadRequest) GetRequestId() string {
 		return x.RequestId
 	}
 	return ""
-}
-
-func (x *AbortReadRequest) GetBlockIds() []string {
-	if x != nil {
-		return x.BlockIds
-	}
-	return nil
 }
 
 func (x *AbortReadRequest) GetBlockKeys() []*BlockKey {
@@ -1028,8 +972,7 @@ func (*AbortReadResponse) Descriptor() ([]byte, []int) {
 type SinkBlockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	BlockHash     string                 `protobuf:"bytes,2,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
-	BlockKey      *BlockKey              `protobuf:"bytes,3,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"`    // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,3,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1067,13 +1010,6 @@ func (*SinkBlockRequest) Descriptor() ([]byte, []int) {
 func (x *SinkBlockRequest) GetNodeId() string {
 	if x != nil {
 		return x.NodeId
-	}
-	return ""
-}
-
-func (x *SinkBlockRequest) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
 	}
 	return ""
 }
@@ -1127,10 +1063,9 @@ func (*SinkBlockResponse) Descriptor() ([]byte, []int) {
 type StoreBlockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	BlockHash     string                 `protobuf:"bytes,2,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Spec          *KVSpec                `protobuf:"bytes,3,opt,name=spec,proto3" json:"spec,omitempty"`
 	BlockData     []byte                 `protobuf:"bytes,4,opt,name=block_data,json=blockData,proto3" json:"block_data,omitempty"`
-	BlockKey      *BlockKey              `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1168,13 +1103,6 @@ func (*StoreBlockRequest) Descriptor() ([]byte, []int) {
 func (x *StoreBlockRequest) GetNodeId() string {
 	if x != nil {
 		return x.NodeId
-	}
-	return ""
-}
-
-func (x *StoreBlockRequest) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
 	}
 	return ""
 }
@@ -1257,8 +1185,7 @@ func (x *StoreBlockResponse) GetAcks() int32 {
 type FetchBlockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	BlockHash     string                 `protobuf:"bytes,2,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
-	BlockKey      *BlockKey              `protobuf:"bytes,3,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"`    // 三段键，与 block_hash 并行携带
+	BlockKey      *BlockKey              `protobuf:"bytes,3,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1296,13 +1223,6 @@ func (*FetchBlockRequest) Descriptor() ([]byte, []int) {
 func (x *FetchBlockRequest) GetNodeId() string {
 	if x != nil {
 		return x.NodeId
-	}
-	return ""
-}
-
-func (x *FetchBlockRequest) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
 	}
 	return ""
 }
@@ -1390,48 +1310,42 @@ const file_storage_proto_rawDesc = "" +
 	"\n" +
 	"_layout_idB\v\n" +
 	"\t_shard_idB\r\n" +
-	"\v_block_hash\"\x81\x02\n" +
+	"\v_block_hash\"\xf4\x01\n" +
 	"\x0fPutBlockRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x02 \x01(\tR\tblockHash\x12.\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
 	"\x04spec\x18\x03 \x01(\v2\x1a.kvferry.storage.v1.KVSpecR\x04spec\x12\x1d\n" +
 	"\n" +
 	"block_data\x18\x04 \x01(\fR\tblockData\x12\x10\n" +
 	"\x03pin\x18\x05 \x01(\bR\x03pin\x12\x1a\n" +
 	"\tpin_ttl_s\x18\x06 \x01(\x03R\apinTtlS\x129\n" +
-	"\tblock_key\x18\a \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"U\n" +
+	"\tblock_key\x18\a \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x02\x10\x03R\n" +
+	"block_hash\"U\n" +
 	"\x10PutBlockResponse\x12\x1f\n" +
 	"\vsegment_seq\x18\x01 \x01(\x03R\n" +
 	"segmentSeq\x12 \n" +
 	"\fis_new_write\x18\x02 \x01(\bR\n" +
-	"isNewWrite\"\x9b\x01\n" +
-	"\x0fGetBlockRequest\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x12.\n" +
+	"isNewWrite\"\x8e\x01\n" +
+	"\x0fGetBlockRequest\x12.\n" +
 	"\x04spec\x18\x02 \x01(\v2\x1a.kvferry.storage.v1.KVSpecR\x04spec\x129\n" +
-	"\tblock_key\x18\x03 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"\x87\x01\n" +
+	"\tblock_key\x18\x03 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"\x87\x01\n" +
 	"\x10GetBlockResponse\x12\x1d\n" +
 	"\n" +
 	"block_data\x18\x01 \x01(\fR\tblockData\x12'\n" +
 	"\x0ffile_descriptor\x18\x02 \x01(\x05R\x0efileDescriptor\x12+\n" +
-	"\x11registered_memory\x18\x03 \x01(\x03R\x10registeredMemory\"\xd5\x01\n" +
+	"\x11registered_memory\x18\x03 \x01(\x03R\x10registeredMemory\"\xc8\x01\n" +
 	"\n" +
-	"BlockEntry\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x124\n" +
+	"BlockEntry\x124\n" +
 	"\x05layer\x18\x02 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x1f\n" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
 	"blockBytes\x129\n" +
-	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"u\n" +
-	"\x13LookupBlocksRequest\x12!\n" +
-	"\fblock_hashes\x18\x01 \x03(\tR\vblockHashes\x12;\n" +
+	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"f\n" +
+	"\x13LookupBlocksRequest\x12;\n" +
 	"\n" +
-	"block_keys\x18\x02 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeys\"\xb6\x02\n" +
-	"\vLookupEntry\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x12\x14\n" +
+	"block_keys\x18\x02 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeysJ\x04\b\x01\x10\x02R\fblock_hashes\"\xa9\x02\n" +
+	"\vLookupEntry\x12\x14\n" +
 	"\x05found\x18\x02 \x01(\bR\x05found\x12%\n" +
 	"\x0esegment_offset\x18\x03 \x01(\x03R\rsegmentOffset\x12\x1f\n" +
 	"\vblock_bytes\x18\x04 \x01(\x03R\n" +
@@ -1441,46 +1355,42 @@ const file_storage_proto_rawDesc = "" +
 	"\n" +
 	"source_crc\x18\a \x01(\rR\tsourceCrc\x12!\n" +
 	"\fsegment_path\x18\b \x01(\tR\vsegmentPath\x129\n" +
-	"\tblock_key\x18\t \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"Q\n" +
+	"\tblock_key\x18\t \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"Q\n" +
 	"\x14LookupBlocksResponse\x129\n" +
-	"\aentries\x18\x01 \x03(\v2\x1f.kvferry.storage.v1.LookupEntryR\aentries\"\xa6\x01\n" +
+	"\aentries\x18\x01 \x03(\v2\x1f.kvferry.storage.v1.LookupEntryR\aentries\"\x9a\x01\n" +
 	"\x13CompleteReadRequest\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1b\n" +
-	"\tblock_ids\x18\x02 \x03(\tR\bblockIds\x12\x16\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x16\n" +
 	"\x06status\x18\x03 \x01(\tR\x06status\x12;\n" +
 	"\n" +
-	"block_keys\x18\x04 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeys\"\x16\n" +
-	"\x14CompleteReadResponse\"\x8b\x01\n" +
+	"block_keys\x18\x04 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeysJ\x04\b\x02\x10\x03R\tblock_ids\"\x16\n" +
+	"\x14CompleteReadResponse\"\x7f\n" +
 	"\x10AbortReadRequest\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1b\n" +
-	"\tblock_ids\x18\x02 \x03(\tR\bblockIds\x12;\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12;\n" +
 	"\n" +
-	"block_keys\x18\x03 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeys\"\x13\n" +
-	"\x11AbortReadResponse\"\x85\x01\n" +
+	"block_keys\x18\x03 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeysJ\x04\b\x02\x10\x03R\tblock_ids\"\x13\n" +
+	"\x11AbortReadResponse\"x\n" +
 	"\x10SinkBlockRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x02 \x01(\tR\tblockHash\x129\n" +
-	"\tblock_key\x18\x03 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"\x13\n" +
-	"\x11SinkBlockResponse\"\xd5\x01\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x129\n" +
+	"\tblock_key\x18\x03 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x02\x10\x03R\n" +
+	"block_hash\"\x13\n" +
+	"\x11SinkBlockResponse\"\xc8\x01\n" +
 	"\x11StoreBlockRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x02 \x01(\tR\tblockHash\x12.\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
 	"\x04spec\x18\x03 \x01(\v2\x1a.kvferry.storage.v1.KVSpecR\x04spec\x12\x1d\n" +
 	"\n" +
 	"block_data\x18\x04 \x01(\fR\tblockData\x129\n" +
-	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"B\n" +
+	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x02\x10\x03R\n" +
+	"block_hash\"B\n" +
 	"\x12StoreBlockResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x12\n" +
-	"\x04acks\x18\x02 \x01(\x05R\x04acks\"\x86\x01\n" +
+	"\x04acks\x18\x02 \x01(\x05R\x04acks\"y\n" +
 	"\x11FetchBlockRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x02 \x01(\tR\tblockHash\x129\n" +
-	"\tblock_key\x18\x03 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"E\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x129\n" +
+	"\tblock_key\x18\x03 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x02\x10\x03R\n" +
+	"block_hash\"E\n" +
 	"\x12FetchBlockResponse\x12\x1d\n" +
 	"\n" +
 	"block_data\x18\x01 \x01(\fR\tblockData\x12\x10\n" +

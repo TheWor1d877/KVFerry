@@ -2,8 +2,10 @@ package segment
 
 import (
 	"errors"
+	"sort"
 	"testing"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
 
@@ -20,57 +22,117 @@ func openInspectStore(t *testing.T, emit EmitFunc) *Store {
 	return s
 }
 
-// TestListByPrefixFiltersAndSorts 覆盖前缀过滤与小写化后按哈希升序返回（D276）。
+// inspectKey 构造带布局与分片的用例键：哈希取标识的 SHA-256，分片号显式给出（D312）。
+func inspectKey(layout string, pp, dcp, tp uint32, id string) string {
+	return block.Key{
+		LayoutID: layout,
+		Shard:    block.Shard{PPRank: pp, DCPRank: dcp, TPRank: tp},
+		Hash:     testKey(id).Hash,
+	}.Canonical()
+}
+
+// TestListByPrefixFiltersAndSorts 覆盖按布局过滤与按规范形态升序返回（D276、D312）。
 func TestListByPrefixFiltersAndSorts(t *testing.T) {
 	s := openInspectStore(t, nil)
 	data := make([]byte, 64)
-	for _, h := range []string{"aa02", "aa03", "aa01", "bb01"} {
+	other := "fedcba9876543210"
+	keys := []string{
+		inspectKey(testLayoutID, 0, 0, 0, "aa02"),
+		inspectKey(testLayoutID, 0, 0, 0, "aa03"),
+		inspectKey(testLayoutID, 0, 0, 0, "aa01"),
+		inspectKey(other, 0, 0, 0, "bb01"),
+	}
+	for _, h := range keys {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
 	}
 
-	got, err := s.ListByPrefix("AA", "", 0)
+	got, err := s.ListByPrefix(testLayoutID, nil, "", "", 0)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	if len(got) != 3 {
 		t.Fatalf("list count = %d, want 3", len(got))
 	}
-	for i, want := range []string{"aa01", "aa02", "aa03"} {
-		if got[i].BlockHash != want {
-			t.Errorf("block[%d] = %s, want %s", i, got[i].BlockHash, want)
+	want := append([]string{}, keys[:3]...)
+	sort.Strings(want)
+	for i := range want {
+		if got[i].Key != want[i] {
+			t.Errorf("block[%d] = %s, want %s", i, got[i].Key, want[i])
+		}
+		if got[i].LayoutID != testLayoutID {
+			t.Errorf("block[%d] layout = %s, want %s", i, got[i].LayoutID, testLayoutID)
 		}
 	}
 	if got[0].SegmentSeq < 0 || got[0].BlockBytes != 64 {
 		t.Errorf("block info = %+v, want segment_seq >= 0 and block_bytes 64", got[0])
 	}
+	if all, err := s.ListByPrefix("", nil, "", "", 0); err != nil || len(all) != 4 {
+		t.Fatalf("unfiltered list = %d entries, err %v, want 4", len(all), err)
+	}
+	if none, err := s.ListByPrefix("0000000000000000", nil, "", "", 0); err != nil || len(none) != 0 {
+		t.Fatalf("unknown layout list = %d entries, err %v, want 0", len(none), err)
+	}
 }
 
-// TestListByPrefixAfterPagination 覆盖 after 排他游标分页（D276）。
-func TestListByPrefixAfterPagination(t *testing.T) {
+// TestListByPrefixFiltersByShard 覆盖按 pp/dcp/tp 分片过滤（D312）：同 block_hash 不同
+// 分片各成一条，过滤后只剩目标分片。
+func TestListByPrefixFiltersByShard(t *testing.T) {
 	s := openInspectStore(t, nil)
 	data := make([]byte, 64)
-	for _, h := range []string{"aa01", "aa02", "aa03"} {
+	shardA := inspectKey(testLayoutID, 0, 0, 0, "same-hash")
+	shardB := inspectKey(testLayoutID, 1, 2, 3, "same-hash")
+	for _, h := range []string{shardA, shardB} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
 	}
 
-	first, err := s.ListByPrefix("aa", "", 2)
+	got, err := s.ListByPrefix(testLayoutID, &block.Shard{PPRank: 1, DCPRank: 2, TPRank: 3}, "", "", 0)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(got) != 1 || got[0].Key != shardB {
+		t.Fatalf("shard filtered list = %+v, want only %s", got, shardB)
+	}
+	all, err := s.ListByPrefix(testLayoutID, nil, "", "", 0)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("unfiltered list = %d, err %v, want 2", len(all), err)
+	}
+}
+
+// TestListByPrefixAfterPagination 覆盖按规范形态的 after 排他游标分页（D276、D312）。
+func TestListByPrefixAfterPagination(t *testing.T) {
+	s := openInspectStore(t, nil)
+	data := make([]byte, 64)
+	keys := []string{
+		inspectKey(testLayoutID, 0, 0, 0, "aa01"),
+		inspectKey(testLayoutID, 0, 0, 0, "aa02"),
+		inspectKey(testLayoutID, 0, 0, 0, "aa03"),
+	}
+	for _, h := range keys {
+		if _, _, err := s.Put(h, data); err != nil {
+			t.Fatalf("put %s: %v", h, err)
+		}
+	}
+	sorted := append([]string{}, keys...)
+	sort.Strings(sorted)
+
+	first, err := s.ListByPrefix(testLayoutID, nil, "", "", 2)
 	if err != nil {
 		t.Fatalf("list first page: %v", err)
 	}
-	if len(first) != 2 || first[1].BlockHash != "aa02" {
-		t.Fatalf("first page = %+v, want aa01 and aa02", first)
+	if len(first) != 2 || first[1].Key != sorted[1] {
+		t.Fatalf("first page = %+v, want %s and %s", first, sorted[0], sorted[1])
 	}
 
-	next, err := s.ListByPrefix("aa", first[len(first)-1].BlockHash, 2)
+	next, err := s.ListByPrefix(testLayoutID, nil, "", first[len(first)-1].Key, 2)
 	if err != nil {
 		t.Fatalf("list next page: %v", err)
 	}
-	if len(next) != 1 || next[0].BlockHash != "aa03" {
-		t.Fatalf("next page = %+v, want aa03", next)
+	if len(next) != 1 || next[0].Key != sorted[2] {
+		t.Fatalf("next page = %+v, want %s", next, sorted[2])
 	}
 }
 
@@ -92,65 +154,68 @@ func TestNormalizeListLimit(t *testing.T) {
 	}
 }
 
-// TestVerifyAfterDeleteMissing 覆盖删除后列表少一且逐块校验返回 missing（D276、D277）。
+// TestVerifyAfterDeleteMissing 覆盖删除后列表少一且逐块校验返回 missing（D276、D277、D312）。
 func TestVerifyAfterDeleteMissing(t *testing.T) {
 	s := openInspectStore(t, nil)
 	data := make([]byte, 64)
-	for _, h := range []string{"aa01", "aa02"} {
+	k1 := inspectKey(testLayoutID, 0, 0, 0, "aa01")
+	k2 := inspectKey(testLayoutID, 0, 0, 0, "aa02")
+	for _, h := range []string{k1, k2} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
 	}
-	before, err := s.ListByPrefix("", "", 0)
+	before, err := s.ListByPrefix("", nil, "", "", 0)
 	if err != nil {
 		t.Fatalf("list before: %v", err)
 	}
 	if len(before) != 2 {
 		t.Fatalf("list before = %d, want 2", len(before))
 	}
-	if res := s.VerifyBlock("aa01"); res.Status != VerifyOK {
+	if res := s.VerifyBlock(k1); res.Status != VerifyOK {
 		t.Fatalf("verify before delete = %s, want ok", res.Status)
 	}
 
-	if _, ok := s.DropBlock("aa01", ReasonExplicitRelease); !ok {
-		t.Fatal("drop aa01 = false, want true")
+	if _, ok := s.DropBlock(k1, ReasonExplicitRelease); !ok {
+		t.Fatal("drop k1 = false, want true")
 	}
 
-	after, err := s.ListByPrefix("", "", 0)
+	after, err := s.ListByPrefix("", nil, "", "", 0)
 	if err != nil {
 		t.Fatalf("list after: %v", err)
 	}
-	if len(after) != 1 || after[0].BlockHash != "aa02" {
-		t.Fatalf("list after = %+v, want only aa02", after)
+	if len(after) != 1 || after[0].Key != k2 {
+		t.Fatalf("list after = %+v, want only %s", after, k2)
 	}
-	if res := s.VerifyBlock("aa01"); res.Status != VerifyMissing {
+	if res := s.VerifyBlock(k1); res.Status != VerifyMissing {
 		t.Errorf("verify after delete = %s, want missing", res.Status)
 	}
 }
 
-// TestVerifyBlockCRCMismatch 覆盖块字节被改写后逐块校验返回 crc_mismatch（D276）。
+// TestVerifyBlockCRCMismatch 覆盖块字节被改写后逐块校验返回 crc_mismatch（D276、D312）。
 func TestVerifyBlockCRCMismatch(t *testing.T) {
 	s := openInspectStore(t, nil)
 	data := make([]byte, 64)
 	for i := range data {
 		data[i] = byte(i)
 	}
-	if _, _, err := s.Put("aa01", data); err != nil {
+	k := inspectKey(testLayoutID, 0, 0, 0, "aa01")
+	if _, _, err := s.Put(k, data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if res := s.VerifyBlock("aa01"); res.Status != VerifyOK {
+	if res := s.VerifyBlock(k); res.Status != VerifyOK {
 		t.Fatalf("verify before corrupt = %s, want ok", res.Status)
 	}
 
-	_, off, _, ok := s.Lookup("aa01")
+	_, off, _, ok := s.Lookup(k)
 	if !ok {
-		t.Fatal("lookup aa01 = miss")
+		t.Fatal("lookup k = miss")
 	}
 	if _, err := s.File().WriteAt([]byte("corrupted-bytes"), off); err != nil {
 		t.Fatalf("corrupt block bytes: %v", err)
 	}
 
-	if res := s.VerifyBlock("aa01"); res.Status != VerifyCRCMismatch {
+	if res := s.VerifyBlock(k); res.Status != VerifyCRCMismatch {
 		t.Errorf("verify after corrupt = %s, want crc_mismatch", res.Status)
 	}
 }
@@ -164,14 +229,16 @@ func TestDropClearsHeaderAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
-		t.Fatalf("put aa01: %v", err)
+	k1 := inspectKey(testLayoutID, 0, 0, 0, "aa01")
+	k2 := inspectKey(testLayoutID, 0, 0, 0, "aa02")
+	if _, _, err := s.Put(k1, make([]byte, 64)); err != nil {
+		t.Fatalf("put k1: %v", err)
 	}
-	if _, _, err := s.Put("aa02", make([]byte, 64)); err != nil {
-		t.Fatalf("put aa02: %v", err)
+	if _, _, err := s.Put(k2, make([]byte, 64)); err != nil {
+		t.Fatalf("put k2: %v", err)
 	}
-	if _, ok := s.DropBlock("aa01", ReasonExplicitRelease); !ok {
-		t.Fatal("drop aa01 = false, want true")
+	if _, ok := s.DropBlock(k1, ReasonExplicitRelease); !ok {
+		t.Fatal("drop k1 = false, want true")
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -182,10 +249,10 @@ func TestDropClearsHeaderAcrossReopen(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
-	if _, _, err := reopened.Get("aa01"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := reopened.Get(k1); !errors.Is(err, ErrNotFound) {
 		t.Errorf("get dropped block after reopen = %v, want ErrNotFound", err)
 	}
-	if _, _, err := reopened.Get("aa02"); err != nil {
+	if _, _, err := reopened.Get(k2); err != nil {
 		t.Errorf("get retained block after reopen = %v, want hit", err)
 	}
 }
@@ -196,21 +263,25 @@ func TestDropBlockExplicitReleaseSemantics(t *testing.T) {
 	var events []Event
 	s := openInspectStore(t, func(e Event) { events = append(events, e) })
 	data := make([]byte, 64)
-	if _, _, err := s.Put("aa01", data); err != nil {
+	k := inspectKey(testLayoutID, 0, 0, 0, "aa01")
+	if _, _, err := s.Put(k, data); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	events = nil
 
-	seq, ok := s.DropBlock("aa01", ReasonExplicitRelease)
+	seq, ok := s.DropBlock(k, ReasonExplicitRelease)
 	if !ok {
 		t.Fatal("first drop = false, want true")
 	}
 	if len(events) != 1 || events[0].Kind != "evict" || events[0].Reason != ReasonExplicitRelease {
 		t.Fatalf("events = %+v, want one evict with reason %s", events, ReasonExplicitRelease)
 	}
+	if events[0].BlockHash != k {
+		t.Errorf("evict event key = %s, want %s", events[0].BlockHash, k)
+	}
 	used := s.UsedSegments()
 
-	if _, ok := s.DropBlock("aa01", ReasonExplicitRelease); ok {
+	if _, ok := s.DropBlock(k, ReasonExplicitRelease); ok {
 		t.Fatal("repeat drop = true, want false")
 	}
 	if len(events) != 1 {
@@ -229,7 +300,9 @@ func TestDropBlockExplicitReleaseSemantics(t *testing.T) {
 func TestStatsReportsCapacityAndRegistration(t *testing.T) {
 	s := openInspectStore(t, nil)
 	data := make([]byte, 64)
-	for _, h := range []string{"aa01", "aa02"} {
+	k1 := inspectKey(testLayoutID, 0, 0, 0, "aa01")
+	k2 := inspectKey(testLayoutID, 0, 0, 0, "aa02")
+	for _, h := range []string{k1, k2} {
 		if _, _, err := s.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
@@ -246,7 +319,7 @@ func TestStatsReportsCapacityAndRegistration(t *testing.T) {
 		t.Errorf("high water = %d, want 2", stats.HighWater)
 	}
 
-	s.DropBlock("aa01", ReasonExplicitRelease)
+	s.DropBlock(k1, ReasonExplicitRelease)
 	stats = s.Stats()
 	if stats.RegisteredBlocks != 1 || stats.UsedSegments != 1 {
 		t.Errorf("after drop registered/blocks = %d/%d, want 1/1", stats.RegisteredBlocks, stats.UsedSegments)

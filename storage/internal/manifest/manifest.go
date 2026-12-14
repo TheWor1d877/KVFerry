@@ -177,8 +177,9 @@ func (s *Snapshotter) Run(ctx context.Context) {
 	}
 }
 
-// ScanSegmentHeads 扫全部段头，返回占用段号升序与块哈希到段号的映射（D43、D49）：
-// 段头是唯一权威，状态非已写或解码失败的段不计占用。
+// ScanSegmentHeads 扫全部段头，返回占用段号升序与三段键到段号的映射（D43、D49、D312）：
+// 段头是唯一权威，状态非已写或解码失败的段不计占用；映射键取三段键规范形态，
+// 布局指纹与分片号都从段头恢复，同一 block_hash 在不同布局或分片下互不覆盖。
 // 高水位序列号不在段头里，由调用方从位图单独取。
 func ScanSegmentHeads(dataDir string, segmentSize, totalSegments int64) ([]int64, map[string]int64, error) {
 	f, err := os.Open(filepath.Join(dataDir, dataFile))
@@ -206,14 +207,16 @@ func ScanSegmentHeads(dataDir string, segmentSize, totalSegments int64) ([]int64
 			continue
 		}
 		occupied = append(occupied, seq)
-		if _, exists := hashes[h.Hash]; !exists {
-			hashes[h.Hash] = seq
+		key := h.Key.Canonical()
+		if _, exists := hashes[key]; !exists {
+			hashes[key] = seq
 		}
 	}
 	return occupied, hashes, nil
 }
 
-// Entry 是清单块条目（D48）。
+// Entry 是清单块条目（D48、D312）。
+// BlockHash 字段承载三段键规范形态，上报时按 block_key 逐条填。
 type Entry struct {
 	BlockHash  string
 	SegmentSeq int64
@@ -222,8 +225,8 @@ type Entry struct {
 	BlockBytes int64
 }
 
-// BuildEntries 从哈希到段号的映射生成清单条目（D48）：层位同主机、偏移按布局、块字节取口径，
-// 按段序号升序输出。
+// BuildEntries 从三段键到段号的映射生成清单条目（D48、D312）：层位同主机、偏移按布局、
+// 块字节取口径，按段序号升序输出。
 func BuildEntries(hashes map[string]int64, segmentSize, blockBytes int64) []Entry {
 	entries := make([]Entry, 0, len(hashes))
 	for hash, seq := range hashes {
@@ -284,8 +287,12 @@ func (r *Reporter) Report(ctx context.Context, entries []Entry) error {
 			Entries:    make([]*api.ManifestEntry, 0, len(shard)),
 		}
 		for _, e := range shard {
+			key, err := block.ParseKey(e.BlockHash)
+			if err != nil {
+				return fmt.Errorf("manifest entry key %q: %w", e.BlockHash, err)
+			}
 			req.Entries = append(req.Entries, &api.ManifestEntry{
-				BlockHash:  e.BlockHash,
+				BlockKey:   key.ToProto(),
 				Layer:      e.Layer,
 				Offset:     e.Offset,
 				BlockBytes: e.BlockBytes,
