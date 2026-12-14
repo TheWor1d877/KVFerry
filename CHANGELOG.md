@@ -6,6 +6,7 @@ CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
 ## 未发布
 
+- TP 分片取回（D314-D316）：调度侧按布局分片集把逻辑块展开成全部分片查询与登记，全分片命中才算命中，终态事件在传输引擎边界翻译回逻辑块、前缀按逻辑块重算；分片可落不同存储节点、按节点各建连接，装配按分片偏移写进 worker 槽位；复制布局只由组内首个 rank 保存、非 owner 空提交回报完成；决策查询携带分片集、响应逐块带逐分片来源、取回成本逐片累加；准入与在飞额度按分片字节计
 - 存储节点删除租户与配额半成品：移除 `tenant_quotas` 配置键、token 到租户的映射、PutBlock 配额预留与回滚、`tenants.snapshot` 快照、`quota_rejected_total{tenant}` 指标与 `/admin/stats` 的 `tenants` 分组，token 只做鉴权；`auth_tokens` 与 `auth_tokens_file` 改为 token 列表（D283），空 token 与重复 token 仍装载报错
 
 ## [v0.6.2] - 2026-12-13

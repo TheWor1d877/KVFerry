@@ -549,3 +549,5 @@ curl -s http://127.0.0.1:9000/admin/config
 ## connector 接入参数
 
 传输引擎的配置由接入方在 Python 侧构造 `TransferConfig` 传入，不经过命令行与环境变量。键与默认值见 `connector/kvferry_connector/config.py`，口径见 docs/8.x 设计文档。
+
+分片布局下的容量口径（D314、D315）：`inflight_blocks_cap` 与 `recv_buffer_mib` 按分片块计，一个逻辑块占 `shard_count` 份，折算成逻辑块并发时除以分片数；准入的单块字节取单分片字节乘分片数。复制布局（MLA 类，replicas 等于 tp_size）的分片宽度为一，全部 rank 读同一份分片块，保存只由组内首个 rank 执行，非 owner rank 空提交回报完成。分片来源节点不同时每个节点各建一条数据连接，部署时按分片分布核对存储节点端口与传输端口（gRPC 端口加一）的连通关系。
