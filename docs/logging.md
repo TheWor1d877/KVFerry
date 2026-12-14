@@ -215,7 +215,7 @@ connector 进程可经环境变量 `KVFERRY_CONNECTOR_REQUEST_LEDGER` 指定一�
 
 | 事件 | 字段 | 触发点 |
 |:--|:--|:--|
-| admission | request_id、result（admit 或 deny）、blocks、queue_blocks、rate_bytes_per_ms、est_ms、remaining_ms、rate_source、reason | 准入放行与拒绝两条分支各一条，拒绝时 reason 为 queue_overrun |
+| admission | request_id、result（admit 或 deny）、blocks、queue_blocks、rate_bytes_per_ms、est_ms、remaining_ms、rate_source、reason | 准入放行与拒绝两条分支各一条，拒绝时 reason 为 queue_overrun 或 transfer_unreachable |
 | register | request_id、blocks、deadline_ms、remaining_ms、budget_ms、reanchored | 传输登记完成、期限重锚后 |
 | first_frame | request_id、blocks | 请求首个帧发出前 |
 | send_layer | request_id、layer_no、blocks | 每发完一个请求的一层 |

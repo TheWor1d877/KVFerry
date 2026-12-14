@@ -164,10 +164,9 @@ _ADMISSION_RESERVED_LIMIT = 8192
 # 余量，宁可少取回也不让请求卡在期限出口。
 _ADMISSION_SAFETY_NUM = 5
 _ADMISSION_SAFETY_DEN = 4
-# 速率兜底（字节/毫秒）：代价表不可用且窗口也没有样本时，准入仍需一个正速率
-# 才能算排空时间。该值只在两级依据都缺失时使用（P13：有表时按静态能力减占用
-# 估算，不再用单请求低端值顶替整条路径能力）。
-_ADMISSION_RATE_FLOOR_BYTES_PER_MS = 15 * 1024 * 1024 // 1000
+# 速率未知（字节/毫秒）：代价表不可用且窗口也没有样本时，准入没有可用的
+# 静态能力读数，按未知处理并不判排空超期（历史按 15MiB/s 兜底会把 loopback
+# 取回误判成 queue_overrun，然后静默改走重算，比不判更差）。
 # 在途占用比例上限（P13，对齐决策侧 inflightRatioCap）：剩余能力保留至少
 # 一成，避免实测聚合速率瞬时超过表值 p25 时 1−ratio 归零或为负，把准入
 # 除数压到零。
@@ -1942,8 +1941,14 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._block_bytes = _transfer_block_bytes(extra, self._kv_cache_config)
         # 准入静态能力上限（P13）：取代价表 T1 tcp-loopback p25 带宽，与决策
         # 侧期限同一行（local 映射 tcp-loopback，D91）。表不可用时为 None，
-        # 准入退回窗口实测与低端兜底（既有降级路径）。
+        # 准入退回窗口实测；窗口也无样本时不判排空超期并在此显式告警，避免
+        # 表库根漏配时准入悄悄按编造速率拒绝取回。
         self._fetch_capacity_bytes_per_ms = self._load_fetch_capacity()
+        if self._fetch_capacity_bytes_per_ms is None:
+            logger.error(
+                "kvferry admission capacity root=%s result=unknown_overrun_disabled",
+                os.environ.get("KVFERRY_CONNECTOR_COST_TABLE_ROOT", ""),
+            )
         # 布局指纹与分片接线（D312）：块键 (layout_id, shard_id, block_hash) 的
         # 前两段在构造期推导一次，出网请求、装载与保存计划共用同一个 scope。
         # 调度侧不持分片取 (0, 0, 0)，worker 侧按引擎全局秩折算真实分片；
@@ -2725,6 +2730,24 @@ class KVFerryConnector(KVConnectorBase_V1):
         扫描越过缺失块直到前缀末尾（D262），位图覆盖 [start_block, 末尾)；
         查询失败、超时或异常产出全零位图且版本为 0，计数器不推进。
         """
+        if self._force_action == 0 and self._transfer_unreachable():
+            # 数据面不可达（与决策路径同口径）：不放行取回，按未命中整请求重算。
+            get_ledger().record(
+                "admission",
+                request_id=request_id,
+                result="reject",
+                blocks=len(hashes),
+                rate_source=self._admission_rate_source(),
+                reason="transfer_unreachable",
+            )
+            logger.warning(
+                "kvferry upstream decision request_id=%s blocks=%d "
+                "prefix_depth=%d result=transfer_unreachable",
+                request_id,
+                len(hashes),
+                start_block,
+            )
+            return None
         try:
             results = list(self._lookup.lookup(hashes))
         except Exception as exc:  # 查询失败按全未命中处理（D262）。
@@ -3146,6 +3169,23 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 预留与本请求块字节折算排空时间，超过期限即改走重算，避免层间等待
         # 被超期取回拖住。强制动作与承诺取回不受此限（D125、D126）。
         if self._force_action == 0 and not must_fetch:
+            if self._transfer_unreachable():
+                get_ledger().record(
+                    "admission",
+                    request_id=request_id,
+                    result="reject",
+                    blocks=count,
+                    rate_source=self._admission_rate_source(),
+                    reason="transfer_unreachable",
+                )
+                logger.warning(
+                    "kvferry upstream decision request_id=%s blocks=%d "
+                    "prefix_depth=%d result=transfer_unreachable",
+                    request_id,
+                    count,
+                    start_block,
+                )
+                return None
             overrun = self._admission_overrun(count, deadlines)
             if overrun is not None:
                 queue_blocks, est_ms, remaining_ms, rate_bytes_per_ms = overrun
@@ -3228,6 +3268,10 @@ class KVFerryConnector(KVConnectorBase_V1):
             # 过期不看速率样本，日志侧速率读数记 0。
             return queue_blocks, 0, remaining_ms, 0
         rate = self._admission_rate()
+        if rate <= 0:
+            # 能力未知（表库与窗口都无样本）不判排空超期：用编造的速率拒绝
+            # 取回会把正常路径误判成拥塞。
+            return None
         block_bytes = self._admission_block_bytes()
         if block_bytes <= 0:
             return None
@@ -3256,7 +3300,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         if remaining_ms <= 0:
             return queue_blocks, 0, remaining_ms, rate
         block_bytes = self._admission_block_bytes()
-        if block_bytes <= 0:
+        if block_bytes <= 0 or rate <= 0:
             return queue_blocks, None, remaining_ms, rate
         scaled = blocks * block_bytes * _ADMISSION_SAFETY_NUM
         transfer_ms = -(-scaled // (rate * _ADMISSION_SAFETY_DEN))
@@ -3378,8 +3422,8 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         其他请求的能力占用全部在这里按速率份额扣减：`_admission_overrun`
         与 `_admission_reading` 的分子只算本请求块数，同一块只算一次。
-        表不可用时退回窗口实测（有预留需求按同一比例扣减），窗口也无样本
-        再退回低端兜底（保持既有降级路径）。
+        表不可用时退回窗口实测（有预留需求按同一比例扣减）；窗口也无样本
+        时返回 0 表示能力未知，调用方不判排空超期。
         """
         capacity = self._fetch_capacity_bytes_per_ms
         window = int(self._inflight_bytes_per_ms())
@@ -3399,13 +3443,13 @@ class KVFerryConnector(KVConnectorBase_V1):
                 remaining = int(window * (1.0 - ratio))
                 return remaining if remaining > 0 else 1
             return window
-        return _ADMISSION_RATE_FLOOR_BYTES_PER_MS
+        return 0
 
     def _admission_rate_source(self) -> str:
         """准入速率来源（P13、P15）：table_capacity 空载表值、table_remaining
         表值减窗口占用、table_reserved 表值减「窗口加预留需求」占用、window
-        表不可用退回窗口、window_reserved 表不可用时窗口扣预留需求、floor
-        两级都缺。"""
+        表不可用退回窗口、window_reserved 表不可用时窗口扣预留需求、unknown
+        两级都缺（不判排空超期）。"""
         capacity = self._fetch_capacity_bytes_per_ms
         window = int(self._inflight_bytes_per_ms())
         demand = self._reserved_rate_demand()
@@ -3415,7 +3459,19 @@ class KVFerryConnector(KVConnectorBase_V1):
             return "table_remaining" if window > 0 else "table_capacity"
         if window > 0:
             return "window_reserved" if demand > 0 else "window"
-        return "floor"
+        return "unknown"
+
+    def _transfer_unreachable(self) -> bool:
+        """数据面可达性（准入门禁）：不可达时本请求改走整请求重算。
+
+        取回失败若发生在放行之后，引擎只按块截断已计的外部 token，前缀可能
+        带着缺口出结果；通道不可达在放行前就能判定，在这里拦下让请求从零
+        重算。传输未装配或组件不支持探测时按可达处理。
+        """
+        probe = getattr(self._fetch_view(), "probe", None)
+        if probe is None:
+            return False
+        return not probe()
 
     def _scheduler_queue_length(self) -> int:
         """期限等待项的队列长度代理（D212）：调度器积压块数。

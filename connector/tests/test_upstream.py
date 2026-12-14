@@ -8,6 +8,7 @@ worker 装配与失败回流。不启动 GPU 之外的真实引擎，clock 与 l
 import json
 import logging
 import pickle
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -2522,12 +2523,55 @@ def test_admission_rate_uses_table_capacity_minus_occupancy(hub):
     assert _rate_for(1000, 400) == (600, "table_remaining")
     # 占用超过能力时钳到 0.9，剩余至少一成。
     assert _rate_for(1000, 1500) == (99, "table_remaining")
-    # 表不可用：窗口有样本用窗口，无样本用低端兜底。
+    # 表不可用：窗口有样本用窗口，窗口也无样本返回 0 表示能力未知。
     assert _rate_for(None, 400) == (400, "window")
-    assert _rate_for(None, 0) == (
-        upstream._ADMISSION_RATE_FLOOR_BYTES_PER_MS,
-        "floor",
+    assert _rate_for(None, 0) == (0, "unknown")
+
+
+def test_admission_rate_unknown_skips_overrun(hub):
+    """能力未知时不判排空超期：不按编造的兜底速率拒绝取回。"""
+
+    class _EmptyFetch(_DummyFetch):
+        def inflight_bytes_per_ms(self) -> int:
+            return 0
+
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_EmptyFetch())
+    connector, _ = _make_connector(set(), lookup=FakeLookup(set()))
+    connector._fetch_capacity_bytes_per_ms = None
+    assert connector._admission_rate() == 0
+    assert connector._admission_rate_source() == "unknown"
+    # 40 块、期限还剩 1s：速率未知时放行，不返回拒绝读数。
+    deadline = int(time.monotonic() * 1000) + 1000
+    assert connector._admission_overrun(40, (deadline,)) is None
+
+
+def test_admission_rejects_when_transfer_unreachable(hub, tmp_path, monkeypatch):
+    """数据面不可达时请求改走整请求重算：准入拒绝，返回未命中。"""
+
+    class _UnreachableFetch(_DummyFetch):
+        def probe(self) -> bool:
+            return False
+
+    ledger_path = tmp_path / "connector_ledger.jsonl"
+    monkeypatch.setenv("KVFERRY_CONNECTOR_REQUEST_LEDGER", str(ledger_path))
+    _arm_hub(hub, registrar=lambda binding: None, fetch=_UnreachableFetch())
+    connector, _ = _make_connector(
+        set(),
+        lookup=FakeLookup(set(), all_when_empty=True),
+        clock=FakeClock(1000),
+        registrar=lambda binding: None,
     )
+    request = _real_request("r1", _hashes(4))
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    admission = [
+        event
+        for event in _ledger_events(ledger_path)
+        if event["event"] == "admission"
+    ]
+    assert len(admission) == 1
+    assert admission[0]["result"] == "reject"
+    assert admission[0]["reason"] == "transfer_unreachable"
 
 
 def test_admission_rate_counts_reserved_demand_when_window_empty(hub):

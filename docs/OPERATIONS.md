@@ -58,7 +58,7 @@ KVCacheSpec 描述引擎侧 KV 形态，四个字段：
 | `replication_factor` | `1` | 远端放置目标数，1 到成员数 |
 | `min_ack` | `1` | 入口写判定成功的最少确认数，1 到 `replication_factor` |
 | `listen` | `:9100` | gRPC 监听地址，健康检查（grpc.health.v1）同端口 |
-| `transfer_listen` | `:9101` | 数据通道监听地址，与 gRPC 分开 |
+| `transfer_listen` | gRPC 端口加一 | 数据通道监听地址，未配置时按 `listen` 同主机、端口加一推导 |
 | `transfer_path` | `tcp` | 数据通道路径，取 `tcp` 或 `rdma`；`rdma` 需节点挂载 verbs 设备、容器带 `IPC_LOCK` 能力且镜像安装 pyverbs |
 | `rate_limit_mbps` | `0` | 数据通道令牌桶限速，兆比特每秒；`0` 关闭，负值拒绝启动 |
 | `read_cache_bytes` | 64 GiB | DRAM 读缓存字节上限 |
