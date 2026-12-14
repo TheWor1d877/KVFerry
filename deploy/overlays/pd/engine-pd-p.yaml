@@ -1,0 +1,211 @@
+# PD 双池最小集群形态 —— P（prefill）侧引擎。
+#
+# 本清单是 deploy/overlays/pd 层新增的工作负载，不改动 real 层的单池
+# StatefulSet（kvferry-replica）：单池形态仍由 real 层产出，PD 层只在其之外
+# 增补 P、D 两个引擎。渲染入口见同目录 kustomization.yaml；本 overlay 自包含
+# （自带 kvferry-pd-storage env 段与 kvferry-pd-storage-files 模板段），因此
+# 可独立 kubectl apply，不依赖也不覆写 real 层已部署的对象。
+#
+# 渲染机制复用 real 层：initContainer render-config 以同一组占位符
+# （__SOURCE_NODE__ / __STORAGE_ADDR__ / __REPLICA_ID__，另加 __ENGINE_ID__）
+# 把 /config-src 下的 PD 模板渲染进 /config-out，主容器经
+# --kv-transfer-config "$(cat ...)" 读入，与单池引擎一致。
+#
+# P 侧配置见 kv-transfer-config-pd-p.json：父 MultiConnector（kv_both），子项
+# 依次 KVFerryConnector（kv_both，写 KV 到共享存储）与 NixlConnector
+# （kv_producer，transfer_mode pull，由 D 侧拉走 KV）。
+#
+# 显存口径（单机一张物理卡）：P、D 各申请 nvidia.com/gpu:1（kind device plugin
+# 每节点上报 1，三节点映射同一张 RTX 4060 8GB），--gpu-memory-utilization 0.42
+# 让两引擎合计约 0.84，留余量；模型按 fp8 量化加载，KV 缓存字节取与 0.42 相符
+# 的小值 805306368（768MiB），--max-model-len 2048、--max-num-seqs 2、
+# --enforce-eager 关 CUDA graph 进一步压显存。
+#
+# 调度：podAntiAffinity（按 hostname 排斥 app=kvferry-pd 的其它 Pod）与节点亲和
+# （node-role control-plane DoesNotExist）配合，把两引擎分到两台 worker 上、
+# 不落 control-plane（control-plane 的 NoSchedule 污点未加容忍，双重保证）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kvferry-pd-p
+  namespace: kvferry
+  labels:
+    app: kvferry-pd
+    kvferry.io/pd-role: prefill
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kvferry-pd
+      kvferry.io/pd-role: prefill
+  template:
+    metadata:
+      labels:
+        app: kvferry-pd
+        kvferry.io/pd-role: prefill
+    spec:
+      affinity:
+        podAntiAffinity:
+          # 与 D（同 app=kvferry-pd）分到不同节点：三节点各 1 个 GPU 配额、
+          # 两台 worker 无 control-plane 标签，反亲和 + 下方节点亲和保证
+          # P、D 各占一台 worker。
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: kvferry-pd
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  # 不落 control-plane：kind 控制面带该标签，且带 NoSchedule
+                  # 污点（本清单不容忍），双约束避免引擎挤占控制面。
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+      initContainers:
+        # 模型目录检查（D219）：与单池同口径，缺 config.json 显式失败。
+        - name: check-model
+          image: vllm/vllm-openai:v0.34.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'test -f $(KVFERRY_ENGINE_MODEL_DIR)/config.json || { echo "模型目录 $(KVFERRY_ENGINE_MODEL_DIR) 缺少 config.json，按 D219 部署前置条件预置模型" >&2; exit 1; }'
+          env:
+            - name: KVFERRY_ENGINE_MODEL_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-pd-storage
+                  key: KVFERRY_ENGINE_MODEL_DIR
+          volumeMounts:
+            - name: model
+              mountPath: /models/qwen3-1.7b
+              readOnly: true
+        # 配置渲染：同单池的 sed 替换，另把 __ENGINE_ID__ 渲染为 Pod 名，
+        # 读 P 侧模板产出 /config-out/kv-transfer-config.json。
+        - name: render-config
+          image: vllm/vllm-openai:v0.34.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'sed -e "s/__SOURCE_NODE__/${POD_NAME}/" -e "s/__STORAGE_ADDR__/${NODE_IP}:9100/" -e "s/__REPLICA_ID__/${KVFERRY_NODE_NAME}/" -e "s/__ENGINE_ID__/${POD_NAME}/" /config-src/kv-transfer-config-pd-p.json > /config-out/kv-transfer-config.json'
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: config-src
+              mountPath: /config-src
+              readOnly: true
+            - name: config-out
+              mountPath: /config-out
+      containers:
+        - name: kvferry-replica
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'exec vllm serve $(KVFERRY_ENGINE_MODEL_DIR) --served-model-name Qwen/Qwen3-1.7B --host 0.0.0.0 --port 8000 --max-model-len 2048 --gpu-memory-utilization 0.42 --kv-cache-memory-bytes 805306368 --no-enable-prefix-caching --enforce-eager --max-num-seqs 2 --quantization fp8 --kv-transfer-config "$(cat /config-out/kv-transfer-config.json)"'
+          envFrom:
+            - configMapRef:
+                name: kvferry-pd-storage
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: KVFERRY_ENGINE_MODEL_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-pd-storage
+                  key: KVFERRY_ENGINE_MODEL_DIR
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: KVFERRY_CONNECTOR_CRC_IMPL
+              value: extension
+            # Nixl 侧信道（P 侧）：监听地址取 Pod IP，端口 5600（与 D 5601 区分）。
+            # 对端 agent 地址由 Nixl 握手在运行期交换，最小形态不在清单内静态注入。
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+              value: "5600"
+          ports:
+            - containerPort: 8000
+              name: http
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            # fp8 量化加载 + 单机共享显存下冷启动偏慢，阈值放宽到约 20 分钟。
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests:
+              memory: "4Gi"
+              cpu: "2"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "16Gi"
+              cpu: "8"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: config-out
+              mountPath: /config-out
+              readOnly: true
+            - name: model
+              mountPath: /models/qwen3-1.7b
+              readOnly: true
+            - name: storage-auth
+              mountPath: /etc/kvferry/storage-auth
+              readOnly: true
+            - name: cost-tables
+              mountPath: /var/lib/kvferry/tables
+              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Gi
+        - name: config-src
+          configMap:
+            name: kvferry-pd-storage-files
+        - name: config-out
+          emptyDir: {}
+        - name: model
+          hostPath:
+            path: /models/qwen3-1.7b
+            type: DirectoryOrCreate
+        - name: storage-auth
+          secret:
+            secretName: kvferry-engine-storage-auth
+            optional: true
+        - name: cost-tables
+          hostPath:
+            path: /var/lib/kvferry/tables
+            type: DirectoryOrCreate

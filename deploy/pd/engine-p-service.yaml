@@ -1,0 +1,15 @@
+# P 引擎 headless Service：per-Pod DNS 载体，地址带命名空间（两集群共用 docker
+# 网络，Service 名必须限定到 kvferry-pd）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvferry-engine-p
+  namespace: kvferry-pd
+spec:
+  clusterIP: None
+  selector:
+    app: kvferry-engine-p
+  ports:
+    - port: 8000
+      targetPort: 8000
+      name: http

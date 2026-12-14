@@ -1,0 +1,38 @@
+# PD 共存闸门最小栈（新集群 kvferry-pd / 新命名空间 kvferry-pd）。
+# 自成一套 kustomization：base 清单引 ../../ 下既有文件（只读引用，不修改），
+# 集群段 ConfigMap 的站点值全部落在本目录 cluster/ 下，命名空间一律 kvferry-pd。
+# 与 deploy/overlays/real 的差异：不含网关；storage-files 段引本目录的
+# config-local/config-remote 模板（decision_endpoint 指向 kvferry-pd 命名空间）
+# 与 PD 两份 connector 模板；引擎为 P（MultiConnector=KVFerry+Nixl 生产者）
+# 与 D（Nixl 消费者）两个 Deployment，各自 hostPath 挂工作区 connector 源码。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kvferry-pd
+resources:
+  - ../storage-local-daemonset.yaml
+  - ../storage-remote-daemonset.yaml
+  - ../decision-deployment.yaml
+  - engine-p-service.yaml
+  - engine-p-deployment.yaml
+  - engine-d-service.yaml
+  - engine-d-deployment.yaml
+patches:
+  - path: storage-local-memory-patch.yaml
+  - path: decision-patch.yaml
+configMapGenerator:
+  - name: kvferry-cluster-nodes
+    envs:
+      - cluster/nodes.env
+  - name: kvferry-cluster-storage
+    envs:
+      - cluster/storage/save-env.env
+  - name: kvferry-cluster-storage-files
+    files:
+      - cluster/storage/config-local.yaml
+      - cluster/storage/config-remote.yaml
+      - cluster/storage/spec.json
+      - cluster/storage/kv-transfer-config-p.json
+      - cluster/storage/kv-transfer-config-d.json
+  - name: kvferry-cluster-decision
+    envs:
+      - cluster/decision.env

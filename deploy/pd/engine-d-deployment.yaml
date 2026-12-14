@@ -1,0 +1,136 @@
+# D 引擎（Decode）：只挂 NixlConnector（kv_role kv_consumer、transfer_mode pull），
+# 不装 KVFerry。落在 kvferry.io/storage=remote 的可调度节点（kvferry-pd-worker2，
+# 控制面带 NoSchedule 污点不会承接本 Deployment）。
+# NIXL side channel：VLLM_NIXL_SIDE_CHANNEL_HOST 取 Pod IP、端口 5601（与 P 的
+# 5600 区分，两 Pod 不同节点，端口本身不冲突）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kvferry-engine-d
+  namespace: kvferry-pd
+  labels:
+    app: kvferry-engine-d
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kvferry-engine-d
+  template:
+    metadata:
+      labels:
+        app: kvferry-engine-d
+    spec:
+      nodeSelector:
+        kvferry.io/storage: remote
+      initContainers:
+        - name: check-model
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'test -f $(KVFERRY_ENGINE_MODEL_DIR)/config.json || { echo "模型目录 $(KVFERRY_ENGINE_MODEL_DIR) 缺少 config.json" >&2; exit 1; }'
+          env:
+            - name: KVFERRY_ENGINE_MODEL_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-cluster-storage
+                  key: KVFERRY_ENGINE_MODEL_DIR
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+        - name: render-config
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'cp /config-src/kv-transfer-config-d.json /config-out/kv-transfer-config.json'
+          volumeMounts:
+            - name: config-src
+              mountPath: /config-src
+              readOnly: true
+            - name: config-out
+              mountPath: /config-out
+      containers:
+        - name: kvferry-engine-d
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'exec vllm serve $(KVFERRY_ENGINE_MODEL_DIR) --served-model-name Qwen/Qwen3-1.7B --host 0.0.0.0 --port 8000 --quantization fp8 --max-model-len 2048 --gpu-memory-utilization 0.42 --enforce-eager --max-num-seqs 2 --no-enable-prefix-caching --disable-hybrid-kv-cache-manager --kv-cache-memory-bytes $(KVFERRY_ENGINE_KV_CACHE_MEMORY_BYTES) --kv-transfer-config "$(cat /config-out/kv-transfer-config.json)"'
+          envFrom:
+            - configMapRef:
+                name: kvferry-cluster-storage
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: PYTHONPATH
+              value: /kvferry-src
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+              value: "5601"
+          ports:
+            - containerPort: 8000
+              name: http
+            - containerPort: 5601
+              name: nixl-side
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "4Gi"
+              cpu: "1"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "10Gi"
+              cpu: "8"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: config-out
+              mountPath: /config-out
+              readOnly: true
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: kvferry-connector-src
+              mountPath: /usr/local/lib/python3.12/dist-packages/kvferry_connector
+              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            # 4Gi：与 P 侧同值，real overlay 的引擎 shm 上限即 4Gi；D 侧不装
+            # KVFerry 不占接收缓冲，取同值只为两侧清单一致。
+            sizeLimit: 4Gi
+        - name: config-src
+          configMap:
+            name: kvferry-cluster-storage-files
+        - name: config-out
+          emptyDir: {}
+        - name: models
+          hostPath:
+            path: /models
+            type: DirectoryOrCreate
+        - name: kvferry-connector-src
+          hostPath:
+            path: /kvferry-src/kvferry_connector
+            type: Directory
