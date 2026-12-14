@@ -16,6 +16,11 @@ listen: __NODE_IP__:9100
 # 心跳发送周期（D42）：部署缺省 30 秒，换机器按部署口径改集群段值；失联判定
 # 时长固定在决策进程（D305），存储侧不设键。
 heartbeat_interval_s: 30
+# verbs 设备定位（D310）：设备名空取第一台，端口缺省 1，GID 索引 0 表示
+# 自动取首个 IPv4-mapped 项；目标端 path MTU 固定 1024，交换时两端取较小值。
+rdma_device: ""
+rdma_port_num: 1
+rdma_gid_index: 0
 # 盘探测四项（D190）：缺省为部署演练实测回填前的临时保守值，实测后逐项回填。
 probe_mode: read
 probe_interval_s: 30

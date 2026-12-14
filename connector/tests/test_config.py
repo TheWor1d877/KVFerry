@@ -128,7 +128,7 @@ def test_rdma_exchange_keys_defaults():
 
 
 def test_rdma_exchange_keys_validation():
-    """五键取值校验（D184、D185）：端口与 mtu 取正，gid_index 非负且 0 合法。"""
+    """五键取值校验（D184、D185）：端口取 1..255，mtu 取正，gid_index 非负且 0 合法。"""
     validate_config(
         TransferConfig(
             rdma_device="mlx5_0",
@@ -147,8 +147,11 @@ def test_rdma_exchange_keys_validation():
             rdma_exchange_addr="",
         )
     )
+    validate_config(TransferConfig(rdma_port_num=255))
     with pytest.raises(ConfigError, match="rdma_port_num"):
         validate_config(TransferConfig(rdma_port_num=0))
+    with pytest.raises(ConfigError, match="rdma_port_num"):
+        validate_config(TransferConfig(rdma_port_num=256))
     with pytest.raises(ConfigError, match="rdma_gid_index"):
         validate_config(TransferConfig(rdma_gid_index=-1))
     with pytest.raises(ConfigError, match="rdma_mtu_bytes"):

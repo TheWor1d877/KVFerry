@@ -439,6 +439,39 @@ def test_read_block_stripe_aggregates_segments():
         channel.close()
 
 
+def test_split_segments_single_qp_splits_above_wr_cap():
+    """单 QP 且块超 2 GiB 也拆段，段长不超过单 WR 上限（R140）。"""
+    channel, _, _ = _make_channel(
+        _reader({}), [_slot(0)], qp_count=1, threshold=BLOCK_BYTES
+    )
+    total = 3 * 1024**3
+    assert channel._split_segments(total) == [
+        (0, 2 * 1024**3),
+        (2 * 1024**3, 1024**3),
+    ]
+
+
+def test_split_segments_caps_length_and_covers_block():
+    """多 QP 时按 QP 均分但段长不超过 2 GiB，段覆盖完整块（R140）。"""
+    channel, _, _ = _make_channel(
+        _reader({}), [_slot(0)], qp_count=2, threshold=BLOCK_BYTES
+    )
+    # 均分 2.5 GiB 被上限截到 2 GiB，末尾 1 GiB 覆盖完整块。
+    assert channel._split_segments(5 * 1024**3) == [
+        (0, 2 * 1024**3),
+        (2 * 1024**3, 2 * 1024**3),
+        (4 * 1024**3, 1024**3),
+    ]
+
+
+def test_split_segments_keeps_small_block_whole():
+    """不超过阈值且不超过单 WR 上限的小块整段 post（D185、R140）。"""
+    channel, _, _ = _make_channel(
+        _reader({}), [_slot(0)], qp_count=2, threshold=BLOCK_BYTES
+    )
+    assert channel._split_segments(BLOCK_BYTES) == [(0, BLOCK_BYTES)]
+
+
 def test_segment_failure_fails_whole_block():
     """任一段失败整块失败，其余段完成按迟到丢弃（D185）。"""
     slots = [_slot(0)]

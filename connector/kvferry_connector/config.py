@@ -9,7 +9,8 @@ from typing import Any
 
 import grpc
 
-# transfer_path 的合法取值；rdma 在第一版是空实现。
+# transfer_path 的合法取值；rdma 走 verbs 通道，装配期探测不到设备或依赖时
+# 按装配失败拒绝，不回退 TCP（D121、D185）。
 VALID_PATHS = ("tcp", "rdma")
 
 
@@ -141,7 +142,7 @@ class TransferConfig:
     rdma_cq_poll_batch: int = 32
     rdma_hbm_pool_mib: int | None = None
     rdma_ack_timeout_ms: int | None = None
-    # RDMA 设备与交换五键（D184、D185）：设备名空串取第一台；端口号为正整数；
+    # RDMA 设备与交换五键（D184、D185）：设备名空串取第一台；端口号取 1..255；
     # gid_index 取 0 表示扫 IPv4-mapped 项自动选择，显式非零直接使用；
     # mtu_bytes 未设置取端口 active_mtu，设置时与端口值取较小；交换地址空串
     # 取数据面 transfer_addr。
@@ -422,9 +423,9 @@ def validate_config(cfg: TransferConfig) -> None:
         raise ConfigError(
             f"rdma_exchange_addr must be a string, got {cfg.rdma_exchange_addr!r}"
         )
-    if cfg.rdma_port_num <= 0:
+    if not 1 <= cfg.rdma_port_num <= 255:
         raise ConfigError(
-            f"rdma_port_num must be positive, got {cfg.rdma_port_num}"
+            f"rdma_port_num must be in [1, 255], got {cfg.rdma_port_num}"
         )
     if cfg.rdma_gid_index < 0:
         raise ConfigError(

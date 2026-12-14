@@ -319,9 +319,9 @@ func TestVerbsConfigWithDefaults(t *testing.T) {
 		t.Fatalf("queue defaults = qp %d cq %d poll %d, want %d/%d/%d",
 			cfg.QPCount, cfg.CQDepth, cfg.PollBatch, defaultQPCount, defaultCQDepth, defaultPollBatch)
 	}
-	if cfg.StripeThreshold != defaultStripeThresholdBytes || cfg.MaxWRPayload != maxWRPayloadBytes {
-		t.Fatalf("segment defaults = threshold %d payload %d, want %d/%d",
-			cfg.StripeThreshold, cfg.MaxWRPayload, defaultStripeThresholdBytes, maxWRPayloadBytes)
+	if cfg.StripeThreshold != defaultStripeThresholdBytes {
+		t.Fatalf("stripe threshold default = %d, want %d",
+			cfg.StripeThreshold, defaultStripeThresholdBytes)
 	}
 	if cfg.ReleaseGrace != defaultReleaseGrace {
 		t.Fatalf("release grace = %v, want %v", cfg.ReleaseGrace, defaultReleaseGrace)

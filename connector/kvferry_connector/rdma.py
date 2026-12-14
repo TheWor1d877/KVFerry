@@ -1,9 +1,10 @@
 """RDMA 数据通道接收端（D185、D184、R118、R119）。
 
-传输路径用 verbs 的 RDMA READ 替代 TCP 帧收发：QP 按来源节点在装配期建立、
+传输路径用 verbs 的 RDMA READ 替代 TCP 帧收发：QP 按对端 exchange 地址在装配期建立、
 数量取 rdma_qp_count；MR 对接收落点各注册一次并按缓冲区复用，传输路径不再
 注册；CQ 完成事件由单独轮询线程取。单块超过 rdma_stripe_threshold_mib 时按
-QP 数拆段，每段独立 post，完成按段聚合回块，任一段失败整块失败（D185）。
+QP 数拆段，段长不超过单 WR 载荷上限 2 GiB（R140，单 QP 也拆），每段独立 post，
+完成按段聚合回块，任一段失败整块失败（D185）。
 
 接收落点分两档，装配期按拓扑与 ACS 状态确定：主机中转复用共享 pinned 中转区，
 直落显存用连接器自管的显存中转池，读进池槽位后设备内拷进 KV 块（R119）。
@@ -14,9 +15,9 @@ QP 数拆段，每段独立 post，完成按段聚合回块，任一段失败整
 直落显存档 CPU 不接触落点数据，完成不走 CRC 比对，链路层 CRC 兜底传输误码
 （R118）。
 
-本机无 IB 网卡，verbs 做成可注入抽象：VerbsDevice 定义通道最小契约，
-LoopbackVerbs 用进程内拷贝模拟 READ 语义供回环装置集成；系统探测失败按装配
-失败处理，不回退 TCP（D121）。
+verbs 做成可注入抽象：VerbsDevice 定义通道最小契约，生产装配注入 pyverbs
+设备；LoopbackVerbs 用进程内拷贝模拟 READ 语义供回环装置集成；系统探测失败按
+装配失败处理，不回退 TCP（D121）。
 """
 
 from __future__ import annotations
@@ -44,6 +45,10 @@ from .path import select_path
 from .transfer import TransferEngine
 
 logger = logging.getLogger(__name__)
+
+# 单 WR 载荷上限（R140）：Soft-RoCE 内核限单 WR 载荷 2 GiB，真实网卡上限各异，
+# 统一按该上限保守取值，段长不按设备分支。
+_MAX_WR_PAYLOAD_BYTES = 2 * 1024**3
 
 # 完成事件的成功状态值；其余取值均按段失败处理（D185）。
 RDMA_OK = "ok"
@@ -138,7 +143,7 @@ class QpHandle:
 
 
 class VerbsDevice(ABC):
-    """verbs 通道最小契约（D185）：本机无 IB 网卡，实现可注入。
+    """verbs 通道最小契约（D185）：实现可注入。
 
     装配期建立 QP 组并对接收落点注册 MR；运行期 poll 取完成事件，abort_pending
     逐 QP 撤指定请求未完成的段（D184）。
@@ -151,10 +156,10 @@ class VerbsDevice(ABC):
     def start_group(
         self, source_node: str, exchange_addr: str, qp_count: int
     ) -> list[QpHandle]:
-        """建立一组按来源节点键控的 RC QP（D184、D185）。
+        """建立一组按对端 exchange 地址键控的 RC QP（D184、D185）。
 
         缺省实现循环 create_qp 供无参数交换的替身使用；真实通道按 exchange_addr
-        与该来源节点交换 QP 参数并迁 RTR、RTS。返回值与 qp_count 等长。
+        与对端交换 QP 参数并迁 RTR、RTS。返回值与 qp_count 等长。
         """
         return [self.create_qp() for _ in range(qp_count)]
 
@@ -551,7 +556,7 @@ class RdmaChannel:
 
     @property
     def group_count(self) -> int:
-        """已装配的来源节点组数（D185 按来源节点各建一组）。"""
+        """已装配的对端 exchange 地址组数（D185 按对端 exchange 地址各建一组）。"""
         with self._group_lock:
             return len(self._groups)
 
@@ -664,10 +669,14 @@ class RdmaChannel:
                 self._dispatch(completions)
 
     def _split_segments(self, total: int) -> list[tuple[int, int]]:
-        """条带化拆段（D185）：超过阈值按 QP 数均分，每段独立 post。"""
-        if total <= self._stripe_threshold or self._qp_count <= 1:
+        """条带化拆段（D185、R140）：超过阈值时段长取 QP 均分与单 WR 上限较小值。
+
+        块大于单 WR 上限时即使单 QP 也必须拆；阈值判断取条带化阈值与单 WR
+        上限的较小值，块不超过两者才整段 post。
+        """
+        if total <= min(self._stripe_threshold, _MAX_WR_PAYLOAD_BYTES):
             return [(0, total)]
-        per = -(-total // self._qp_count)
+        per = min(-(-total // self._qp_count), _MAX_WR_PAYLOAD_BYTES)
         segments: list[tuple[int, int]] = []
         offset = 0
         while offset < total:
@@ -724,9 +733,10 @@ class HbmStagingPool(PinnedPool):
 class TopologyProbe:
     """拓扑与 ACS 探针（D185、R119）：装配期判定接收落点档位。
 
-    direct_hbm_allowed 取 GPUDirect RDMA 拓扑支持，本机无 CUDA 时为 False；
-    acs_intercepts 取 ACS 重路由状态，探测缺失时按 False 缺省，直落判定由
-    拓扑支持主导。
+    direct_hbm_allowed 取设备能力探测：运行时能加载 cudart 即视为具备
+    GPUDirect RDMA 条件，加载失败为 False；该结果与显存中转池是否装配共同
+    决定接收落点。acs_intercepts 取 ACS 重路由状态，探测缺失时按 False 缺省，
+    直落判定由拓扑支持主导。
     """
 
     def direct_hbm_allowed(self) -> bool:
@@ -897,7 +907,7 @@ class RdmaTransferEngine(TransferEngine):
         self._channel: RdmaChannel | None = None
         self._receipt: StagingReceiptClient | None = None
         # 地址交换账本（D184）：块哈希到注册地址、rkey 与源端 CRC，请求到
-        # 暂存块集合与来源节点，供 READ 寻址、按来源节点选 QP 组与回执、
+        # 暂存块集合与来源节点，供 READ 寻址、按对端 exchange 地址选 QP 组与回执、
         # 撤读通知携带块列表。
         self._rdma_addrs: dict[str, int] = {}
         self._rdma_rkeys: dict[str, int] = {}
@@ -1077,7 +1087,7 @@ class RdmaTransferEngine(TransferEngine):
             self._rdma_crcs.update(crcs)
             self._rdma_request_blocks.setdefault(binding.request_id, []).extend(hashes)
             self._rdma_request_nodes.setdefault(binding.request_id, binding.source_node)
-        # 装配衔接期按来源节点建 QP 组并复用，传输路径不重建（D185）。
+        # 装配衔接期按对端 exchange 地址建 QP 组并复用，传输路径不重建（D185）。
         if self._channel is not None:
             self._channel.ensure_group(binding.source_node)
 

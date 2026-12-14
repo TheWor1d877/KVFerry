@@ -91,6 +91,9 @@ func run(args []string) int {
 	// 装配器工厂注入（D121、R139）：cgo 构建且 ib_uverbs 设备可用时注入真实
 	// verbs 装配器，其余形态维持回环装配器，装配失败退出不退化 TCP。
 	rdmaCfg := transfer.VerbsConfig{
+		DeviceName:      cfg.RDMADevice,
+		PortNum:         cfg.RDMAPortNum,
+		GIDIndex:        cfg.RDMAGIDIndex,
 		QPCount:         cfg.RDMAQPCount,
 		PollBatch:       cfg.RDMACQPollBatch,
 		StripeThreshold: int64(cfg.RDMAStripeThresholdMIB) << 20,

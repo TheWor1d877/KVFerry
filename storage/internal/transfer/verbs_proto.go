@@ -12,21 +12,17 @@ import (
 // 平台实现见 verbs_linux.go（linux && cgo）与 verbs_stub_other.go（其余形态）。
 
 const (
-	// maxWRPayloadBytes 是单次 RDMA READ work request 的载荷上限（R140）：
-	// Soft-RoCE 内核把单 WR 载荷上限定为 2 GiB，真实网卡上限各不相同，统一按
-	// 该上限保守取值，拆段不按设备分支。
-	maxWRPayloadBytes = int64(2) << 30
 	// defaultStripeThresholdBytes 是条带化阈值缺省值，对应 D60 的
-	// rdma_stripe_threshold_mib 缺省 64 MiB；配置键未接入 storage 配置面，
-	// 当前以该常量为缺省。
+	// rdma_stripe_threshold_mib 缺省 64 MiB；该键已由 storage 配置面接入，
+	// 配置面未给值时以该常量为缺省。
 	defaultStripeThresholdBytes = int64(64) << 20
 	// defaultPollBatch 是 CQ 轮询单批完成事件数缺省值（D60
 	// rdma_cq_poll_batch 缺省 32）。
 	defaultPollBatch = 32
 	// defaultCQDepth 是 CQ 深度缺省值，覆盖单块最大段数与在飞块聚合。
 	defaultCQDepth = 256
-	// defaultQPCount 是 QP 数缺省值（D60 rdma_qp_count 口径）；配置键未接入
-	// storage 配置面，装配取单 QP。
+	// defaultQPCount 是 QP 数缺省值（D60 rdma_qp_count 口径）；该键已由
+	// storage 配置面接入，配置面未给值时装配取单 QP。
 	defaultQPCount = 1
 	// defaultReleaseGrace 是撤读与 rkey 超期触发的暂存释放宽限间隔（R141）：
 	// RTS 重传参数 timeout=14 约 67 毫秒、retry=7 的完整重传序列的量级，单段
@@ -74,8 +70,6 @@ type VerbsConfig struct {
 	PollBatch int
 	// StripeThreshold 是条带化阈值字节（D60 rdma_stripe_threshold_mib），缺省 64 MiB。
 	StripeThreshold int64
-	// MaxWRPayload 是单 WR 载荷上限字节（R140），缺省 2 GiB。
-	MaxWRPayload int64
 	// ReleaseGrace 是撤读与 rkey 超期的释放宽限间隔（R141），缺省 2 秒。
 	ReleaseGrace time.Duration
 }
@@ -97,9 +91,6 @@ func (c VerbsConfig) withDefaults() VerbsConfig {
 	}
 	if c.StripeThreshold <= 0 {
 		c.StripeThreshold = defaultStripeThresholdBytes
-	}
-	if c.MaxWRPayload <= 0 {
-		c.MaxWRPayload = maxWRPayloadBytes
 	}
 	if c.ReleaseGrace <= 0 {
 		c.ReleaseGrace = defaultReleaseGrace
@@ -228,7 +219,7 @@ func encodeQPParams(p qpParams) []byte {
 	return b
 }
 
-// decodeQPParams 解码一帧 40 字节 QP 参数，长度不符按解码失败返回。
+// decodeQPParams 解码一帧 44 字节 QP 参数，长度不符按解码失败返回。
 func decodeQPParams(b []byte) (qpParams, error) {
 	if len(b) != qpParamsFrameSize {
 		return qpParams{}, fmt.Errorf("qp params frame %d bytes, want %d", len(b), qpParamsFrameSize)

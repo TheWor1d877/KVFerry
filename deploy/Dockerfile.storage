@@ -7,15 +7,22 @@ FROM golang:1.23-alpine AS build
 ARG GOPROXY
 ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}
+# 真实 verbs 装配器经 cgo 链接 libibverbs（R139）：编译期要 C 工具链、
+# linux/types.h 与 rdma-core 开发头，缺一项 cgo 编译即失败。
+RUN apk add --no-cache gcc musl-dev linux-headers rdma-core-dev
 WORKDIR /src
 COPY storage/ storage/
 # 构建上下文只含 storage/，go.work 单独生成只含本模块，避免引用未进
-# 上下文的兄弟模块（go.work 的 use 列表校验要求全部模块在场）。
+# 上下文的兄弟模块（go.work 的 use 列表校验要求全部模块在场）。verbs
+# 绑定在 cgo 构建下启用，显式打开 CGO 不让构建形态随环境变化。
 RUN printf 'go 1.23.0\n\nuse ./storage\n' > go.work \
-    && cd storage && go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/kvferry-storage ./cmd/kvferry-storage
+    && cd storage && CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/kvferry-storage ./cmd/kvferry-storage
 
 FROM alpine:3.20
-RUN addgroup -S kvferry && adduser -S -u 10001 -G kvferry kvferry
+# libibverbs 运行库（R139）：rdma-core 带 libibverbs.so.1 及其 libnl 依赖，
+# 与构建期链接的版本同源。
+RUN apk add --no-cache rdma-core \
+    && addgroup -S kvferry && adduser -S -u 10001 -G kvferry kvferry
 COPY --from=build /out/kvferry-storage /usr/local/bin/kvferry-storage
 USER kvferry
 ENTRYPOINT ["/usr/local/bin/kvferry-storage"]

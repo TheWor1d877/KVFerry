@@ -1884,8 +1884,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 f"layered_prefill_enabled must be a bool, got {layered_prefill!r}"
             )
         self._layered_prefill = layered_prefill
-        # 数据通道路径装配（D60）：装配期调用路径选择；rdma 空实现在此抛
-        # RdmaUnavailable，取回组件装配失败，不留到运行期。
+        # 数据通道路径装配（D60）：装配期调用路径选择；rdma 路径按设备可用性
+        # 判定，设备缺失抛 RdmaUnavailable，取回组件装配失败，不留到运行期。
         self._transfer_path = select_path(
             TransferConfig(transfer_path=str(extra.get("transfer_path", "tcp")))
         )

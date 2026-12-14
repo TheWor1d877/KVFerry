@@ -134,6 +134,15 @@ func TestDefaults(t *testing.T) {
 	if cfg.RDMAHBMPoolMIB != DefaultRDMAHBMPoolMIB {
 		t.Errorf("rdma_hbm_pool_mib = %d, want %d", cfg.RDMAHBMPoolMIB, DefaultRDMAHBMPoolMIB)
 	}
+	if cfg.RDMADevice != "" {
+		t.Errorf("rdma_device = %q, want empty (first device)", cfg.RDMADevice)
+	}
+	if cfg.RDMAPortNum != DefaultRDMAPortNum {
+		t.Errorf("rdma_port_num = %d, want %d", cfg.RDMAPortNum, DefaultRDMAPortNum)
+	}
+	if cfg.RDMAGIDIndex != DefaultRDMAGIDIndex {
+		t.Errorf("rdma_gid_index = %d, want %d", cfg.RDMAGIDIndex, DefaultRDMAGIDIndex)
+	}
 	if cfg.ProbeMode != DefaultProbeMode {
 		t.Errorf("probe_mode = %q, want %q", cfg.ProbeMode, DefaultProbeMode)
 	}
@@ -353,6 +362,44 @@ func TestRDMAChannelKeysExplicitAndInvalid(t *testing.T) {
 		} else if !strings.Contains(err.Error(), tc.key) {
 			t.Errorf("error %q should mention %s", err.Error(), tc.key)
 		}
+	}
+}
+
+// TestRDMAVerbsLocationKeysExplicitAndInvalid 覆盖设备、端口与 GID 索引三个键
+// （D310）：显式取值生效；越界端口、负 GID 与非字符串设备名按键名报错。
+func TestRDMAVerbsLocationKeysExplicitAndInvalid(t *testing.T) {
+	content := fullRequired + "\nrdma_device: \"mlx5_1\"\nrdma_port_num: 2\nrdma_gid_index: 3\n"
+	cfg, _, err := Load(writeConfig(t, content), nil)
+	if err != nil {
+		t.Fatalf("load explicit: %v", err)
+	}
+	if cfg.RDMADevice != "mlx5_1" {
+		t.Errorf("rdma_device = %q, want mlx5_1", cfg.RDMADevice)
+	}
+	if cfg.RDMAPortNum != 2 {
+		t.Errorf("rdma_port_num = %d, want 2", cfg.RDMAPortNum)
+	}
+	if cfg.RDMAGIDIndex != 3 {
+		t.Errorf("rdma_gid_index = %d, want 3", cfg.RDMAGIDIndex)
+	}
+
+	for _, value := range []string{"0", "-1", "256"} {
+		_, _, err := Load(writeConfig(t, fullRequired+"\nrdma_port_num: "+value+"\n"), nil)
+		if err == nil {
+			t.Errorf("rdma_port_num %s should be rejected", value)
+		} else if !strings.Contains(err.Error(), "rdma_port_num") {
+			t.Errorf("error %q should mention rdma_port_num", err.Error())
+		}
+	}
+	if _, _, err := Load(writeConfig(t, fullRequired+"\nrdma_gid_index: -1\n"), nil); err == nil {
+		t.Errorf("rdma_gid_index -1 should be rejected")
+	} else if !strings.Contains(err.Error(), "rdma_gid_index") {
+		t.Errorf("error %q should mention rdma_gid_index", err.Error())
+	}
+	if _, _, err := Load(writeConfig(t, fullRequired+"\nrdma_device: 0\n"), nil); err == nil {
+		t.Errorf("non-string rdma_device should be rejected")
+	} else if !strings.Contains(err.Error(), "rdma_device") {
+		t.Errorf("error %q should mention rdma_device", err.Error())
 	}
 }
 
@@ -878,7 +925,10 @@ var overrideSampleValues = map[string]string{
 	"remote_entry":              "127.0.0.1:9100",
 	"replication_factor":        "1",
 	"rdma_cq_poll_batch":        "16",
+	"rdma_device":               "mlx5_0",
+	"rdma_gid_index":            "1",
 	"rdma_hbm_pool_mib":         "64",
+	"rdma_port_num":             "2",
 	"rdma_qp_count":             "2",
 	"rdma_staging_pin_pct":      "30",
 	"rdma_stripe_threshold_mib": "32",
@@ -930,6 +980,17 @@ func TestResolvedEntries(t *testing.T) {
 	e = byKey["probe_interval_s"]
 	if e.Layer != "L3" || e.Source != "--set" || e.Value != 45 {
 		t.Errorf("probe_interval_s entry = %+v, want L3 with --set", e)
+	}
+
+	// 设备定位三键的 resolved 出口取代码缺省：空设备名、端口 1、GID 0。
+	if e = byKey["rdma_device"]; e.Layer != "L0" || e.Value != "" {
+		t.Errorf("rdma_device entry = %+v, want L0 empty", e)
+	}
+	if e = byKey["rdma_port_num"]; e.Layer != "L0" || e.Value != DefaultRDMAPortNum {
+		t.Errorf("rdma_port_num entry = %+v, want L0 %d", e, DefaultRDMAPortNum)
+	}
+	if e = byKey["rdma_gid_index"]; e.Layer != "L0" || e.Value != DefaultRDMAGIDIndex {
+		t.Errorf("rdma_gid_index entry = %+v, want L0 %d", e, DefaultRDMAGIDIndex)
 	}
 
 	// Secret 类值脱敏：remote_token 输出 ***；auth_tokens 输出等长列表，逐项
