@@ -6,7 +6,7 @@
 # storage-files 段引本目录的 config-local/config-remote 模板（decision_endpoint
 # 指向 kvferry-pd 命名空间）与 PD 两份 connector 模板；引擎为 P
 # （MultiConnector=KVFerry+Nixl 生产者）与 D（Nixl 消费者）两个 Deployment，
-# 各自 hostPath 挂工作区 connector 源码。
+# 使用镜像内自带的 connector。
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: kvferry-pd

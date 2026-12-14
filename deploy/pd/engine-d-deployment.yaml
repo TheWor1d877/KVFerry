@@ -26,7 +26,7 @@ spec:
         kvferry.io/storage: remote
       initContainers:
         - name: check-model
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -42,7 +42,7 @@ spec:
               mountPath: /models
               readOnly: true
         - name: render-config
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -55,7 +55,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-engine-d
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -68,8 +68,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: PYTHONPATH
-              value: /kvferry-src
             # 引擎 API key（D314）：网关转发时用它覆盖 Authorization，vLLM 按
             # 同一值校验；只从 Secret 注入。
             - name: VLLM_API_KEY
@@ -128,9 +126,6 @@ spec:
             - name: models
               mountPath: /models
               readOnly: true
-            - name: kvferry-connector-src
-              mountPath: /usr/local/lib/python3.12/dist-packages/kvferry_connector
-              readOnly: true
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -149,7 +144,3 @@ spec:
           hostPath:
             path: /models
             type: DirectoryOrCreate
-        - name: kvferry-connector-src
-          hostPath:
-            path: /kvferry-src/kvferry_connector
-            type: Directory

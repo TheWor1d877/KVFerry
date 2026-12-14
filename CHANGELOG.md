@@ -4,7 +4,7 @@
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
-## 未发布
+## [v0.7.0] - 2026-12-14
 
 - gateway 路由改为 rendezvous 哈希：同一会话固定选中同一引擎副本，引擎增删只迁移必要会话（D19、R11）
 - 存储节点删除租户与配额半成品：移除 tenant_quotas、token 到租户映射、配额与快照实现，token 只做鉴权；auth_tokens 改为 token 列表（D283），空或重复报错
