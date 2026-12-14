@@ -37,12 +37,18 @@ jobs:
         run: go build -o /tmp/kvferry-gateway ./cmd/gateway
       - name: Write gateway config
         run: |
+          echo smoke-token > /tmp/gateway-token
+          echo smoke-api-key > /tmp/engine-api-key
           cat > /tmp/gateway-config.yaml <<'EOF'
           listen: 127.0.0.1:9400
           upstreams:
             - 127.0.0.1:9401
           drill:
             events_path: /tmp/drill-events.jsonl
+          auth:
+            token_file: /tmp/gateway-token
+          engine:
+            api_key_file: /tmp/engine-api-key
           EOF
       - name: Start fake upstream
         run: |
@@ -76,5 +82,5 @@ jobs:
           fi
       - name: Proxy request through gateway
         run: |
-          body=$(curl -sf http://127.0.0.1:9400/data)
+          body=$(curl -sf -H "Authorization: Bearer smoke-token" http://127.0.0.1:9400/data)
           test "$body" = upstream-payload
