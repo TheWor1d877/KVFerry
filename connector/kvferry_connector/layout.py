@@ -22,10 +22,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from . import storage_pb2
 from .config import ConfigError
 
 # 指纹算法版本：字段集或折算口径变更时递增，旧键随之整体失效。
@@ -61,6 +62,90 @@ class LayoutError(ConfigError):
     """布局指纹所需的配置字段取不到：拒绝启动，不猜不回退。"""
 
 
+class LayoutMismatchError(Exception):
+    """拿到的块键布局段与本实例推导的布局不一致：拒绝挂载该块（D312）。
+
+    两侧布局不同意味着同样的块哈希对应不同的字节排布，挂上去读到的是错字节，
+    所以此类不一致按错误拒绝，不静默跳过、不回退裸 block_hash。
+    """
+
+
+@dataclass(frozen=True)
+class BlockKey:
+    """块三段键 ``(layout_id, shard_id, block_hash)``（D312）。
+
+    vLLM 的块哈希只含 token 前缀、LoRA、多模态与 cache_salt，不含模型、TP、
+    精度与 block_size；同一哈希在不同布局下字节排布不同，所以键空间必须带上
+    布局与分片两段。
+    """
+
+    layout_id: str
+    shard_id: tuple[int, int, int]
+    block_hash: str
+
+    def to_proto(self) -> storage_pb2.BlockKey:
+        """转成出网请求的 BlockKey 消息。"""
+        return storage_pb2.BlockKey(
+            layout_id=self.layout_id,
+            shard_id=storage_pb2.ShardId(
+                pp_rank=self.shard_id[0],
+                dcp_rank=self.shard_id[1],
+                tp_rank=self.shard_id[2],
+            ),
+            block_hash=self.block_hash,
+        )
+
+    @classmethod
+    def from_proto(cls, message: Any) -> BlockKey:
+        """从响应消息取回三段键；分段缺位即按空值保留，校验交给使用点。"""
+        shard = getattr(message, "shard_id", None)
+        return cls(
+            layout_id=str(getattr(message, "layout_id", "") or ""),
+            shard_id=(
+                int(getattr(shard, "pp_rank", 0)),
+                int(getattr(shard, "dcp_rank", 0)),
+                int(getattr(shard, "tp_rank", 0)),
+            ),
+            block_hash=str(getattr(message, "block_hash", "") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class BlockKeyScope:
+    """三段键的布局与分片两段，块哈希由调用点逐块补上（D312）。
+
+    一个连接器实例在一次运行内布局与分片固定，出网请求的每条块键都由此展开：
+    调度侧分片取 ``(0, 0, 0)``，worker 侧取各自真实分片。
+    """
+
+    layout_id: str
+    shard_id: tuple[int, int, int] = (0, 0, 0)
+
+    def key(self, block_hash: str) -> BlockKey:
+        return BlockKey(self.layout_id, self.shard_id, block_hash)
+
+    def keys(self, block_hashes: Iterable[str]) -> tuple[BlockKey, ...]:
+        """按同序展开一组块键，条数与入参一致。"""
+        return tuple(self.key(block_hash) for block_hash in block_hashes)
+
+    def protos(self, block_hashes: Iterable[str]) -> list[storage_pb2.BlockKey]:
+        """按同序展开一组出网块键消息，与 block_hashes 同条数。"""
+        return [key.to_proto() for key in self.keys(block_hashes)]
+
+    def check(self, key: BlockKey, where: str) -> None:
+        """校验一条块键的布局段与本实例一致，不一致抛 LayoutMismatchError（D312）。
+
+        只比布局段：同一布局内不同分片的块字节排布相同，分片差异不构成拒绝理由；
+        布局不一致则同样的块哈希对应不同字节排布，挂上去读到错字节。
+        """
+        if key.layout_id != self.layout_id:
+            raise LayoutMismatchError(
+                f"{where} 块键布局不符：期望 layout_id={self.layout_id} "
+                f"收到 layout_id={key.layout_id} shard={key.shard_id} "
+                f"block_id={key.block_hash}"
+            )
+
+
 @dataclass(frozen=True)
 class RuntimeLayout:
     """一个实例在给定 (vllm_config, kv_cache_config) 下的运行时布局描述。"""
@@ -72,6 +157,11 @@ class RuntimeLayout:
     pp_size: int
     dcp_size: int
     mode: str
+
+    @property
+    def scope(self) -> BlockKeyScope:
+        """出网请求的块键两段（布局与分片）。"""
+        return BlockKeyScope(self.layout_id, self.shard_id)
 
 
 def _field(obj: Any, name: str, path: str) -> Any:
@@ -277,6 +367,17 @@ def _role_text(value: Any) -> str:
     return str(role or "").lower()
 
 
+def _roles_of(role: Any) -> tuple[bool, bool]:
+    """kv_role 文本折成 (有生产, 有消费)；kv_both 两侧都算。
+
+    vLLM 的整串取值是 ``kv_producer`` / ``kv_consumer`` / ``kv_both``，配置对象
+    上可能是枚举，也可能是去掉 kv_ 前缀的裸词，按子串判定对两者都成立。
+    """
+    text = _role_text(role)
+    both = "both" in text
+    return (both or "producer" in text, both or "consumer" in text)
+
+
 def _nixl_roles(extra_config: Any) -> tuple[bool, bool]:
     """MultiConnector 子项里 Nixl 的角色，返回 (有生产, 有消费)。"""
     producer = False
@@ -284,9 +385,9 @@ def _nixl_roles(extra_config: Any) -> tuple[bool, bool]:
     for child in (extra_config or {}).get("connectors", []) or []:
         if not str(_child_field(child, "kv_connector") or "").startswith("Nixl"):
             continue
-        role = _role_text(_child_field(child, "kv_role"))
-        producer = producer or "producer" in role
-        consumer = consumer or "consumer" in role
+        child_producer, child_consumer = _roles_of(_child_field(child, "kv_role"))
+        producer = producer or child_producer
+        consumer = consumer or child_consumer
     return producer, consumer
 
 
@@ -312,8 +413,8 @@ def detect_runtime_mode(kv_transfer_config: Any, parallel_config: Any) -> str:
         extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
         return _pd_mode(*_nixl_roles(extra))
     if connector.startswith("Nixl"):
-        role = _role_text(getattr(kv_transfer_config, "kv_role", None))
-        return _pd_mode("producer" in role, "consumer" in role or "both" in role)
+        role = getattr(kv_transfer_config, "kv_role", None)
+        return _pd_mode(*_roles_of(role))
     if connector in ("", "KVFerryConnector"):
         tp_size = int(
             _field(
@@ -326,15 +427,66 @@ def detect_runtime_mode(kv_transfer_config: Any, parallel_config: Any) -> str:
     return "unknown"
 
 
+def require_scope(scope: BlockKeyScope | None, where: str) -> BlockKeyScope:
+    """取已装配的块键两段；未装配即缺三段键，拒绝出网，不回退裸 block_hash（D312）。"""
+    if scope is None:
+        raise LayoutError(f"{where} 缺布局指纹与分片，块键三段不齐：拒绝出网")
+    return scope
+
+
+def worker_rank(parallel_config: Any) -> tuple[int, int, int]:
+    """worker 进程的分片入参 ``(pp_rank, dcp_rank, tp_rank)``，按引擎全局秩折算。
+
+    引擎全局秩的排布是 ExternalDP × DP × PP × PCP × TP（vLLM parallel_state
+    的 all_ranks 形状），逐维取模即得各维下标；DCP 组跨 PCP 与 TP，组内下标
+    按 ``(tp_rank, pcp_rank)`` 展平后对 dcp_size 取模。取不到秩字段时抛
+    LayoutError 点名字段，不猜分片。
+    """
+    rank = int(_field(parallel_config, "rank", "parallel_config.rank"))
+    tp_size = int(
+        _field(
+            parallel_config,
+            "tensor_parallel_size",
+            "parallel_config.tensor_parallel_size",
+        )
+    )
+    pp_size = int(
+        _field(
+            parallel_config,
+            "pipeline_parallel_size",
+            "parallel_config.pipeline_parallel_size",
+        )
+    )
+    dcp_size = int(
+        _field(
+            parallel_config,
+            "decode_context_parallel_size",
+            "parallel_config.decode_context_parallel_size",
+        )
+    )
+    pcp_size = int(getattr(parallel_config, "prefill_context_parallel_size", 1) or 1)
+    tp_rank = rank % tp_size
+    within = rank // tp_size
+    pcp_rank = within % pcp_size
+    pp_rank = (within // pcp_size) % pp_size
+    dcp_rank = (tp_rank * pcp_size + pcp_rank) % dcp_size
+    return pp_rank, dcp_rank, tp_rank
+
+
 def describe_runtime(
     vllm_config: Any,
     kv_cache_config: Any,
     rank: tuple[int, int, int] | None = None,
+    transfer_config: Any = None,
 ) -> RuntimeLayout:
     """一次拿到布局指纹、副本宽度、分片号与运行时模式。
 
     rank 为 None 时 shard_id 返回 ``(0, 0, 0)``：调度侧按整请求口径统计，块键的
     分片维度由 worker 侧各自的 rank 填入，调度进程不持分片。
+
+    transfer_config 是运行时模式的判定依据，缺省取本实例的连接项配置。
+    MultiConnector 的子项构造时只拿到自身配置，装配处把父项配置显式传入，
+    否则子项看不到同装 Nixl 的角色，PD 形态会误判成单池档。
     """
     parallel_config = _field(vllm_config, "parallel_config", "parallel_config")
     tp_size = int(
@@ -372,6 +524,9 @@ def describe_runtime(
         pp_size=pp_size,
         dcp_size=dcp_size,
         mode=detect_runtime_mode(
-            getattr(vllm_config, "kv_transfer_config", None), parallel_config
+            transfer_config
+            if transfer_config is not None
+            else getattr(vllm_config, "kv_transfer_config", None),
+            parallel_config,
         ),
     )

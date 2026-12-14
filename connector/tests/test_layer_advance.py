@@ -25,6 +25,7 @@ from kvferry_connector.buffer import PinnedPool
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.decision import DecisionClient
 from kvferry_connector.hooks import HookAggregator, HookReporter
+from kvferry_connector.layout import BlockKeyScope
 from kvferry_connector.lookup import LookupResult
 from kvferry_connector.scheduler import (
     AbortEvent,
@@ -43,6 +44,9 @@ from kvferry_connector.upstream import (
 
 BLOCK_SIZE = 4
 BLOCK_SPAN = 64
+
+# 块键两段（D312）：决策查询按它与 prefix_hashes 同序补齐三段键。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 0))
 
 
 class FakeClock:
@@ -104,7 +108,9 @@ def _retrieve_response(hashes: tuple[str, ...]):
     group = resp.layer_blocks.add(layer=storage_pb2.BLOCK_LAYER_REMOTE)
     for index, block_hash in enumerate(hashes):
         group.blocks.add(
-            block_hash=block_hash, deadline_ms=5000 + index, node_id="nodeA"
+            block_key=SCOPE.key(block_hash).to_proto(),
+            deadline_ms=5000 + index,
+            node_id="nodeA",
         )
     return resp
 
@@ -198,7 +204,9 @@ def _make_connector(decision_call, hooks: HookAggregator):
         KVConnectorRole.SCHEDULER,
         None,
         lookup=FakeLookup(),
-        decision=DecisionClient(call=decision_call, timeout_ms=100, clock=FakeClock(0)),
+        decision=DecisionClient(
+            call=decision_call, timeout_ms=100, clock=FakeClock(0), scope=SCOPE
+        ),
         hooks=hooks,
         clock=FakeClock(0),
         block_size=BLOCK_SIZE,
@@ -327,7 +335,7 @@ def test_block_done_does_not_produce_layer_event():
 def test_query_carries_layer_no_reading():
     # D110 决策客户端把层号读数组装进查询请求，缺省零值表示 prefill 未推进。
     call = FakeDecisionCall(response=_retrieve_response(("h1",)))
-    client = DecisionClient(call=call, clock=FakeClock(0))
+    client = DecisionClient(call=call, clock=FakeClock(0), scope=SCOPE)
     client.query(prefix_hashes=["h1"], queue_length=1, last_layer_no=4)
     assert call.requests[0].last_layer_no == 4
     client.query(prefix_hashes=["h1"], queue_length=1)

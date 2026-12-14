@@ -1385,6 +1385,9 @@ class TransferEngine:
                         with self._pending_lock:
                             if block.block_id in self._cancelled_blocks:
                                 continue
+                        # 帧块 id 槽定长 64 字节、与 Go 侧逐字节一致（D58），只放
+                        # 三段键的块哈希段（D312）：布局与分片两段在装载/保存计划
+                        # 与出网请求面校验，字节与 CRC 不含这两段。
                         send_frame(
                             sock,
                             Frame(

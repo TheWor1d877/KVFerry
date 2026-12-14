@@ -15,6 +15,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
 from vllm.v1.request import Request
 
 import kvferry_connector.upstream as upstream
@@ -31,6 +36,7 @@ from kvferry_connector.decision import (
     GrpcDecisionClient,
     _parse,
 )
+from kvferry_connector.layout import BlockKeyScope, LayoutError
 from kvferry_connector.lookup import LookupResult
 from kvferry_connector.scheduler import ScheduledBlock
 from kvferry_connector.upstream import (
@@ -42,6 +48,9 @@ from kvferry_connector.upstream import (
 )
 
 BLOCK_SIZE = 4
+
+# 块键两段（D312）：决策查询与保留查询按它与逐块三段键同序展开。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 0))
 
 
 class FakeClock:
@@ -126,7 +135,7 @@ def _response(action, groups=(), reason=""):
                 entry.node_id = node_id
             else:
                 block_hash, deadline_ms = item
-            entry.block_hash = block_hash
+            entry.block_key.CopyFrom(SCOPE.key(block_hash).to_proto())
             entry.deadline_ms = deadline_ms
     return resp
 
@@ -201,6 +210,7 @@ def _make_connector(
     block_size: int = BLOCK_SIZE,
     extra_config: dict | None = None,
     force_action=None,
+    drop_config_field: str | None = None,
 ) -> KVFerryConnector:
     extra = {"block_size": block_size}
     if extra_config:
@@ -211,9 +221,46 @@ def _make_connector(
         kv_connector_extra_config=extra,
     )
     vllm_config = SimpleNamespace(
-        kv_transfer_config=cfg, cache_config=SimpleNamespace(block_size=block_size)
+        kv_transfer_config=cfg,
+        cache_config=SimpleNamespace(block_size=block_size, cache_dtype="auto"),
+        model_config=SimpleNamespace(
+            model="/models/test",
+            dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(
+                architectures=["LlamaForCausalLM"],
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+            ),
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        attention_config=SimpleNamespace(backend=None, backend_per_kind={}),
     )
-    kv_cache_config = SimpleNamespace(hash_block_size=block_size)
+    # 引擎形态的 KV 缓存配置：布局指纹从中推导，块键三段才齐（D312）。
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["model.layers.0"],
+                kv_cache_spec=FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=2,
+                    head_size=8,
+                    dtype=torch.bfloat16,
+                    max_tp_shards=1,
+                ),
+            )
+        ],
+        hash_block_size=block_size,
+    )
+    if drop_config_field is not None:
+        delattr(vllm_config, drop_config_field)
     return KVFerryConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
@@ -231,11 +278,19 @@ def _make_connector(
 # --------------------------------------------------------------- 请求组装（D67）
 
 
+def test_connector_refuses_startup_when_layout_field_missing(hub):
+    """布局推导取不到必需字段时拒绝启动并点名字段（D312）。"""
+    _arm_hub(hub)
+
+    with pytest.raises(LayoutError, match="attention_config"):
+        _make_connector(drop_config_field="attention_config")
+
+
 def test_request_carries_decision_fields():
     call = FakeDecisionCall(
         _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
     )
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
     outcome = client.query(
         prefix_hashes=["h1", "h2"],
         queue_length=3,
@@ -245,7 +300,8 @@ def test_request_carries_decision_fields():
     )
 
     request = call.requests[0]
-    assert request.prefix_hashes == ["h1", "h2"]  # D67 前缀哈希链
+    # D67 前缀按三段键逐块携带，不再并行发裸哈希链。
+    assert [key.block_hash for key in request.block_keys] == ["h1", "h2"]
     assert request.queue_length == 3  # D67 等待队列长度
     assert request.last_callback_ms == 0  # D67 上一次回调耗时，首请求为 0
     assert (request.trace_id, request.request_id, request.session) == ("t1", "r1", "s1")
@@ -257,7 +313,7 @@ def test_request_carries_decision_fields():
 def test_request_carries_hook_aggregates():
     """钩子聚合三项随请求携带（D88）：显式值直填，缺省零值表示无数据。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
     client.query(
         prefix_hashes=["h1"],
         queue_length=1,
@@ -281,7 +337,7 @@ def test_request_carries_hook_aggregates():
 def test_request_carries_step_p50_ms():
     """步时间 p50 随请求携带（D136）：显式值直填，缺省零值表示无 p50 样本。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
     client.query(prefix_hashes=["h1"], queue_length=1, last_step_p50_ms=1.37)
     assert call.requests[0].last_step_p50_ms == 1.37
     client.query(prefix_hashes=["h2"], queue_length=1)
@@ -297,7 +353,7 @@ def test_callback_duration_lags_one_beat():
         clock.advance(12)  # 本次决策回调耗时 12ms
         return _response(decision_pb2.DECISION_ACTION_RECOMPUTE)
 
-    client = DecisionClient(call, clock=clock)
+    client = DecisionClient(call, scope=SCOPE, clock=clock)
     client.query(prefix_hashes=["h1"], queue_length=0)
     assert client.last_callback_ms == 12
 
@@ -318,7 +374,7 @@ def test_callback_duration_keeps_submillisecond_precision():
         clock.advance(1.37)  # 本次决策回调耗时 1.37ms
         return _response(decision_pb2.DECISION_ACTION_RECOMPUTE)
 
-    client = DecisionClient(call, clock=clock)
+    client = DecisionClient(call, scope=SCOPE, clock=clock)
     client.query(prefix_hashes=["h1"], queue_length=0)
     assert client.last_callback_ms == pytest.approx(1.37)
 
@@ -338,7 +394,7 @@ def test_callback_timeout_duration_keeps_submillisecond_precision():
         clock.advance(0.5)
         raise TimeoutError("deadline exceeded")
 
-    client = DecisionClient(call, clock=clock)
+    client = DecisionClient(call, scope=SCOPE, clock=clock)
     client.query(prefix_hashes=["h1"], queue_length=0)
     client.query(prefix_hashes=["h1"], queue_length=0)
 
@@ -354,7 +410,7 @@ def test_timeout_duration_also_recorded_for_next_beat():
         clock.advance(150)
         raise TimeoutError("deadline exceeded")
 
-    client = DecisionClient(call, clock=clock)
+    client = DecisionClient(call, scope=SCOPE, clock=clock)
     client.query(prefix_hashes=["h1"], queue_length=0)
     client.query(prefix_hashes=["h1"], queue_length=0)
 
@@ -371,7 +427,7 @@ def test_timeout_returns_recompute_without_retry():
         calls.append(request)
         raise TimeoutError("deadline exceeded")
 
-    outcome = DecisionClient(call).query(prefix_hashes=["h1"], queue_length=0)
+    outcome = DecisionClient(call, scope=SCOPE).query(prefix_hashes=["h1"], queue_length=0)
 
     assert len(calls) == 1  # 不重试（D69）
     assert outcome.action == ACTION_RECOMPUTE and not outcome.blocks
@@ -379,14 +435,14 @@ def test_timeout_returns_recompute_without_retry():
 
 def test_grpc_deadline_exceeded_counts_as_timeout():
     call = FakeDecisionCall(error=_DeadlineExceeded())
-    outcome = DecisionClient(call).query(prefix_hashes=["h1"], queue_length=0)
+    outcome = DecisionClient(call, scope=SCOPE).query(prefix_hashes=["h1"], queue_length=0)
 
     assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "timeout"
 
 
 def test_unavailable_returns_recompute():
     call = FakeDecisionCall(error=_Unavailable())
-    outcome = DecisionClient(call).query(prefix_hashes=["h1"], queue_length=0)
+    outcome = DecisionClient(call, scope=SCOPE).query(prefix_hashes=["h1"], queue_length=0)
 
     assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "unavailable"
 
@@ -395,7 +451,7 @@ def test_timeout_logs_decision_timeout(caplog):
     def call(request, timeout):
         raise TimeoutError("deadline exceeded")
 
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
     with caplog.at_level(logging.WARNING, logger="kvferry_connector.decision"):
         client.query(
             prefix_hashes=["h1"], queue_length=0, request_id="r1", trace_id="t1"
@@ -420,7 +476,7 @@ def test_query_logs_decision_query_fields(caplog):
             ),
         )
     )
-    client = DecisionClient(call, clock=clock)
+    client = DecisionClient(call, scope=SCOPE, clock=clock)
     with caplog.at_level(logging.INFO, logger="kvferry_connector.decision"):
         client.query(
             prefix_hashes=["h1", "h2", "h3"],
@@ -456,7 +512,7 @@ def test_retrieve_flattens_layer_blocks_in_prefix_order():
             ),
         )
     )
-    outcome = DecisionClient(call).query(
+    outcome = DecisionClient(call, scope=SCOPE).query(
         prefix_hashes=["h1", "h2", "h3"], queue_length=1
     )
 
@@ -472,10 +528,12 @@ def test_recompute_carries_reason_and_not_retrievable_has_none():
     recompute = DecisionClient(
         FakeDecisionCall(
             _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="deadline_short")
-        )
+        ),
+        scope=SCOPE,
     ).query(prefix_hashes=["h1"], queue_length=0)
     not_retrievable = DecisionClient(
-        FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE))
+        FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE)),
+        scope=SCOPE,
     ).query(prefix_hashes=["h1"], queue_length=0)
 
     # 原因只在重算时非空，不可取回为空（D68）；不可取回是正常裁决（D70）。
@@ -486,7 +544,8 @@ def test_recompute_carries_reason_and_not_retrievable_has_none():
 
 def test_retrieve_without_blocks_degrades_to_recompute():
     outcome = DecisionClient(
-        FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RETRIEVE))
+        FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RETRIEVE)),
+        scope=SCOPE,
     ).query(prefix_hashes=["h1"], queue_length=0)
 
     assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "empty_block_list"
@@ -494,7 +553,8 @@ def test_retrieve_without_blocks_degrades_to_recompute():
 
 def test_unspecified_action_degrades_to_recompute():
     outcome = DecisionClient(
-        FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_UNSPECIFIED))
+        FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_UNSPECIFIED)),
+        scope=SCOPE,
     ).query(prefix_hashes=["h1"], queue_length=0)
 
     assert outcome.action == ACTION_RECOMPUTE and outcome.reason == "unknown_action"
@@ -503,7 +563,7 @@ def test_unspecified_action_degrades_to_recompute():
 def test_grpc_decision_client_targets_query_method():
     channel = _RecordingChannel()
     channel.response = _response(decision_pb2.DECISION_ACTION_RECOMPUTE)
-    client = GrpcDecisionClient(channel, timeout_ms=250)
+    client = GrpcDecisionClient(channel, timeout_ms=250, scope=SCOPE)
     outcome = client.query(prefix_hashes=["h1"], queue_length=2)
 
     assert channel.methods == [
@@ -511,7 +571,8 @@ def test_grpc_decision_client_targets_query_method():
         "/kvferry.decision.v1.DecisionQuery/QueryRetention",
     ]
     request, timeout = channel.calls[0]
-    assert request.prefix_hashes == ["h1"] and request.queue_length == 2
+    assert [key.block_hash for key in request.block_keys] == ["h1"]
+    assert request.queue_length == 2
     assert timeout == 0.25
     assert outcome.action == ACTION_RECOMPUTE
 
@@ -533,7 +594,7 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         queue_length_provider=lambda: 2,
         lookup=lookup,
         clock=FakeClock(0),
@@ -546,7 +607,13 @@ def test_upstream_decision_retrieve_builds_binding_from_block_list(hub):
     # 先扫描存储建位图，再带位图与驻留段发决策查询。
     assert lookup.calls == [keys]
     decision_request = call.requests[0]
-    assert decision_request.prefix_hashes == keys
+    # 块标识只有三段键一条来源，同序展开前缀，调度侧分片取 (0, 0, 0)（D312）。
+    assert [key.block_hash for key in decision_request.block_keys] == keys
+    assert {key.layout_id for key in decision_request.block_keys} == {SCOPE.layout_id}
+    assert {
+        (key.shard_id.pp_rank, key.shard_id.dcp_rank, key.shard_id.tp_rank)
+        for key in decision_request.block_keys
+    } == {(0, 0, 0)}
     assert decision_request.queue_length == 2
     assert decision_request.bitmap_blocks == len(keys)
     assert decision_request.hit_bitmap == b"\x03"
@@ -587,7 +654,7 @@ def test_upstream_decision_deadlines_reattach_to_alloc_clock(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call, clock=FakeClock(1000)),
+        decision=DecisionClient(call, scope=SCOPE, clock=FakeClock(1000)),
         lookup=FakeLookup(_found(hashes[:2])),
         clock=clock,
     )
@@ -619,7 +686,7 @@ def test_upstream_decision_excludes_hbm_hit_prefix(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes[1:3])),
         clock=FakeClock(),
     )
@@ -629,7 +696,7 @@ def test_upstream_decision_excludes_hbm_hit_prefix(hub):
 
     assert (tokens, is_async) == (8, False)  # D112 层间流水同步放行口径
     # HBM 已命中的前缀不进决策查询（D67）：prefix 只含剩余两块。
-    assert call.requests[0].prefix_hashes == keys[1:]
+    assert [key.block_hash for key in call.requests[0].block_keys] == keys[1:]
 
 
 def test_upstream_decision_recompute_returns_zero(hub):
@@ -640,7 +707,7 @@ def test_upstream_decision_recompute_returns_zero(hub):
     call = FakeDecisionCall(
         _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="deadline_short")
     )
-    connector = _make_connector(decision=DecisionClient(call), lookup=lookup)
+    connector = _make_connector(decision=DecisionClient(call, scope=SCOPE), lookup=lookup)
     request = _real_request("r1", hashes)
 
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -654,7 +721,7 @@ def test_upstream_decision_not_retrievable_returns_zero(hub):
     keys = [h.hex() for h in hashes]
     lookup = FakeLookup(set(keys))
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_NOT_RETRIEVABLE))
-    connector = _make_connector(decision=DecisionClient(call), lookup=lookup)
+    connector = _make_connector(decision=DecisionClient(call, scope=SCOPE), lookup=lookup)
     request = _real_request("r1", hashes)
 
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -671,7 +738,7 @@ def test_upstream_decision_timeout_returns_zero(hub):
         raise TimeoutError("deadline exceeded")
 
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(_found(hashes))
+        decision=DecisionClient(call, scope=SCOPE), lookup=FakeLookup(_found(hashes))
     )
     request = _real_request("r1", hashes)
 
@@ -689,7 +756,7 @@ def test_upstream_decision_hash_mismatch_returns_zero(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(_found(hashes))
+        decision=DecisionClient(call, scope=SCOPE), lookup=FakeLookup(_found(hashes))
     )
     request = _real_request("r1", hashes)
 
@@ -707,7 +774,7 @@ def test_upstream_decision_blocks_truncated_to_remaining_tokens(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes)),
         clock=FakeClock(),
     )
@@ -739,7 +806,7 @@ def test_upstream_decision_carries_per_block_nodes(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes[:3])),
         clock=FakeClock(),
     )
@@ -767,7 +834,7 @@ def test_upstream_decision_carries_must_fetch_policy(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(_found(hashes[:1]))
+        decision=DecisionClient(call, scope=SCOPE), lookup=FakeLookup(_found(hashes[:1]))
     )
     request = _real_request("r1", hashes)
     request.kv_transfer_params = {"kvferry_policy": "must_fetch"}
@@ -793,7 +860,7 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes[:1])),
         clock=FakeClock(),
     )
@@ -821,7 +888,7 @@ def test_upstream_decision_must_fetch_defaults_false(hub):
     assert call.requests[0].session_policy == decision_pb2.SESSION_POLICY_PIN
     assert call.requests[1].session_policy == decision_pb2.SESSION_POLICY_UNSPECIFIED
     assert call.requests[2].session_policy == decision_pb2.SESSION_POLICY_RELEASE
-    assert call.requests[2].prefix_hashes == []
+    assert list(call.requests[2].block_keys) == []
 
 
 def test_upstream_release_without_decision_is_silent(hub):
@@ -852,7 +919,7 @@ def test_upstream_decision_carries_force_action_from_extra_config(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes[:1])),
         extra_config={"force_action": decision_pb2.FORCE_ACTION_RETRIEVE},
     )
@@ -878,7 +945,7 @@ def test_upstream_decision_carries_force_action_recompute_param(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes[:1])),
         force_action=decision_pb2.FORCE_ACTION_RECOMPUTE,
     )
@@ -904,7 +971,7 @@ def test_upstream_decision_force_action_defaults_unspecified(hub):
         )
     )
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes[:1])),
         clock=FakeClock(),
     )
@@ -950,6 +1017,13 @@ def test_upstream_decision_assembly_carries_replica_id_from_extra_config(
 
     request_pb, _ = channel.calls[0]
     assert request_pb.replica_id == "replica-1"
+    # 装配出的决策客户端与连接器共用构造期推得的块键两段（D312）。
+    assert connector._scope is not None
+    assert connector._scope.shard_id == (0, 0, 0)
+    assert connector._decision._scope == connector._scope
+    assert [key.layout_id for key in request_pb.block_keys] == [
+        connector._scope.layout_id
+    ] * len(keys)
 
 
 def test_upstream_decision_assembly_replica_id_defaults_empty(hub, monkeypatch):
@@ -987,7 +1061,7 @@ def test_upstream_force_action_retrieve_walks_recompute_on_fallback(hub):
     hashes = _hashes(2)
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes)),
         extra_config={"force_action": decision_pb2.FORCE_ACTION_RETRIEVE},
     )
@@ -1003,7 +1077,7 @@ def test_upstream_force_action_recompute_walks_recompute(hub):
     hashes = _hashes(2)
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
     connector = _make_connector(
-        decision=DecisionClient(call),
+        decision=DecisionClient(call, scope=SCOPE),
         lookup=FakeLookup(_found(hashes)),
         extra_config={"force_action": decision_pb2.FORCE_ACTION_RECOMPUTE},
     )
@@ -1205,7 +1279,7 @@ def test_warmup_instruction_parsed():
     resp = _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
     item = resp.warmup.add()
     item.source_node = "node-a"
-    item.block_hashes.extend(["aa", "bb"])
+    item.block_keys.extend(SCOPE.protos(["aa", "bb"]))
     item.rate_limit_mbps = 300
 
     outcome = _parse(resp)
@@ -1227,11 +1301,11 @@ def test_warmup_entries_parse_in_order_per_source_node():
     resp = _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
     first = resp.warmup.add()
     first.source_node = "node-a"
-    first.block_hashes.extend(["aa", "bb"])
+    first.block_keys.extend(SCOPE.protos(["aa", "bb"]))
     first.rate_limit_mbps = 300
     second = resp.warmup.add()
     second.source_node = "node-b"
-    second.block_hashes.extend(["cc"])
+    second.block_keys.extend(SCOPE.protos(["cc"]))
     second.rate_limit_mbps = 0
 
     outcome = _parse(resp)
@@ -1250,7 +1324,7 @@ def test_retrieve_response_carries_blocks_and_warmup():
     )
     item = resp.warmup.add()
     item.source_node = "node-a"
-    item.block_hashes.extend(["aa"])
+    item.block_keys.extend(SCOPE.protos(["aa"]))
     item.rate_limit_mbps = 300
 
     outcome = _parse(resp)
@@ -1279,7 +1353,7 @@ def test_warmup_dropped_on_unknown_action_early_return():
     resp = _response(decision_pb2.DECISION_ACTION_UNSPECIFIED)
     item = resp.warmup.add()
     item.source_node = "node-a"
-    item.block_hashes.extend(["aa"])
+    item.block_keys.extend(SCOPE.protos(["aa"]))
     item.rate_limit_mbps = 300
     assert len(resp.warmup) == 1  # 前置：响应确实携带升温指令
 
@@ -1294,7 +1368,7 @@ def test_warmup_dropped_on_empty_block_list_early_return():
     resp = _response(decision_pb2.DECISION_ACTION_RETRIEVE)
     item = resp.warmup.add()
     item.source_node = "node-a"
-    item.block_hashes.extend(["aa"])
+    item.block_keys.extend(SCOPE.protos(["aa"]))
     item.rate_limit_mbps = 300
     assert len(resp.warmup) == 1  # 前置：响应确实携带升温指令
 
@@ -1310,7 +1384,7 @@ def test_warmup_dropped_on_empty_block_list_early_return():
 def test_query_request_carries_replica_id():
     """查询组装携带副本标识（D67、D117）：构造注入的标识随请求原样携带。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
-    DecisionClient(call, replica_id="replica-0").query(
+    DecisionClient(call, replica_id="replica-0", scope=SCOPE).query(
         prefix_hashes=["h1"], queue_length=1
     )
 
@@ -1320,7 +1394,7 @@ def test_query_request_carries_replica_id():
 def test_query_request_carries_must_fetch_and_force_action():
     """must_fetch 与 force_action 随查询携带（D126、D125）：缺省不构成承诺不旁路。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
 
     client.query(prefix_hashes=["h1"], queue_length=1)
     request = call.requests[0]
@@ -1341,17 +1415,62 @@ def test_query_request_carries_must_fetch_and_force_action():
 def test_query_request_carries_force_action_retrieve():
     """强制取回旁路动作随查询携带（D125），旁路响应只带动作（R80）。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RETRIEVE))
-    DecisionClient(call).query(
+    DecisionClient(call, scope=SCOPE).query(
         prefix_hashes=["h1"], queue_length=1, force_action=FORCE_ACTION_RETRIEVE
     )
 
     assert call.requests[0].force_action == decision_pb2.FORCE_ACTION_RETRIEVE
 
 
+def test_query_and_retention_carry_only_block_keys():
+    """块标识只有三段键一条来源（D312）：查询带前缀键，保留查询带逐出块键。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    retention_call = FakeDecisionCall(
+        decision_pb2.RetentionQueryResponse(
+            directives=[
+                decision_pb2.RetentionDirective(
+                    block_key=SCOPE.key("h1").to_proto(),
+                    action=decision_pb2.RETENTION_ACTION_DROP,
+                )
+            ]
+        )
+    )
+    client = DecisionClient(call, scope=SCOPE, retention_call=retention_call)
+
+    client.query(prefix_hashes=["h1", "h2"], queue_length=1)
+    query_pb = call.requests[0]
+    assert [
+        (key.layout_id, key.shard_id.tp_rank, key.block_hash)
+        for key in query_pb.block_keys
+    ] == [(SCOPE.layout_id, 0, "h1"), (SCOPE.layout_id, 0, "h2")]
+
+    client.query_retention(session="s1", block_hashes=["h1", "h2"])
+    retention_pb = retention_call.requests[0]
+    assert [
+        (key.layout_id, key.shard_id.tp_rank, key.block_hash)
+        for key in retention_pb.block_keys
+    ] == [(SCOPE.layout_id, 0, "h1"), (SCOPE.layout_id, 0, "h2")]
+
+
+@pytest.mark.parametrize("method", ["query", "retention"])
+def test_queries_without_layout_refuse_to_send(method):
+    """缺布局与分片时三段键不齐，查询拒绝出网（D312）：不退回裸哈希口径。"""
+    call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
+    client = DecisionClient(call, retention_call=call)
+
+    with pytest.raises(LayoutError):
+        if method == "query":
+            client.query(prefix_hashes=["h1"], queue_length=0)
+        else:
+            client.query_retention(session="s1", block_hashes=["h1"])
+
+    assert call.requests == []
+
+
 def test_query_request_replica_id_defaults_empty():
     """缺省构造时请求副本标识为空（D116：空标识按满额缺省口径取槽）。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
-    DecisionClient(call).query(prefix_hashes=["h1"], queue_length=1)
+    DecisionClient(call, scope=SCOPE).query(prefix_hashes=["h1"], queue_length=1)
 
     assert call.requests[0].replica_id == ""
 
@@ -1375,7 +1494,7 @@ def test_upstream_decision_carries_inflight_bytes_per_ms(hub):
     )
     _arm_hub(hub)
     connector = _make_connector(
-        decision=DecisionClient(call), lookup=FakeLookup(_found(_hashes(4)))
+        decision=DecisionClient(call, scope=SCOPE), lookup=FakeLookup(_found(_hashes(4)))
     )
     hub.bind_transfer(fetch=_RateFetch())
     request = _real_request("r1", _hashes(4))
@@ -1388,7 +1507,7 @@ def test_upstream_decision_carries_inflight_bytes_per_ms(hub):
         _response(decision_pb2.DECISION_ACTION_RECOMPUTE, reason="arithmetic")
     )
     connector = _make_connector(
-        decision=DecisionClient(call_no_rate),
+        decision=DecisionClient(call_no_rate, scope=SCOPE),
         lookup=FakeLookup(_found(_hashes(4))),
     )
     hub.bind_transfer(fetch=_DummyFetch())
@@ -1403,7 +1522,7 @@ def test_query_request_carries_inflight_bytes_per_ms():
     """在途取回的窗口聚合速率随请求组装（D88 快照随查询携带）：显式值直填，
     缺省零值表示无数据或无在途传输，决策侧保持现状口径。"""
     call = FakeDecisionCall(_response(decision_pb2.DECISION_ACTION_RECOMPUTE))
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
 
     client.query(prefix_hashes=["h1"], queue_length=1)
     assert call.requests[0].inflight_bytes_per_ms == 0
@@ -1416,7 +1535,9 @@ def test_grpc_decision_client_carries_replica_id():
     """gRPC 客户端构造注入的副本标识随请求组装（D67、D117）。"""
     channel = _RecordingChannel()
     channel.response = _response(decision_pb2.DECISION_ACTION_RECOMPUTE)
-    client = GrpcDecisionClient(channel, timeout_ms=250, replica_id="replica-1")
+    client = GrpcDecisionClient(
+        channel, timeout_ms=250, replica_id="replica-1", scope=SCOPE
+    )
     client.query(prefix_hashes=["h1"], queue_length=2)
 
     request, _ = channel.calls[0]
@@ -1430,7 +1551,7 @@ def _retention_response(rows) -> decision_pb2.RetentionQueryResponse:
     resp = decision_pb2.RetentionQueryResponse()
     for block_hash, action, confidence, layer in rows:
         d = resp.directives.add()
-        d.block_hash = block_hash
+        d.block_key.CopyFrom(SCOPE.key(block_hash).to_proto())
         d.action = action
         d.confidence = confidence
         d.layer = layer
@@ -1462,14 +1583,14 @@ def test_retention_query_request_carries_fields():
             ]
         )
     )
-    client = DecisionClient(call, retention_call=call)
+    client = DecisionClient(call, scope=SCOPE, retention_call=call)
     outcome = client.query_retention(
         session="s1", block_hashes=["h1", "h2", "h3"], near_usage=0.6, trace_id="t1"
     )
 
     request = call.requests[0]
     assert request.session == "s1"
-    assert list(request.block_hashes) == ["h1", "h2", "h3"]
+    assert [key.block_hash for key in request.block_keys] == ["h1", "h2", "h3"]
     assert request.near_usage == pytest.approx(0.6)
     assert request.trace_id == "t1"
     assert [d.action for d in outcome.directives] == [
@@ -1484,7 +1605,7 @@ def test_retention_query_request_carries_fields():
 def test_retention_query_timeout_sinks_all_blocks():
     """保留决策调用超时逐块沉远层（D79）：低档保守动作不丢弃。"""
     call = FakeDecisionCall(error=TimeoutError())
-    client = DecisionClient(call, retention_call=call)
+    client = DecisionClient(call, scope=SCOPE, retention_call=call)
     outcome = client.query_retention(session="s1", block_hashes=["h1", "h2"])
 
     assert [d.action for d in outcome.directives] == ["sink_remote", "sink_remote"]
@@ -1496,7 +1617,7 @@ def test_retention_query_timeout_sinks_all_blocks():
 def test_retention_query_unavailable_sinks_all_blocks():
     """保留决策调用不可达逐块沉远层（D79、R58）：不重试不阻塞。"""
     call = FakeDecisionCall(error=_Unavailable())
-    client = DecisionClient(call, retention_call=call)
+    client = DecisionClient(call, scope=SCOPE, retention_call=call)
     outcome = client.query_retention(session="s1", block_hashes=["h1"])
 
     assert [d.action for d in outcome.directives] == ["sink_remote"]
@@ -1517,7 +1638,7 @@ def test_retention_query_unknown_action_sinks_block():
             ]
         )
     )
-    client = DecisionClient(call, retention_call=call)
+    client = DecisionClient(call, scope=SCOPE, retention_call=call)
     outcome = client.query_retention(session="s1", block_hashes=["h1"])
 
     assert outcome.directives[0].action == "sink_remote"
@@ -1526,7 +1647,7 @@ def test_retention_query_unknown_action_sinks_block():
 def test_retention_query_without_channel_sinks_all_blocks():
     """保留查询通道未配置按 D79 沉远层，决策查询通道不被误用。"""
     call = FakeDecisionCall(None)
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
     outcome = client.query_retention(session="s1", block_hashes=["h1"])
 
     assert call.requests == []
@@ -1535,7 +1656,7 @@ def test_retention_query_without_channel_sinks_all_blocks():
 
 def test_retention_query_empty_blocks_skips_call():
     call = FakeDecisionCall(None)
-    client = DecisionClient(call, retention_call=call)
+    client = DecisionClient(call, scope=SCOPE, retention_call=call)
     outcome = client.query_retention(session="s1", block_hashes=[])
 
     assert outcome.directives == ()
@@ -1555,7 +1676,7 @@ def test_grpc_decision_client_targets_retention_method():
             )
         ]
     )
-    client = GrpcDecisionClient(channel, timeout_ms=250)
+    client = GrpcDecisionClient(channel, timeout_ms=250, scope=SCOPE)
     outcome = client.query_retention(session="s1", block_hashes=["h1"])
 
     assert channel.methods == [
@@ -1563,7 +1684,8 @@ def test_grpc_decision_client_targets_retention_method():
         "/kvferry.decision.v1.DecisionQuery/QueryRetention",
     ]
     request, timeout = channel.calls[0]
-    assert request.session == "s1" and list(request.block_hashes) == ["h1"]
+    assert request.session == "s1"
+    assert [key.block_hash for key in request.block_keys] == ["h1"]
     assert timeout == 0.25
     assert outcome.directives[0].action == "sink_remote"
 
@@ -1584,12 +1706,12 @@ def test_upstream_on_blocks_evicted_sends_retention_query():
             ]
         )
     )
-    connector = _make_connector(decision=DecisionClient(call, retention_call=call))
+    connector = _make_connector(decision=DecisionClient(call, scope=SCOPE, retention_call=call))
     connector.on_blocks_evicted("s1", ["h1"], near_usage=0.4)
 
     request = call.requests[0]
     assert request.session == "s1"
-    assert list(request.block_hashes) == ["h1"]
+    assert [key.block_hash for key in request.block_keys] == ["h1"]
     assert request.near_usage == pytest.approx(0.4)
 
 
@@ -1602,7 +1724,7 @@ def test_upstream_on_blocks_evicted_without_decision_is_silent():
 
 def test_upstream_on_blocks_evicted_empty_hashes_skips_query():
     call = FakeDecisionCall(None)
-    connector = _make_connector(decision=DecisionClient(call, retention_call=call))
+    connector = _make_connector(decision=DecisionClient(call, scope=SCOPE, retention_call=call))
 
     connector.on_blocks_evicted("s1", [])
 
@@ -1625,12 +1747,12 @@ def test_upstream_on_blocks_evicted_no_sink_dispatch_on_connector():
             ]
         )
     )
-    connector = _make_connector(decision=DecisionClient(call, retention_call=call))
+    connector = _make_connector(decision=DecisionClient(call, scope=SCOPE, retention_call=call))
     connector.on_blocks_evicted("s1", ["h1"], near_usage=0.3)
 
     assert len(call.requests) == 1
     assert isinstance(call.requests[0], decision_pb2.RetentionQueryRequest)
-    assert list(call.requests[0].block_hashes) == ["h1"]
+    assert [key.block_hash for key in call.requests[0].block_keys] == ["h1"]
 
 
 def test_request_carries_bitmap_segments_fields():
@@ -1641,7 +1763,7 @@ def test_request_carries_bitmap_segments_fields():
             action=decision_pb2.DECISION_ACTION_RETRIEVE
         )
     )
-    client = DecisionClient(call)
+    client = DecisionClient(call, scope=SCOPE)
     client.query(
         prefix_hashes=["h0", "h1"],
         queue_length=0,
@@ -1683,7 +1805,7 @@ def test_response_segments_parsed_with_deadline_layer_and_version():
         action=decision_pb2.SEGMENT_ACTION_RECOMPUTE,
         bitmap_version=9,
     )
-    outcome = DecisionClient(FakeDecisionCall(response)).query(
+    outcome = DecisionClient(FakeDecisionCall(response), scope=SCOPE).query(
         prefix_hashes=["h0", "h1", "h2", "h3"], queue_length=0
     )
     assert outcome.action == ACTION_RETRIEVE

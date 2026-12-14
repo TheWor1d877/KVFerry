@@ -4,8 +4,6 @@
 预留 → 段完成/失败 → 段装配计划与回退。不连 gRPC、不写 HBM、不起 vLLM。
 """
 
-from types import SimpleNamespace
-
 import grpc
 
 from kvferry_connector import decision_pb2
@@ -20,6 +18,7 @@ from kvferry_connector.decision import (
     ACTION_RETRIEVE,
     DecisionClient,
 )
+from kvferry_connector.layout import BlockKeyScope
 from kvferry_connector.scheduler import (
     Scheduler,
     SegmentDoneEvent,
@@ -27,6 +26,9 @@ from kvferry_connector.scheduler import (
 from kvferry_connector.state import BlockTable
 
 BLOCK_BYTES = 4096
+
+# 块键两段（D312）：决策查询按它与 prefix_hashes 同序补齐三段键。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 0))
 
 
 class FakeClock:
@@ -135,7 +137,7 @@ def _make_scheduler():
 def test_non_contiguous_hit_retrieves_resident_segments_and_falls_back_missing():
     """段链路：段动作解析、只预留取回段、段完成释放、缺段按段回退（D264-D267）。"""
     hit = _hit_result()
-    outcome = DecisionClient(FakeCall(_response(hit))).query(
+    outcome = DecisionClient(FakeCall(_response(hit)), scope=SCOPE).query(
         prefix_hashes=[f"h{i}" for i in range(8)],
         queue_length=0,
         hit_bitmap=hit["bitmap"],
@@ -213,7 +215,7 @@ def test_non_contiguous_hit_retrieves_resident_segments_and_falls_back_missing()
 def test_non_contiguous_hit_timeout_falls_back_whole_request():
     """查询超时整请求回退重算（D264、D267）：不预留、不装配，已取回集合为空。"""
     hit = _hit_result()
-    outcome = DecisionClient(FakeCall(error=DeadlineExceeded())).query(
+    outcome = DecisionClient(FakeCall(error=DeadlineExceeded()), scope=SCOPE).query(
         prefix_hashes=[f"h{i}" for i in range(8)],
         queue_length=0,
         hit_bitmap=hit["bitmap"],
