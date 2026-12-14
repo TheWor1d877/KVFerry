@@ -17,6 +17,12 @@ resources:
   - ../../decision-deployment.yaml
   - ../../gateway-deployment.yaml
   - ../../gateway-service.yaml
+  - ../../gateway-pdb.yaml
+  - ../../secret-gateway-auth.yaml
+  - ../../secret-decision-rpc.yaml
+  - ../../secret-storage-auth.yaml
+  - ../../secret-engine-api-key.yaml
+  - ../../decision-admin-networkpolicy.yaml
   - engine-service.yaml
   - engine-statefulset.yaml
 patches:

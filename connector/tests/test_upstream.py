@@ -5,6 +5,7 @@ KVCacheBlock），验证命中守卫、幂等登记、块槽位映射、meta 装
 worker 装配与失败回流。不启动 GPU 之外的真实引擎，clock 与 lookup 都注入。
 """
 
+import hashlib
 import json
 import logging
 import pickle
@@ -43,6 +44,7 @@ from kvferry_connector.upstream import (
 )
 
 BLOCK_SIZE = 4
+MODEL_IDENTITY = "Qwen/Qwen3-1.7B@r20261213"
 
 
 class FakeClock:
@@ -163,8 +165,13 @@ def _make_connector(
     report=None,
     stats=None,
     extra: dict | None = None,
+    hash_to_id=upstream._hash_to_text,
 ) -> tuple[KVFerryConnector, FakeLookup | None]:
-    extra_cfg = {"deadline_ms": deadline_ms, "block_size": block_size}
+    extra_cfg = {
+        "deadline_ms": deadline_ms,
+        "block_size": block_size,
+        "model_identity": MODEL_IDENTITY,
+    }
     if extra:
         extra_cfg.update(extra)
     cfg = KVTransferConfig(
@@ -193,6 +200,7 @@ def _make_connector(
         clock=clock,
         stats=stats,
         block_size=block_size,
+        hash_to_id=hash_to_id,
     )
     return connector, fake_lookup
 
@@ -754,6 +762,7 @@ def _worker_connector(
                 kv_connector_extra_config={
                     "block_size": BLOCK_SIZE,
                     "layered_prefill_enabled": layered,
+                    "model_identity": MODEL_IDENTITY,
                 },
             ),
             cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
@@ -768,7 +777,10 @@ def _worker_connector(
             kv_transfer_config=KVTransferConfig(
                 kv_connector="KVFerryConnector",
                 kv_role="kv_consumer",
-                kv_connector_extra_config={"block_size": BLOCK_SIZE},
+                kv_connector_extra_config={
+                    "block_size": BLOCK_SIZE,
+                    "model_identity": MODEL_IDENTITY,
+                },
             ),
             cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
         ),
@@ -2159,6 +2171,7 @@ def test_assembly_rejects_rdma_path(hub):
         kv_connector_extra_config={
             "block_size": BLOCK_SIZE,
             "transfer_path": "rdma",
+            "model_identity": MODEL_IDENTITY,
         },
     )
     vllm_config = SimpleNamespace(
@@ -2166,6 +2179,84 @@ def test_assembly_rejects_rdma_path(hub):
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
     )
     with pytest.raises(RdmaUnavailable):
+        KVFerryConnector(
+            vllm_config,
+            KVConnectorRole.SCHEDULER,
+            None,
+            lookup=FakeLookup(set(), all_when_empty=True),
+            block_size=BLOCK_SIZE,
+        )
+
+
+# --------------------------------------------------------------- 模型身份命名空间
+
+
+def test_model_identity_namespaces_lookup_and_save_ids(hub):
+    """模型身份参与块 ID（D313）：命中查询与保存计划同一映射，恒 64 hex。"""
+    _arm_hub(hub, registrar=lambda binding: None)
+    hashes = _hashes(2)
+    connector, lookup = _make_connector(
+        set(),
+        hash_to_id=None,
+        extra={"step_stats_enabled": False},
+    )
+    request = _real_request("r1", hashes)
+
+    connector.get_num_new_matched_tokens(request, 0)
+
+    prefix = f"{MODEL_IDENTITY}\x00".encode()
+    expected = tuple(
+        hashlib.sha256(prefix + block_hash).hexdigest() for block_hash in hashes
+    )
+    assert all(len(value) == 64 for value in expected)
+    assert tuple(lookup.calls[0]) == expected
+    assert tuple(lookup.calls[0]) != tuple(block_hash.hex() for block_hash in hashes)
+
+    connector._save_ready = True
+    assert connector._register_save_plan("r1", request, [7, 8]) is True
+    assert connector._save_plans["r1"].block_hashes == expected
+
+
+def test_model_identity_missing_fails_assembly(hub):
+    """model_identity 缺失时装配期失败（D313），不给默认值。"""
+    cfg = KVTransferConfig(
+        kv_connector="KVFerryConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"block_size": BLOCK_SIZE},
+    )
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=cfg,
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
+    )
+    with pytest.raises(upstream.ConfigError, match="model_identity is required"):
+        KVFerryConnector(
+            vllm_config,
+            KVConnectorRole.SCHEDULER,
+            None,
+            lookup=FakeLookup(set(), all_when_empty=True),
+            block_size=BLOCK_SIZE,
+        )
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [123, "no-at", "@revision", "name@", "\x00name@revision", "na me@revision"],
+)
+def test_model_identity_invalid_fails_assembly(hub, identity):
+    """model_identity 非法时装配期失败（D313）：非字符串、缺段、空白。"""
+    cfg = KVTransferConfig(
+        kv_connector="KVFerryConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "block_size": BLOCK_SIZE,
+            "model_identity": identity,
+        },
+    )
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=cfg,
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
+    )
+    with pytest.raises(upstream.ConfigError, match="model_identity"):
         KVFerryConnector(
             vllm_config,
             KVConnectorRole.SCHEDULER,
@@ -2267,7 +2358,7 @@ def _ledger_events(path):
 
 
 def test_admission_reject_writes_ledger(hub, tmp_path, monkeypatch):
-    """准入拒绝分支落 admission 账本（M1）：字段取 _admission_overrun 读数。"""
+    """准入拒绝分支落 admission 账本：字段取 _admission_overrun 读数。"""
 
     class _RateFetch(_DummyFetch):
         def inflight_bytes_per_ms(self) -> int:
@@ -2319,7 +2410,7 @@ def test_admission_reject_writes_ledger(hub, tmp_path, monkeypatch):
 
 
 def test_admission_admit_and_register_write_ledger(hub, tmp_path, monkeypatch):
-    """准入放行与登记分支落账本（M1）：放行记 rate/queue/est/remaining，登记
+    """准入放行与登记分支落账本：放行记 rate/queue/est/remaining，登记
     记期限平移读数。"""
 
     class _RateFetch(_DummyFetch):
@@ -2500,7 +2591,9 @@ def test_recv_buffer_default_derived_from_kv_pool():
     """P14：接收中转区缺省容量按引擎 KV 池容量推导，大于旧缺省 64MiB。"""
     kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
 
-    cfg = upstream._build_transfer_config({}, kv_cache_config)
+    cfg = upstream._build_transfer_config(
+        {"model_identity": MODEL_IDENTITY}, kv_cache_config
+    )
 
     assert cfg.recv_buffer_mib == 256
     assert cfg.recv_buffer_mib > 64
@@ -2510,7 +2603,9 @@ def test_recv_buffer_explicit_config_wins_over_kv_pool():
     """P14：显式配置 recv_buffer_mib 时以显式值为准，不按池容量覆盖。"""
     kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
 
-    cfg = upstream._build_transfer_config({"recv_buffer_mib": 7}, kv_cache_config)
+    cfg = upstream._build_transfer_config(
+        {"recv_buffer_mib": 7, "model_identity": MODEL_IDENTITY}, kv_cache_config
+    )
 
     assert cfg.recv_buffer_mib == 7
 
@@ -2525,6 +2620,7 @@ def test_direct_keys_reach_transfer_config():
             "direct_read_enabled": False,
             "direct_hbm_pool_mib": 128,
             "recv_buffer_mib": 7,
+            "model_identity": MODEL_IDENTITY,
         },
         kv_cache_config,
     )
@@ -2537,7 +2633,9 @@ def test_direct_keys_default_when_absent():
     """直连两键未注入时按缺省生效（D244、D245）：开关 true、池容量走推导。"""
     kv_cache_config = _kv_pool_config(num_blocks=1024, block_bytes=256 * 1024)
 
-    cfg = upstream._build_transfer_config({}, kv_cache_config)
+    cfg = upstream._build_transfer_config(
+        {"model_identity": MODEL_IDENTITY}, kv_cache_config
+    )
 
     assert cfg.direct_read_enabled is True
     assert cfg.direct_hbm_pool_mib is None
@@ -2549,10 +2647,17 @@ def test_direct_keys_invalid_rejected():
 
     with pytest.raises(upstream.ConfigError):
         upstream._build_transfer_config(
-            {"direct_read_enabled": "true"}, kv_cache_config
+            {
+                "direct_read_enabled": "true",
+                "model_identity": MODEL_IDENTITY,
+            },
+            kv_cache_config,
         )
     with pytest.raises(upstream.ConfigError):
-        upstream._build_transfer_config({"direct_hbm_pool_mib": 0}, kv_cache_config)
+        upstream._build_transfer_config(
+            {"direct_hbm_pool_mib": 0, "model_identity": MODEL_IDENTITY},
+            kv_cache_config,
+        )
 
 
 class _StubReceiptClient:

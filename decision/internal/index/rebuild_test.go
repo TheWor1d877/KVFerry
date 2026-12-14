@@ -247,6 +247,57 @@ func TestRebuildThroughputTenThousandEntries(t *testing.T) {
 	}
 }
 
+// TestShardAcceptsConfiguredRereportAfterWindowClosed 覆盖窗口关闭后配置名单内节点
+// 启动重报按单节点重报接纳（D320、D49）：逐片收齐替换登记并触发节点完成回调，
+// 窗口保持关闭。
+func TestShardAcceptsConfiguredRereportAfterWindowClosed(t *testing.T) {
+	ix := New()
+	rb := StartRebuild(ix, []string{"node-1", "node-2"})
+	// 关闭窗口：两个初始节点各报空清单。
+	for _, node := range []string{"node-1", "node-2"} {
+		if err := rb.Shard(node, 0, 1, map[Key]Record{}); err != nil {
+			t.Fatalf("close window via %s: %v", node, err)
+		}
+	}
+	if rb.Open() {
+		t.Fatal("window must be closed before startup rereport")
+	}
+	completed := ""
+	rb.SetNodeComplete(func(node string) { completed = node })
+	// 名单内节点未 Enqueue，直接重报：按单节点重报接纳。
+	if err := rb.Shard("node-1", 0, 1, map[Key]Record{testKey("hash-a"): {Layer: api.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 71, Length: 64}}); err != nil {
+		t.Fatalf("startup rereport from configured node: %v", err)
+	}
+	if completed != "node-1" {
+		t.Fatalf("node complete callback = %q, want node-1", completed)
+	}
+	if _, ok := ix.Lookup("node-1", testKey("hash-a")); !ok {
+		t.Fatal("registration must be replaced after startup rereport")
+	}
+	if rb.Open() {
+		t.Fatal("window must stay closed after single-node rereport")
+	}
+}
+
+// TestShardRejectsUnknownRereportAfterWindowClosed 覆盖窗口关闭后名单外节点仍按
+// 未登记节点拒绝（D320、D49），不放宽为接受任意节点。
+func TestShardRejectsUnknownRereportAfterWindowClosed(t *testing.T) {
+	ix := New()
+	rb := StartRebuild(ix, []string{"node-1"})
+	if err := rb.Shard("node-1", 0, 1, map[Key]Record{}); err != nil {
+		t.Fatalf("close window: %v", err)
+	}
+	if rb.Open() {
+		t.Fatal("window must be closed")
+	}
+	if err := rb.Shard("node-x", 0, 1, map[Key]Record{}); !errors.Is(err, ErrUnknownNode) {
+		t.Fatalf("unknown node after close err = %v, want ErrUnknownNode", err)
+	}
+	if _, ok := ix.Lookup("node-x", testKey("hash-a")); ok {
+		t.Error("unknown node must not enter the index")
+	}
+}
+
 // TestEnqueueAcceptsResyncRereport 覆盖 resync 触发的单节点重报：窗口关闭后经 Enqueue
 // 纳入接收集合，逐片收齐替换登记并触发节点完成回调（D47、D49）。
 func TestEnqueueAcceptsResyncRereport(t *testing.T) {

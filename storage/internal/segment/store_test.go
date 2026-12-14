@@ -788,13 +788,22 @@ func TestResetDuringConcurrentPut(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
+	// done 标记复位返回后那次写入已完成：main 等它再断言，确保复位返回后
+	// 确有一次 Put 完成，而不是最后一轮写入被复位清掉后 goroutine 直接退出。
+	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(done)
 		for {
 			select {
 			case <-stop:
+				// stop 在 Reset 返回后才关闭，这次写入必然发生在复位返回之后，
+				// 其登记结果由 main 的 Lookup/Get 断言。
+				if _, _, err := s.Put("hash-live", data); err != nil {
+					t.Errorf("put after reset: %v", err)
+				}
 				return
 			default:
 			}
@@ -810,6 +819,7 @@ func TestResetDuringConcurrentPut(t *testing.T) {
 		t.Fatalf("reset: %v", err)
 	}
 	close(stop)
+	<-done
 	wg.Wait()
 
 	// 复位返回后的写入必须可查可读（CRC 一致）。

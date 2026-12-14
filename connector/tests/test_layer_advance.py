@@ -187,6 +187,7 @@ def _make_connector(decision_call, hooks: HookAggregator):
         kv_connector_extra_config={
             "deadline_ms": 1000,
             "block_size": BLOCK_SIZE,
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
         },
     )
     vllm_config = SimpleNamespace(
@@ -202,6 +203,7 @@ def _make_connector(decision_call, hooks: HookAggregator):
         hooks=hooks,
         clock=FakeClock(0),
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 
@@ -209,7 +211,10 @@ def _worker_connector(hooks: HookAggregator):
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
-        kv_connector_extra_config={"block_size": BLOCK_SIZE},
+        kv_connector_extra_config={
+            "block_size": BLOCK_SIZE,
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+        },
     )
     vllm_config = SimpleNamespace(
         kv_transfer_config=cfg,
@@ -222,6 +227,7 @@ def _worker_connector(hooks: HookAggregator):
         hooks=hooks,
         clock=FakeClock(0),
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 

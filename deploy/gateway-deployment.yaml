@@ -1,4 +1,6 @@
-# 网关 Deployment：把上游存储节点聚合为一个 HTTP 入口。
+# 网关 Deployment：把上游引擎副本聚合为一个 HTTP 入口。
+# 两副本按 hostname 拓扑分散，单个 Pod 失效时仍有一个 Ready 副本接流量；
+# PDB minAvailable=1 约束节点排空时的自愿驱逐（D319）。
 # 镜像名规范见 CLAUDE.md；版本标签以 git tag 为唯一权威来源，发布清单由
 # kustomization 渲染为 @sha256 digest（docs/RELEASE.md）。
 apiVersion: apps/v1
@@ -9,7 +11,13 @@ metadata:
   labels:
     app: kvferry-gateway
 spec:
-  replicas: 1
+  replicas: 2
+  # 滚动发布先拉起新副本再终止旧副本，发布期间保持两个副本可用。
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: kvferry-gateway
@@ -18,6 +26,14 @@ spec:
       labels:
         app: kvferry-gateway
     spec:
+      # 让两个副本尽量落在不同节点；节点不足时仍允许调度（ScheduleAnyway）。
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: kvferry-gateway
       containers:
         - name: kvferry-gateway
           image: ghcr.io/thewor1d877/kvferry/kvferry-gateway:v0.6.2
@@ -59,7 +75,20 @@ spec:
             - name: config
               mountPath: /etc/kvferry
               readOnly: true
+            # 入口 token 与引擎 key 只从 Secret 文件读取（D314）。
+            - name: auth
+              mountPath: /etc/kvferry-auth
+              readOnly: true
+            - name: engine-key
+              mountPath: /etc/kvferry-engine
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: kvferry-cluster-gateway
+        - name: auth
+          secret:
+            secretName: kvferry-gateway-auth
+        - name: engine-key
+          secret:
+            secretName: kvferry-engine-api-key

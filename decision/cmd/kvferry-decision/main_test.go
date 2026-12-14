@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,10 +14,15 @@ import (
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
 	"github.com/TheWor1d877/KVFerry/decision/internal/costtable"
 	"github.com/TheWor1d877/KVFerry/decision/internal/fallback"
+	"github.com/TheWor1d877/KVFerry/decision/internal/health"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 	"github.com/TheWor1d877/KVFerry/decision/internal/promise"
 	"github.com/TheWor1d877/KVFerry/decision/internal/server"
 	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // TestSwapEventWriterAdaptsToFallbackEventTable 覆盖切换事件写入适配（D188）：
@@ -198,8 +204,30 @@ func TestLoadDirectModeDefaultsAndValues(t *testing.T) {
 // run 返回非零退出码。
 func TestRunExitsWhenCostTableMissing(t *testing.T) {
 	t.Setenv("KVFERRY_COST_TABLE_ROOT", "/nonexistent-kvferry-table-root")
+	t.Setenv(envDecisionRPCToken, "rpc-secret")
 	if code := run(nil); code == 0 {
 		t.Fatal("run exit = 0, want nonzero when cost table load fails")
+	}
+}
+
+// TestReadinessCriterionIndependentOfRebuildAndDisconnect 覆盖决策就绪判据不依赖
+// 重建窗口与节点失联状态（D317）：监听建立前未就绪，监听建立后即使重建窗口
+// 仍开着、节点仍处失联态也就绪。
+func TestReadinessCriterionIndependentOfRebuildAndDisconnect(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"}, nil)
+	tracker := health.NewTracker(30*time.Second, 30*time.Second)
+	tracker.Disconnected("node-1")
+	markReady, ready := newReadinessCriterion()
+	if ready() {
+		t.Fatal("ready before listener established, want not ready")
+	}
+	markReady()
+	if !rb.Open() || !tracker.Unhealthy() {
+		t.Fatalf("test setup: window open=%v unhealthy=%v, want both true", rb.Open(), tracker.Unhealthy())
+	}
+	if !ready() {
+		t.Fatal("ready with listener established and storage disconnected, want ready")
 	}
 }
 
@@ -222,7 +250,7 @@ func TestHealthzHandlerMirrorsReadyCriterion(t *testing.T) {
 // 仅空白段时返回 nil 模块与 nil 连接，服务侧未注入即不下发。
 func TestBuildSinkDispatcherWithoutAddr(t *testing.T) {
 	for _, addrs := range []string{"", "   ", ", ,"} {
-		disp, conns, err := buildSinkDispatcher("decision", addrs, telemetry.New())
+		disp, conns, err := buildSinkDispatcher("decision", addrs, "storage-secret", telemetry.New())
 		if err != nil {
 			t.Fatalf("addrs %q: err = %v, want nil", addrs, err)
 		}
@@ -236,7 +264,7 @@ func TestBuildSinkDispatcherWithoutAddr(t *testing.T) {
 // TestBuildSinkDispatcherBuildsClients 覆盖地址名单解析（D76）：逗号分隔多地址
 // 各建一条 SinkBlock 客户端连接，地址串作目标标识，空白段忽略；连接可关闭。
 func TestBuildSinkDispatcherBuildsClients(t *testing.T) {
-	disp, conns, err := buildSinkDispatcher("decision", "127.0.0.1:9101, 127.0.0.2:9102 ,", telemetry.New())
+	disp, conns, err := buildSinkDispatcher("decision", "127.0.0.1:9101, 127.0.0.2:9102 ,", "storage-secret", telemetry.New())
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -258,7 +286,7 @@ func TestBuildSinkDispatcherBuildsClients(t *testing.T) {
 // 同样构造成功；注入生效链路（保留查询沉远层指令经模块下发）由 server 包下发
 // 用例覆盖。
 func TestBuildSinkDispatcherInjectsIntoService(t *testing.T) {
-	disp, conns, err := buildSinkDispatcher("decision", "127.0.0.1:9103", telemetry.New())
+	disp, conns, err := buildSinkDispatcher("decision", "127.0.0.1:9103", "storage-secret", telemetry.New())
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -314,17 +342,15 @@ func TestAssemblePromiseWiresWriterAndFetcher(t *testing.T) {
 func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	ready := func() bool { return true }
 	ix := index.New()
-	without := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "", nil)
-	rec := httptest.NewRecorder()
-	without.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
+	without := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", nil, nil)
+	rec := authenticatedGet(without, "/promise-events")
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("without fetcher: code = %d, want 404", rec.Code)
 	}
 	path := filepath.Join(t.TempDir(), "promise.jsonl")
 	_, fetcher := assemblePromise(path, telemetry.New(), telemetry.NewMetrics())
-	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher, ix, "", nil)
-	rec = httptest.NewRecorder()
-	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/promise-events", nil))
+	with := buildAdminMux(ready, telemetry.NewMetrics(), fetcher, ix, "secret", nil, nil)
+	rec = authenticatedGet(with, "/promise-events")
 	if rec.Code != http.StatusOK {
 		t.Errorf("with fetcher: code = %d, want 200", rec.Code)
 	}
@@ -335,8 +361,7 @@ func TestAdminMuxHidesPromiseEndpointWithoutFetcher(t *testing.T) {
 	}
 	// 索引导出端点随 admin 开关挂载（D280）：返回节点登记哈希。
 	ix.Insert("node-1", index.Key{LayoutID: "0123456789abcdef", BlockHash: "hash-a"}, index.Record{})
-	rec = httptest.NewRecorder()
-	with.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/index?node=node-1", nil))
+	rec = authenticatedGet(with, "/admin/index?node=node-1")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hash-a") {
 		t.Errorf("admin index: code = %d body = %q, want 200 with hash-a", rec.Code, rec.Body.String())
 	}
@@ -348,7 +373,7 @@ func TestAdminMuxRequiresBearerToken(t *testing.T) {
 	ready := func() bool { return true }
 	ix := index.New()
 	ix.Insert("node-1", index.Key{LayoutID: "0123456789abcdef", BlockHash: "hash-a"}, index.Record{})
-	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", nil)
+	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", nil, nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -408,7 +433,7 @@ func TestServerKeepaliveParamsFollowFlags(t *testing.T) {
 // TestNewDecisionGRPCServerBuildsServer 覆盖服务端装配（D227）：装配函数携带
 // keepalive 参数构造服务端成功。
 func TestNewDecisionGRPCServerBuildsServer(t *testing.T) {
-	if gsrv := newDecisionGRPCServer(15*time.Second, 10*time.Second); gsrv == nil {
+	if gsrv := newDecisionGRPCServer(15*time.Second, 10*time.Second, "rpc-secret", telemetry.New()); gsrv == nil {
 		t.Fatal("server = nil, want built with keepalive params（D227）")
 	}
 }
@@ -425,11 +450,13 @@ func TestBuildConfigEntriesSources(t *testing.T) {
 		listen:         ":9300",
 		adminListen:    ":19300",
 		adminToken:     "secret-token",
+		rpcToken:       "rpc-token",
+		storageToken:   "storage-token",
 		nodes:          "node-1",
 		sinkAddr:       "",
 		queryTimeoutMs: 100,
 		keepaliveTimeS: 15,
-	}, "secret-token", func(key string) string { return env[key] })
+	}, "secret-token", "rpc-token", "storage-token", func(key string) string { return env[key] })
 
 	byKey := map[string]configEntry{}
 	for _, e := range entries {
@@ -449,6 +476,11 @@ func TestBuildConfigEntriesSources(t *testing.T) {
 	}
 	if strings.Contains(e.Value, "secret-token") {
 		t.Errorf("admin-token entry leaks token: %+v", e)
+	}
+	for _, key := range []string{"rpc-token", "storage-token"} {
+		if got := byKey[key]; got.Value != "***" || got.Layer != "L0" {
+			t.Errorf("%s entry = %+v, want masked L0 default", key, got)
+		}
 	}
 	e = byKey[envDecisionRecordPath]
 	if e.Layer != "L3" || e.Source != envDecisionRecordPath || e.Value != "/var/lib/kvferry/record.jsonl" {
@@ -473,7 +505,7 @@ func TestAdminConfigEndpointAuth(t *testing.T) {
 	ready := func() bool { return true }
 	ix := index.New()
 	entries := []configEntry{{Key: "listen", Value: ":9200", Layer: "L0", Source: "代码缺省"}}
-	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", entries)
+	mux := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "secret", entries, nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/config", nil))
@@ -492,10 +524,118 @@ func TestAdminConfigEndpointAuth(t *testing.T) {
 		t.Errorf("body = %q, want key and layer fields", rec.Body.String())
 	}
 
-	open := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "", entries)
+	open := buildAdminMux(ready, telemetry.NewMetrics(), nil, ix, "", entries, nil)
 	rec = httptest.NewRecorder()
 	open.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/config", nil))
-	if rec.Code != http.StatusOK {
-		t.Errorf("open admin status = %d, want 200 without token", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("empty admin token status = %d, want 401", rec.Code)
+	}
+}
+
+// authenticatedGet 发一条带正确 Bearer token 的管理端点请求。
+func authenticatedGet(handler http.Handler, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestRequireRPCToken 覆盖决策 gRPC 鉴权（D315）：缺 metadata 或 token 不符回
+// Unauthenticated，正确 Bearer token 放行。
+func TestRequireRPCToken(t *testing.T) {
+	interceptor := requireRPCToken("rpc-secret", telemetry.New())
+	called := false
+	handler := func(context.Context, any) (any, error) {
+		called = true
+		return "ok", nil
+	}
+	info := &grpc.UnaryServerInfo{FullMethod: "/kvferry.DecisionQuery/Query"}
+
+	if _, err := interceptor(context.Background(), nil, info, handler); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("without metadata err = %v, want Unauthenticated", err)
+	}
+	wrong := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer wrong"))
+	if _, err := interceptor(wrong, nil, info, handler); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("wrong token err = %v, want Unauthenticated", err)
+	}
+	good := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer rpc-secret"))
+	if _, err := interceptor(good, nil, info, handler); err != nil || !called {
+		t.Fatalf("valid token err = %v called = %v, want handler call", err, called)
+	}
+}
+
+// testServerStream 是流式拦截器测试的最小 ServerStream：只覆盖 Context。
+type testServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s testServerStream) Context() context.Context { return s.ctx }
+
+// TestRequireRPCStreamToken 覆盖流式 RPC 鉴权（D315）：StreamEvents 缺 token
+// 或 token 不符回 Unauthenticated，正确 Bearer token 放行；health Watch 只
+// 暴露就绪状态，无 token 也放行。
+func TestRequireRPCStreamToken(t *testing.T) {
+	interceptor := requireRPCStreamToken("rpc-secret", telemetry.New())
+	called := false
+	handler := func(any, grpc.ServerStream) error {
+		called = true
+		return nil
+	}
+	events := &grpc.StreamServerInfo{FullMethod: "/kvferry.decision.v1.StorageReporter/StreamEvents"}
+
+	if err := interceptor(nil, testServerStream{ctx: context.Background()}, events, handler); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("StreamEvents without metadata err = %v, want Unauthenticated", err)
+	}
+	wrong := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer wrong"))
+	if err := interceptor(nil, testServerStream{ctx: wrong}, events, handler); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("StreamEvents wrong token err = %v, want Unauthenticated", err)
+	}
+	good := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer rpc-secret"))
+	if err := interceptor(nil, testServerStream{ctx: good}, events, handler); err != nil || !called {
+		t.Fatalf("StreamEvents valid token err = %v called = %v, want handler call", err, called)
+	}
+
+	called = false
+	health := &grpc.StreamServerInfo{FullMethod: healthWatchMethod}
+	if err := interceptor(nil, testServerStream{ctx: context.Background()}, health, handler); err != nil || !called {
+		t.Fatalf("health Watch err = %v called = %v, want handler call without token", err, called)
+	}
+}
+
+// TestBearerClientInterceptor 覆盖发往存储的 gRPC 请求携带 metadata token（D315）。
+func TestBearerClientInterceptor(t *testing.T) {
+	var gotToken string
+	invoker := func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		md, _ := metadata.FromOutgoingContext(ctx)
+		if values := md.Get("authorization"); len(values) > 0 {
+			gotToken = values[0]
+		}
+		return nil
+	}
+	if err := bearerClientInterceptor("storage-secret")(context.Background(), "/x", nil, nil, nil, invoker); err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	if gotToken != "Bearer storage-secret" {
+		t.Fatalf("authorization = %q, want Bearer storage-secret", gotToken)
+	}
+}
+
+// TestRunRequiresAuthTokens 覆盖启动期鉴权必填（D315）：rpc token 缺失、配置
+// 管理监听但 admin token 缺失、配置下发地址但 storage token 缺失都按配置错误退出。
+func TestRunRequiresAuthTokens(t *testing.T) {
+	t.Setenv(envDecisionRPCToken, "")
+	t.Setenv(envDecisionAdminToken, "")
+	t.Setenv(envDecisionStorageToken, "")
+	if code := run(nil); code != 1 {
+		t.Fatalf("run without rpc token = %d, want 1", code)
+	}
+	t.Setenv(envDecisionRPCToken, "rpc-secret")
+	if code := run([]string{"-admin-listen", "127.0.0.1:0"}); code != 1 {
+		t.Fatalf("run admin listen without admin token = %d, want 1", code)
+	}
+	if code := run([]string{"-sink-addr", "127.0.0.1:9100"}); code != 1 {
+		t.Fatalf("run sink addr without storage token = %d, want 1", code)
 	}
 }

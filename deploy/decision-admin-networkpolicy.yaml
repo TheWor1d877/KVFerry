@@ -1,0 +1,25 @@
+# 决策管理端点 NetworkPolicy（D315）：gRPC 口 9200 保持集群内可达，管理口
+# 9201 只允许同命名空间来源；管理端点本身要求 Bearer token（D315），监听地址
+# 由部署清单给出，本策略限制跨命名空间直连。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kvferry-decision-admin
+  namespace: kvferry
+spec:
+  podSelector:
+    matchLabels:
+      app: kvferry-decision
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 9200
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kvferry
+      ports:
+        - protocol: TCP
+          port: 9201

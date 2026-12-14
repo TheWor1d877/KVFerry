@@ -107,3 +107,16 @@ def test_resolve_node_map_and_single_node():
     assert cid.resolve_node("127.0.0.1:9102", mapping) == "node-a"
     assert cid.resolve_node("127.0.0.1:9999", {}, node="node-x") == "node-x"
     assert cid.resolve_node("127.0.0.1:9999", {}) == "127.0.0.1:9999"
+
+
+def test_fetch_storage_hashes_uses_bearer(monkeypatch):
+    seen = []
+
+    def fake_bearer(token):
+        seen.append(token)
+        return lambda url, timeout: {"blocks": [], "count": 0}
+
+    monkeypatch.setattr(cid, "_bearer_fetch", fake_bearer)
+    got = cid.fetch_storage_hashes("127.0.0.1:9102", token="storage-secret")
+    assert got == []
+    assert seen == ["storage-secret"]

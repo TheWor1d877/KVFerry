@@ -308,7 +308,7 @@ func TestAdminResetClearsStore(t *testing.T) {
 	handler := adminResetHandler(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/reset", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/reset", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reset status = %d, want 200", rec.Code)
 	}
@@ -332,7 +332,7 @@ func TestAdminResetRejectsMethodAndPath(t *testing.T) {
 	handler := adminResetHandler(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/reset", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/reset", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET status = %d, want 405", rec.Code)
 	}
@@ -341,7 +341,7 @@ func TestAdminResetRejectsMethodAndPath(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/other", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/other", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("other path status = %d, want 404", rec.Code)
 	}
@@ -358,7 +358,7 @@ func TestAdminResetFailureReturns500(t *testing.T) {
 	handler := adminResetHandler(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/reset", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/reset", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("reset after close status = %d, want 500", rec.Code)
 	}
@@ -374,10 +374,10 @@ func TestAdminBlocksListAndDelete(t *testing.T) {
 			t.Fatalf("put %s: %v", h, err)
 		}
 	}
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks?prefix=aa", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?prefix=aa", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list status = %d, want 200", rec.Code)
 	}
@@ -387,25 +387,25 @@ func TestAdminBlocksListAndDelete(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/aa01", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"deleted\":true") {
 		t.Fatalf("delete status = %d body = %q, want deleted true", rec.Code, rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/aa01", nil))
 	if !strings.Contains(rec.Body.String(), "\"deleted\":false") {
 		t.Errorf("repeat delete body = %q, want deleted false", rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks?prefix=aa", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?prefix=aa", nil))
 	if !strings.Contains(rec.Body.String(), "\"count\":1") {
 		t.Errorf("list after delete = %q, want count 1", rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/stats", nil))
 	if !strings.Contains(rec.Body.String(), "\"registered_blocks\":1") || !strings.Contains(rec.Body.String(), "\"used_segments\":1") {
 		t.Errorf("stats after delete = %q, want registered_blocks 1 used_segments 1", rec.Body.String())
 	}
@@ -448,9 +448,9 @@ func TestAdminStatsCounters(t *testing.T) {
 	s.DropBlock("aa01", segment.ReasonExplicitRelease)
 	s.VerifyBlock("aa01")
 
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/stats", nil))
 	body := rec.Body.String()
 	for _, field := range []string{
 		`"counters"`, `"put"`, `"saved":1`, `"existing":1`,
@@ -509,13 +509,13 @@ func TestCountersMatchAdminAndMetrics(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	adminMux(store, "node-1", adminQuietLogger()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	testAdminMux(store, "node-1", adminQuietLogger()).ServeHTTP(rec, adminReq(http.MethodGet, "/admin/stats", nil))
 	if body := rec.Body.String(); !strings.Contains(body, `"evict_by_reason":{"explicit_release":1}`) {
 		t.Errorf("stats body = %q, missing explicit_release", body)
 	}
 
 	mrec := httptest.NewRecorder()
-	metrics.Handler().ServeHTTP(mrec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metrics.Handler().ServeHTTP(mrec, adminReq(http.MethodGet, "/metrics", nil))
 	body, err := io.ReadAll(mrec.Body)
 	if err != nil {
 		t.Fatalf("read metrics: %v", err)
@@ -541,10 +541,10 @@ func TestAdminStatsReportsCapacity(t *testing.T) {
 	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/stats", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("stats status = %d, want 200", rec.Code)
 	}
@@ -564,9 +564,9 @@ func TestAdminStatsMigrationGroup(t *testing.T) {
 	s := openAdminStore(t)
 	tracker := &migrationTracker{}
 	tracker.set(remote.MigrationStats{Pushed: 2, Retained: 1, Failed: 3, Skipped: 4})
-	handler := adminMuxWithMigration(s, "node-1", adminQuietLogger(), tracker.snapshot)
+	handler := testAdminMuxWithMigration(s, "node-1", adminQuietLogger(), tracker.snapshot)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/stats", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("stats status = %d, want 200", rec.Code)
 	}
@@ -576,19 +576,18 @@ func TestAdminStatsMigrationGroup(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	adminMux(s, "node-1", adminQuietLogger()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	testAdminMux(s, "node-1", adminQuietLogger()).ServeHTTP(rec, adminReq(http.MethodGet, "/admin/stats", nil))
 	if !strings.Contains(rec.Body.String(), `"migration":{"pushed":0,"retained":0,"failed":0,"skipped":0}`) {
 		t.Errorf("stats body without provider = %q, want zero migration group", rec.Body.String())
 	}
 }
 
-// TestAdminAuthMiddleware 覆盖管理面 token 校验（D283）：auth_required 时无 token
-// 返回 401，带白名单 token 通过。
+// TestAdminAuthMiddleware 覆盖管理面 token 校验（D283、D316）：管理端点始终
+// 要求 token，缺失返回 401，带白名单 token 通过。
 func TestAdminAuthMiddleware(t *testing.T) {
 	s := openAdminStore(t)
 	handler := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
-		authRequired: true,
-		verifier:     server.NewTokenVerifier([]string{"token-a"}),
+		verifier: server.NewTokenVerifier([]string{"token-a"}),
 	})
 
 	rec := httptest.NewRecorder()
@@ -612,10 +611,10 @@ func TestAdminVerifyStatuses(t *testing.T) {
 	if _, _, err := s.Put("aa01", make([]byte, 64)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"status\":\"ok\"") {
 		t.Fatalf("verify body = %q, want ok", rec.Body.String())
 	}
@@ -624,7 +623,7 @@ func TestAdminVerifyStatuses(t *testing.T) {
 		t.Fatal("drop aa01 = false, want true")
 	}
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify?block_hash=aa01", nil))
 	if !strings.Contains(rec.Body.String(), "\"status\":\"missing\"") {
 		t.Errorf("verify after delete = %q, want missing", rec.Body.String())
 	}
@@ -634,40 +633,40 @@ func TestAdminVerifyStatuses(t *testing.T) {
 // 方法不符 405 并带 Allow，参数错误 400。
 func TestAdminRejectsBadMethodAndParams(t *testing.T) {
 	s := openAdminStore(t)
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/unknown", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/unknown", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("unknown path status = %d, want 404", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/blocks", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/blocks", nil))
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
 		t.Errorf("wrong method status = %d Allow = %q, want 405 with GET", rec.Code, rec.Header().Get("Allow"))
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks?limit=abc", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?limit=abc", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("bad limit status = %d, want 400", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/verify", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/verify", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("missing block_hash status = %d, want 400", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("empty hash status = %d, want 400", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/reset", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/reset", nil))
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
 		t.Errorf("reset via mux status = %d Allow = %q, want 405 with POST", rec.Code, rec.Header().Get("Allow"))
 	}

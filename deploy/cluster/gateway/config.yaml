@@ -4,3 +4,10 @@
 listen: :9000
 drill:
   events_path: /var/lib/kvferry/drill-events.jsonl
+
+# 入口与上游鉴权（D314）：token 只经 Secret 挂载文件读取，不写 ConfigMap；
+# 文件缺失或为空时网关启动失败。
+auth:
+  token_file: /etc/kvferry-auth/token
+engine:
+  api_key_file: /etc/kvferry-engine/api-key

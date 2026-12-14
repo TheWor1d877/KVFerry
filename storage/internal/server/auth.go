@@ -70,31 +70,71 @@ func UnaryAuthInterceptorWithLog(required bool, verifier *TokenVerifier, nodeID 
 }
 
 func unaryAuthInterceptor(required bool, verifier *TokenVerifier, nodeID string, log *telemetry.Logger) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if !required {
 			return handler(ctx, req)
 		}
-		md, _ := metadata.FromIncomingContext(ctx)
-		token := ""
-		if values := md.Get("authorization"); len(values) > 0 {
-			token = ParseBearerToken(values[0])
-		}
-		if !verifier.Verify(token) {
-			if log != nil {
-				reason := "unknown_token"
-				if token == "" {
-					reason = "missing_token"
-				}
-				log.Warn("auth rejected", telemetry.Fields{
-					NodeID: nodeID,
-					Result: "unauthenticated",
-					Reason: reason,
-				})
-			}
-			return nil, status.Error(codes.Unauthenticated, "unauthenticated")
+		if err := verifyIncomingToken(ctx, verifier, nodeID, log); err != nil {
+			return nil, err
 		}
 		return handler(ctx, req)
 	}
+}
+
+// healthWatchMethod 是 gRPC 健康检查的 Watch 流（D316）：只回服务就绪状态，
+// 不承载业务数据，按 full method 豁免 Bearer 校验；其余流式 RPC 一律鉴权。
+const healthWatchMethod = "/grpc.health.v1.Health/Watch"
+
+// StreamAuthInterceptor 在 required 为 true 时校验流式 RPC 的 Bearer token
+// （D316），health Watch 豁免；required 为 false 时直接放行。
+func StreamAuthInterceptor(required bool, verifier *TokenVerifier) grpc.StreamServerInterceptor {
+	return streamAuthInterceptor(required, verifier, "", nil)
+}
+
+// StreamAuthInterceptorWithLog 与 StreamAuthInterceptor 行为一致，校验失败时
+// 打 `auth rejected` 日志（D316）。日志不输出 token 原文。
+func StreamAuthInterceptorWithLog(required bool, verifier *TokenVerifier, nodeID string, log *telemetry.Logger) grpc.StreamServerInterceptor {
+	return streamAuthInterceptor(required, verifier, nodeID, log)
+}
+
+func streamAuthInterceptor(required bool, verifier *TokenVerifier, nodeID string, log *telemetry.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if !required || info.FullMethod == healthWatchMethod {
+			return handler(srv, ss)
+		}
+		if err := verifyIncomingToken(ss.Context(), verifier, nodeID, log); err != nil {
+			return err
+		}
+		return handler(srv, ss)
+	}
+}
+
+// verifyIncomingToken 校验入站 metadata 的 authorization: Bearer <token>
+// （D283、D316），缺失、格式不符或 token 不在白名单回 Unauthenticated。
+func verifyIncomingToken(ctx context.Context, verifier *TokenVerifier, nodeID string, log *telemetry.Logger) error {
+	md, _ := metadata.FromIncomingContext(ctx)
+	token := ""
+	if values := md.Get("authorization"); len(values) > 0 {
+		token = ParseBearerToken(values[0])
+	}
+	if verifier == nil || !verifier.Verify(token) {
+		if log != nil {
+			reason := "unknown_token"
+			digest := TokenHex(token)[:16]
+			if token == "" {
+				reason = "missing_token"
+				digest = ""
+			}
+			log.Warn("auth rejected", telemetry.Fields{
+				NodeID:      nodeID,
+				Result:      "unauthenticated",
+				Reason:      reason,
+				TokenDigest: digest,
+			})
+		}
+		return status.Error(codes.Unauthenticated, "unauthenticated")
+	}
+	return nil
 }
 
 // ServerTLSConfig 加载服务端证书、私钥与客户端 CA，返回要求并校验客户端证书的

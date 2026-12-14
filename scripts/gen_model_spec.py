@@ -64,9 +64,11 @@ DEFAULT_DEPLOY_MODEL = "Qwen/Qwen3-1.7B"
 # 副本 configmap 的块字节；站点键一致性落在 base 与 mock 的 decision 段（表库根、
 # 事件落盘路径、直连定档声明）、real 的引擎表库根、三份网关段 config.yaml 的
 # drill.events_path、存储两角色模板的 auth_tokens_file、引擎
-# kv-transfer-config.json 的直连开关与 storage_token、两个 decision-patch 的
-# 管理端点 Secret 名。
-DEPLOY_VERIFY_TARGET_COUNT = 14
+# kv-transfer-config.json 的模型身份三键、直连开关与 storage_token、决策
+# Deployment 的管理端点 Secret 名。
+DEPLOY_VERIFY_TARGET_COUNT = 16
+# 决策管理端点 token 的 Secret 名（D315）：rpc-token 与 admin-token 同在此 Secret。
+DECISION_ADMIN_SECRET = "kvferry-decision-rpc"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -342,9 +344,10 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
     的 block_bytes。站点键一致性落点：base 与 mock decision 段的表库根、事件
     落盘路径与直连定档声明同值且声明取 disabled，real 引擎表库根与决策侧同值，
     三份网关段 config.yaml 的 drill.events_path 键在位，存储两角色模板的
-    auth_tokens_file 同值，引擎 kv-transfer-config.json 的直连开关写 false 且
-    storage_token 键在位，两个 decision-patch 引同一管理端点 Secret。文件缺失
-    或键匹配异常都记差异，不静默跳过。
+    auth_tokens_file 同值，引擎 kv-transfer-config.json 的直连开关写 false、
+    storage_token 键在位、model_identity 键在位且名字段等于 Qwen/Qwen3-1.7B、
+    修订号非空，决策 Deployment 的管理端点 token 引 kvferry-decision-rpc。
+    文件缺失或键匹配异常都记差异，不静默跳过。
     """
     diffs: list[str] = []
     block_bytes = int(spec["block_bytes"])
@@ -497,8 +500,9 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
                 f"{path}: auth_tokens_file 为 {found.group(1)}，期望 {auth_tokens_file}"
             )
 
-    # 引擎 kv-transfer-config.json（D306、D283 落点）：直连开关写 false，
-    # storage_token 键在位（空值合法，部署经 Secret 回填）。
+    # 引擎 kv-transfer-config.json（D306、D283、D313 落点）：模型身份键在位、
+    # 名字段取部署引擎模型、修订号非空；直连开关写 false；storage_token 键在位
+    # （空值合法，部署经 Secret 回填）。
     path = (
         deploy_dir
         / "overlays"
@@ -510,6 +514,23 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
     text = _read_text(path, diffs)
     if text is not None:
         found = dict(re.findall(r'"([a-z_]+)":\s*("[^"]*"|[^,\s}]+)', text))
+        identity = found.get("model_identity", "").strip('"')
+        if "model_identity" not in found:
+            diffs.append(f"{path}: 缺少键 model_identity")
+        else:
+            identity_name, separator, identity_revision = identity.rpartition("@")
+            if not separator:
+                diffs.append(
+                    f"{path}: model_identity 为 {identity}，期望 name@revision 形式"
+                )
+            else:
+                if identity_name != DEFAULT_DEPLOY_MODEL:
+                    diffs.append(
+                        f"{path}: model_identity 名字为 {identity_name}，"
+                        f"期望 {DEFAULT_DEPLOY_MODEL}"
+                    )
+                if not identity_revision:
+                    diffs.append(f"{path}: model_identity 修订号为空")
         direct = found.get("direct_read_enabled", "").strip('"')
         if "direct_read_enabled" not in found:
             diffs.append(f"{path}: 缺少键 direct_read_enabled")
@@ -520,23 +541,21 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
         if "storage_token" not in found:
             diffs.append(f"{path}: 缺少键 storage_token")
 
-    # 决策管理端点 token 的 Secret 引用（D286 落点）：两个 overlay patch 引
-    # 同一 Secret 名，token 值在 Secret 里。
-    admin_secret = None
-    for target in ("mock", "real"):
-        path = deploy_dir / "overlays" / target / "decision-patch.yaml"
-        text = _read_text(path, diffs)
-        if text is None:
-            continue
-        found = re.search(r"secretKeyRef:\s*\n\s+name:\s*(\S+)", text)
+    # 决策管理端点 token 的 Secret 引用（D315 落点）：Deployment 的
+    # KVFERRY_DECISION_ADMIN_TOKEN 引 kvferry-decision-rpc，token 值在 Secret 里。
+    path = deploy_dir / "decision-deployment.yaml"
+    text = _read_text(path, diffs)
+    if text is not None:
+        found = re.search(
+            r"name:\s*KVFERRY_DECISION_ADMIN_TOKEN\s*\n\s*valueFrom:\s*\n"
+            r"\s*secretKeyRef:\s*\n\s*name:\s*(\S+)",
+            text,
+        )
         if not found:
-            diffs.append(f"{path}: 缺少 secretKeyRef name")
-            continue
-        if admin_secret is None:
-            admin_secret = found.group(1)
-        elif admin_secret != found.group(1):
+            diffs.append(f"{path}: 缺少 KVFERRY_DECISION_ADMIN_TOKEN 的 secretKeyRef name")
+        elif found.group(1) != DECISION_ADMIN_SECRET:
             diffs.append(
-                f"{path}: secretKeyRef name 为 {found.group(1)}，期望 {admin_secret}"
+                f"{path}: secretKeyRef name 为 {found.group(1)}，期望 {DECISION_ADMIN_SECRET}"
             )
 
     return diffs

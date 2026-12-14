@@ -83,6 +83,7 @@ def _production_connector(clock: FakeClock, poll=None) -> KVFerryConnector:
         "deadline_ms": 5000,
         "recv_buffer_mib": 1,
         "storage_addr": "127.0.0.1:1",
+        "model_identity": "Qwen/Qwen3-1.7B@r20261213",
     }
     return KVFerryConnector(
         _vllm_config(extra),

@@ -29,6 +29,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 MODEL = Path("/home/howardhe/models/Qwen2.5-0.5B-Instruct")
+MODEL_IDENTITY = "Qwen/Qwen3-1.7B@r20261213"
 PROMPT_TOKEN_IDS = [100 + (index % 200) for index in range(128)]
 
 sys.path.insert(0, str(REPO / "connector"))
@@ -176,6 +177,7 @@ def main() -> int:
             "kv_role": "kv_consumer",
             "kv_load_failure_policy": "recompute",
             "kv_connector_extra_config": {
+                "model_identity": MODEL_IDENTITY,
                 "block_size": 4,
                 "deadline_ms": args.deadline_ms,
                 "recv_buffer_mib": 32,

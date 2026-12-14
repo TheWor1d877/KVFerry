@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,25 +14,26 @@ import (
 	"github.com/TheWor1d877/KVFerry/internal/config"
 	"github.com/TheWor1d877/KVFerry/internal/drill"
 	"github.com/TheWor1d877/KVFerry/internal/probe"
-	"github.com/TheWor1d877/KVFerry/internal/sticky"
+	"github.com/TheWor1d877/KVFerry/internal/route"
+	"github.com/TheWor1d877/KVFerry/internal/telemetry"
 )
 
-// rerouteFixture 暴露改路断言需要的组件，事件缓冲与映射表可直接读取。
+// rerouteFixture 暴露改路断言需要的组件，事件缓冲与指标可直接读取。
 type rerouteFixture struct {
 	handler http.Handler
-	table   *sticky.Table
 	events  *drill.Buffer
 	probes  *probe.Manager
+	metrics *telemetry.Metrics
 }
 
 func newRerouteFixture(t *testing.T, upstreams []string) *rerouteFixture {
 	t.Helper()
 	cfg := config.Config{Upstreams: upstreams}
-	table := sticky.NewTable()
 	probes := probe.NewManager(cfg, probe.Callbacks{})
 	events := drill.NewBuffer(16)
-	handler := New(cfg, table, probes, events)
-	return &rerouteFixture{handler: handler, table: table, events: events, probes: probes}
+	metrics := telemetry.NewMetrics(len(upstreams))
+	handler := New(cfg, "", probes, events, metrics)
+	return &rerouteFixture{handler: handler, events: events, probes: probes, metrics: metrics}
 }
 
 func (f *rerouteFixture) server(t *testing.T) *httptest.Server {
@@ -56,13 +58,15 @@ func TestRerouteOnPreHeaderFailure(t *testing.T) {
 	secondSrv := httptest.NewServer(second)
 	t.Cleanup(secondSrv.Close)
 	secondAddr := secondSrv.Listener.Addr().String()
+	addrs := []string{firstAddr, secondAddr}
+	session := keyForNode(t, addrs, firstAddr)
 
 	logs := captureLogs(t)
-	fix := newRerouteFixture(t, []string{firstAddr, secondAddr})
+	fix := newRerouteFixture(t, addrs)
 	gw := fix.server(t)
 
 	header := http.Header{
-		"X-Session-ID": {"s1"},
+		"X-Session-ID": {session},
 		"X-Request-Id": {"rid-reroute"},
 		"Content-Type": {"application/json"},
 	}
@@ -101,15 +105,11 @@ func TestRerouteOnPreHeaderFailure(t *testing.T) {
 		t.Errorf("event ts_ms = %d, want positive", e.TsMs)
 	}
 
-	if node, ok := fix.table.Lookup("s1"); !ok || node != secondAddr {
-		t.Errorf("Lookup(s1) = %q, %v; want %q, true", node, ok, secondAddr)
-	}
-
 	entry := logs.String()
 	for _, want := range []string{
 		`"msg":"reroute"`,
 		`"request_id":"rid-reroute"`,
-		`"session":"s1"`,
+		`"session":"` + session + `"`,
 		`"from":"` + firstAddr + `"`,
 		`"to":"` + secondAddr + `"`,
 		`"elapsed_ms":`,
@@ -120,29 +120,29 @@ func TestRerouteOnPreHeaderFailure(t *testing.T) {
 	}
 }
 
-func TestRerouteStickyNextRequest(t *testing.T) {
+// TestRerouteReroutesAgainUntilProbeRemovesFailedNode 验证无进程内映射：原副本仍在健康集时，
+// 同会话的下一次请求按同一路由键仍选原副本并再次改路到同一目标副本（D19、D20）。
+func TestRerouteReroutesAgainUntilProbeRemovesFailedNode(t *testing.T) {
 	firstAddr := closedUpstreamAddr(t)
 	second := &upstreamRecorder{}
 	secondSrv := httptest.NewServer(second)
 	t.Cleanup(secondSrv.Close)
 	secondAddr := secondSrv.Listener.Addr().String()
+	addrs := []string{firstAddr, secondAddr}
+	session := keyForNode(t, addrs, firstAddr)
 
-	fix := newRerouteFixture(t, []string{firstAddr, secondAddr})
+	fix := newRerouteFixture(t, addrs)
 	gw := fix.server(t)
 
-	header := http.Header{"X-Session-ID": {"s1"}}
+	header := http.Header{"X-Session-ID": {session}}
 	doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
 	doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
 
-	hits, _, _, _, _, _ := second.snapshot()
-	if hits != 2 {
-		t.Errorf("second upstream hits = %d, want 2", hits)
+	if got := second.hitCount(); got != 2 {
+		t.Errorf("second upstream hits = %d, want 2", got)
 	}
-	if events := fix.events.Snapshot(); len(events) != 1 {
-		t.Errorf("reroute events = %d, want 1 after sticky follow-up", len(events))
-	}
-	if node, ok := fix.table.Lookup("s1"); !ok || node != secondAddr {
-		t.Errorf("Lookup(s1) = %q, %v; want %q, true", node, ok, secondAddr)
+	if events := fix.events.Snapshot(); len(events) != 2 {
+		t.Errorf("reroute events = %d, want 2 after repeated deterministic reroute", len(events))
 	}
 }
 
@@ -161,11 +161,13 @@ func TestRerouteStreamingAbortNoReroute(t *testing.T) {
 	second := &upstreamRecorder{}
 	secondSrv := httptest.NewServer(second)
 	t.Cleanup(secondSrv.Close)
+	addrs := []string{streamAddr, secondSrv.Listener.Addr().String()}
+	session := keyForNode(t, addrs, streamAddr)
 
-	fix := newRerouteFixture(t, []string{streamAddr, secondSrv.Listener.Addr().String()})
+	fix := newRerouteFixture(t, addrs)
 	gw := fix.server(t)
 
-	header := http.Header{"X-Session-ID": {"s1"}, "X-Request-Id": {"rid-stream"}}
+	header := http.Header{"X-Session-ID": {session}, "X-Request-Id": {"rid-stream"}}
 	resp := doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 before truncation", resp.StatusCode)
@@ -188,11 +190,13 @@ func TestRerouteEventWithoutRequestID(t *testing.T) {
 	second := &upstreamRecorder{}
 	secondSrv := httptest.NewServer(second)
 	t.Cleanup(secondSrv.Close)
+	addrs := []string{firstAddr, secondSrv.Listener.Addr().String()}
+	session := keyForNode(t, addrs, firstAddr)
 
-	fix := newRerouteFixture(t, []string{firstAddr, secondSrv.Listener.Addr().String()})
+	fix := newRerouteFixture(t, addrs)
 	gw := fix.server(t)
 
-	header := http.Header{"X-Session-ID": {"s1"}}
+	header := http.Header{"X-Session-ID": {session}}
 	doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, header)
 
 	events := fix.events.Snapshot()
@@ -210,11 +214,18 @@ func TestRerouteAtMostOncePerRequest(t *testing.T) {
 	third := &upstreamRecorder{}
 	thirdSrv := httptest.NewServer(third)
 	t.Cleanup(thirdSrv.Close)
+	addrs := []string{firstAddr, secondAddr, thirdSrv.Listener.Addr().String()}
 
-	fix := newRerouteFixture(t, []string{firstAddr, secondAddr, thirdSrv.Listener.Addr().String()})
+	// 选一个先落 firstAddr、排除 firstAddr 后落 secondAddr 的路由键，确保改路重试也失败。
+	session := pickKey(t, func(key string) bool {
+		return route.Pick(key, addrs) == firstAddr &&
+			route.Pick(key, []string{secondAddr, addrs[2]}) == secondAddr
+	})
+
+	fix := newRerouteFixture(t, addrs)
 	gw := fix.server(t)
 
-	header := http.Header{"X-Request-Id": {"rid-once"}}
+	header := http.Header{"X-Session-ID": {session}, "X-Request-Id": {"rid-once"}}
 	resp := doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", header)
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Errorf("status = %d, want 502", resp.StatusCode)
@@ -262,6 +273,7 @@ func newDirectRerouteRequest(t *testing.T, from, session, body string, marked bo
 		req.GetBody = nil
 	}
 	ctx := context.WithValue(req.Context(), ctxTargetKey, from)
+	ctx = context.WithValue(ctx, ctxRouteKey, routeKeyFor(req, session))
 	if session != "" {
 		ctx = context.WithValue(ctx, ctxSessionKey, session)
 	}
@@ -276,7 +288,7 @@ func TestRerouteNoCandidateKeepsFirstError(t *testing.T) {
 	base := &countingFailingTransport{err: sentinel}
 	events := drill.NewBuffer(16)
 	probes := probe.NewManager(config.Config{Upstreams: []string{"up-a:9000"}}, probe.Callbacks{})
-	tr := &rerouteTransport{base: base, events: events, probes: probes}
+	tr := &rerouteTransport{base: base, events: events, probes: probes, metrics: telemetry.NewMetrics(2)}
 
 	req := newDirectRerouteRequest(t, "up-a:9000", "s1", "", false)
 	if _, err := tr.RoundTrip(req); !errors.Is(err, sentinel) {
@@ -295,7 +307,7 @@ func TestRerouteNilGetBodyKeepsFirstError(t *testing.T) {
 	base := &countingFailingTransport{err: sentinel}
 	events := drill.NewBuffer(16)
 	probes := probe.NewManager(config.Config{Upstreams: []string{"up-a:9000", "up-b:9000"}}, probe.Callbacks{})
-	tr := &rerouteTransport{base: base, events: events, probes: probes}
+	tr := &rerouteTransport{base: base, events: events, probes: probes, metrics: telemetry.NewMetrics(2)}
 
 	req := newDirectRerouteRequest(t, "up-a:9000", "s1", "payload", false)
 	if req.GetBody != nil {
@@ -317,7 +329,7 @@ func TestRerouteMarkedRequestDoesNotRetry(t *testing.T) {
 	base := &countingFailingTransport{err: sentinel}
 	events := drill.NewBuffer(16)
 	probes := probe.NewManager(config.Config{Upstreams: []string{"up-a:9000", "up-b:9000"}}, probe.Callbacks{})
-	tr := &rerouteTransport{base: base, events: events, probes: probes}
+	tr := &rerouteTransport{base: base, events: events, probes: probes, metrics: telemetry.NewMetrics(2)}
 
 	req := newDirectRerouteRequest(t, "up-a:9000", "s1", "", true)
 	if _, err := tr.RoundTrip(req); !errors.Is(err, sentinel) {
@@ -336,12 +348,14 @@ func TestRerouteReplaysRequestBody(t *testing.T) {
 	second := &upstreamRecorder{}
 	secondSrv := httptest.NewServer(second)
 	t.Cleanup(secondSrv.Close)
+	addrs := []string{firstAddr, secondSrv.Listener.Addr().String()}
+	session := keyForNode(t, addrs, firstAddr)
 
-	fix := newRerouteFixture(t, []string{firstAddr, secondSrv.Listener.Addr().String()})
+	fix := newRerouteFixture(t, addrs)
 	gw := fix.server(t)
 
-	const body = `{"session_id":"s1","model":"m","input":"replay-me-replay-me-replay-me"}`
-	header := http.Header{"X-Session-ID": {"s1"}, "Content-Type": {"application/json"}}
+	body := fmt.Sprintf(`{"session_id":%q,"model":"m","input":"replay-me-replay-me-replay-me"}`, session)
+	header := http.Header{"X-Session-ID": {session}, "Content-Type": {"application/json"}}
 	resp := doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", body, header)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
@@ -353,5 +367,52 @@ func TestRerouteReplaysRequestBody(t *testing.T) {
 	}
 	if string(gotBody) != body {
 		t.Errorf("replayed body = %q, want %q", gotBody, body)
+	}
+}
+
+func TestRerouteMetricsRecordOK(t *testing.T) {
+	firstAddr := closedUpstreamAddr(t)
+	second := &upstreamRecorder{}
+	secondSrv := httptest.NewServer(second)
+	t.Cleanup(secondSrv.Close)
+	addrs := []string{firstAddr, secondSrv.Listener.Addr().String()}
+	session := keyForNode(t, addrs, firstAddr)
+
+	fix := newRerouteFixture(t, addrs)
+	gw := fix.server(t)
+
+	header := http.Header{"X-Session-ID": {session}}
+	if resp := doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", header); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	var buf strings.Builder
+	if err := fix.metrics.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	if want := `kferry_gateway_reroute_total{module="gateway",result="ok"} 1`; !strings.Contains(buf.String(), want) {
+		t.Errorf("metrics missing %q:\n%s", want, buf.String())
+	}
+}
+
+func TestRerouteMetricsRecordFailed(t *testing.T) {
+	sentinel := errors.New("first transport failure")
+	base := &countingFailingTransport{err: sentinel}
+	events := drill.NewBuffer(16)
+	probes := probe.NewManager(config.Config{Upstreams: []string{"up-a:9000", "up-b:9000"}}, probe.Callbacks{})
+	metrics := telemetry.NewMetrics(2)
+	tr := &rerouteTransport{base: base, events: events, probes: probes, metrics: metrics}
+
+	req := newDirectRerouteRequest(t, "up-a:9000", "s1", "", false)
+	if _, err := tr.RoundTrip(req); !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want reroute failure", err)
+	}
+
+	var buf strings.Builder
+	if err := metrics.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	if want := `kferry_gateway_reroute_total{module="gateway",result="failed"} 1`; !strings.Contains(buf.String(), want) {
+		t.Errorf("metrics missing %q:\n%s", want, buf.String())
 	}
 }

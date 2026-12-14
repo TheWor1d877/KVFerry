@@ -262,6 +262,7 @@ def _registered_connector(
                 kv_connector_extra_config={
                     "block_size": BLOCK_SIZE,
                     "layered_prefill_enabled": False,
+                    "model_identity": "Qwen/Qwen3-1.7B@r20261213",
                     **extra_overrides,
                 },
             ),
@@ -333,6 +334,7 @@ def test_register_without_cuda_keeps_sync_assembly(
                 kv_connector_extra_config={
                     "block_size": BLOCK_SIZE,
                     "layered_prefill_enabled": False,
+                    "model_identity": "Qwen/Qwen3-1.7B@r20261213",
                 },
             ),
             cache_config=SimpleNamespace(block_size=BLOCK_SIZE),

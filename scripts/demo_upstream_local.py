@@ -28,6 +28,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 MODEL = Path("/home/howardhe/models/Qwen2.5-0.5B-Instruct")
+MODEL_IDENTITY = "Qwen/Qwen3-1.7B@r20261213"
 PROMPT_TOKEN_IDS = [100 + (index % 200) for index in range(128)]
 
 sys.path.insert(0, str(REPO / "connector"))
@@ -232,15 +233,15 @@ def main() -> int:
     hub = _ASSEMBLY_HUB
     engine: DemoEngine | None = None
     lookup = DemoLookup()
-    extra_config: dict = {}
+    extra_config: dict = {"model_identity": MODEL_IDENTITY}
     if args.scenario != "miss":
         engine = DemoEngine(
             send_delay_s=0.0 if args.scenario == "hit" else args.send_delay
         )
         hub.bind_transfer(registrar=DemoRegistrar(engine), fetch=engine, lookup=lookup)
-        extra_config = {
-            "deadline_ms": 30000 if args.scenario == "hit" else args.deadline_ms
-        }
+        extra_config["deadline_ms"] = (
+            30000 if args.scenario == "hit" else args.deadline_ms
+        )
 
     llm = LLM(
         model=args.model,

@@ -7,9 +7,9 @@
 # 引擎，并支持回滚（down 删 PD、把 kvferry-replica 恢复为 1）。
 #
 # 本脚本只改运行期对象与 /tmp 产物，不做任何 rm -rf、不动仓库源码。存储复位端点
-# 的地址与端口都从集群内清单 / 本仓库清单读出，不硬编码猜测：端口取存储
-# DaemonSet 声明的 admin 端口（优先活对象 containerPort，退回解析本地清单
-# --admin-listen），主机取存储 Pod 的运行期 IP（hostNetwork，Pod IP 即节点 IP）。
+# 的端口从集群内清单 / 本仓库清单读出，不硬编码猜测：优先活对象 containerPort，
+# 退回解析本地清单 --admin-listen。管理端点只绑 Pod 回环（D316），复位经
+# kubectl port-forward 逐 Pod 调用，token 从 Secret kvferry-storage-auth 读出。
 #
 # 用法：bash scripts/pd_cluster.sh render|up|down|status
 #   render  渲染 PD overlay 到 /tmp/kvferry-pd.yaml 并自检关键键是否齐备；
@@ -81,37 +81,60 @@ storage_admin_port() {
   echo "$port"
 }
 
-# storage_admin_hosts 列全部存储 Pod 的运行期地址（hostNetwork，Pod IP 即节点 IP）：
-# local 与 remote 两组 DaemonSet 的 Pod 都要清，因 PD 两引擎按所在节点的 :9100 写。
-storage_admin_hosts() {
-  local app ip
+# storage_admin_pods 列全部存储 Pod 名：local 与 remote 两组 DaemonSet 的 Pod
+# 都要清，因 PD 两引擎按所在节点的 :9100 写。
+storage_admin_pods() {
+  local app pod
   for app in kvferry-storage-local kvferry-storage-remote; do
-    for ip in $(kubectl get pods -n "$NAMESPACE" -l "app=$app" \
-      -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' 2>/dev/null); do
-      [ -n "$ip" ] && echo "$ip"
+    for pod in $(kubectl get pods -n "$NAMESPACE" -l "app=$app" \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
+      [ -n "$pod" ] && echo "$pod"
     done
   done
 }
 
-# reset_storage 对每台存储 POST /admin/reset（无在飞写时清段回空态）。调用前单池
-# 已缩到 0；复位失败仅告警不中断，交主对话排查（脏块风险已在提示里说明）。
+# storage_admin_token 从 Secret 读管理端点 token（D316）；管理端点始终鉴权，
+# token 为空时复位必然 401，直接报错。
+storage_admin_token() {
+  local token
+  token="$(kubectl -n "$NAMESPACE" get secret kvferry-storage-auth \
+    -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  [ -n "$token" ] || die "Secret kvferry-storage-auth 缺 token，无法调用存储管理端点"
+  echo "$token"
+}
+
+# reset_storage 逐 Pod 经 port-forward 调 POST /admin/reset（D316）：管理端点只绑
+# Pod 回环，不能从节点地址直连。调用前单池已缩到 0；复位失败仅告警不中断，
+# 交主对话排查（脏块风险已在提示里说明）。
 reset_storage() {
-  local port hosts ip rc
+  local port pods pod token local_port pid i
   port="$(storage_admin_port)"
-  hosts="$(storage_admin_hosts)"
-  [ -n "$hosts" ] || die "未发现可复位的存储 Pod（real 层是否已拉起？）"
-  note "将清空存储：admin 端口 $port，目标 Pod IP："
-  echo "$hosts" | sed 's/^/  - /'
-  for ip in $hosts; do
-    note "  POST http://$ip:$port/admin/reset"
+  pods="$(storage_admin_pods)"
+  token="$(storage_admin_token)"
+  [ -n "$pods" ] || die "未发现可复位的存储 Pod（real 层是否已拉起？）"
+  local_port="${KVFERRY_STORAGE_ADMIN_LOCAL_PORT:-19102}"
+  note "将清空存储：admin 端口 $port，目标 Pod："
+  echo "$pods" | sed 's/^/  - /'
+  for pod in $pods; do
+    note "  POST http://127.0.0.1:$local_port/admin/reset（pod/$pod）"
+    kubectl -n "$NAMESPACE" port-forward "pod/$pod" "$local_port:$port" >/dev/null 2>&1 &
+    pid=$!
+    for i in $(seq 1 20); do
+      (echo >/dev/tcp/127.0.0.1/"$local_port") >/dev/null 2>&1 && break
+      sleep 0.5
+    done
     if command -v curl >/dev/null 2>&1; then
-      curl -fsS -X POST "http://$ip:$port/admin/reset" && echo || note "  警告：$ip 复位请求失败，检查存储 Pod 日志"
+      curl -fsS -X POST -H "Authorization: Bearer $token" \
+        "http://127.0.0.1:$local_port/admin/reset" && echo ||
+        note "  警告：$pod 复位请求失败，检查存储 Pod 日志"
     else
       kubectl run kvferry-pd-reset --rm -i --restart=Never -n "$NAMESPACE" \
         --image=vllm/vllm-openai:v0.34.0 --image-pull-policy=IfNotPresent -- \
-        python3 -c "import urllib.request;print(urllib.request.urlopen(urllib.request.Request('http://$ip:$port/admin/reset',method='POST')).read().decode())" \
-        || note "  警告：$ip 复位请求失败"
+        python3 -c "import urllib.request;print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:$local_port/admin/reset',method='POST',headers={'Authorization':'Bearer $token'})).read().decode())" \
+        || note "  警告：$pod 复位请求失败"
     fi
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
   done
 }
 

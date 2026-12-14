@@ -137,8 +137,12 @@ class GrpcGearReportTransport:
 
     DEFAULT_METHOD = "/kvferry.decision.v1.DecisionQuery/ReportGear"
 
-    def __init__(self, channel, method: str = DEFAULT_METHOD) -> None:
+    def __init__(self, channel, method: str = DEFAULT_METHOD, token: str = "") -> None:
         self._channel = channel
+        # 决策 RPC 鉴权（D315）：token 非空时每次调用附 Bearer metadata。
+        self._metadata = (
+            (("authorization", f"Bearer {token}"),) if token else ()
+        )
         self._stub = channel.unary_unary(
             method,
             request_serializer=serialize_report,
@@ -147,16 +151,21 @@ class GrpcGearReportTransport:
 
     def send(self, message: GearReportMessage) -> None:
         """经独立一元方法下发（D99、R70）。"""
-        self._stub(
-            decision_pb2.ReportGearRequest(
-                replica_id=message.replica_id,
-                gear_blocks=message.gear_blocks,
-                full_blocks=message.full_blocks,
-                changed=message.changed,
-                ts_ms=message.ts_ms,
-            ),
-            timeout=DEFAULT_DECISION_RPC_TIMEOUT_MS / 1000.0,
+        request = decision_pb2.ReportGearRequest(
+            replica_id=message.replica_id,
+            gear_blocks=message.gear_blocks,
+            full_blocks=message.full_blocks,
+            changed=message.changed,
+            ts_ms=message.ts_ms,
         )
+        if self._metadata:
+            self._stub(
+                request,
+                timeout=DEFAULT_DECISION_RPC_TIMEOUT_MS / 1000.0,
+                metadata=self._metadata,
+            )
+            return
+        self._stub(request, timeout=DEFAULT_DECISION_RPC_TIMEOUT_MS / 1000.0)
 
 
 class GearReporter:

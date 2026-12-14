@@ -60,6 +60,7 @@ _BASE_EXTRA = {
     "block_size": 4,
     "kv_spec_block_bytes": BLOCK_SPAN,
     "kv_spec_bytes_per_token": 16,
+    "model_identity": "Qwen/Qwen3-1.7B@r20261213",
 }
 
 
@@ -73,7 +74,10 @@ def _merged(extra: dict | None) -> dict:
 
 def _scheduler_connector(extra: dict | None = None) -> KVFerryConnector:
     return KVFerryConnector(
-        _vllm_config(_merged(extra)), KVConnectorRole.SCHEDULER, None
+        _vllm_config(_merged(extra)),
+        KVConnectorRole.SCHEDULER,
+        None,
+        hash_to_id=upstream._hash_to_text,
     )
 
 
@@ -97,6 +101,7 @@ def _worker_connector(
         KVConnectorRole.WORKER,
         None,
         put_client=put or FakePutClient(),
+        hash_to_id=upstream._hash_to_text,
     )
 
 

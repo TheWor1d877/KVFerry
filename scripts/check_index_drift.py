@@ -54,8 +54,13 @@ def diff_sets(storage_hashes, index_hashes) -> dict:
     }
 
 
-def fetch_storage_hashes(addr, timeout=5.0, fetch=_http_get_json, limit=DEFAULT_LIMIT):
-    """按 after 游标翻页拉全部块哈希，count 小于 limit 即到末页（D280）。"""
+def fetch_storage_hashes(
+    addr, timeout=5.0, fetch=_http_get_json, limit=DEFAULT_LIMIT, token=""
+):
+    """按 after 游标翻页拉全部块哈希，count 小于 limit 即到末页（D280）；token
+    非空时带 Bearer 头（D316）。"""
+    if token:
+        fetch = _bearer_fetch(token)
     base = _base_url(addr)
     hashes = []
     after = ""
@@ -130,13 +135,25 @@ def load_storage_addrs(storage, storage_list):
     return deduped
 
 
-def check_drift(storage_addrs, decision, timeout=5.0, node="", node_map=None, fetch=_http_get_json, decision_token=""):
-    """逐存储节点拉两侧哈希并汇总比对（D280）。"""
+def check_drift(
+    storage_addrs,
+    decision,
+    timeout=5.0,
+    node="",
+    node_map=None,
+    fetch=_http_get_json,
+    decision_token="",
+    storage_token="",
+):
+    """逐存储节点拉两侧哈希并汇总比对（D280）；两侧 token 非空时分别带 Bearer
+    头（D286、D316）。"""
     storage_hashes = []
     index_hashes = []
     for addr in storage_addrs:
         name = resolve_node(addr, node_map, node)
-        storage_hashes.extend(fetch_storage_hashes(addr, timeout, fetch))
+        storage_hashes.extend(
+            fetch_storage_hashes(addr, timeout, fetch, token=storage_token)
+        )
         index_hashes.extend(fetch_index_hashes(decision, name, timeout, fetch, decision_token))
     return diff_sets(storage_hashes, index_hashes)
 
@@ -154,6 +171,11 @@ def main(argv=None) -> int:
         default=os.environ.get("KVFERRY_DECISION_ADMIN_TOKEN", ""),
         help="决策管理端点 Bearer token，缺省读 KVFERRY_DECISION_ADMIN_TOKEN（D286）",
     )
+    parser.add_argument(
+        "--storage-token",
+        default=os.environ.get("KVFERRY_STORAGE_ADMIN_TOKEN", ""),
+        help="存储管理端点 Bearer token，缺省读 KVFERRY_STORAGE_ADMIN_TOKEN（D316）",
+    )
     args = parser.parse_args(argv)
 
     addrs = load_storage_addrs(args.storage, args.storage_list)
@@ -169,6 +191,7 @@ def main(argv=None) -> int:
             args.node,
             parse_node_map(args.node_map),
             decision_token=args.decision_token,
+            storage_token=args.storage_token,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"drift check failed: {exc}", file=sys.stderr)

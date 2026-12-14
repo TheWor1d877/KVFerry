@@ -287,7 +287,7 @@ class Scheduler:
             layer_aggregator if layer_aggregator is not None else LayerAggregator()
         )
         self._layer_registered: dict[str, int] = {}
-        # 调度步末发送钩子（M3/R130）：发送回调只登记待发批次，tick 的所有
+        # 调度步末发送钩子（R130）：发送回调只登记待发批次，tick 的所有
         # 出口在 finally 里调用一次，把同一 tick 内多请求的批次按层交错发出。
         self._flush_sends = flush_sends
         # 段级准入预留与完成账（D265、D266）：只登记取回段，同请求覆盖不叠加；
@@ -485,7 +485,7 @@ class Scheduler:
         攒到队列取空、额度/槽不足、请求切换或遇到撤读/重试动作时才一次交给
         发送回调。遇到撤读动作先把已攒批 flush 再撤读，避免批内块只迁了
         在飞态却没发出。发送回调只登记批次；tick 的所有出口在 finally 里
-        调用一次 flush_sends 钩子（M3/R130），同一 tick 内多请求按层交错。
+        调用一次 flush_sends 钩子（R130），同一 tick 内多请求按层交错。
         """
         self._flip_ahead()
         batch: list[ScheduledBlock] = []

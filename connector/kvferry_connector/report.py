@@ -116,7 +116,12 @@ class GrpcReportClient(ReportClient):
         self,
         channel: grpc.Channel,
         timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
+        token: str = "",
     ) -> None:
+        # 决策 RPC 鉴权（D315）：token 非空时每次调用附 Bearer metadata。
+        self._metadata = (
+            (("authorization", f"Bearer {token}"),) if token else ()
+        )
         self._stub = channel.unary_unary(
             "/kvferry.decision.v1.DecisionQuery/ReportCompletion",
             request_serializer=decision_pb2.ReportCompletionRequest.SerializeToString,
@@ -127,4 +132,6 @@ class GrpcReportClient(ReportClient):
     def _grpc_call(
         self, request: decision_pb2.ReportCompletionRequest, timeout: float
     ) -> decision_pb2.ReportCompletionResponse:
+        if self._metadata:
+            return self._stub(request, timeout=timeout, metadata=self._metadata)
         return self._stub(request, timeout=timeout)

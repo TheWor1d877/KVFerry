@@ -14,10 +14,19 @@ logger = logging.getLogger(__name__)
 FRAME_HEADER_SIZE = 88
 # 魔数取 ASCII "KVF1"，大端序写入头前四字节。
 MAGIC = 0x4B564631
-# 帧类型取值，头里 frame_type 只取这三值。
+# 帧类型取值，88 字节头里 frame_type 只取请求、数据、确认三值。
 FRAME_REQUEST = 1
 FRAME_DATA = 2
 FRAME_ACK = 3
+# FrameAuth 是连接建立后的鉴权帧类型（D316）：独立 8 字节头与魔数，不复用
+# 88 字节数据帧头。
+FRAME_AUTH = 4
+# 鉴权帧魔数取 ASCII "KVFA"。
+AUTH_MAGIC = 0x4B564641
+# 鉴权帧定长头：魔数 4、类型 1、保留 1、token 长度 2。
+AUTH_HEADER_SIZE = 8
+# token 长度上限，与 Go 侧 AuthTokenMax 一致。
+AUTH_TOKEN_MAX = 4096
 # 确认帧结果取值，请求帧与数据帧固定 RESULT_NA。
 RESULT_NA = 0
 RESULT_OK = 1
@@ -29,6 +38,8 @@ _FRAME_TYPES = (FRAME_REQUEST, FRAME_DATA, FRAME_ACK)
 # > 大端：magic I、type B、result B、reserved H、block_id 64s、
 # segment_offset q、length I、crc32c I，共 88 字节。
 _HEADER = struct.Struct(">IBBH64sqiI")
+# > 大端：magic I、type B、reserved B、token 长度 H，共 8 字节。
+_AUTH_HEADER = struct.Struct(">IBBH")
 
 
 class FrameError(Exception):
@@ -193,6 +204,22 @@ def _parse_header(buf: bytes) -> tuple[int, int, str, int, int, int]:
     if frame_type not in _FRAME_TYPES:
         raise UnknownFrameTypeError(f"unknown frame type {frame_type}")
     return frame_type, result, _decode_block_id(raw_id), segment_offset, length, crc
+
+
+def encode_auth(token: str) -> bytes:
+    """把 token 编码为鉴权帧（D316）：8 字节头、token 字节与 token 的 CRC32C。
+
+    token 为空或超过上限拒绝；字节布局与 Go 侧 transfer.EncodeAuth 一致。
+    """
+    if not token:
+        raise FrameError("auth token is empty")
+    raw = token.encode("utf-8")
+    if len(raw) > AUTH_TOKEN_MAX:
+        raise FrameTooLargeError(
+            f"auth token {len(raw)} bytes exceeds {AUTH_TOKEN_MAX}"
+        )
+    head = _AUTH_HEADER.pack(AUTH_MAGIC, FRAME_AUTH, 0, len(raw))
+    return head + raw + struct.pack(">I", crc32c(raw))
 
 
 def encode(frame: Frame) -> bytes:

@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
 	"github.com/TheWor1d877/KVFerry/storage/internal/audit"
@@ -37,6 +38,13 @@ import (
 // reasonSinkDemoted 是下沉成功后同主机段回收的原因取值（D50）。
 const reasonSinkDemoted = "sink_demoted"
 
+// envStorageDecisionToken 是存储上报决策服务的 Bearer token 环境变量（D316），
+// 由 Secret 注入，不进 ConfigMap。
+const envStorageDecisionToken = "KVFERRY_STORAGE_DECISION_TOKEN"
+
+// defaultAdminListen 是管理端点缺省监听地址（D316）：只绑回环，端口 9102。
+const defaultAdminListen = "127.0.0.1:9102"
+
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
 var version = "dev"
 
@@ -55,7 +63,7 @@ func run(args []string) int {
 		overrides = append(overrides, value)
 		return nil
 	})
-	fs.StringVar(&adminListen, "admin-listen", "", "管理端点监听地址（空 = 不启用；bench 装置的存储层复位经此端点）")
+	fs.StringVar(&adminListen, "admin-listen", defaultAdminListen, "管理端点监听地址，主机部分必须是回环地址（缺省 127.0.0.1:9102；空 = 不启用）")
 	fs.StringVar(&metricsListen, "metrics-listen", "", "指标端点监听地址（空 = 不启用；Prometheus 抓取 /metrics）")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -68,6 +76,12 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "--spec-file is required")
 		return 1
 	}
+	if adminListen != "" {
+		if err := validateAdminListen(adminListen); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
 
 	cfg, entries, err := config.Load(configPath, overrides)
 	if err != nil {
@@ -78,6 +92,11 @@ func run(args []string) int {
 	log := telemetry.New()
 
 	verifier := server.NewTokenVerifier(cfg.AuthTokens)
+	decisionToken := strings.TrimSpace(os.Getenv(envStorageDecisionToken))
+	if decisionToken == "" {
+		fmt.Fprintln(os.Stderr, envStorageDecisionToken+" is required")
+		return 1
+	}
 
 	// 数据通道路径装配（D60、D121）：启动最早期调用路径选择；rdma 在此建立 verbs
 	// 通道并注册暂存内存区，装配器缺失、verbs 不可用或注册失败都报错退出，
@@ -166,6 +185,7 @@ func run(args []string) int {
 	decisionConn, err := grpc.NewClient(
 		cfg.DecisionEndpoint,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(bearerClientInterceptor(decisionToken)),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff: backoff.Config{
 				BaseDelay:  500 * time.Millisecond,
@@ -399,8 +419,9 @@ func run(args []string) int {
 		}
 	}
 
-	// 事件流客户端（D41、D47）：断线续传与重连补传，决策不可达时循环重试不阻塞服务（D51）。
-	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{})
+	// 事件流客户端（D41、D47、D315）：断线续传与重连补传，决策不可达时循环
+	// 重试不阻塞服务（D51）；流式调用与一元调用同源携带决策 RPC token。
+	stream := event.NewStream(cfg.NodeID, buf, reporterClient, log, event.StreamOptions{Token: decisionToken})
 	streamCtx, cancelStream := context.WithCancel(context.Background())
 	defer cancelStream()
 	go stream.Run(streamCtx)
@@ -478,6 +499,8 @@ func run(args []string) int {
 		sender.SetLimiter(transfer.NewLimiter(cfg.RateLimitMbps, 0))
 	}
 	chanSrv := transfer.New(transferMaxBytes, sender, log)
+	// 数据通道鉴权（D316）：auth_required 开启时连接首个帧必须是鉴权帧。
+	chanSrv.SetAuth(cfg.AuthRequired, verifier)
 	defer chanSrv.Close()
 	// rdma 路径把被动方地址交换入口注入数据通道（D184）：连接首 4 字节命中
 	// 交换魔数时由 ServeExchange 接替 88 字节帧读取。
@@ -504,8 +527,9 @@ func run(args []string) int {
 		Path:   string(channel.Path()),
 	})
 
-	// 管理端点装配（D276）：-admin-listen 非空时起 HTTP 服务，提供块列表、
-	// 单块释放、统计、逐块校验与复位；缺省不启用，不改变既有部署面。
+	// 管理端点装配（D276、D316）：-admin-listen 缺省 127.0.0.1:9102，起 HTTP
+	// 服务提供块列表、单块释放、统计、逐块校验与复位；端点始终要求 Bearer
+	// token，且监听地址按回环校验。
 	if adminListen != "" {
 		adminLis, err := net.Listen("tcp", adminListen)
 		if err != nil {
@@ -514,7 +538,6 @@ func run(args []string) int {
 		}
 		go func() {
 			migration := adminOptions{
-				authRequired:      cfg.AuthRequired,
 				verifier:          verifier,
 				configEntries:     entries,
 				role:              cfg.Role,
@@ -627,6 +650,7 @@ func run(args []string) int {
 	gsrv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(server.MaxRecvMsgSize(int64(cfg.RPCMaxMessageMB))),
 		grpc.UnaryInterceptor(server.UnaryAuthInterceptorWithLog(cfg.AuthRequired, verifier, cfg.NodeID, log)),
+		grpc.StreamInterceptor(server.StreamAuthInterceptorWithLog(cfg.AuthRequired, verifier, cfg.NodeID, log)),
 		tlsOption,
 	)
 	var localRemote, entryRemote *remote.Client
@@ -674,6 +698,32 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// validateAdminListen 校验管理端点只绑回环地址（D316）：主机部分必须显式写出
+// 且为 loopback，不接受空主机（会绑全部网卡）或非回环地址。
+func validateAdminListen(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("admin-listen %q: %w", addr, err)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("admin-listen %q must bind a loopback address", addr)
+	}
+	return nil
+}
+
+// bearerClientInterceptor 给发往决策服务的 gRPC 请求附加 authorization metadata
+// （D316）。
+func bearerClientInterceptor(token string) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+		return invoker(ctx, method, req, reply, conn, opts...)
+	}
 }
 
 // blockTTLSweepInterval 返回块 TTL 扫描周期（D278）：取 ttl/4 与 60s 的较小值，

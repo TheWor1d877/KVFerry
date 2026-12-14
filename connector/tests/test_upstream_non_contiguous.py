@@ -1,4 +1,4 @@
-"""非连续命中：位图、驻留段与块映射（M1/M2）。
+"""非连续命中：位图、驻留段与块映射。
 
 用真实 ``KVFerryConnector``（SCHEDULER 角色）与真实 vLLM ``Request``，覆盖
 段 token 求和、只映射驻留块、位图版本同源、决策响应带空洞、留尾与查询失败
@@ -122,6 +122,7 @@ def _make_connector(
             "deadline_ms": 1000,
             "block_size": BLOCK_SIZE,
             "layered_prefill_enabled": layered,
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
         },
     )
     return KVFerryConnector(
@@ -135,6 +136,7 @@ def _make_connector(
         decision=decision,
         clock=clock,
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 

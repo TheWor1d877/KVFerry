@@ -87,7 +87,10 @@ type Config struct {
 	// MinAck 是入口写判定成功所需的最少确认副本数（D281），缺省 1。
 	MinAck int
 	// RemoteToken 是节点互调携带的 Bearer token（D283），空串不附 metadata。
+	// RemoteTokenFile 是 Secret 挂载的 token 文件路径（D316）；配置文件只写路径，
+	// token 原文不进 ConfigMap。
 	RemoteToken     string
+	RemoteTokenFile string
 	RPCMaxMessageMB int
 	AuditIntervalS  int
 	AuditSamplePct  int
@@ -153,7 +156,8 @@ type Config struct {
 	// 两项同配或全空；全空时回退到服务端证书，需其含 ClientAuth EKU。
 	TLSClientCertFile string
 	TLSClientKeyFile  string
-	// AuthRequired 为 true 时 gRPC 与管理面校验 Bearer token（D283），缺省 false。
+	// AuthRequired 为 true 时 gRPC 与数据通道校验 Bearer token（D283、D316），
+	// 缺省 true；管理面不随本开关，始终校验。
 	AuthRequired bool
 	// AuthTokens 是静态 Bearer token 白名单（D283），内联列表与文件合并后的结果。
 	AuthTokens []string
@@ -187,8 +191,11 @@ type fileConfig struct {
 	ReplicationFactor *int `yaml:"replication_factor"`
 	// 空值表示未配置，缺省值由 defaults 补 1；入口写最少确认数（D281）。
 	MinAck *int `yaml:"min_ack"`
-	// 空串表示未配置；节点互调 token（D283）。
-	RemoteToken         string `yaml:"remote_token"`
+	// 空串表示未配置；节点互调 token（D283）。生产部署走 remote_token_file，
+	// 两项同配按配置错误拒绝（D316）。
+	RemoteToken string `yaml:"remote_token"`
+	// 空串表示未配置；Secret 挂载的节点互调 token 文件路径（D316）。
+	RemoteTokenFile     string `yaml:"remote_token_file"`
 	RPCMaxMessageMB     *int   `yaml:"rpc_max_message_mb"`
 	AuditIntervalS      *int   `yaml:"audit_interval_s"`
 	AuditSamplePct      *int   `yaml:"audit_sample_pct"`
@@ -295,7 +302,9 @@ func defaults() Config {
 		ProbeIntervalS:        DefaultProbeIntervalS,
 		ProbeFailThreshold:    DefaultProbeFailThreshold,
 		ProbeSuccessThreshold: DefaultProbeSuccessThreshold,
-		AuthTokens:            []string{},
+		// 鉴权默认收紧（D316）：未显式关闭时 gRPC 与数据通道都要求 Bearer token。
+		AuthRequired: true,
+		AuthTokens:   []string{},
 	}
 }
 
@@ -382,6 +391,17 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	}
 	if fc.RemoteToken != "" {
 		cfg.RemoteToken = fc.RemoteToken
+	}
+	cfg.RemoteTokenFile = fc.RemoteTokenFile
+	if cfg.RemoteTokenFile != "" {
+		if cfg.RemoteToken != "" {
+			return Config{}, nil, fmt.Errorf("remote_token and remote_token_file must not both be set")
+		}
+		token, err := loadSecretToken(cfg.RemoteTokenFile)
+		if err != nil {
+			return Config{}, nil, err
+		}
+		cfg.RemoteToken = token
 	}
 	if fc.RPCMaxMessageMB != nil {
 		cfg.RPCMaxMessageMB = *fc.RPCMaxMessageMB
@@ -482,8 +502,9 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	if cfg.AuthTokensFile != "" {
 		fileTokens, err := loadTokenFile(cfg.AuthTokensFile)
 		if err != nil {
-			// 部署清单把可选 Secret 挂到固定路径（D283）：Secret 缺失时
-			// auth_required=false 按空白名单继续启动，开启校验时仍报错。
+			// 部署清单把 Secret 挂到固定路径（D283、D316）：显式关闭
+			// auth_required 时允许文件缺失按空白名单继续启动，缺省开启校验
+			// 时缺失即报错。
 			if errors.Is(err, os.ErrNotExist) && !cfg.AuthRequired {
 				fileTokens = nil
 			} else {
@@ -660,7 +681,7 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 
 // overrideKeys 是 --set 覆盖白名单的全集，键名与 YAML 键一致，按字母序排列；
 // auth_tokens、auth_tokens_file 与 remote_token 经配置文件与 Secret 管理，
-// 不在覆盖范围。未知键报错按本清单列出全部可用键。
+// remote_token_file 不在覆盖范围。未知键报错按本清单列出全部可用键。
 var overrideKeys = []string{
 	"audit_interval_s", "audit_max_mbps", "audit_sample_pct", "auth_required",
 	"block_ttl_s", "capacity_bytes", "decision_endpoint", "direct_read_enabled",
@@ -996,6 +1017,19 @@ func memberIsSelf(cfg Config, member string) bool {
 	}
 	listenHost, _, err := net.SplitHostPort(cfg.Listen)
 	return err == nil && listenHost != "" && host == listenHost
+}
+
+// loadSecretToken 读取单 token 文件（D316），去掉首尾空白，空内容报错。
+func loadSecretToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read remote_token_file: %w", err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", fmt.Errorf("remote_token_file is empty: %s", path)
+	}
+	return token, nil
 }
 
 // loadTokenFile 读取 token 列表文件（D283），空 token 报错。

@@ -1,4 +1,4 @@
-# 决策服务 PD 口径 patch：注入 -admin-listen :9201 与表库 hostPath 挂载
+# 决策服务 PD 口径 patch：保留 -admin-listen :9201 与表库 hostPath 挂载
 # （与 real 层 decision-patch 同形，命名空间换 kvferry-pd）。
 apiVersion: apps/v1
 kind: Deployment

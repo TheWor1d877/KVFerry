@@ -11,11 +11,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
 	"github.com/TheWor1d877/KVFerry/decision/internal/index"
+	"github.com/TheWor1d877/KVFerry/decision/internal/telemetry"
 	"github.com/TheWor1d877/KVFerry/storage/api"
 )
 
@@ -172,6 +174,30 @@ func (f *fakePins) Pending() []*api.PinChange {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]*api.PinChange(nil), f.pends...)
+}
+
+// logRecorder 捕获决策侧日志消息，用于断言空闲节点恢复打点（D257、D320）。
+type logRecorder struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (l *logRecorder) hook(_, msg string, _ telemetry.Fields, _ []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.msgs = append(l.msgs, msg)
+}
+
+func (l *logRecorder) count(msg string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, got := range l.msgs {
+		if got == msg {
+			n++
+		}
+	}
+	return n
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -541,5 +567,144 @@ func TestHeartbeatFullRereportOnGap(t *testing.T) {
 	}
 	if err := stream.CloseSend(); err != nil {
 		t.Fatalf("close send: %v", err)
+	}
+}
+
+// TestIdleStreamMetadataBindsNodeOnDisconnect 覆盖空闲事件流按 metadata 绑定节点
+// （D320）：不发任何事件，连接建立即绑定，关闭发送端后节点进疑似。
+func TestIdleStreamMetadataBindsNodeOnDisconnect(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"})
+	clk := &reporterClock{cur: time.Unix(0, 0)}
+	tracker := health.NewTrackerWithClock(30*time.Second, 30*time.Second, clk.Now)
+	client, _ := startReporter(t, rb, WithHealth(tracker))
+	base, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx := metadata.AppendToOutgoingContext(base, "x-kvferry-node-id", "node-1")
+
+	stream, err := client.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	// 空闲流：不发事件，直接关闭发送端。
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("close send: %v", err)
+	}
+	waitFor(t, "suspect after idle stream break", func() bool { return tracker.State("node-1") == health.StateSuspect })
+}
+
+// TestWhitespaceMetadataFallsBackToFirstEvent 覆盖纯空白 metadata 按缺失处理（D320）：
+// trim 后为空回退首条事件绑定，事件不被静默丢弃并照常回确认。
+func TestWhitespaceMetadataFallsBackToFirstEvent(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"})
+	ap := index.NewApplier(ix)
+	client, _ := startReporter(t, rb, WithIndex(ix), WithApplier(ap))
+	base, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx := metadata.AppendToOutgoingContext(base, "x-kvferry-node-id", "   ")
+
+	stream, err := client.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if err := stream.Send(&api.StorageEvent{Kind: index.KindRegister, NodeId: "node-1", Seq: 1, BlockKey: testBlockKey("hash-a"), BlockHash: testHash("hash-a"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+		t.Fatalf("send event: %v", err)
+	}
+	ack, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("recv ack (whitespace metadata must fall back to first event): %v", err)
+	}
+	if ack.GetLastConfirmedSeq() != 1 {
+		t.Fatalf("ack = %d, want 1", ack.GetLastConfirmedSeq())
+	}
+	if _, ok := ix.Lookup("node-1", testKey("hash-a")); !ok {
+		t.Fatal("event must be applied after whitespace metadata fallback")
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("close send: %v", err)
+	}
+}
+
+// TestIdleStreamHeartbeatEmitsRecoveredLog 覆盖空闲流断开后心跳驱动恢复并出
+// `node recovered` 日志（D257、D320）：心跳在 Reconnected 之后做一次状态求值，
+// 滞回期满的节点不再依赖事件流事件触发惰性迁移。
+func TestIdleStreamHeartbeatEmitsRecoveredLog(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"})
+	clk := &reporterClock{cur: time.Unix(0, 0)}
+	rec := &logRecorder{}
+	tracker := health.NewTrackerWithClock(30*time.Second, 30*time.Second, clk.Now, telemetry.NewWithHook(rec.hook))
+	client, _ := startReporter(t, rb, WithHealth(tracker))
+	base, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx := metadata.AppendToOutgoingContext(base, "x-kvferry-node-id", "node-1")
+
+	stream, err := client.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("close send: %v", err)
+	}
+	waitFor(t, "suspect after idle stream break", func() bool { return tracker.State("node-1") == health.StateSuspect })
+
+	// 心跳驱动迁滞回；滞回周期满后下一次心跳做状态求值，迁正常并打 recovered。
+	clk.Advance(30 * time.Second)
+	if _, err := client.Heartbeat(ctx, &api.HeartbeatRequest{NodeId: "node-1", ShardIndex: 0, ShardTotal: 1}); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if got := tracker.State("node-1"); got != health.StateHysteresis {
+		t.Fatalf("state after heartbeat = %s, want hysteresis", got)
+	}
+	clk.Advance(30 * time.Second)
+	if _, err := client.Heartbeat(ctx, &api.HeartbeatRequest{NodeId: "node-1", ShardIndex: 0, ShardTotal: 1}); err != nil {
+		t.Fatalf("heartbeat after hysteresis: %v", err)
+	}
+	// 先断言日志再看状态：State 自身也会触发惰性求值，先读状态就不能证明日志来自心跳。
+	if got := rec.count("node recovered"); got != 1 {
+		t.Fatalf("node recovered logs = %d, want 1", got)
+	}
+	if got := tracker.State("node-1"); got != health.StateNormal {
+		t.Fatalf("state after hysteresis = %s, want normal", got)
+	}
+}
+
+// TestRereportFromConfiguredNodeAfterWindowClosed 覆盖窗口关闭后名单内节点启动
+// 重报按单节点重报接纳、索引整体替换，名单外节点仍拒绝（D320、D49）。
+func TestRereportFromConfiguredNodeAfterWindowClosed(t *testing.T) {
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"})
+	client, _ := startReporter(t, rb)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 空清单收齐关窗，登记为空。
+	if _, err := client.ReportManifest(ctx, shardReq("node-1", 0, 1)); err != nil {
+		t.Fatalf("close window: %v", err)
+	}
+	if rb.Open() {
+		t.Fatal("window must be closed")
+	}
+
+	// 名单内节点启动重报：不经心跳 Enqueue，直接逐片上报。
+	if _, err := client.ReportManifest(ctx, shardReq("node-1", 0, 2, entry("hash-a", 71, 64))); err != nil {
+		t.Fatalf("configured node rereport shard 0: %v", err)
+	}
+	if _, err := client.ReportManifest(ctx, shardReq("node-1", 1, 2, entry("hash-b", 298, 64))); err != nil {
+		t.Fatalf("configured node rereport shard 1: %v", err)
+	}
+	for _, hash := range []string{"hash-a", "hash-b"} {
+		if _, ok := ix.Lookup("node-1", testKey(hash)); !ok {
+			t.Fatalf("%s missing after startup rereport", hash)
+		}
+	}
+	if rb.Open() {
+		t.Fatal("window must stay closed after single-node rereport")
+	}
+
+	// 名单外节点仍拒绝，不放宽为任意节点。
+	if _, err := client.ReportManifest(ctx, shardReq("node-x", 0, 1)); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unregistered node rereport err = %v, want InvalidArgument", err)
 	}
 }

@@ -17,6 +17,11 @@ RATE_MBPS="${KVFERRY_DEMO_RATE:-20}"
 TRANSFER_PATH="${KVFERRY_DEMO_TRANSFER_PATH:-tcp}"
 PIDS_FILE="$RES_DIR/run.pids"
 
+# 本地装置档：显式关闭存储数据面鉴权，不放宽生产默认（生产缺省 auth_required
+# true）。本装置不启动决策服务，仍按部署口径导出 storage 出站决策事件流的
+# token，便于同一脚本在带决策服务时直接复用。
+export KVFERRY_STORAGE_DECISION_TOKEN="${KVFERRY_STORAGE_DECISION_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')}"
+
 log() { echo "[demo_double] $*"; }
 die() { echo "[demo_double] $*" >&2; exit 1; }
 
@@ -109,6 +114,8 @@ transfer_path: $TRANSFER_PATH
 rate_limit_mbps: $RATE_MBPS
 heartbeat_interval_s: 30
 read_cache_bytes: $READ_CACHE_BYTES
+# 本地装置档：关闭鉴权，见脚本头注释。
+auth_required: false
 EOF
 
 cat > "$RES_DIR/config-b.yaml" <<EOF
@@ -125,13 +132,17 @@ transfer_path: $TRANSFER_PATH
 rate_limit_mbps: 0
 heartbeat_interval_s: 30
 read_cache_bytes: $READ_CACHE_BYTES
+# 本地装置档：关闭鉴权，见脚本头注释。
+auth_required: false
 EOF
 
 log "起实例 A：node-a gRPC 127.0.0.1:$GRPC_A 数据通道 127.0.0.1:$TX_A 限速 ${RATE_MBPS}Mbps"
-"$RES_DIR/bins/kvferry-storage" --config "$RES_DIR/config-a.yaml" --spec-file "$RES_DIR/spec-a.json" > "$RES_DIR/storage-a.log" 2>&1 &
+"$RES_DIR/bins/kvferry-storage" --config "$RES_DIR/config-a.yaml" --spec-file "$RES_DIR/spec-a.json" \
+  --admin-listen 127.0.0.1:0 > "$RES_DIR/storage-a.log" 2>&1 &
 PID_A=$!
 log "起实例 B：node-b gRPC 127.0.0.1:$GRPC_B 数据通道 127.0.0.1:$TX_B 不限速"
-"$RES_DIR/bins/kvferry-storage" --config "$RES_DIR/config-b.yaml" --spec-file "$RES_DIR/spec-b.json" > "$RES_DIR/storage-b.log" 2>&1 &
+"$RES_DIR/bins/kvferry-storage" --config "$RES_DIR/config-b.yaml" --spec-file "$RES_DIR/spec-b.json" \
+  --admin-listen 127.0.0.1:0 > "$RES_DIR/storage-b.log" 2>&1 &
 PID_B=$!
 printf '%s\n%s\n' "$PID_A" "$PID_B" > "$PIDS_FILE"
 
@@ -155,6 +166,7 @@ log "跑双实例集成用例（pytest）"
 (
   cd "$REPO_ROOT"
   KVFERRY_DEMO_REUSE=1 \
+  KVFERRY_DEMO_AUTH_REQUIRED=0 \
   KVFERRY_DEMO_RECORDS="$RES_DIR/records.json" \
   KVFERRY_DEMO_RATE="$RATE_MBPS" \
   KVFERRY_DEMO_TRANSFER_PATH="$TRANSFER_PATH" \

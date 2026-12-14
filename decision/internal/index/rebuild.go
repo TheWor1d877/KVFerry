@@ -34,6 +34,7 @@ type Rebuild struct {
 	mu             sync.Mutex
 	ix             *Index
 	nodes          map[string]*nodeShards
+	members        map[string]struct{}
 	open           bool
 	windowNodes    int
 	windowShards   int64
@@ -71,6 +72,7 @@ func StartRebuild(ix *Index, nodes []string, logs ...*telemetry.Logger) *Rebuild
 	rb := &Rebuild{
 		ix:          ix,
 		nodes:       make(map[string]*nodeShards, len(nodes)),
+		members:     make(map[string]struct{}, len(nodes)),
 		open:        true,
 		windowNodes: len(nodes),
 		started:     time.Now(),
@@ -78,6 +80,7 @@ func StartRebuild(ix *Index, nodes []string, logs ...*telemetry.Logger) *Rebuild
 	}
 	for _, node := range nodes {
 		rb.nodes[node] = &nodeShards{shards: make(map[int64]map[Key]Record), fromWindow: true}
+		rb.members[node] = struct{}{}
 	}
 	log.Info("rebuild started", telemetry.Fields{
 		NodeID: "decision",
@@ -90,14 +93,24 @@ func StartRebuild(ix *Index, nodes []string, logs ...*telemetry.Logger) *Rebuild
 
 // Shard 接收某节点某片（D49）：片数据按片暂存，节点全部片收齐后整体替换该节点登记；
 // 全部登记节点的最后一片处理完才关闭重建窗口，部分节点先就绪不提前开闸（R32）。
-// 分片接收打点记录 node_id、分片序号、条目数与耗时；最后一片关窗时打重建完成打点。
+// 窗口关闭后，启动配置名单内的节点再次上报按单节点重报接纳，逐片收齐替换登记，
+// 窗口保持关闭；窗口开着或名单外节点按未登记节点拒绝（D320）。分片接收打点记录
+// node_id、分片序号、条目数与耗时；最后一片关窗时打重建完成打点。
 func (rb *Rebuild) Shard(node string, shardIndex, shardTotal int64, records map[Key]Record) error {
 	received := time.Now()
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
-	ns, ok := rb.nodes[node]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrUnknownNode, node)
+	ns, active := rb.nodes[node]
+	if !active {
+		// 窗口关闭后名单内节点启动重报按单节点重报接纳（D320、D49）：等价 Enqueue
+		// 纳入接收集合，逐片收齐替换登记，窗口保持关闭；窗口开着或名单外节点仍拒绝。
+		if rb.open {
+			return fmt.Errorf("%w: %s", ErrUnknownNode, node)
+		}
+		if _, member := rb.members[node]; !member {
+			return fmt.Errorf("%w: %s", ErrUnknownNode, node)
+		}
+		ns = &nodeShards{shards: make(map[int64]map[Key]Record)}
 	}
 	if shardIndex < 0 || shardIndex >= shardTotal {
 		return fmt.Errorf("%w: node %s index %d of %d", ErrBadShardIndex, node, shardIndex, shardTotal)
@@ -106,6 +119,9 @@ func (rb *Rebuild) Shard(node string, shardIndex, shardTotal int64, records map[
 		ns.total = shardTotal
 	} else if ns.total != shardTotal {
 		return fmt.Errorf("%w: node %s want %d got %d", ErrShardTotal, node, ns.total, shardTotal)
+	}
+	if !active {
+		rb.nodes[node] = ns
 	}
 	ns.shards[shardIndex] = records
 	ns.entries += int64(len(records))

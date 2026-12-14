@@ -26,14 +26,23 @@ capacity_bytes: 1073741824
 engine_endpoint: "localhost:9300"
 `
 
-// fullRequired 是合法本地角色配置：用入口地址下沉与回源，不建环（D281）。
-const fullRequired = baseRequired + `
+// fullRequiredNoAuth 是合法本地角色配置：用入口地址下沉与回源，不建环（D281），
+// 不写鉴权键，供鉴权默认值与 token 装配用例自行追加。
+const fullRequiredNoAuth = baseRequired + `
 role: local
 remote_entry:
   - "127.0.0.1:9100"
 `
 
-// remoteRequired 是合法远端角色配置：members 含本机，副本数与最少确认数在范围内。
+// fullRequired 在本地角色配置上带一条静态 token：鉴权缺省开启（D316），
+// 不关心鉴权的用例用它作为合法配置。
+const fullRequired = fullRequiredNoAuth + `
+auth_tokens:
+  - test-token
+`
+
+// remoteRequired 是合法远端角色配置：members 含本机，副本数与最少确认数在
+// 范围内，带一条静态 token 满足缺省鉴权。
 const remoteRequired = baseRequired + `
 role: remote
 members:
@@ -41,6 +50,8 @@ members:
   - "node-2:9100"
 replication_factor: 2
 min_ack: 1
+auth_tokens:
+  - test-token
 `
 
 func TestDefaults(t *testing.T) {
@@ -649,11 +660,11 @@ func TestSecurityDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.AuthRequired {
-		t.Error("auth_required default = true, want false")
+	if !cfg.AuthRequired {
+		t.Error("auth_required default = false, want true")
 	}
-	if len(cfg.AuthTokens) != 0 {
-		t.Errorf("auth_tokens default = %v, want empty", cfg.AuthTokens)
+	if len(cfg.AuthTokens) != 1 || cfg.AuthTokens[0] != "test-token" {
+		t.Errorf("auth_tokens = %v, want [test-token]", cfg.AuthTokens)
 	}
 	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" || cfg.TLSCAFile != "" {
 		t.Errorf("tls defaults = %q %q %q, want empty", cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSCAFile)
@@ -728,7 +739,7 @@ func TestAuthTokensInlineAndFile(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte("- file-token\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	cfg, _, err := Load(writeConfig(t, fullRequired+`
+	cfg, _, err := Load(writeConfig(t, fullRequiredNoAuth+`
 auth_required: true
 auth_tokens:
   - inline-token
@@ -756,7 +767,7 @@ func TestAuthTokensDuplicateAcrossInlineAndFile(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte("- dup-token\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	_, _, err := Load(writeConfig(t, fullRequired+`
+	_, _, err := Load(writeConfig(t, fullRequiredNoAuth+`
 auth_tokens:
   - dup-token
 auth_tokens_file: `+tokenFile+"\n"), nil)
@@ -769,13 +780,13 @@ auth_tokens_file: `+tokenFile+"\n"), nil)
 }
 
 func TestAuthTokenEmptyValuesRejected(t *testing.T) {
-	if _, _, err := Load(writeConfig(t, fullRequired+"auth_tokens:\n  - \"\"\n"), nil); err == nil {
+	if _, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_tokens:\n  - \"\"\n"), nil); err == nil {
 		t.Error("empty token accepted, want error")
 	}
 }
 
 func TestAuthRequiredRequiresWhitelist(t *testing.T) {
-	_, _, err := Load(writeConfig(t, fullRequired+"auth_required: true\n"), nil)
+	_, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_required: true\n"), nil)
 	if err == nil {
 		t.Fatal("auth_required without tokens accepted, want error")
 	}
@@ -785,17 +796,17 @@ func TestAuthRequiredRequiresWhitelist(t *testing.T) {
 }
 
 func TestAuthTokensMissingFileTolerance(t *testing.T) {
-	// 可选 Secret 缺失时挂载为空目录（D283）：不校验时按空白名单启动。
-	cfg, _, err := Load(writeConfig(t, fullRequired+"auth_tokens_file: /nonexistent/tokens.yaml\n"), nil)
+	// 显式关闭鉴权时 Secret 文件缺失按空白名单启动（D283、D316）。
+	cfg, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_required: false\nauth_tokens_file: /nonexistent/tokens.yaml\n"), nil)
 	if err != nil {
-		t.Fatalf("missing token file without auth_required: %v", err)
+		t.Fatalf("missing token file with auth_required false: %v", err)
 	}
 	if len(cfg.AuthTokens) != 0 {
 		t.Errorf("auth_tokens = %v, want empty", cfg.AuthTokens)
 	}
-	// 开启校验后空白名单必须报错，缺文件同样报错。
-	if _, _, err := Load(writeConfig(t, fullRequired+"auth_required: true\nauth_tokens_file: /nonexistent/tokens.yaml\n"), nil); err == nil {
-		t.Fatal("missing token file with auth_required accepted, want error")
+	// 缺省开启鉴权时空白名单必须报错，缺文件同样报错。
+	if _, _, err := Load(writeConfig(t, fullRequiredNoAuth+"auth_tokens_file: /nonexistent/tokens.yaml\n"), nil); err == nil {
+		t.Fatal("missing token file with default auth accepted, want error")
 	}
 }
 
@@ -964,7 +975,7 @@ func TestSetOverridesCoverWhitelist(t *testing.T) {
 }
 
 func TestResolvedEntries(t *testing.T) {
-	path := writeConfig(t, fullRequired+"\nlisten: :9200\nauth_tokens:\n  - token-a\n")
+	path := writeConfig(t, fullRequiredNoAuth+"\nlisten: :9200\nauth_tokens:\n  - token-a\n")
 	_, entries, err := Load(path, []string{"probe_interval_s=45"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -1017,7 +1028,7 @@ func TestResolvedEntriesAuthTokensFileOnly(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte("- file-token\n"), 0o644); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	path := writeConfig(t, fullRequired+"auth_tokens_file: "+tokenFile+"\n")
+	path := writeConfig(t, fullRequiredNoAuth+"auth_tokens_file: "+tokenFile+"\n")
 	_, entries, err := Load(path, nil)
 	if err != nil {
 		t.Fatalf("Load: %v", err)

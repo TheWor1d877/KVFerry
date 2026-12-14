@@ -99,6 +99,7 @@ def _worker_connector() -> KVFerryConnector:
         kv_connector_extra_config={
             "block_size": BLOCK_SIZE,
             "layered_prefill_enabled": False,
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
         },
     )
     vllm_config = SimpleNamespace(
@@ -111,6 +112,7 @@ def _worker_connector() -> KVFerryConnector:
         None,
         lookup=FakeLookup(set()),
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 
@@ -172,6 +174,7 @@ class Harness:
             kv_connector_extra_config={
                 "block_size": BLOCK_SIZE,
                 "deadline_ms": deadline_ms,
+                "model_identity": "Qwen/Qwen3-1.7B@r20261213",
             },
         )
         vllm_config = SimpleNamespace(
@@ -185,6 +188,7 @@ class Harness:
             lookup=FakeLookup(set(self.keys)),
             block_size=BLOCK_SIZE,
             clock=self.clock,
+            hash_to_id=upstream._hash_to_text,
         )
 
         tokens, is_async = self.connector.get_num_new_matched_tokens(self.request, 0)

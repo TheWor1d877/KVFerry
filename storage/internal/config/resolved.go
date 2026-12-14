@@ -100,6 +100,7 @@ func configValues(cfg Config) map[string]any {
 		"read_cache_bytes":          cfg.ReadCacheBytes,
 		"remote_entry":              cfg.RemoteEntry,
 		"remote_token":              maskSecret(cfg.RemoteToken),
+		"remote_token_file":         cfg.RemoteTokenFile,
 		"replication_factor":        cfg.ReplicationFactor,
 		"rdma_cq_poll_batch":        cfg.RDMACQPollBatch,
 		"rdma_device":               cfg.RDMADevice,

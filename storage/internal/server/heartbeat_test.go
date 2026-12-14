@@ -23,14 +23,22 @@ import (
 // fakeReporter 是心跳测试的决策端替身（D41）：记录请求，按脚本回 pin 变更与全量重报，
 // 实现客户端接口供 HeartbeatDeps.Client 注入。
 type fakeReporter struct {
-	mu       sync.Mutex
-	requests []*api.HeartbeatRequest
-	pins     []*api.PinChange
-	full     bool
+	mu           sync.Mutex
+	requests     []*api.HeartbeatRequest
+	attempts     int
+	heartbeatErr error
+	pins         []*api.PinChange
+	full         bool
 }
 
 func (f *fakeReporter) Heartbeat(ctx context.Context, req *api.HeartbeatRequest, _ ...grpc.CallOption) (*api.HeartbeatResponse, error) {
 	f.mu.Lock()
+	f.attempts++
+	if f.heartbeatErr != nil {
+		err := f.heartbeatErr
+		f.mu.Unlock()
+		return nil, err
+	}
 	f.requests = append(f.requests, req)
 	pins, full := f.pins, f.full
 	f.mu.Unlock()
@@ -49,6 +57,24 @@ func (f *fakeReporter) recorded() []*api.HeartbeatRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]*api.HeartbeatRequest(nil), f.requests...)
+}
+
+func (f *fakeReporter) attemptCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts
+}
+
+func (f *fakeReporter) setHeartbeatError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.heartbeatErr = err
+}
+
+func (f *fakeReporter) setFullRereport(full bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.full = full
 }
 
 func hbEntries(n int) []manifest.Entry {
@@ -169,6 +195,39 @@ func TestHeartbeatFullRereport(t *testing.T) {
 	h.Beat(context.Background())
 	if calls != 1 {
 		t.Fatalf("full rereport callback fired %d times, want 1 per beat", calls)
+	}
+}
+
+// TestHeartbeatRetriesAfterFailure 覆盖决策连接断开导致心跳失败后循环不中断，
+// 下一轮心跳仍经同一客户端重试并在恢复后触发全量重报（D41、D51、D318）。
+func TestHeartbeatRetriesAfterFailure(t *testing.T) {
+	f := &fakeReporter{}
+	f.setHeartbeatError(errors.New("decision unavailable"))
+	rereported := 0
+	h := NewHeartbeat(HeartbeatDeps{
+		NodeID:      "node-1",
+		Client:      f,
+		ShardBlocks: 4096,
+		Source:      func() ([]manifest.Entry, float64, error) { return hbEntries(1), 0.5, nil },
+		OnFullRereport: func() {
+			rereported++
+		},
+	})
+	h.Beat(context.Background())
+	if f.attemptCount() != 1 || len(f.recorded()) != 0 {
+		t.Fatalf("first beat attempts=%d recorded=%d, want failed attempt only", f.attemptCount(), len(f.recorded()))
+	}
+	if rereported != 0 {
+		t.Fatalf("rereport on failed beat = %d, want 0", rereported)
+	}
+	f.setHeartbeatError(nil)
+	f.setFullRereport(true)
+	h.Beat(context.Background())
+	if f.attemptCount() != 2 || len(f.recorded()) != 1 {
+		t.Fatalf("second beat attempts=%d recorded=%d, want 2/1", f.attemptCount(), len(f.recorded()))
+	}
+	if rereported != 1 {
+		t.Fatalf("rereport after recovery = %d, want 1", rereported)
 	}
 }
 

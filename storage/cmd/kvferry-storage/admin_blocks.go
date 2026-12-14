@@ -66,19 +66,18 @@ type migrationProvider func() adminMigrationCounters
 
 // adminOptions 是管理端点路由的可选装配项。
 type adminOptions struct {
-	migration    migrationProvider
-	authRequired bool
-	verifier     *server.TokenVerifier
+	migration migrationProvider
+	verifier  *server.TokenVerifier
 	// configEntries 是 GET /admin/config 输出的配置来源条目，装配方在启动期
 	// 构造，Secret 类值已在构造处脱敏。
 	configEntries []config.Entry
-	// role 与环参数供 GET /admin/ring 输出（M4）。
+	// role 与环参数供 GET /admin/ring 输出。
 	role              string
 	members           []string
 	replicationFactor int
 	minAck            int
 	remoteEntryCount  int
-	// sink 是本地角色的下沉入口（M4）：nil 表示当前角色不允许下沉。
+	// sink 是本地角色的下沉入口：nil 表示当前角色不允许下沉。
 	sink func(blockHash string)
 	// cache 是读缓存（D293）：显式释放后同步清缓存，避免删除后仍命中旧数据。
 	cache *cache.LRU
@@ -102,20 +101,20 @@ type adminVerify struct {
 	Status    string `json:"status"`
 }
 
-// adminPutResult 是 PUT /admin/blocks/{hash} 的响应体（M4）。
+// adminPutResult 是 PUT /admin/blocks/{hash} 的响应体。
 type adminPutResult struct {
 	BlockHash  string `json:"block_hash"`
 	SegmentSeq int64  `json:"segment_seq"`
 	BlockBytes int64  `json:"block_bytes"`
 }
 
-// adminSinkResult 是 POST /admin/sink 的响应体（M4）。
+// adminSinkResult 是 POST /admin/sink 的响应体。
 type adminSinkResult struct {
 	BlockHash string `json:"block_hash"`
 	Result    string `json:"result"`
 }
 
-// adminRing 是 GET /admin/ring 的响应体（M4）。
+// adminRing 是 GET /admin/ring 的响应体。
 type adminRing struct {
 	Role              string   `json:"role"`
 	Members           []string `json:"members"`
@@ -135,8 +134,8 @@ func adminMuxWithMigration(store *segment.Store, nodeID string, log *telemetry.L
 	return adminMuxWithOptions(store, nodeID, log, adminOptions{migration: migration})
 }
 
-// adminMuxWithOptions 装配管理端点路由（D276）：authRequired 为 true 时校验
-// Bearer token（D283）。
+// adminMuxWithOptions 装配管理端点路由（D276）：全部端点校验 Bearer token
+// （D283、D316），管理鉴权不随 auth_required 开关关闭。
 func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Logger, opts adminOptions) http.Handler {
 	reset := adminResetHandler(store, nodeID, log)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -179,22 +178,39 @@ func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Log
 			http.NotFound(w, r)
 		}
 	})
-	if !opts.authRequired {
-		return handler
+	verifier := opts.verifier
+	if verifier == nil {
+		verifier = server.NewTokenVerifier(nil)
 	}
-	return adminAuthMiddleware(handler, opts.verifier)
+	return adminAuthMiddleware(handler, verifier, nodeID, log)
 }
 
-// adminAuthMiddleware 校验 Authorization 头（D283）：token 缺失或不在白名单时
-// 返回 401 JSON。
-func adminAuthMiddleware(next http.Handler, verifier *server.TokenVerifier) http.Handler {
+// adminAuthMiddleware 校验 Authorization 头（D283、D316）：token 缺失或不在
+// 白名单时返回 401 JSON 并带 WWW-Authenticate；拒绝打点记原因与 token 摘要
+// 前缀，不输出 token 原文。
+func adminAuthMiddleware(next http.Handler, verifier *server.TokenVerifier, nodeID string, log *telemetry.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := server.ParseBearerToken(r.Header.Get("Authorization"))
-		if !verifier.Verify(token) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
+		if verifier.Verify(token) {
+			next.ServeHTTP(w, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		reason := "unknown_token"
+		digest := ""
+		if token == "" {
+			reason = "missing_token"
+		} else {
+			summary := server.TokenHex(token)
+			digest = summary[:16]
+		}
+		log.Warn("admin auth rejected", telemetry.Fields{
+			NodeID:      nodeID,
+			Result:      "unauthenticated",
+			Reason:      reason,
+			TokenDigest: digest,
+		})
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 	})
 }
 
@@ -236,7 +252,7 @@ func handleAdminBlocks(w http.ResponseWriter, r *http.Request, store *segment.St
 	writeJSON(w, http.StatusOK, adminBlockList{Blocks: items, Count: len(items)})
 }
 
-// handleAdminBlockRoute 按路径与请求方法分派单块端点（M4）：`/bytes` 只读原始
+// handleAdminBlockRoute 按路径与请求方法分派单块端点：`/bytes` 只读原始
 // 字节，裸哈希支持 PUT 导入与 DELETE 释放。
 func handleAdminBlockRoute(w http.ResponseWriter, r *http.Request, store *segment.Store, log *telemetry.Logger, readCache *cache.LRU) {
 	if strings.HasSuffix(r.URL.Path, "/bytes") {
@@ -257,7 +273,7 @@ func handleAdminBlockRoute(w http.ResponseWriter, r *http.Request, store *segmen
 	}
 }
 
-// handleAdminBlockBytes 返回原始块字节（M4）：Content-Type 为
+// handleAdminBlockBytes 返回原始块字节：Content-Type 为
 // application/octet-stream，块不存在回 404。
 func handleAdminBlockBytes(w http.ResponseWriter, r *http.Request, store *segment.Store) {
 	hash := blockHashFromPath(r.URL.Path, "/bytes")
@@ -279,7 +295,7 @@ func handleAdminBlockBytes(w http.ResponseWriter, r *http.Request, store *segmen
 	_, _ = w.Write(data)
 }
 
-// handleAdminPutBlock 把请求体按原始块字节落盘（M4）：块哈希由调用方给出，引擎
+// handleAdminPutBlock 把请求体按原始块字节落盘：块哈希由调用方给出，引擎
 // 侧是块序哈希，不按块字节内容重算；该端点只供实验夹具复制块，日志标 debug。
 func handleAdminPutBlock(w http.ResponseWriter, r *http.Request, store *segment.Store, log *telemetry.Logger) {
 	hash := blockHashFromPath(r.URL.Path, "")
@@ -311,7 +327,7 @@ func handleAdminPutBlock(w http.ResponseWriter, r *http.Request, store *segment.
 	writeJSON(w, http.StatusOK, adminPutResult{BlockHash: hash, SegmentSeq: seq, BlockBytes: int64(len(data))})
 }
 
-// handleAdminSink 触发本地角色的下沉入口（M4）：sink 未接线（远端角色或未配置
+// handleAdminSink 触发本地角色的下沉入口：sink 未接线（远端角色或未配置
 // 入口）时回 409 并说明角色不允许。
 func handleAdminSink(w http.ResponseWriter, r *http.Request, opts adminOptions) {
 	hash := r.URL.Query().Get("block_hash")
@@ -331,7 +347,7 @@ func handleAdminSink(w http.ResponseWriter, r *http.Request, opts adminOptions) 
 	writeJSON(w, http.StatusAccepted, adminSinkResult{BlockHash: hash, Result: "accepted"})
 }
 
-// handleAdminRing 返回角色与环参数（M4）：本地角色 members 为空、rf 与 min_ack 为 0。
+// handleAdminRing 返回角色与环参数：本地角色 members 为空、rf 与 min_ack 为 0。
 func handleAdminRing(w http.ResponseWriter, opts adminOptions) {
 	role := opts.role
 	if role == "" {
@@ -350,7 +366,7 @@ func handleAdminRing(w http.ResponseWriter, opts adminOptions) {
 	})
 }
 
-// blockHashFromPath 取 `/admin/blocks/` 与可选后缀之间的块哈希（M4）。
+// blockHashFromPath 取 `/admin/blocks/` 与可选后缀之间的块哈希。
 func blockHashFromPath(path, suffix string) string {
 	hash := strings.TrimPrefix(path, "/admin/blocks/")
 	if suffix != "" {

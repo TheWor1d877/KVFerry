@@ -187,6 +187,7 @@ def _make_connector(
         kv_connector_extra_config={
             "deadline_ms": 1000,
             "block_size": BLOCK_SIZE,
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
             **(extra or {}),
         },
     )
@@ -214,6 +215,7 @@ def _make_connector(
         registrar=registrar,
         clock=FakeClock(0),
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 

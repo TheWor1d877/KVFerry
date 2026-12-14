@@ -10,6 +10,7 @@
 KVFERRY_PD_ASSEMBLY=1 单独跑。
 """
 
+import hashlib
 import os
 from types import SimpleNamespace
 
@@ -62,6 +63,7 @@ PREFILL_BLOCK_IDS = [5, 6, 7, 8, 9]
 DECODE_BLOCK_IDS = [21, 22, 23, 24, 25]
 P_ENGINE_ID = "kvferry-pd-p"
 D_ENGINE_ID = "kvferry-pd-d"
+MODEL_IDENTITY = "Qwen/Qwen3-1.7B@r20261213"
 
 
 class _FakeLookup:
@@ -140,7 +142,12 @@ def _block_hashes(count: int) -> list[bytes]:
 
 
 def _hit_hashes() -> set[str]:
-    return {h.hex() for h in _block_hashes(HIT_BLOCKS)}
+    # 块 ID 按模型身份命名空间（D313）：查询桩收到的键是命名空间后的 64 hex。
+    prefix = f"{MODEL_IDENTITY}\x00".encode()
+    return {
+        hashlib.sha256(prefix + block_hash).hexdigest()
+        for block_hash in _block_hashes(HIT_BLOCKS)
+    }
 
 
 def _pd_request(rid: str, params: dict) -> Request:
@@ -192,6 +199,7 @@ def _kvferry_extra() -> dict:
         "deadline_ms": 1000,
         "source_node": "node-a",
         "storage_addr": "127.0.0.1:9100",
+        "model_identity": MODEL_IDENTITY,
     }
 
 

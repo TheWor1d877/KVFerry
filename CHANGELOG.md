@@ -6,7 +6,13 @@ CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
 ## 未发布
 
-- 存储节点删除租户与配额半成品：移除 `tenant_quotas` 配置键、token 到租户的映射、PutBlock 配额预留与回滚、`tenants.snapshot` 快照、`quota_rejected_total{tenant}` 指标与 `/admin/stats` 的 `tenants` 分组，token 只做鉴权；`auth_tokens` 与 `auth_tokens_file` 改为 token 列表（D283），空 token 与重复 token 仍装载报错
+- gateway 路由改为 rendezvous 哈希：同一会话固定选中同一引擎副本，引擎增删只迁移必要会话（D19、R11）
+- 存储节点删除租户与配额半成品：移除 tenant_quotas、token 到租户映射、配额与快照实现，token 只做鉴权；auth_tokens 改为 token 列表（D283），空或重复报错
+- connector 新增必填配置 model_identity（name@revision），缺失或非法时装配失败；块 ID 按模型身份命名空间（D313）
+- 鉴权默认收紧（D314、D315、D316）：gateway、decision、storage 默认要求 token，仅健康检查与 /metrics 豁免；connector 携带 token
+- 决策服务滚动发布不中断（D317、D318、R173），就绪判据为进程装配与监听完成；存储节点断联后自动重连
+- gateway 新增 /metrics 端点，与 /health 同端口、免鉴权（D20、D21）
+- 空闲节点断联可被摘除并自动恢复；重启后清单重报可重新登记（D321、D257）
 
 ## [v0.6.2] - 2026-12-13
 
@@ -18,7 +24,7 @@ CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
 ## [v0.6.1] - 2026-12-11
 
-- connector CRC 实现显式化（D299）：`pyproject.toml` 声明 `crc32c>=2.3`，原镜像缺扩展时静默回退纯 Python（256 KB 帧校验 21.14 ms 对 0.014 ms，差三个量级且持 GIL）；新增 `KVFERRY_CONNECTOR_CRC_IMPL` 三值——`auto` 缺省缺扩展记 ERROR 后回退、`extension` 缺扩展装配即报错、`pure` 供自检，传输引擎装配日志带 `crc_impl=` 字段，real overlay 生产镜像设 `extension` 不允许静默降级
+- connector CRC 实现显式化（R175）：`pyproject.toml` 声明 `crc32c>=2.3`，原镜像缺扩展时静默回退纯 Python（256 KB 帧校验 21.14 ms 对 0.014 ms，差三个量级且持 GIL）；新增 `KVFERRY_CONNECTOR_CRC_IMPL` 三值——`auto` 缺省缺扩展记 ERROR 后回退、`extension` 缺扩展装配即报错、`pure` 供自检，传输引擎装配日志带 `crc_impl=` 字段，real overlay 生产镜像设 `extension` 不允许静默降级
 - 期限算式改写（D71，D177 固定宽限作废）：尾部项从固定 1.2 秒改为 `块字节÷带宽下界×1.2` 与取回估计×1.5 取大，偏移夹在 `[200 ms, 5000 ms]`；带宽下界与上下限经 `KVFERRY_DECISION_FETCH_FLOOR_BYTES_PER_SEC`、`KVFERRY_DECISION_DEADLINE_FLOOR_MS`、`KVFERRY_DECISION_DEADLINE_CAP_MS` 装配期注入，非法值启动报错；三处调用点改传实际取回块字节和，等于最小档的块走直测值不落带宽外推
 - 标定表锚点与自洽判据（D298）：档位按真实块字节插工作点锚点（`min_block_mib` 支持小数），锚点直测不进拟合，分界取 `max(8 MiB, 锚点)`；每轮耗时加接收侧整块 CRC32C 校验与拷贝进池，探针只测不超过 7 MiB 段再按块字节折算；写表与装载同判据——最小档隐含带宽不得超过拟合 p25 带宽两倍，违反时写表报错不落版本目录、决策服务拒绝装载
 - 带洞命中块表对齐（D297 延续）：`allocate_slots` 包装，带洞请求在准入时把块表补到请求全长，槽 i 即绝对块号 i，驻留块按绝对块号装入、缺失块重算写同槽位，消除原生按段连续追加把驻留块压进前缀槽位的行下标错位；结构校验不通过的请求退回原生连续路径整段重算；扩展日志接 vLLM handler

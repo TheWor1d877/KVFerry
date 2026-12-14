@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
+from .frame import encode_auth
 from .path import RdmaUnavailable
 from .rdma import (
     RDMA_OK,
@@ -31,8 +32,8 @@ from .rdma import (
 
 logger = logging.getLogger(__name__)
 
-# 交换前导：定长 40 字节，前 8 字节为魔数与 QP 数，其余保留置零。存储节点数据
-# 通道在读 88 字节帧前 peek 4 字节命中魔数即转交换处理（D184）。
+# 交换前导：定长 40 字节，前 8 字节为魔数与 QP 数，其余保留置零。存储节点
+# 数据通道先校验鉴权帧，再 peek 4 字节命中魔数转交换处理（D184、D316）。
 EXCHANGE_MAGIC = 0x4B564658  # "KVFX"
 EXCHANGE_PREAMBLE = struct.Struct("!II32s")
 # QP 参数帧：gid_index(4)、gid(16)、qpn(4)、psn(4)、rkey(4)、addr(8)、mtu(4)，
@@ -163,12 +164,21 @@ def _buffer_address(view: memoryview) -> int:
     return ctypes.addressof(ctypes.c_char.from_buffer(view))
 
 
+def _device_name(device: Any) -> str:
+    """设备名统一为 str：pyverbs 的 Device.name 随版本返回 str 或 bytes。"""
+    raw = getattr(device, "name", device)
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw).decode("utf-8")
+    return str(raw)
+
+
 class PyverbsDevice(VerbsDevice):
-    """pyverbs 实现 RC QP、三迁、MR、READ 与 CQ 轮询（D184、D185）。
+    """pyverbs 实现 RC QP、三迁、MR、READ 与 CQ 轮询（D184、D185、D316）。
 
     设备、PD、CQ 在装配期建立；QP 组在 start_group 时建立并与对端交换参数；
     MR 对接收落点各注册一次并在传输路径复用；CQ 轮询按 wr_id 还原段。销毁顺序
-    为 QP、MR、CQ、PD、Context。
+    为 QP、MR、CQ、PD、Context。auth_token 非空时交换连接建立后先发鉴权帧，
+    再发交换前导。
     """
 
     def __init__(
@@ -179,6 +189,7 @@ class PyverbsDevice(VerbsDevice):
         gid_index: int = 0,
         mtu_bytes: int | None = None,
         cq_depth: int = 256,
+        auth_token: str = "",
     ) -> None:
         self._pv = _load_pyverbs()
         self._closed = False
@@ -186,6 +197,7 @@ class PyverbsDevice(VerbsDevice):
         self._qps: list[Any] = []
         self._qp_state: list[_QpState] = []
         self._aborted_qps: set[int] = set()
+        self._auth_token = auth_token
         # 交换连接按 QP 组持有：组存活期间保持，close_group 时关闭并回收。
         self._exchange_socks: dict[int, Any] = {}
         self._mrs: list[MrHandle] = []
@@ -222,7 +234,7 @@ class PyverbsDevice(VerbsDevice):
             devices = list(self._pv.device.get_device_list())
         except Exception as exc:
             raise RdmaUnavailable(f"rdma device list failed: {exc}") from exc
-        names = [str(getattr(dev, "name", dev)) for dev in devices]
+        names = [_device_name(dev) for dev in devices]
         if not names:
             raise RdmaUnavailable("no rdma device present")
         if device_name and device_name not in names:
@@ -373,7 +385,8 @@ class PyverbsDevice(VerbsDevice):
     def _exchange(
         self, exchange_addr: str, indices: list[int]
     ) -> tuple[list[_PeerParams], Any]:
-        """先发前导与全部参数帧，再收对端帧（D184）；帧内 rkey 与 addr 置零。
+        """先发鉴权帧（有 token 时）、前导与全部参数帧，再收对端帧（D184、D316）；
+        帧内 rkey 与 addr 置零。
 
         返回对端参数与仍打开的交换连接：连接即 QP 组会话，由 close_group 关闭，
         存储侧据此判定该组生命周期。
@@ -387,6 +400,8 @@ class PyverbsDevice(VerbsDevice):
             raise RdmaError(f"connect exchange {exchange_addr}: {exc}") from exc
         try:
             sock.settimeout(EXCHANGE_TIMEOUT_S)
+            if self._auth_token:
+                sock.sendall(encode_auth(self._auth_token))
             sock.sendall(
                 EXCHANGE_PREAMBLE.pack(EXCHANGE_MAGIC, len(indices), b"\x00" * 32)
             )

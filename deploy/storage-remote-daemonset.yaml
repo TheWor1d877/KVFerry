@@ -77,8 +77,10 @@ spec:
             - "/etc/kvferry/config.yaml"
             - "--spec-file"
             - "/etc/kvferry/spec.json"
+            # 管理面只绑回环（D316）：flag 地址被限制为回环，跨机访问经
+            # kubectl port-forward，不再用 hostPort 暴露。
             - "--admin-listen"
-            - ":9102"
+            - "127.0.0.1:9102"
             # 环成员与放置两项（D281、D282）：集群段 nodes ConfigMap 的键值经
             # --set 注入，members 列全部远端节点地址（含本机，成员地址可直接写
             # node_id，host 与 node_id 对齐即可通过启动校验，D281），模板与清单
@@ -105,12 +107,17 @@ spec:
                 configMapKeyRef:
                   name: kvferry-cluster-nodes
                   key: KVFERRY_CLUSTER_STORAGE_MIN_ACK
+            # 决策 RPC token（D315）：上报、档位与探针事件带 Bearer metadata。
+            - name: KVFERRY_STORAGE_DECISION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-rpc
+                  key: rpc-token
           ports:
             - containerPort: 9100
               name: grpc
             - containerPort: 9102
               name: admin
-              hostPort: 9102
           volumeMounts:
             - name: config-out
               mountPath: /etc/kvferry
@@ -118,10 +125,10 @@ spec:
             - name: data-dir
               # 数据大文件、段清单快照与 pin 清单都落此目录（D43、D49、R34）。
               mountPath: /var/lib/kvferry
-            # 可选安全 Secret（D283）：缺失时挂载为空目录，不阻塞启动；
-            # auth_required=false 时缺 tokens.yaml 按空白名单处理。
-            # 挂载点不能放在只读的 /etc/kvferry 之下：runc 无法在只读挂载里建子目录
-            # （D283）。auth 与 tls 用 /etc 下的兄弟路径。
+            # 鉴权 Secret（D316）：tokens.yaml 是 gRPC 与数据通道白名单，
+            # remote-token 是节点互调与决策调用携带的 Bearer 值；缺文件时启动
+            # 失败。挂载点不能放在只读的 /etc/kvferry 之下：runc 无法在只读挂载
+            # 里建子目录（D283）。auth 与 tls 用 /etc 下的兄弟路径。
             - name: auth-tokens
               mountPath: /etc/kvferry-auth
               readOnly: true
@@ -148,12 +155,16 @@ spec:
           hostPath:
             path: /var/lib/kvferry
             type: DirectoryOrCreate
-        # 可选 Secret（D283）：由部署方创建，键 tokens.yaml；缺失时 optional
-        # 让挂载为空目录，Pod 仍能启动。
+        # 鉴权 Secret（D316）：tokens.yaml 供 auth_tokens_file，token 挂成
+        # remote_token_file；非 optional，缺 Secret 时 Pod 不启动。
         - name: auth-tokens
           secret:
             secretName: kvferry-storage-auth
-            optional: true
+            items:
+              - key: tokens.yaml
+                path: tokens.yaml
+              - key: token
+                path: remote-token
         # 可选 Secret（D283）：键 tls.crt、tls.key、ca.crt；缺失时同上。
         - name: tls
           secret:

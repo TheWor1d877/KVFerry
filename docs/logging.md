@@ -4,11 +4,11 @@
 
 ## 通用约定
 
-每条日志带 component 字段区分组件，取值 gateway、bench、storage、decision、connector、cost，新增组件先在这里登记取值再落日志。请求正文、响应正文与 token 内容一律不落日志，块字节不落日志、只记块哈希。组件进程把日志输出到 stdout 的 JSON 行，日志组件接入时按 stdout JSON 行对接，不写文件、不改 rotation。
+每条日志带 component 字段区分组件，取值 gateway、bench、storage、decision、connector、cost，新增组件先在这里登记取值再落日志。请求正文、响应正文与 token 内容一律不落日志，块字节不落日志、只记块哈希。鉴权拒绝可记所呈 token 的 SHA-256 摘要前 8 字节（`token_digest`，16 位十六进制），用于关联同一被拒 token，不能反推原文；未携带 token 时为空串。组件进程把日志输出到 stdout 的 JSON 行，日志组件接入时按 stdout JSON 行对接，不写文件、不改 rotation。
 
 ## 网关
 
-log/slog 的 JSONHandler 输出到 stdout，八处打点：
+log/slog 的 JSONHandler 输出到 stdout，九处打点：
 
 | 打点     | 级别  | 字段                                      |
 |----------|-------|-------------------------------------------|
@@ -17,13 +17,16 @@ log/slog 的 JSONHandler 输出到 stdout，八处打点：
 | 恢复     | info  | node                                      |
 | 改路     | info  | request_id、session、from、to、elapsed_ms |
 | 全摘不可用 | warn  | request_id、reason                        |
+| 鉴权拒绝 | warn  | request_id、reason、token_digest          |
 | 请求失败 | error | request_id、error                         |
 | 落盘失败 | warn  | path、error                               |
 | 停止     | error | error                                     |
 
-`request_id` 在请求未带 `X-Request-Id` 时为空串；`from` 与 `to` 是副本地址；`failures` 是触发摘除时的连续失败次数；`version` 由构建期注入，缺省 dev；`listen` 与 `upstreams` 记启动配置值；`config` 记 resolved 配置键值紧凑描述（键=值空格连接），Secret 类值脱敏为 ***；`session` 是会话标识，无会话为空串；`error` 记读体或传输错误原文；`reason` 固定取 unavailable，记健康集为空的全摘不可用响应；`path` 记演练事件落盘文件路径。
+`request_id` 在请求未带 `X-Request-Id` 时为空串；`from` 与 `to` 是副本地址；`failures` 是触发摘除时的连续失败次数；`version` 由构建期注入，缺省 dev；`listen` 与 `upstreams` 记启动配置值；`config` 记 resolved 配置键值紧凑描述（键=值空格连接），Secret 类值脱敏为 ***；`session` 是会话标识，无会话为空串；`error` 记读体或传输错误原文；`reason` 在全摘不可用时取 unavailable，在鉴权拒绝时取 missing_token 或 invalid_token；`token_digest` 是被拒 token 的 SHA-256 摘要前 8 字节；`path` 记演练事件落盘文件路径。
 
 改路日志在 transport 层打，请求失败日志在主流程打，两处都带 request_id，演练记录对账时按 request_id 关联；摘除与恢复日志在探针回调返回后、锁外打；落盘失败日志在演练事件写入器追加写或 Sync 失败时打，事件照常进内存转发窗口，请求路径不受影响。
+
+指标端点 `/metrics` 只输出指标，不新增日志字段；网关日志字段与九处打点不因指标端点变化。
 
 ## 实验装置
 
@@ -54,6 +57,9 @@ nvme-direct 行测量注入与跳行（D242、D250）：定档 gds 或 compat �
 | 进程启动         | info      | node_id、result、version                                                      |
 | 装配配置         | info      | node_id、config、reason、result                                               |
 | 管理端点监听     | info/warn | node_id、result、reason                                                       |
+| gRPC 鉴权拒绝    | warn      | node_id、reason、token_digest、result                                         |
+| 管理鉴权拒绝     | warn      | node_id、reason、token_digest、result                                         |
+| 数据通道鉴权拒绝 | warn      | node_id、reason、token_digest、result                                         |
 | 启动口径校验     | info      | node_id、spec、segments、duration_ms、result                                  |
 | 口径变更         | warn      | node_id、spec、duration_ms、reason、result                                    |
 | 清空重建完成     | info      | node_id、spec、segments、duration_ms、result                                  |
@@ -85,7 +91,7 @@ nvme-direct 行测量注入与跳行（D242、D250）：定档 gds 或 compat �
 | 盘故障翻转       | warn      | node_id、state_from、state_to、reason、result                                 |
 | 盘故障恢复       | info      | node_id、state_from、state_to、result                                         |
 
-`spec` 是口径四项的紧凑描述（block_bytes、precision、bytes_per_token、alignment_pad），启动四处打点必带；`result` 区分读回五类去向（hit_nvme、hit_cache、hit_remote、failed 与对账结果），命中率分层统计从这里聚合；pin 配额回收并入 pin 变更打点，事件流首次补传完成前跳过的心跳并入心跳打点（reason 记等待补传）。同一请求的完成与拒收打点经 trace_id 关联。缓冲覆盖打点只在被覆盖事件未确认时打（覆盖已确认事件不产生续传缺口），seq 记被覆盖事件序号，单次覆盖一条即区间起止，count 记覆盖条数。
+`spec` 是口径四项的紧凑描述（block_bytes、precision、bytes_per_token、alignment_pad），启动四处打点必带；`result` 区分读回五类去向（hit_nvme、hit_cache、hit_remote、failed 与对账结果），命中率分层统计从这里聚合；pin 配额回收并入 pin 变更打点，事件流首次补传完成前跳过的心跳并入心跳打点（reason 记等待补传）。同一请求的完成与拒收打点经 trace_id 关联。缓冲覆盖打点只在被覆盖事件未确认时打（覆盖已确认事件不产生续传缺口），seq 记被覆盖事件序号，单次覆盖一条即区间起止，count 记覆盖条数。三类鉴权拒绝打点的 reason 取 missing_token、unknown_token 或 invalid_auth_frame，token_digest 记被拒 token 摘要前缀，原文不落日志。
 
 写入完成的 result 取 saved 或 existing，新写记 saved，覆写记 existing。读回命中是独立打点，命中本地缓存与 NVMe 时 layer 记 local，命中远端时 layer 记 remote，result 固定 hit。批量查询一次批量只打一条，count 记本次请求块数，found 与 missing 记命中与未命中块数，result 取 hit、partial、miss。段校验失败打点覆盖 crc 不符与块缺失，result 取 crc_mismatch 或 missing。驱逐打点带触发原因与摘键到释放的耗时，reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch、explicit_release、ttl_expired。
 
@@ -100,6 +106,7 @@ nvme-direct 行测量注入与跳行（D242、D250）：定档 gds 或 compat �
 | 打点               | 级别      | 字段                                                                             |
 |--------------------|-----------|----------------------------------------------------------------------------------|
 | 服务启动           | info      | node_id、result（监听地址）、config、version                                     |
+| 鉴权拒绝           | warn      | node_id、reason、token_digest、result                                            |
 | 直连定档装配       | info      | node_id、result（生效定档值）                                                    |
 | 重建开始           | info      | node_id、nodes、shards、result                                                   |
 | 分片接收           | info      | trace_id、node_id、shard_index、entries、duration_ms、result                     |
@@ -229,6 +236,7 @@ connector 进程可经环境变量 `KVFERRY_CONNECTOR_REQUEST_LEDGER` 指定一�
 
 | 打点                                     | 级别      | 字段                                                          |
 |------------------------------------------|-----------|---------------------------------------------------------------|
+| 启动                                     | info      | role、block_size、hash_block_size、kv_groups、deadline_ms、source_node、transfer_path、model_identity |
 | 传输引擎装配（就绪、缓冲与共享区不可用） | info/warn | storage_addr、transfer_addr、block_bytes、slots、reason、result |
 | 取回指令登记                             | info      | request_id、blocks、source_node、earliest_deadline_ms         |
 | 命中查询                                 | info      | request_id、blocks、matched、external_tokens、prefix_depth、deadline_ms、result |
@@ -263,7 +271,7 @@ connector 进程可经环境变量 `KVFERRY_CONNECTOR_REQUEST_LEDGER` 指定一�
 | 直连通道装配与判据                       | info/warn | mode、slots、block_bytes、pool_bytes、reason、result          |
 | 直连读                                   | info/warn | block_id、request_id、mode、segment、crc_result、duration_ms  |
 
-取回请求完成的 result 区分 ok、partial、failed 三态，在装配回执前按数据面成败记录；批量查询超时与未命中块在块状态表记为同一个失败态，超时打点单独记录；保存计划登记的 result 记 save_registered 或 cleanup；档位回路打点含越阈（降档区与恢复区，带 threshold 与 consecutive 字段）与调档三条位置，档位上报失败记 warn；基线测量异常打点对齐代价表事件字段，expected 记静态基线、observed 记窗口均值，result 记 measurement_anomaly。connector 侧特有字段：`session` 记会话标识、`action` 记决策或保留动作、`matched` 与 `external_tokens` 记命中块数与外部 token 数、`prefix_depth` 记连续前缀深度、`inflight` 记额度占用、`completed`、`failed` 与 `flipped` 记撤读与改判的块数、`est_finish_ms` 与 `deadline_ms` 记改判估计完成时刻与期限、`rate_bytes_per_ms` 记改判速率读数、`ok` 与 `failed` 记上传收尾的成功与失败块数、`layer_no` 记层序号、`block_count` 记层块数、`assembled_ms` 记层内末段装配完成时刻、`wait_ms` 记层等待时长毫秒、`delta_ms` 记距上层推进时长毫秒、`exit` 记等待出口类型（assembled、failed、deadline）、`wall` 记墙上时钟读数、`gear_blocks` 记档位块数。其余字段含义沿用存储节点节字段表。
+启动日志在 connector 构造完成时打一条，model_identity 记完整的 `name@revision`，不截断也不脱敏，供按模型核对块 ID 命名空间。取回请求完成的 result 区分 ok、partial、failed 三态，在装配回执前按数据面成败记录；批量查询超时与未命中块在块状态表记为同一个失败态，超时打点单独记录；保存计划登记的 result 记 save_registered 或 cleanup；档位回路打点含越阈（降档区与恢复区，带 threshold 与 consecutive 字段）与调档三条位置，档位上报失败记 warn；基线测量异常打点对齐代价表事件字段，expected 记静态基线、observed 记窗口均值，result 记 measurement_anomaly。connector 侧特有字段：`session` 记会话标识、`action` 记决策或保留动作、`matched` 与 `external_tokens` 记命中块数与外部 token 数、`prefix_depth` 记连续前缀深度、`inflight` 记额度占用、`completed`、`failed` 与 `flipped` 记撤读与改判的块数、`est_finish_ms` 与 `deadline_ms` 记改判估计完成时刻与期限、`rate_bytes_per_ms` 记改判速率读数、`ok` 与 `failed` 记上传收尾的成功与失败块数、`layer_no` 记层序号、`block_count` 记层块数、`assembled_ms` 记层内末段装配完成时刻、`wait_ms` 记层等待时长毫秒、`delta_ms` 记距上层推进时长毫秒、`exit` 记等待出口类型（assembled、failed、deadline）、`wall` 记墙上时钟读数、`gear_blocks` 记档位块数。其余字段含义沿用存储节点节字段表。
 
 装配探测定档打点（D243、D250）：取回组件装配期调五级探测收尾打一条，probe_level 记探测到达的级号（五级全过取 5），mode 记定档三值 gds、compat、unavailable 之一，reason 记停级原因，全过为空；停级打 warn，全过打 info。定档装配期一次定死（R144），运行期不重探不切换，无运行期打点。
 

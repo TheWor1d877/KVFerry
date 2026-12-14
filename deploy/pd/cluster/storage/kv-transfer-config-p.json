@@ -9,6 +9,7 @@
         "kv_role": "kv_both",
         "kv_load_failure_policy": "recompute",
         "kv_connector_extra_config": {
+          "model_identity": "Qwen/Qwen3-1.7B@r20261213",
           "storage_addr": "__STORAGE_ADDR__",
           "decision_addr": "kvferry-decision.kvferry-pd.svc.cluster.local:9200",
           "source_node": "__SOURCE_NODE__",

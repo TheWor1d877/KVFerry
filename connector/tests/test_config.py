@@ -4,10 +4,15 @@ import pytest
 
 from kvferry_connector import config as config_module
 from kvferry_connector.config import (
+    MODEL_IDENTITY_KEY,
     ConfigError,
+    ModelIdentity,
     TransferConfig,
     build_storage_channel,
+    decision_token_from_extra,
     direct_config_from_extra,
+    model_identity_from_extra,
+    parse_model_identity,
     storage_metadata,
     storage_security_config_from_extra,
     storage_security_from_extra,
@@ -248,6 +253,32 @@ def test_storage_security_from_extra():
     assert cfg.storage_tls_ca_file == "/tmp/ca.crt"
 
 
+def test_decision_token_from_extra(monkeypatch):
+    """决策 RPC token（D315）：extra_config 读取，环境变量优先，缺省空串。"""
+    assert decision_token_from_extra({}) == ""
+    assert decision_token_from_extra({"decision_token": "extra-token"}) == "extra-token"
+    with pytest.raises(ConfigError):
+        decision_token_from_extra({"decision_token": 1})
+    assert (
+        decision_token_from_extra(
+            {"decision_token": "extra-token"},
+            environ={"KVFERRY_DECISION_TOKEN": "env-token"},
+        )
+        == "env-token"
+    )
+
+
+def test_storage_token_environment_overrides_extra():
+    """存储 token 环境变量（D316）：非空时覆盖 extra_config 的 storage_token。"""
+    assert storage_security_from_extra(
+        {"storage_token": "extra-token"},
+        environ={"KVFERRY_STORAGE_TOKEN": "env-token"},
+    ) == {"storage_token": "env-token"}
+    assert storage_security_from_extra(
+        {"storage_token": "extra-token"}, environ={}
+    ) == {"storage_token": "extra-token"}
+
+
 def test_storage_metadata():
     """token 非空时附 authorization Bearer 头（D283）。"""
     assert storage_metadata(None) == ()
@@ -287,3 +318,41 @@ def test_build_storage_channel_dispatch(tmp_path, monkeypatch):
     )
     build_storage_channel("127.0.0.1:9100", cfg)
     assert calls[-1] == ("secure", "127.0.0.1:9100")
+
+
+def test_parse_model_identity_valid():
+    """name@revision 按最后一个 @ 分段（D313）。"""
+    identity = parse_model_identity("Qwen/Qwen3-1.7B@r20261213")
+    assert identity == ModelIdentity(name="Qwen/Qwen3-1.7B", revision="r20261213")
+    assert str(identity) == "Qwen/Qwen3-1.7B@r20261213"
+    assert parse_model_identity("org/model@tag@revision") == ModelIdentity(
+        name="org/model@tag", revision="revision"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [None, 123, "", "no-at", "@revision", "name@", "na me@revision", "name@rev ision"],
+)
+def test_parse_model_identity_invalid(raw):
+    """缺失分段、非字符串或含空白时拒绝（D313），错误信息带配置键名。"""
+    with pytest.raises(ConfigError, match=MODEL_IDENTITY_KEY):
+        parse_model_identity(raw)
+
+
+def test_model_identity_from_extra_required():
+    """extra_config 缺 model_identity 时拒绝（D313），不给默认值。"""
+    with pytest.raises(ConfigError, match="model_identity is required"):
+        model_identity_from_extra({})
+    identity = model_identity_from_extra({"model_identity": "Qwen/Qwen3-1.7B@r1"})
+    assert identity.revision == "r1"
+
+
+def test_transfer_config_model_identity_type():
+    """TransferConfig 字段只接受 ModelIdentity 或 None（D313）。"""
+    identity = ModelIdentity(name="Qwen/Qwen3-1.7B", revision="r1")
+    validate_config(TransferConfig(model_identity=identity))
+    with pytest.raises(ConfigError, match="model_identity"):
+        validate_config(
+            TransferConfig(model_identity="Qwen/Qwen3-1.7B@r1")  # type: ignore[arg-type]
+        )

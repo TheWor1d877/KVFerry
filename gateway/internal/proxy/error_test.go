@@ -13,7 +13,7 @@ import (
 	"github.com/TheWor1d877/KVFerry/internal/config"
 	"github.com/TheWor1d877/KVFerry/internal/drill"
 	"github.com/TheWor1d877/KVFerry/internal/probe"
-	"github.com/TheWor1d877/KVFerry/internal/sticky"
+	"github.com/TheWor1d877/KVFerry/internal/telemetry"
 )
 
 func TestErrorHandlerNoHealthyWrites503(t *testing.T) {
@@ -80,7 +80,7 @@ func TestErrorHandlerHealthyWrites502WithoutHeader(t *testing.T) {
 }
 
 func TestErrorNoHealthyBeforeForward(t *testing.T) {
-	gw, _ := newGatewayServer(t, nil)
+	gw := newGatewayServer(t, nil)
 
 	resp := doRequest(t, gw.URL, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, nil)
 	if resp.StatusCode != http.StatusServiceUnavailable {
@@ -108,7 +108,7 @@ func TestErrorUpstreamHTTPPassthrough(t *testing.T) {
 	upSrv := httptest.NewServer(up)
 	t.Cleanup(upSrv.Close)
 
-	gw, _ := newGatewayServer(t, []string{upSrv.Listener.Addr().String()})
+	gw := newGatewayServer(t, []string{upSrv.Listener.Addr().String()})
 
 	resp := doRequest(t, gw.URL, http.MethodGet, "/v1/models", "", nil)
 	if resp.StatusCode != http.StatusInternalServerError {
@@ -139,12 +139,11 @@ func TestErrorHandlerRerouteFailedNoHealthy503EndToEnd(t *testing.T) {
 		t.Fatalf("healthy = %v, want empty set", healthy)
 	}
 	events := drill.NewBuffer(16)
-	table := sticky.NewTable()
 
 	deadAddr := closedUpstreamAddr(t)
 
 	rp := &httputil.ReverseProxy{
-		Transport: newTransport(events, probes),
+		Transport: newTransport(events, probes, telemetry.NewMetrics(0)),
 		Rewrite:   func(*httputil.ProxyRequest) {},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			writeTransportError(w, r, err, probes)
@@ -155,7 +154,6 @@ func TestErrorHandlerRerouteFailedNoHealthy503EndToEnd(t *testing.T) {
 	req.RequestURI = ""
 	req.Header.Set("X-Request-Id", "rid-e2e-503")
 	ctx := context.WithValue(req.Context(), ctxTargetKey, deadAddr)
-	ctx = context.WithValue(ctx, ctxTableKey, table)
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()

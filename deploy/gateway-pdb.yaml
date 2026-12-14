@@ -1,0 +1,14 @@
+# 网关 PodDisruptionBudget（D319）：两副本时允许驱逐一个，至少保留一个
+# Ready 副本接流量；节点排空不会把网关整体摘空。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kvferry-gateway
+  namespace: kvferry
+  labels:
+    app: kvferry-gateway
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: kvferry-gateway

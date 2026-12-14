@@ -31,7 +31,7 @@ const usageText = `用法: kvferry-storagectl <list|get|put|copy|delete|sink|whe
   ring    --addr <地址> [--token <令牌>] [--ca <证书>]
 `
 
-// stringList 是可重复参数，收集每次 --hash 或 --addr 的取值（M4）。
+// stringList 是可重复参数，收集每次 --hash 或 --addr 的取值。
 type stringList []string
 
 func (s *stringList) String() string { return strings.Join(*s, ",") }
@@ -118,7 +118,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	return request(http.MethodGet, *addr, *token, *ca, "/admin/blocks?"+q.Encode(), stdout, stderr)
 }
 
-// runGet 调 GET /admin/blocks/{hash}/bytes 并把原始字节写到文件（M4）。
+// runGet 调 GET /admin/blocks/{hash}/bytes 并把原始字节写到文件。
 func runGet(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("get", stderr)
 	hash := fs.String("hash", "", "要导出的块哈希")
@@ -154,7 +154,7 @@ func runGet(args []string, stdout, stderr io.Writer) int {
 	return writeJSONLine(stdout, stderr, map[string]any{"block_hash": *hash, "bytes": len(body), "out": *out})
 }
 
-// runPut 读文件后调 PUT /admin/blocks/{hash}，请求体为原始块字节（M4）。
+// runPut 读文件后调 PUT /admin/blocks/{hash}，请求体为原始块字节。
 func runPut(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("put", stderr)
 	hash := fs.String("hash", "", "要导入的块哈希")
@@ -182,7 +182,7 @@ func runPut(args []string, stdout, stderr io.Writer) int {
 	return requestBody(http.MethodPut, *addr, *token, *ca, "/admin/blocks/"+url.PathEscape(*hash), data, "application/octet-stream", stdout, stderr)
 }
 
-// runCopy 从源管理面读取块字节后写到目标管理面（M4），等价 get 后 put。
+// runCopy 从源管理面读取块字节后写到目标管理面，等价 get 后 put。
 func runCopy(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("copy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -218,7 +218,7 @@ func runCopy(args []string, stdout, stderr io.Writer) int {
 	return requestBody(http.MethodPut, *to, *token, *ca, "/admin/blocks/"+url.PathEscape(*hash), data, "application/octet-stream", stdout, stderr)
 }
 
-// runSink 对每个块调 POST /admin/sink?block_hash=（M4）。
+// runSink 对每个块调 POST /admin/sink?block_hash=。
 func runSink(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("sink", stderr)
 	var hashes stringList
@@ -245,7 +245,7 @@ func runSink(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
-// whereItem 是 where 子命令的单节点输出（M4）。
+// whereItem 是 where 子命令的单节点输出。
 type whereItem struct {
 	Addr      string `json:"addr"`
 	Layer     string `json:"layer"`
@@ -255,7 +255,7 @@ type whereItem struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// runWhere 逐个查询管理面的角色与块校验状态，打印每层每节点是否存在（M4）。
+// runWhere 逐个查询管理面的角色与块校验状态，打印每层每节点是否存在。
 func runWhere(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("where", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -327,7 +327,7 @@ func runWhere(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
-// runRing 调 GET /admin/ring，输出角色与环参数（M4）。
+// runRing 调 GET /admin/ring，输出角色与环参数。
 func runRing(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("ring", stderr)
 	if err := fs.Parse(args); err != nil {
@@ -340,7 +340,7 @@ func runRing(args []string, stdout, stderr io.Writer) int {
 	return request(http.MethodGet, *addr, *token, *ca, "/admin/ring", stdout, stderr)
 }
 
-// runDelete 调 DELETE /admin/blocks/{hash}（D276），支持多个哈希与哈希文件（M4）。
+// runDelete 调 DELETE /admin/blocks/{hash}（D276），支持多个哈希与哈希文件。
 func runDelete(args []string, stdout, stderr io.Writer) int {
 	fs, addr, token, ca := commonFlags("delete", stderr)
 	var hashes, blocks stringList
@@ -420,7 +420,7 @@ func request(method, addr, token, caFile, path string, stdout, stderr io.Writer)
 	return requestBody(method, addr, token, caFile, path, nil, "", stdout, stderr)
 }
 
-// requestBody 发出带可选请求体的管理请求并把成功响应体写到 stdout（M4）。
+// requestBody 发出带可选请求体的管理请求并把成功响应体写到 stdout。
 func requestBody(method, addr, token, caFile, path string, body []byte, contentType string, stdout, stderr io.Writer) int {
 	code, respBody, err := doRaw(method, addr, token, caFile, path, body, contentType)
 	if err != nil {
@@ -442,7 +442,7 @@ func requestBody(method, addr, token, caFile, path string, body []byte, contentT
 	return 0
 }
 
-// doRaw 发出管理请求并返回状态码与响应体（M4）；传输错误原样返回。
+// doRaw 发出管理请求并返回状态码与响应体；传输错误原样返回。
 func doRaw(method, addr, token, caFile, path string, body []byte, contentType string) (int, []byte, error) {
 	client, scheme, err := adminClient(caFile)
 	if err != nil {
@@ -474,7 +474,7 @@ func doRaw(method, addr, token, caFile, path string, body []byte, contentType st
 	return resp.StatusCode, respBody, nil
 }
 
-// writeJSONLine 把单条结果按 JSON 行写到 stdout（M4）。
+// writeJSONLine 把单条结果按 JSON 行写到 stdout。
 func writeJSONLine(stdout, stderr io.Writer, v any) int {
 	if err := json.NewEncoder(stdout).Encode(v); err != nil {
 		fmt.Fprintln(stderr, err)

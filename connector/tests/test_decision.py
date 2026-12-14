@@ -103,13 +103,15 @@ class _RecordingChannel:
     def __init__(self) -> None:
         self.methods: list[str] = []
         self.calls: list[tuple] = []
+        self.metadatas: list = []
         self.response = None
 
     def unary_unary(self, method, request_serializer=None, response_deserializer=None):
         self.methods.append(method)
 
-        def invoke(request, timeout=None):
+        def invoke(request, timeout=None, metadata=None):
             self.calls.append((request, timeout))
+            self.metadatas.append(metadata)
             return self.response
 
         return invoke
@@ -202,7 +204,10 @@ def _make_connector(
     extra_config: dict | None = None,
     force_action=None,
 ) -> KVFerryConnector:
-    extra = {"block_size": block_size}
+    extra = {
+        "block_size": block_size,
+        "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+    }
     if extra_config:
         extra.update(extra_config)
     cfg = KVTransferConfig(
@@ -225,6 +230,7 @@ def _make_connector(
         clock=clock,
         block_size=block_size,
         force_action=force_action,
+        hash_to_id=upstream._hash_to_text,
     )
 
 
@@ -1410,6 +1416,16 @@ def test_query_request_carries_inflight_bytes_per_ms():
 
     client.query(prefix_hashes=["h1"], queue_length=1, inflight_bytes_per_ms=200000)
     assert call.requests[1].inflight_bytes_per_ms == 200000
+
+
+def test_grpc_decision_client_carries_token():
+    """决策查询与保留查询都附 Bearer metadata（D315）。"""
+    channel = _RecordingChannel()
+    channel.response = _response(decision_pb2.DECISION_ACTION_RECOMPUTE)
+    client = GrpcDecisionClient(channel, timeout_ms=250, token="rpc-token")
+    client.query(prefix_hashes=["h1"], queue_length=2)
+
+    assert channel.metadatas[0] == (("authorization", "Bearer rpc-token"),)
 
 
 def test_grpc_decision_client_carries_replica_id():

@@ -102,7 +102,11 @@ def _make_connector(
     clock=None,
     extra: dict | None = None,
 ) -> KVFerryConnector:
-    extra_cfg = {"deadline_ms": 1000, "block_size": BLOCK_SIZE}
+    extra_cfg = {
+        "deadline_ms": 1000,
+        "block_size": BLOCK_SIZE,
+        "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+    }
     if extra:
         extra_cfg.update(extra)
     cfg = KVTransferConfig(
@@ -123,6 +127,7 @@ def _make_connector(
         registrar=lambda binding: None,
         fetch=_DummyFetch(),
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 

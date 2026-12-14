@@ -1,8 +1,8 @@
 # decision-deployment overlay patch（D197、D203、D208）：args 整体替换，保留
-# base 既有参数并注入 -admin-listen :9201（D203）。登记节点名单与下沉地址经
-# $(VAR) 引用集群段 nodes ConfigMap 键值，表库根、形态五键与事件落盘路径经
-# envFrom 读集群段 decision ConfigMap；表库经节点 hostPath 挂载，节点上由
-# 一键拉起脚本复制最新表版本（D208）。
+# base 既有参数（含 -admin-listen :9201）。登记节点名单与下沉地址经 $(VAR) 引用
+# 集群段 nodes ConfigMap 键值，表库根、形态五键与事件落盘路径经 envFrom 读集群段
+# decision ConfigMap；表库经节点 hostPath 挂载，节点上由一键拉起脚本复制最新表
+# 版本（D208）。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,15 +22,6 @@ spec:
             - "$(KVFERRY_CLUSTER_SINK_ADDR)"
             - "-admin-listen"
             - ":9201"
-          env:
-            # 管理端点鉴权（D286）：Secret 缺失时 env 为空，端点保持不校验，
-            # 仅供集群演练；正式部署创建 kvferry-decision-admin/token 后生效。
-            - name: KVFERRY_DECISION_ADMIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: kvferry-decision-admin
-                  key: token
-                  optional: true
           volumeMounts:
             - name: cost-tables
               mountPath: /var/lib/kvferry/tables

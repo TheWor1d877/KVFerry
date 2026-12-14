@@ -16,6 +16,14 @@ ENV_GATEWAY_ENDPOINT = "KVFERRY_GATEWAY_ENDPOINT"
 ENV_STORAGE_ENDPOINT = "KVFERRY_STORAGE_ENDPOINT"
 ENV_STORAGE_ADMIN_ENDPOINT = "KVFERRY_STORAGE_ADMIN_ENDPOINT"
 ENV_DECISION_ENDPOINT = "KVFERRY_DECISION_ENDPOINT"
+# 装置侧鉴权 token（D314、D315、D316）：gateway 入口与 /drill-events 用
+# gateway token；存储管理复位用 storage token；决策 gRPC 与 /healthz 分别用
+# rpc token 与 admin token。与部署 Secret 同键名，由操作者环境注入。
+ENV_GATEWAY_TOKEN = "KVFERRY_GATEWAY_TOKEN"
+ENV_STORAGE_TOKEN = "KVFERRY_STORAGE_TOKEN"
+ENV_DECISION_TOKEN = "KVFERRY_DECISION_TOKEN"
+ENV_DECISION_RPC_TOKEN = "KVFERRY_DECISION_RPC_TOKEN"
+ENV_DECISION_ADMIN_TOKEN = "KVFERRY_DECISION_ADMIN_TOKEN"
 ENV_FETCH_BUDGET = "KVFERRY_FETCH_BUDGET_BYTES"
 ENV_CONNECTOR_BUDGET = "KVFERRY_CONNECTOR_BUDGET_BYTES"
 
@@ -41,7 +49,7 @@ ENV_DECISION_RETENTION_EVENT_PATH = "KVFERRY_DECISION_RETENTION_EVENT_PATH"
 # 显式 env 只作覆盖口（decision_form_defaults 与 loadgen 决策启动注入同一口径）。
 ENV_DECISION_FORM_BLOCK_BYTES = "KVFERRY_DECISION_FORM_BLOCK_BYTES"
 ENV_DECISION_FORM_BYTES_PER_TOKEN = "KVFERRY_DECISION_FORM_BYTES_PER_TOKEN"
-# 每请求观测账本（M1）：connector 进程内账本文件路径，按轮注入。
+# 每请求观测账本：connector 进程内账本文件路径，按轮注入。
 ENV_REQUEST_LEDGER = "KVFERRY_CONNECTOR_REQUEST_LEDGER"
 
 # 表版本目录命名与 calibrate/tables.py 的 _DIR_NAME_RE 同口径：UTC 时刻目录名，
@@ -51,11 +59,11 @@ GRPC_PROBE_TIMEOUT_S = 5.0
 
 # 决策服务按轮生命周期管理（D93 装置接线）：bench 在 recheck 编排中按轮启动
 # 与停止决策服务实例，监听地址与实验部署口径一致（:9200，单节点 node-1）；
-# 端口占用探测与就绪等待复用 TCP 拨号口径（probe_grpc_endpoint 同源）。
-# 就绪等待经决策服务 admin 端口的 /healthz 轮询 D87 判据（重建窗口关闭 +
-# 无失联节点）：TCP 拨号只证明进程监听，重建窗口期查询全降级重算，kvferry
-# 组会整组落空。窗口关闭耗时上界受节点重连与清单上报周期影响（实测 45-70
-# 秒），就绪超时按该上界放大取 180 秒。
+# 端口占用探测走 TCP 拨号，就绪等待分两道：轮询 admin 端口 /healthz 确认进程
+# 装配与 gRPC 监听完成（D87、D317），并等当轮决策日志出现 rebuild completed
+# 打点确认索引重建窗口关闭。重建窗口期查询全降级重算，kvferry 组会整组落空。
+# 窗口关闭耗时上界受节点重连（D318）与清单上报周期影响（实测 45-70 秒），
+# 就绪超时按该上界放大取 180 秒。
 DECISION_LISTEN_ADDR = ":9200"
 DECISION_PORT = 9200
 DECISION_ADMIN_LISTEN_ADDR = "127.0.0.1:9202"
@@ -74,6 +82,8 @@ MODEL_NAME_BY_TIER = {
     "M": "Qwen/Qwen3-4B",
     "L": "Qwen/Qwen3-8B",
 }
+# 模型身份（D313）：块 ID 按该名与修订号命名空间，基准组统一使用 S 档模型。
+MODEL_IDENTITY = "Qwen/Qwen3-1.7B@r20261213"
 MODEL_DIR_BY_TIER = {
     "S": "qwen3-1.7b",
     "M": "qwen3-4b",
@@ -762,6 +772,30 @@ def decision_endpoint() -> str | None:
     return value or None
 
 
+def _token_env(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def gateway_token() -> str:
+    return _token_env(ENV_GATEWAY_TOKEN)
+
+
+def storage_token() -> str:
+    return _token_env(ENV_STORAGE_TOKEN)
+
+
+def decision_token() -> str:
+    return _token_env(ENV_DECISION_TOKEN)
+
+
+def decision_rpc_token() -> str:
+    return _token_env(ENV_DECISION_RPC_TOKEN)
+
+
+def decision_admin_token() -> str:
+    return _token_env(ENV_DECISION_ADMIN_TOKEN)
+
+
 def decision_bin() -> Path:
     """决策服务二进制路径（D93 装置接线）：经 KVFERRY_DECISION_BIN 注入，缺失
     报错不猜——路径错误若到运行时才暴露，排障会被指向组件而非装置。"""
@@ -1007,6 +1041,8 @@ def group_non_contiguous_hit(group: str) -> bool:
 
 
 def group_launch_params(group: str) -> dict[str, Any]:
+    # route 是组启动参数的登记名，保留以对齐既有产物；现行网关按会话标识、
+    # X-Request-Id、远端地址的优先级构造路由键做 rendezvous 选择，不读该键。
     spec = GROUP_SPEC[group]
     params: dict[str, Any] = {"route": "sticky"}
     if spec["fetch_policy"] is not None:
