@@ -40,8 +40,7 @@ func testBlockKey(label string) *storageapi.BlockKey {
 	return testKey(label).ToBlockKey()
 }
 
-// keysFor 按裸哈希链构造同序并行的三段键链（D312），测试构造请求时与
-// prefix_hashes / block_hashes 成对携带。
+// keysFor 按裸哈希链逐块展开三段键链（D312），测试构造请求时只带 block_keys。
 func keysFor(hashes []string) []*storageapi.BlockKey {
 	out := make([]*storageapi.BlockKey, 0, len(hashes))
 	for _, hash := range hashes {

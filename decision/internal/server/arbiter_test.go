@@ -55,10 +55,10 @@ func newArbiterServiceWith(t *testing.T, ix *index.Index, arbOpts ...arbitrate.O
 	return NewArbiterService(q, arbForm(), arbitrate.New(stubTables{}, arbOpts...))
 }
 
-// arbReq 按标签构造决策查询请求（D312）：裸哈希链与三段键链同序并行，仲裁按三段
-// 键查索引定位。
+// arbReq 按标签构造决策查询请求（D312）：块标识只带三段键链，仲裁按三段键查索引
+// 定位。
 func arbReq(hashes ...string) *api.DecisionQueryRequest {
-	req := &api.DecisionQueryRequest{PrefixHashes: hashes}
+	req := &api.DecisionQueryRequest{}
 	for _, hash := range hashes {
 		req.BlockKeys = append(req.BlockKeys, testBlockKey(hash))
 	}
@@ -601,7 +601,7 @@ func TestArbiterServiceSegmentsLocateResidentOnly(t *testing.T) {
 	}
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes: []string{"h0", "h1", "h2", "h3"}, BlockKeys: keysFor([]string{"h0", "h1", "h2", "h3"}),
+		BlockKeys:     keysFor([]string{"h0", "h1", "h2", "h3"}),
 		HitBitmap:     []byte{0x0d}, // 块 0、2、3 驻留
 		BitmapBlocks:  4,
 		BitmapVersion: 9,
@@ -646,8 +646,8 @@ func TestArbiterServiceEmptyBitmapKeepsContinuous(t *testing.T) {
 	ix.Insert("node-1", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	resp := s.Decide(context.Background(), &api.DecisionQueryRequest{
-		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
-		Segments: []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+		BlockKeys: keysFor([]string{"h0", "h1"}),
+		Segments:  []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
 	})
 	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
 		t.Fatalf("action = %v, want retrieve", resp.GetAction())
@@ -673,7 +673,7 @@ func TestArbiterServiceSegmentsAdmitRemoteMissedBlocks(t *testing.T) {
 	}
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
+		BlockKeys:     keysFor([]string{"h0", "h1"}),
 		ReplicaId:     "node-1",
 		HitBitmap:     []byte{0x00}, // 两块本机位图 miss（本机副本已驱逐）
 		BitmapBlocks:  2,
@@ -714,7 +714,7 @@ func TestArbiterServiceSegmentsMixedResidentAndRemoteMiss(t *testing.T) {
 	ix.Insert("node-2", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
+		BlockKeys:     keysFor([]string{"h0", "h1"}),
 		ReplicaId:     "node-1",
 		HitBitmap:     []byte{0x01}, // 块 0 驻留，块 1 位图 miss（sink 远端）
 		BitmapBlocks:  2,
@@ -752,7 +752,7 @@ func TestArbiterServiceSegmentsDropStaleLocalMisses(t *testing.T) {
 	ix.Insert("node-1", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
+		BlockKeys:     keysFor([]string{"h0", "h1"}),
 		ReplicaId:     "node-1",
 		HitBitmap:     []byte{0x01}, // 块 1 位图 miss 且索引只剩本机登记
 		BitmapBlocks:  2,
@@ -778,7 +778,7 @@ func TestArbiterServiceSegmentsMissedBlocksNeedReplicaID(t *testing.T) {
 	ix.Insert("node-2", testKey("h1"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	s := newArbiterServiceWith(t, ix)
 	req := &api.DecisionQueryRequest{
-		PrefixHashes: []string{"h0", "h1"}, BlockKeys: keysFor([]string{"h0", "h1"}),
+		BlockKeys:     keysFor([]string{"h0", "h1"}),
 		HitBitmap:     []byte{0x01}, // 块 1 位图 miss，无 replica_id
 		BitmapBlocks:  2,
 		BitmapVersion: 3,

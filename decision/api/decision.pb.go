@@ -448,9 +448,8 @@ func (RetentionConfidence) EnumDescriptor() ([]byte, []int) {
 type WarmupInstruction struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SourceNode    string                 `protobuf:"bytes,1,opt,name=source_node,json=sourceNode,proto3" json:"source_node,omitempty"`             // D103、D65：远端块服务节点（D56 source_node 口径）
-	BlockHashes   []string               `protobuf:"bytes,2,rep,name=block_hashes,json=blockHashes,proto3" json:"block_hashes,omitempty"`          // D103：块哈希列表按前缀深度顺序（D56 block_ids 口径），调用点切到三段键后删除
 	RateLimitMbps int64                  `protobuf:"varint,3,opt,name=rate_limit_mbps,json=rateLimitMbps,proto3" json:"rate_limit_mbps,omitempty"` // D103、D66：限速值 Mbps，0 表示未携带按链路能力发送
-	BlockKeys     []*api.BlockKey        `protobuf:"bytes,4,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"`                // 三段键列表，与 block_hashes 同序并行携带
+	BlockKeys     []*api.BlockKey        `protobuf:"bytes,4,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"`                // 块标识唯一来源，按前缀深度顺序（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -492,13 +491,6 @@ func (x *WarmupInstruction) GetSourceNode() string {
 	return ""
 }
 
-func (x *WarmupInstruction) GetBlockHashes() []string {
-	if x != nil {
-		return x.BlockHashes
-	}
-	return nil
-}
-
 func (x *WarmupInstruction) GetRateLimitMbps() int64 {
 	if x != nil {
 		return x.RateLimitMbps
@@ -516,10 +508,9 @@ func (x *WarmupInstruction) GetBlockKeys() []*api.BlockKey {
 // D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
 type BlockEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	DeadlineMs    int64                  `protobuf:"varint,2,opt,name=deadline_ms,json=deadlineMs,proto3" json:"deadline_ms,omitempty"`
 	NodeId        string                 `protobuf:"bytes,3,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`       // D68：来源节点标识
-	BlockKey      *api.BlockKey          `protobuf:"bytes,4,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *api.BlockKey          `protobuf:"bytes,4,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -552,13 +543,6 @@ func (x *BlockEntry) ProtoReflect() protoreflect.Message {
 // Deprecated: Use BlockEntry.ProtoReflect.Descriptor instead.
 func (*BlockEntry) Descriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *BlockEntry) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
 }
 
 func (x *BlockEntry) GetDeadlineMs() int64 {
@@ -773,8 +757,8 @@ func (x *SegmentDecision) GetBitmapVersion() uint64 {
 	return 0
 }
 
-// D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
-// 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
+// D67：决策查询请求。业务四项为前缀块的三段键链、当前引擎等待队列长度、上一次决策
+// 回调耗时与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
 // 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
 // 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。层号读数
 // 随请求携带（D110）：最近通过的计算层号经非核心钩子聚合上报（D88），层号从 0 起计数，
@@ -788,7 +772,6 @@ type DecisionQueryRequest struct {
 	TraceId            string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
 	RequestId          string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Session            string                 `protobuf:"bytes,3,opt,name=session,proto3" json:"session,omitempty"`
-	PrefixHashes       []string               `protobuf:"bytes,4,rep,name=prefix_hashes,json=prefixHashes,proto3" json:"prefix_hashes,omitempty"`                                             // D67：前缀哈希链，按前缀深度顺序，调用点切到三段键后删除
 	QueueLength        int64                  `protobuf:"varint,5,opt,name=queue_length,json=queueLength,proto3" json:"queue_length,omitempty"`                                               // D67：当前引擎等待队列长度
 	LastCallbackMs     float64                `protobuf:"fixed64,6,opt,name=last_callback_ms,json=lastCallbackMs,proto3" json:"last_callback_ms,omitempty"`                                   // D67、D136：上一次决策回调耗时，毫秒小数，首请求为 0
 	LastAvgStepMs      int64                  `protobuf:"varint,7,opt,name=last_avg_step_ms,json=lastAvgStepMs,proto3" json:"last_avg_step_ms,omitempty"`                                     // D88：近期平均 decode 步时间，毫秒，0 表示无数据
@@ -805,7 +788,7 @@ type DecisionQueryRequest struct {
 	BitmapVersion      uint64                 `protobuf:"varint,18,opt,name=bitmap_version,json=bitmapVersion,proto3" json:"bitmap_version,omitempty"`                                        // D262：位图版本，成功扫描递增，失败为 0
 	Segments           []*SegmentRange        `protobuf:"bytes,19,rep,name=segments,proto3" json:"segments,omitempty"`                                                                        // D263：驻留段范围，按起始块号升序、段间不重叠
 	SessionPolicy      SessionPolicy          `protobuf:"varint,20,opt,name=session_policy,json=sessionPolicy,proto3,enum=kvferry.decision.v1.SessionPolicy" json:"session_policy,omitempty"` // D295：会话策略，release 触发立即解除 pin（D296）
-	BlockKeys          []*api.BlockKey        `protobuf:"bytes,21,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"`                                                     // 三段键列表，与 prefix_hashes 同序并行携带
+	BlockKeys          []*api.BlockKey        `protobuf:"bytes,21,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"`                                                     // 块标识唯一来源，按前缀深度顺序（D312）
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -859,13 +842,6 @@ func (x *DecisionQueryRequest) GetSession() string {
 		return x.Session
 	}
 	return ""
-}
-
-func (x *DecisionQueryRequest) GetPrefixHashes() []string {
-	if x != nil {
-		return x.PrefixHashes
-	}
-	return nil
 }
 
 func (x *DecisionQueryRequest) GetQueueLength() int64 {
@@ -1460,15 +1436,14 @@ func (x *ReportProbeDriftResponse) GetAccepted() bool {
 }
 
 // D129：保留查询请求，save 回调侧在 KV 从 HBM 逐出时发起（D76）。携带会话
-// 编号、本次逐出的块哈希清单与近层当前占用比例；近层占用是引擎侧状态，决策
+// 编号、本次逐出块的三段键链与近层当前占用比例；近层占用是引擎侧状态，决策
 // 服务无法自知，随请求携带，缺省 0 表示无占用。
 type RetentionQueryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	TraceId       string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`             // 请求级日志关联
-	Session       string                 `protobuf:"bytes,2,opt,name=session,proto3" json:"session,omitempty"`                            // D76：会话编号
-	BlockHashes   []string               `protobuf:"bytes,3,rep,name=block_hashes,json=blockHashes,proto3" json:"block_hashes,omitempty"` // D76：本次逐出的块哈希清单，按前缀深度顺序，调用点切到三段键后删除
-	NearUsage     float64                `protobuf:"fixed64,4,opt,name=near_usage,json=nearUsage,proto3" json:"near_usage,omitempty"`     // D76：近层当前占用比例 0 到 1，缺省 0
-	BlockKeys     []*api.BlockKey        `protobuf:"bytes,5,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"`       // 三段键列表，与 block_hashes 同序并行携带
+	TraceId       string                 `protobuf:"bytes,1,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`         // 请求级日志关联
+	Session       string                 `protobuf:"bytes,2,opt,name=session,proto3" json:"session,omitempty"`                        // D76：会话编号
+	NearUsage     float64                `protobuf:"fixed64,4,opt,name=near_usage,json=nearUsage,proto3" json:"near_usage,omitempty"` // D76：近层当前占用比例 0 到 1，缺省 0
+	BlockKeys     []*api.BlockKey        `protobuf:"bytes,5,rep,name=block_keys,json=blockKeys,proto3" json:"block_keys,omitempty"`   // 块标识唯一来源，按前缀深度顺序（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1517,13 +1492,6 @@ func (x *RetentionQueryRequest) GetSession() string {
 	return ""
 }
 
-func (x *RetentionQueryRequest) GetBlockHashes() []string {
-	if x != nil {
-		return x.BlockHashes
-	}
-	return nil
-}
-
 func (x *RetentionQueryRequest) GetNearUsage() float64 {
 	if x != nil {
 		return x.NearUsage
@@ -1542,11 +1510,10 @@ func (x *RetentionQueryRequest) GetBlockKeys() []*api.BlockKey {
 // 记 local，沉远层记 remote，丢弃输出不落层级记 unspecified。
 type RetentionDirective struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlockHash     string                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // 调用点切到三段键后删除
 	Action        RetentionAction        `protobuf:"varint,2,opt,name=action,proto3,enum=kvferry.decision.v1.RetentionAction" json:"action,omitempty"`
 	Confidence    RetentionConfidence    `protobuf:"varint,3,opt,name=confidence,proto3,enum=kvferry.decision.v1.RetentionConfidence" json:"confidence,omitempty"`
 	Layer         api.BlockLayer         `protobuf:"varint,4,opt,name=layer,proto3,enum=kvferry.storage.v1.BlockLayer" json:"layer,omitempty"`
-	BlockKey      *api.BlockKey          `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 三段键，与 block_hash 并行携带
+	BlockKey      *api.BlockKey          `protobuf:"bytes,5,opt,name=block_key,json=blockKey,proto3" json:"block_key,omitempty"` // 块标识唯一来源（D312）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1579,13 +1546,6 @@ func (x *RetentionDirective) ProtoReflect() protoreflect.Message {
 // Deprecated: Use RetentionDirective.ProtoReflect.Descriptor instead.
 func (*RetentionDirective) Descriptor() ([]byte, []int) {
 	return file_decision_proto_rawDescGZIP(), []int{14}
-}
-
-func (x *RetentionDirective) GetBlockHash() string {
-	if x != nil {
-		return x.BlockHash
-	}
-	return ""
 }
 
 func (x *RetentionDirective) GetAction() RetentionAction {
@@ -1666,22 +1626,20 @@ var File_decision_proto protoreflect.FileDescriptor
 
 const file_decision_proto_rawDesc = "" +
 	"\n" +
-	"\x0edecision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\xbc\x01\n" +
+	"\x0edecision.proto\x12\x13kvferry.decision.v1\x1a\rstorage.proto\"\xad\x01\n" +
 	"\x11WarmupInstruction\x12\x1f\n" +
 	"\vsource_node\x18\x01 \x01(\tR\n" +
-	"sourceNode\x12!\n" +
-	"\fblock_hashes\x18\x02 \x03(\tR\vblockHashes\x12&\n" +
+	"sourceNode\x12&\n" +
 	"\x0frate_limit_mbps\x18\x03 \x01(\x03R\rrateLimitMbps\x12;\n" +
 	"\n" +
-	"block_keys\x18\x04 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeys\"\xa0\x01\n" +
+	"block_keys\x18\x04 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeysJ\x04\b\x02\x10\x03R\fblock_hashes\"\x93\x01\n" +
 	"\n" +
-	"BlockEntry\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x12\x1f\n" +
+	"BlockEntry\x12\x1f\n" +
 	"\vdeadline_ms\x18\x02 \x01(\x03R\n" +
 	"deadlineMs\x12\x17\n" +
 	"\anode_id\x18\x03 \x01(\tR\x06nodeId\x129\n" +
-	"\tblock_key\x18\x04 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"|\n" +
+	"\tblock_key\x18\x04 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"|\n" +
 	"\vLayerBlocks\x124\n" +
 	"\x05layer\x18\x01 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x127\n" +
 	"\x06blocks\x18\x02 \x03(\v2\x1f.kvferry.decision.v1.BlockEntryR\x06blocks\"P\n" +
@@ -1699,13 +1657,12 @@ const file_decision_proto_rawDesc = "" +
 	"\vdeadline_ms\x18\x04 \x01(\x03R\n" +
 	"deadlineMs\x12\x14\n" +
 	"\x05layer\x18\x05 \x01(\tR\x05layer\x12%\n" +
-	"\x0ebitmap_version\x18\x06 \x01(\x04R\rbitmapVersion\"\x96\a\n" +
+	"\x0ebitmap_version\x18\x06 \x01(\x04R\rbitmapVersion\"\x86\a\n" +
 	"\x14DecisionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x02 \x01(\tR\trequestId\x12\x18\n" +
-	"\asession\x18\x03 \x01(\tR\asession\x12#\n" +
-	"\rprefix_hashes\x18\x04 \x03(\tR\fprefixHashes\x12!\n" +
+	"\asession\x18\x03 \x01(\tR\asession\x12!\n" +
 	"\fqueue_length\x18\x05 \x01(\x03R\vqueueLength\x12(\n" +
 	"\x10last_callback_ms\x18\x06 \x01(\x01R\x0elastCallbackMs\x12'\n" +
 	"\x10last_avg_step_ms\x18\a \x01(\x03R\rlastAvgStepMs\x12*\n" +
@@ -1727,7 +1684,7 @@ const file_decision_proto_rawDesc = "" +
 	"\bsegments\x18\x13 \x03(\v2!.kvferry.decision.v1.SegmentRangeR\bsegments\x12I\n" +
 	"\x0esession_policy\x18\x14 \x01(\x0e2\".kvferry.decision.v1.SessionPolicyR\rsessionPolicy\x12;\n" +
 	"\n" +
-	"block_keys\x18\x15 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeys\"\x98\x03\n" +
+	"block_keys\x18\x15 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeysJ\x04\b\x04\x10\x05R\rprefix_hashes\"\x98\x03\n" +
 	"\x15DecisionQueryResponse\x12;\n" +
 	"\x06action\x18\x01 \x01(\x0e2#.kvferry.decision.v1.DecisionActionR\x06action\x12C\n" +
 	"\flayer_blocks\x18\x02 \x03(\v2 .kvferry.decision.v1.LayerBlocksR\vlayerBlocks\x12\x16\n" +
@@ -1765,24 +1722,22 @@ const file_decision_proto_rawDesc = "" +
 	"\rdeviation_pct\x18\x03 \x01(\x01R\fdeviationPct\x12\x13\n" +
 	"\x05ts_ms\x18\x04 \x01(\x03R\x04tsMs\"6\n" +
 	"\x18ReportProbeDriftResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\"\xcb\x01\n" +
+	"\baccepted\x18\x01 \x01(\bR\baccepted\"\xbc\x01\n" +
 	"\x15RetentionQueryRequest\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12\x18\n" +
-	"\asession\x18\x02 \x01(\tR\asession\x12!\n" +
-	"\fblock_hashes\x18\x03 \x03(\tR\vblockHashes\x12\x1d\n" +
+	"\asession\x18\x02 \x01(\tR\asession\x12\x1d\n" +
 	"\n" +
 	"near_usage\x18\x04 \x01(\x01R\tnearUsage\x12;\n" +
 	"\n" +
-	"block_keys\x18\x05 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeys\"\xac\x02\n" +
-	"\x12RetentionDirective\x12\x1d\n" +
-	"\n" +
-	"block_hash\x18\x01 \x01(\tR\tblockHash\x12<\n" +
+	"block_keys\x18\x05 \x03(\v2\x1c.kvferry.storage.v1.BlockKeyR\tblockKeysJ\x04\b\x03\x10\x04R\fblock_hashes\"\x9f\x02\n" +
+	"\x12RetentionDirective\x12<\n" +
 	"\x06action\x18\x02 \x01(\x0e2$.kvferry.decision.v1.RetentionActionR\x06action\x12H\n" +
 	"\n" +
 	"confidence\x18\x03 \x01(\x0e2(.kvferry.decision.v1.RetentionConfidenceR\n" +
 	"confidence\x124\n" +
 	"\x05layer\x18\x04 \x01(\x0e2\x1e.kvferry.storage.v1.BlockLayerR\x05layer\x129\n" +
-	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKey\"a\n" +
+	"\tblock_key\x18\x05 \x01(\v2\x1c.kvferry.storage.v1.BlockKeyR\bblockKeyJ\x04\b\x01\x10\x02R\n" +
+	"block_hash\"a\n" +
 	"\x16RetentionQueryResponse\x12G\n" +
 	"\n" +
 	"directives\x18\x01 \x03(\v2'.kvferry.decision.v1.RetentionDirectiveR\n" +

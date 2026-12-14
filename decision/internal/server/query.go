@@ -391,8 +391,8 @@ func NewDecisionService(opts ...QueryOption) *DecisionService {
 func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQueryRequest) (*api.DecisionQueryResponse, error) {
 	// 前缀非空校验（D67）：release 信号查询允许空前缀（D296），其余请求
 	// 空前缀按 InvalidArgument 拒绝。
-	if len(req.GetPrefixHashes()) == 0 && req.GetSessionPolicy() != api.SessionPolicy_SESSION_POLICY_RELEASE {
-		return nil, status.Error(codes.InvalidArgument, "prefix_hashes is required")
+	if len(req.GetBlockKeys()) == 0 && req.GetSessionPolicy() != api.SessionPolicy_SESSION_POLICY_RELEASE {
+		return nil, status.Error(codes.InvalidArgument, "block_keys is required")
 	}
 	if req.GetQueueLength() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "queue_length must not be negative")
@@ -420,14 +420,13 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 		if seg.GetBlockCount() == 0 {
 			return nil, status.Error(codes.InvalidArgument, "segment block_count must be positive")
 		}
-		if seg.GetStartBlock()+seg.GetBlockCount() > int64(len(req.GetPrefixHashes())) {
+		if seg.GetStartBlock()+seg.GetBlockCount() > int64(len(req.GetBlockKeys())) {
 			return nil, status.Error(codes.InvalidArgument, "segment exceeds prefix length")
 		}
 	}
-	// 逐块三段键校验（D312）：block_keys 与 prefix_hashes 同序并行，条数不一致或
-	// 任一条缺段、格式非法按 InvalidArgument 拒绝；release 信号查询的空前缀链与
-	// 空键链同为 0 条，照常放行（D296）。
-	if _, err := validateBlockKeys(req.GetBlockKeys(), req.GetPrefixHashes(), "prefix_hashes"); err != nil {
+	// 逐块三段键校验（D312）：块标识只有 block_keys 一条来源，任一条缺段、格式
+	// 非法按 InvalidArgument 拒绝；release 信号查询的空键链为 0 条，照常放行（D296）。
+	if _, err := validateBlockKeys(req.GetBlockKeys()); err != nil {
 		return nil, err
 	}
 	// force_action 枚举值校验（D125）：只接受未指定与旁路两值，未知值非法拒绝。
@@ -574,7 +573,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if s.warm != nil && resp.GetAction() == api.DecisionAction_DECISION_ACTION_RETRIEVE {
 		in := warmup.Input{
 			Session:  req.GetSession(),
-			HitDepth: int64(len(req.GetPrefixHashes())),
+			HitDepth: int64(len(req.GetBlockKeys())),
 		}
 		for _, lb := range resp.GetLayerBlocks() {
 			if lb.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_REMOTE {
@@ -593,7 +592,6 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 		for _, ins := range s.warm.Judge(in) {
 			resp.Warmup = append(resp.Warmup, &api.WarmupInstruction{
 				SourceNode:    ins.SourceNode,
-				BlockHashes:   blockHashesOf(ins.Keys),
 				BlockKeys:     blockKeysOf(ins.Keys),
 				RateLimitMbps: ins.RateLimitMbps,
 			})
@@ -615,7 +613,7 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 		Session:    req.GetSession(),
 		Action:     actionLabel(resp.GetAction()),
 		Policy:     sessionPolicyLabel(req.GetSessionPolicy()),
-		Entries:    int64(len(req.GetPrefixHashes())),
+		Entries:    int64(len(req.GetBlockKeys())),
 		DurationMs: dur,
 		Result:     "ok",
 	}
@@ -847,12 +845,12 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 		})
 		return nil, status.Error(codes.InvalidArgument, "session is required")
 	}
-	if len(req.GetBlockHashes()) == 0 {
+	if len(req.GetBlockKeys()) == 0 {
 		s.rejectArg("retention query rejected", telemetry.Fields{
 			Session: req.GetSession(),
-			Reason:  "block_hashes is required",
+			Reason:  "block_keys is required",
 		})
-		return nil, status.Error(codes.InvalidArgument, "block_hashes is required")
+		return nil, status.Error(codes.InvalidArgument, "block_keys is required")
 	}
 	usage := req.GetNearUsage()
 	if usage < 0 || usage > 1 {
@@ -863,9 +861,9 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 		return nil, status.Error(codes.InvalidArgument, "near_usage must be within 0 and 1")
 	}
 	resp := &api.RetentionQueryResponse{}
-	// 逐块三段键校验（D312）：block_keys 与 block_hashes 同序并行，条数不一致或
-	// 任一条缺段、格式非法按 InvalidArgument 拒绝。
-	keys, err := validateBlockKeys(req.GetBlockKeys(), req.GetBlockHashes(), "block_hashes")
+	// 逐块三段键校验（D312）：块标识只有 block_keys 一条来源，任一条缺段、格式
+	// 非法按 InvalidArgument 拒绝。
+	keys, err := validateBlockKeys(req.GetBlockKeys())
 	if err != nil {
 		s.rejectArg("retention query rejected", telemetry.Fields{
 			Session: req.GetSession(),
@@ -904,7 +902,6 @@ func (s *DecisionService) QueryRetention(ctx context.Context, req *api.Retention
 // 映射，层位沿 D47 口径，丢弃输出不落层级记 unspecified。
 func directiveFromRetention(d retention.Decision) *api.RetentionDirective {
 	dir := &api.RetentionDirective{
-		BlockHash:  d.Key.BlockHash,
 		BlockKey:   d.Key.ToBlockKey(),
 		Action:     actionFromRetention(d.Action),
 		Confidence: confidenceFromRetention(d.Confidence),
@@ -1241,7 +1238,7 @@ func (s *DecisionService) missOnQuery(req *api.DecisionQueryRequest, resp *api.D
 		RequestID:       req.GetRequestId(),
 		Promise:         promise.PromiseMustFetch,
 		Reason:          reason,
-		RecomputeTokens: int64(len(req.GetPrefixHashes())) * s.tokensPerBlock,
+		RecomputeTokens: int64(len(req.GetBlockKeys())) * s.tokensPerBlock,
 		TableVersion:    tableVersion, // 进入时快照版本（D187），与记录行同源
 		GearBlocks:      gearBlocks,
 		FullBlocks:      fullBlocks,
@@ -1388,7 +1385,6 @@ func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 		for _, key := range group.Keys {
 			lb.Blocks = append(lb.Blocks, &api.BlockEntry{
 				BlockKey:   key.ToBlockKey(),
-				BlockHash:  key.BlockHash,
 				DeadlineMs: d.DeadlineMs,
 				NodeId:     group.Node,
 			})
@@ -1398,13 +1394,9 @@ func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 	return resp
 }
 
-// validateBlockKeys 校验逐块三段键与裸哈希链同序等长（D312）：条数不一致或任一条
-// 缺段、格式非法即回 InvalidArgument，不归一化、不回退裸哈希；通过时返回与裸哈希
-// 链同序的索引键，供下发与登记按位置对齐。
-func validateBlockKeys(keys []*storageapi.BlockKey, hashes []string, hashField string) ([]index.Key, error) {
-	if len(keys) != len(hashes) {
-		return nil, status.Errorf(codes.InvalidArgument, "block_keys count must match %s count", hashField)
-	}
+// validateBlockKeys 校验逐块三段键（D312）：任一条缺段或格式非法即回 InvalidArgument，
+// 不归一化；通过时返回按请求顺序排列的索引键，供下发与登记按位置对齐。
+func validateBlockKeys(keys []*storageapi.BlockKey) ([]index.Key, error) {
 	out := make([]index.Key, 0, len(keys))
 	for _, raw := range keys {
 		key, reason := index.ParseKey(raw)
@@ -1416,22 +1408,12 @@ func validateBlockKeys(keys []*storageapi.BlockKey, hashes []string, hashField s
 	return out, nil
 }
 
-// blockKeysOf 把索引键链转成协议三段键链（D312）：与裸哈希链同序并行回填，供
-// 调用方按三段键对齐响应条目。
+// blockKeysOf 把索引键链转成协议三段键链（D312）：块标识只回填三段键，供调用方
+// 按三段键对齐响应条目。
 func blockKeysOf(keys []index.Key) []*storageapi.BlockKey {
 	out := make([]*storageapi.BlockKey, 0, len(keys))
 	for _, key := range keys {
 		out = append(out, key.ToBlockKey())
-	}
-	return out
-}
-
-// blockHashesOf 取索引键链的块哈希段（D312）：旧调用方按裸哈希对齐响应用，与
-// 三段键链同序并行。
-func blockHashesOf(keys []index.Key) []string {
-	out := make([]string, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, key.BlockHash)
 	}
 	return out
 }

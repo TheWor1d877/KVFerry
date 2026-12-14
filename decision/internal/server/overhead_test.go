@@ -102,7 +102,7 @@ func TestOverheadOfStepsPrefersP50(t *testing.T) {
 func TestQueryDecisionObservesStepTime(t *testing.T) {
 	steps := NewStepTimeCache()
 	svc := NewDecisionService(WithStepTimeCache(steps))
-	req := &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, BlockKeys: keysFor([]string{"hash-a"}), LastAvgStepMs: 42}
+	req := &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"}), LastAvgStepMs: 42}
 	if _, err := svc.QueryDecision(context.Background(), req); err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestQueryDecisionObservesStepP50(t *testing.T) {
 	steps := NewStepTimeCache()
 	svc := NewDecisionService(WithStepTimeCache(steps))
 	req := &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"}, BlockKeys: keysFor([]string{"hash-a"}),
+		BlockKeys:     keysFor([]string{"hash-a"}),
 		LastAvgStepMs: 42,
 		LastStepP50Ms: 1.37,
 	}

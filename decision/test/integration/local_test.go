@@ -50,31 +50,6 @@ func testBlockKey(hash string) *api.BlockKey {
 	return testKey(hash).ToBlockKey()
 }
 
-// manifestKeyReporter 给清单条目补三段键（D312）：存储节点的清单上报尚未携带
-// 三段键，集成用例在决策侧入口前按块哈希补齐，使清单按三段键登记；其余方法直接
-// 透传。
-type manifestKeyReporter struct {
-	api.StorageReporterClient
-}
-
-func (r manifestKeyReporter) ReportManifest(ctx context.Context, req *api.ReportManifestRequest, opts ...grpc.CallOption) (*api.ReportManifestResponse, error) {
-	out := &api.ReportManifestRequest{
-		NodeId:     req.GetNodeId(),
-		ShardIndex: req.GetShardIndex(),
-		ShardTotal: req.GetShardTotal(),
-	}
-	for _, e := range req.GetEntries() {
-		out.Entries = append(out.Entries, &api.ManifestEntry{
-			BlockKey:   testBlockKey(e.GetBlockHash()),
-			BlockHash:  e.GetBlockHash(),
-			Layer:      e.GetLayer(),
-			Offset:     e.GetOffset(),
-			BlockBytes: e.GetBlockBytes(),
-		})
-	}
-	return r.StorageReporterClient.ReportManifest(ctx, out, opts...)
-}
-
 func testKVSpec() api.KVSpec {
 	return api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8}
 }
@@ -91,7 +66,7 @@ func putBlock(t *testing.T, n *node.Node, hash string, data []byte) *api.PutBloc
 	defer cancel()
 	resp, err := n.Client.PutBlock(ctx, &api.PutBlockRequest{
 		NodeId:    testNodeID,
-		BlockHash: hash,
+		BlockKey:  testBlockKey(hash),
 		Spec:      &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8},
 		BlockData: data,
 	})
@@ -106,8 +81,8 @@ func getBlock(t *testing.T, n *node.Node, hash string) []byte {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := n.Client.GetBlock(ctx, &api.GetBlockRequest{
-		BlockHash: hash,
-		Spec:      &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8},
+		BlockKey: testBlockKey(hash),
+		Spec:     &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8},
 	})
 	if err != nil {
 		t.Fatalf("get %s: %v", hash, err)
@@ -146,7 +121,7 @@ func TestRebuildWindowMissThenRelease(t *testing.T) {
 		CapacityBytes: 64 * 4096,
 		CacheBytes:    0,
 		ShardBlocks:   testShards,
-		Reporter:      manifestKeyReporter{api.NewStorageReporterClient(dconn)},
+		Reporter:      api.NewStorageReporterClient(dconn),
 	})
 	if err != nil {
 		t.Fatalf("start node: %v", err)
@@ -242,7 +217,7 @@ func TestEndToEndWriteRead(t *testing.T) {
 		CapacityBytes: 64 * 4096,
 		CacheBytes:    0,
 		ShardBlocks:   testShards,
-		Reporter:      manifestKeyReporter{api.NewStorageReporterClient(dconn)},
+		Reporter:      api.NewStorageReporterClient(dconn),
 	})
 	if err != nil {
 		t.Fatalf("start node: %v", err)
@@ -322,7 +297,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := stream.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 1, BlockKey: testBlockKey(testHash("hash-live")), BlockHash: testHash("hash-live"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+	if err := stream.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 1, BlockKey: testBlockKey(testHash("hash-live")), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 		t.Fatalf("send seq 1: %v", err)
 	}
 	if _, err := stream.Recv(); err != nil {
@@ -335,7 +310,6 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 		ShardTotal: 1,
 		Entries: []*api.ManifestEntry{{
 			BlockKey:   testBlockKey(testHash("hash-live")),
-			BlockHash:  testHash("hash-live"),
 			Layer:      api.BlockLayer_BLOCK_LAYER_LOCAL,
 			Offset:     71,
 			BlockBytes: 64,
@@ -371,7 +345,7 @@ func TestDisconnectDeadAndRecover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen stream: %v", err)
 	}
-	if err := stream2.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 2, BlockKey: testBlockKey(testHash("hash-live2")), BlockHash: testHash("hash-live2"), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
+	if err := stream2.Send(&api.StorageEvent{Kind: "register", NodeId: testNodeID, Seq: 2, BlockKey: testBlockKey(testHash("hash-live2")), Layer: api.BlockLayer_BLOCK_LAYER_LOCAL}); err != nil {
 		t.Fatalf("send seq 2: %v", err)
 	}
 	if _, err := stream2.Recv(); err != nil {

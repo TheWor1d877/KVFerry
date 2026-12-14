@@ -13,10 +13,10 @@ import (
 	storageapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
 
-// pinChange 构造账本下发的 pin 变更期望（D312）：三段键与裸哈希字段并行回填，
-// 与 PinLedger 登记口径一致。
+// pinChange 构造账本下发的 pin 变更期望（D312）：块标识只给三段键，与 PinLedger
+// 登记口径一致。
 func pinChange(label string, pinned bool, ttlS int64) *storageapi.PinChange {
-	return &storageapi.PinChange{BlockKey: testBlockKey(label), BlockHash: testHash(label), Pinned: pinned, PinTtlS: ttlS}
+	return &storageapi.PinChange{BlockKey: testBlockKey(label), Pinned: pinned, PinTtlS: ttlS}
 }
 
 // TestPinLedgerPendingReflectsLatestState 覆盖账本登记与快照（D41、R25）：Pin 与
@@ -102,7 +102,7 @@ func TestQueryRegistersSessionPinChanges(t *testing.T) {
 	local := func(hashes ...string) *decisionapi.LayerBlocks {
 		blocks := make([]*decisionapi.BlockEntry, 0, len(hashes))
 		for _, hash := range hashes {
-			blocks = append(blocks, &decisionapi.BlockEntry{BlockKey: testBlockKey(hash), BlockHash: testHash(hash), NodeId: "node-1"})
+			blocks = append(blocks, &decisionapi.BlockEntry{BlockKey: testBlockKey(hash), NodeId: "node-1"})
 		}
 		return &decisionapi.LayerBlocks{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Blocks: blocks}
 	}
@@ -154,7 +154,7 @@ func TestReleaseUnpinsSnapshotAndClearsSnapshot(t *testing.T) {
 	local := func(hashes ...string) *decisionapi.LayerBlocks {
 		blocks := make([]*decisionapi.BlockEntry, 0, len(hashes))
 		for _, hash := range hashes {
-			blocks = append(blocks, &decisionapi.BlockEntry{BlockKey: testBlockKey(hash), BlockHash: testHash(hash), NodeId: "node-1"})
+			blocks = append(blocks, &decisionapi.BlockEntry{BlockKey: testBlockKey(hash), NodeId: "node-1"})
 		}
 		return &decisionapi.LayerBlocks{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Blocks: blocks}
 	}
@@ -257,7 +257,7 @@ func TestPinLedgerRenewPreventsClear(t *testing.T) {
 	l.Pin(testKey("hash-a"), 60)
 	waitFor(t, "renewed entry deliverable", func() bool {
 		got := l.Pending()
-		return len(got) == 1 && got[0].GetBlockHash() == testHash("hash-a") && got[0].GetPinned()
+		return len(got) == 1 && got[0].GetBlockKey().GetBlockHash() == testHash("hash-a") && got[0].GetPinned()
 	})
 }
 
@@ -328,7 +328,7 @@ func TestPinSnapshotSweepTriggeredByRegisterPins(t *testing.T) {
 	local := func(hash string) *decisionapi.LayerBlocks {
 		return &decisionapi.LayerBlocks{
 			Layer:  storageapi.BlockLayer_BLOCK_LAYER_LOCAL,
-			Blocks: []*decisionapi.BlockEntry{{BlockKey: testBlockKey(hash), BlockHash: testHash(hash), NodeId: "node-1"}},
+			Blocks: []*decisionapi.BlockEntry{{BlockKey: testBlockKey(hash), NodeId: "node-1"}},
 		}
 	}
 	retrieve := func(hash string) *decisionapi.DecisionQueryResponse {
@@ -373,7 +373,7 @@ func TestPinSnapshotFromSegmentResponse(t *testing.T) {
 	req := &decisionapi.DecisionQueryRequest{
 		Session:       "sess-seg",
 		SessionPolicy: decisionapi.SessionPolicy_SESSION_POLICY_PIN,
-		PrefixHashes:  []string{"h0", "h1", "h2", "h3"}, BlockKeys: keysFor([]string{"h0", "h1", "h2", "h3"}),
+		BlockKeys:     keysFor([]string{"h0", "h1", "h2", "h3"}),
 	}
 	resp := &decisionapi.DecisionQueryResponse{
 		Action: decisionapi.DecisionAction_DECISION_ACTION_RETRIEVE,
@@ -386,8 +386,8 @@ func TestPinSnapshotFromSegmentResponse(t *testing.T) {
 	s.registerPins(req, resp)
 	waitFor(t, "segment snapshot pins", func() bool {
 		got := s.pins.Pending()
-		return len(got) == 2 && got[0].GetBlockHash() == testHash("h0") && got[0].GetPinned() &&
-			got[1].GetBlockHash() == testHash("h1") && got[1].GetPinned()
+		return len(got) == 2 && got[0].GetBlockKey().GetBlockHash() == testHash("h0") && got[0].GetPinned() &&
+			got[1].GetBlockKey().GetBlockHash() == testHash("h1") && got[1].GetPinned()
 	})
 	s.pinMu.Lock()
 	snap := s.pinSnapshots["sess-seg"]
