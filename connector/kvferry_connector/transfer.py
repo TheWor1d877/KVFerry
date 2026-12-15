@@ -630,11 +630,12 @@ class TransferEngine:
         with self._lock:
             direct_ids: list[str] = []
             for plan in plans:
+                # 偏移对全部分片登记：直连分片也要登记，层段接收按它把帧偏移
+                # 换成块内相对偏移，缺登记会算成 None 而抛 TypeError。
+                self._offsets[plan.shard_id] = plan.offset
                 if plan.direct is not None:
                     self._direct_segments[plan.shard_id] = plan.direct
                     direct_ids.append(plan.shard_id)
-                else:
-                    self._offsets[plan.shard_id] = plan.offset
                 self._shard_logical[plan.shard_id] = plan.block_hash
                 self._shard_index_of[plan.shard_id] = plan.shard_index
                 self._shard_nodes[plan.shard_id] = plan.node
