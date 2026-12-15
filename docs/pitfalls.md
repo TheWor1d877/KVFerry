@@ -147,3 +147,4 @@
 | 演练采集接口做成拉取即清空 | 没人按时拉，故障期间事件堆在内存里丢，演练记录缺事件 | 事件落盘追加，采集接口只读取增量，不消费事件 |
 | 装置配置只在真机上现查：表缺 tcp-loopback 行、connector 的 replica_id 与存储 node_id 不同名 | 命中恒判重算，链路日志只显示 result=decision_recompute，看不出是装置缺陷，白跑一轮租机 | 起服务前跑 `python3 scripts/deploy_precheck.py --env dec.env --spec spec.json --connector engine-connector.json --storage single.yaml --costcheck bin/kvferry-costcheck`，五项逐条过，退出码非 0 不起服务（scripts/test_deploy_precheck.py 用负向用例锁住两处历史缺陷） |
 | 分片判据只在真机上人工跑，删一片与跨节点落片没有自动回归 | 每次换机器重排一遍，缺陷暴露在租机时段，成本高 | `connector/tests/integration/test_shard_lifecycle_local.py` 本机起两个真实 storage 进程，覆盖全片命中与逐片取回、删一片整块未命中、两片落不同节点；逐出留给 `storage/internal/segment/store_test.go` 的 TestWatermarkEvictionFillsAndDrains |
+| 验收靠人到机器上翻日志：写入腿、命中深度、取回动作、装配帧分散在引擎日志与决策记录里 | 每次租机都要人读一遍，判据口径不稳定，漏看一项就带着问题往下走 | `scripts/accept_engine_kv.py` 把四项写成断言，只读文本给退出码；`scripts/accept_decision_shards.py` 用真实决策加两个存储验分片落点与逐片取回；整机准备到验收用 `scripts/rental_run.py --stage all --layout replicated` 一条命令跑完 |

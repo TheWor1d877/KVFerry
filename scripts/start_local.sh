@@ -382,10 +382,20 @@ GO
   echo "[start_local] 冒烟通过：两进程就绪并完成两分片的写入、批量查询与读回"
 }
 
+cmd_tables() {
+  # 只生成合成代价表并打印版本号：本机验收与租机装置共用同一份生成逻辑，
+  # 避免表内容在两处漂移（曾经因本地表缺 tcp-loopback 行白跑一轮租机）。
+  local out="${1:-}"
+  [ -n "$out" ] || die "tables 需要 <输出目录>"
+  mkdir -p "$out"
+  ensure_tables "$out"
+}
+
 case "${1:-}" in
   init) shift; cmd_init "$@" ;;
   start) shift; cmd_start "$@" ;;
   smoke) shift; cmd_smoke "$@" ;;
+  tables) shift; cmd_tables "$@" ;;
   -h|--help|"" ) usage ;;
-  *) die "未知子命令: $1（可用：init、start、smoke）" ;;
+  *) die "未知子命令: $1（可用：init、start、smoke、tables）" ;;
 esac
