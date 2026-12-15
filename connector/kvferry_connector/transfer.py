@@ -247,6 +247,12 @@ class TransferEngine:
         self._shard_bases: dict[str, list[int]] = {}
         # 槽基址到分片块 id：帧只带逻辑哈希，接收侧按基址解析回分片 id。
         self._base_to_shard: dict[int, str] = {}
+        # 请求级键登记与引用计数（D323）：分片相关映射按块共享，请求终态按
+        # 计数释放，长跑不随请求数增长。
+        self._request_keys: dict[str, tuple[set[str], set[str], set[int]]] = {}
+        self._hash_refs: dict[str, int] = {}
+        self._shard_refs: dict[str, int] = {}
+        self._base_refs: dict[int, int] = {}
         # 共享中转区账本（D63）：block_requests 记块哈希到请求 id，received
         # 记已收块的请求 id 与槽字节偏移，供 meta 下发与装配回执释放槽。
         self._block_requests: dict[str, str] = {}
@@ -637,10 +643,31 @@ class TransferEngine:
         """记分片登记结果：偏移或直连记账、块到请求映射、逻辑块分片序列。"""
         with self._lock:
             direct_ids: list[str] = []
+            hash_keys, shard_keys, base_keys = self._request_keys.setdefault(
+                binding.request_id, (set(), set(), set())
+            )
             for plan in plans:
                 # 分片基址全量登记：多分片帧只带逻辑哈希，接收侧按区间反查。
-                self._shard_bases.setdefault(plan.block_hash, []).append(plan.offset)
-                self._base_to_shard.setdefault(plan.offset, plan.shard_id)
+                # 同一块被多次请求命中时不重复追加基址（D323）。
+                if plan.block_hash not in hash_keys:
+                    hash_keys.add(plan.block_hash)
+                    self._hash_refs[plan.block_hash] = (
+                        self._hash_refs.get(plan.block_hash, 0) + 1
+                    )
+                    bases = self._shard_bases.setdefault(plan.block_hash, [])
+                    if plan.offset not in bases:
+                        bases.append(plan.offset)
+                if plan.shard_id not in shard_keys:
+                    shard_keys.add(plan.shard_id)
+                    self._shard_refs[plan.shard_id] = (
+                        self._shard_refs.get(plan.shard_id, 0) + 1
+                    )
+                if plan.offset not in base_keys:
+                    base_keys.add(plan.offset)
+                    self._base_refs[plan.offset] = (
+                        self._base_refs.get(plan.offset, 0) + 1
+                    )
+                    self._base_to_shard.setdefault(plan.offset, plan.shard_id)
                 if plan.direct is not None:
                     self._direct_segments[plan.shard_id] = plan.direct
                     direct_ids.append(plan.shard_id)
@@ -1233,6 +1260,44 @@ class TransferEngine:
         self._log_request_done(event)
         if self._on_request_done is not None:
             self._on_request_done(self._translate_event(event))
+        self._release_request_keys(event.request_id)
+
+    def _release_request_keys(self, request_id: str) -> None:
+        """请求终态释放按块登记的映射（D323）。
+
+        同一块可被多个在飞请求引用，按引用计数删除；计数归零才移除，
+        避免并发请求取回路径查不到基址。
+        """
+        with self._lock:
+            entry = self._request_keys.pop(request_id, None)
+            if entry is None:
+                return
+            hash_keys, shard_keys, base_keys = entry
+            for key in hash_keys:
+                if self._dec_ref(self._hash_refs, key):
+                    self._shard_bases.pop(key, None)
+                    self._logical_shards.pop(key, None)
+            for key in shard_keys:
+                if self._dec_ref(self._shard_refs, key):
+                    self._offsets.pop(key, None)
+                    self._direct_segments.pop(key, None)
+                    self._shard_logical.pop(key, None)
+                    self._shard_index_of.pop(key, None)
+                    self._shard_nodes.pop(key, None)
+                    self._shard_seq.pop(key, None)
+                    self._block_requests.pop(key, None)
+            for key in base_keys:
+                if self._dec_ref(self._base_refs, key):
+                    self._base_to_shard.pop(key, None)
+
+    @staticmethod
+    def _dec_ref(refs: dict[Any, int], key: Any) -> bool:
+        left = refs.get(key, 0) - 1
+        if left > 0:
+            refs[key] = left
+            return False
+        refs.pop(key, None)
+        return True
 
     def _on_layer_event(self, event: Any) -> None:
         """层事件订阅回调：层 l 全部块装配齐时落一条 layer_ready。"""

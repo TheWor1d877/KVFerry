@@ -54,6 +54,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 
+from . import storage_pb2
 from .baseline import (
     StepTimeBaseline,
     load_fetch_capacity_bytes_per_ms,
@@ -66,6 +67,7 @@ from .config import (
     ModelIdentity,
     NonContiguousHitConfig,
     TransferConfig,
+    build_storage_channel,
     decision_token_from_extra,
     direct_config_from_extra,
     merge_save_env,
@@ -122,7 +124,6 @@ from .layout import (
     worker_rank,
 )
 from .ledger import get_ledger
-from . import storage_pb2
 from .lookup import GrpcLookupClient, LookupResult
 from .metrics import (
     MODE_OVERLAP,
@@ -131,7 +132,6 @@ from .metrics import (
     OverlapMetrics,
 )
 from .path import RdmaUnavailable, select_path
-from .config import build_storage_channel
 from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader
 from .rdma import RdmaError
 from .report import (

@@ -15,7 +15,7 @@ import logging
 import struct
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -57,13 +57,14 @@ def _load_pyverbs() -> SimpleNamespace:
     """惰性加载 pyverbs 运行栈，缺失按装配失败抛 RdmaUnavailable（D121）。"""
     try:
         import pyverbs
+
         # rdma-core v59 起删除 pyverbs.enums，枚举成员在 pyverbs.libibverbs_enums
         # 的具名枚举类下（如 ibv_qp_state.IBV_QPS_RTR）。部署底座为
         # vllm/vllm-openai:v0.34.0（Ubuntu 24.04），标定运行栈按 D237 取
         # rdma-core 61.0，走 v59+ 单一导入路径，不做版本双分支。
         from pyverbs import device as pv_device
         from pyverbs import libibverbs_enums as enums
-        from pyverbs.addr import AHAttr, GID, GlobalRoute
+        from pyverbs.addr import GID, AHAttr, GlobalRoute
         from pyverbs.cq import CQ
         from pyverbs.mr import MR
         from pyverbs.pd import PD
@@ -294,7 +295,7 @@ class PyverbsDevice(VerbsDevice):
             with self._lock:
                 for index in indices:
                     self._exchange_socks[index] = sock
-            for index, peer in zip(indices, peers):
+            for index, peer in zip(indices, peers, strict=False):
                 self._qp_state[index].peer = peer
                 self._move_rtr(index, peer)
                 self._move_rts(index)

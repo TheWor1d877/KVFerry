@@ -19,7 +19,7 @@ def _set_bit(words: bytearray, index: int) -> None:
         words[index // 8] |= 1 << (index % 8)
 
 
-def _get_bit(bitmap: "HitBitmap", index: int) -> bool:
+def _get_bit(bitmap: HitBitmap, index: int) -> bool:
     if index < 0 or index >= bitmap.n_blocks:
         return False
     byte = index // 8

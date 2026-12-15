@@ -16,7 +16,10 @@ from kvferry_connector.assembly import _SegmentLedger
 from kvferry_connector.config import TransferConfig
 from kvferry_connector.conn import recv_frame, send_frame
 from kvferry_connector.frame import (
+    AUTH_HEADER_SIZE,
+    AUTH_MAGIC,
     FRAME_ACK,
+    FRAME_AUTH,
     FRAME_DATA,
     FRAME_HEADER_SIZE,
     FRAME_REQUEST,
@@ -31,9 +34,6 @@ from kvferry_connector.frame import (
     FrameTooLargeError,
     ShortFrameError,
     UnknownFrameTypeError,
-    AUTH_HEADER_SIZE,
-    AUTH_MAGIC,
-    FRAME_AUTH,
     crc32c,
     decode_frame,
     encode,
