@@ -332,6 +332,27 @@ def _probe(engine_url: str, prompt: str) -> None:
             raise RuntimeError(f"请求失败：HTTP {resp.status}")
 
 
+def _storage_block_count(admin_addr: str) -> int:
+    """存储已登记的块数；读不到按零算，由上层轮询兜底。"""
+    try:
+        with urllib.request.urlopen(f"http://{admin_addr}/admin/stats", timeout=5) as resp:
+            return int(json.loads(resp.read()).get("registered_blocks", 0))
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0
+
+
+def _record_has_retrieve(path: Path) -> bool:
+    """决策记录里是否已出现成立的一次取回。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if '"action":"retrieve"' in line.replace(" ", ""):
+            return True
+    return False
+
+
 def stage_engine(args, layout: dict, paths: dict) -> None:
     """起引擎、发两次同前缀请求、按日志验收。"""
     workdir = Path(args.workdir)
@@ -384,20 +405,30 @@ def stage_engine(args, layout: dict, paths: dict) -> None:
                 stderr=subprocess.STDOUT,
             )
         _wait_http("http://127.0.0.1:8000/v1/models", args.engine_wait_s)
-        _log("engine", "引擎就绪，发两次同前缀请求")
+        _log("engine", "引擎就绪，发首请求让块落盘")
         prompt = "kvferry acceptance probe " * 20
         _probe("http://127.0.0.1:8000/v1", prompt)
-        _probe("http://127.0.0.1:8000/v1", prompt)
+
+        # 块在请求结束后异步写入存储，存储再按心跳上报决策；上一次失败就是
+        # 第二个请求的查询早于这两步完成（决策记录为空、存储 hit/miss 均为零）。
+        # 先等存储登记块，再给决策留一个心跳周期，然后重发到出现取回为止。
+        deadline = time.monotonic() + args.save_wait_s
+        while time.monotonic() < deadline and _storage_block_count("127.0.0.1:9102") <= 0:
+            time.sleep(0.5)
+        registered = _storage_block_count("127.0.0.1:9102")
+        _log("engine", f"存储已登记 {registered} 个块，等待决策索引")
+        time.sleep(max(1.5, args.decision_lag_s))
 
         record_path = dec_env.get("KVFERRY_DECISION_RECORD_PATH", "")
         if not record_path:
             raise RuntimeError("dec.env 缺 KVFERRY_DECISION_RECORD_PATH，取不到验收依据")
         record = Path(record_path)
-        deadline = time.monotonic() + args.record_wait_s
-        while time.monotonic() < deadline:
-            if record.is_file() and "retrieve" in record.read_text(encoding="utf-8", errors="replace"):
+        for attempt in range(1, args.max_probes + 1):
+            if _record_has_retrieve(record):
                 break
-            time.sleep(1.0)
+            _log("engine", f"第 {attempt} 次探测")
+            _probe("http://127.0.0.1:8000/v1", prompt)
+            time.sleep(2.0)
         proc = subprocess.run(
             [
                 str(VENV_PY), str(REPO / "scripts" / "accept_engine_kv.py"),
@@ -450,7 +481,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tables-version", default="", help="复用已有表版本")
     parser.add_argument("--gpu-mem", type=float, default=0.55, help="显存占比")
     parser.add_argument("--engine-wait-s", type=float, default=600.0, help="等引擎就绪秒数")
-    parser.add_argument("--record-wait-s", type=float, default=60.0, help="等决策记录出现取回秒数")
+    parser.add_argument("--save-wait-s", type=float, default=120.0, help="等存储登记块秒数")
+    parser.add_argument("--decision-lag-s", type=float, default=2.0, help="留给决策索引的心跳周期")
+    parser.add_argument("--max-probes", type=int, default=6, help="出现取回前的最大探测次数")
     args = parser.parse_args(argv)
 
     layout = LAYOUTS[args.layout]
