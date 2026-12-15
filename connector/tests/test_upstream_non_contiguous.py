@@ -310,9 +310,9 @@ def test_decision_response_with_holes_builds_bitmap(hub):
     assert [mapping.block_seq for mapping in binding.mappings] == [0, 2, 5]
 
 
-def test_switch_off_short_circuits_lookup(hub):
-    """开关关闭（D268）：不扫描、不建位图、不登记预留——入口按全量重算
-    口径返回，命中查询与决策查询都不发起，不进传输。"""
+def test_switch_off_truncates_to_contiguous_prefix(hub):
+    """开关关闭（D268）：命中查询与决策查询照常发起，位图截到连续前缀，
+    整段驻留时按连续前缀全额取回，缺失块不登记预留。"""
     hashes = _hashes(8)
     call = FakeDecisionCall(
         _response(
@@ -334,9 +334,9 @@ def test_switch_off_short_circuits_lookup(hub):
     external, async_flag = connector.get_num_new_matched_tokens(
         _real_request("r1", hashes), 0
     )
-    assert (external, async_flag) == (0, False)
-    assert call.calls == 0
-    assert connector._bindings.get("r1") is None
+    assert (external, async_flag) == (len(hashes) * BLOCK_SIZE, False)
+    assert call.calls == 1
+    assert connector._bindings.get("r1") is not None
 
 
 def test_decision_request_carries_bitmap_and_segments(hub, caplog):
@@ -480,9 +480,9 @@ def test_failed_lookup_falls_back_to_recompute(hub):
     assert connector._bitmap_counter.current() == before
 
 
-def test_switch_off_returns_contiguous_prefix(hub):
-    """开关关闭（D268）：不扫描、不建位图、不登记预留——带洞场景同样
-    按全量重算口径返回，缺失块不做连续前缀取回。"""
+def test_switch_off_hole_truncates_to_contiguous_prefix(hub):
+    """开关关闭（D268）：带洞场景在命中查询后截到连续前缀，缺失块不做
+    取回、不登记预留，连续前缀内的驻留块照常取回。"""
     hashes = _hashes(NUM_BLOCKS)
     found = _hole_found(hashes, {2})
     _arm_hub(hub, FakeLookup(found))
@@ -493,10 +493,9 @@ def test_switch_off_returns_contiguous_prefix(hub):
         _real_request("r1", hashes), 0
     )
     assert is_async is False
-    assert external == 0
+    assert external == 2 * BLOCK_SIZE
 
-    assert connector._bindings.get("r1") is None
-    assert connector.get_non_contiguous_hit("r1") is None
+    assert connector._bindings.get("r1") is not None
 
 def test_remote_miss_blocks_joined_via_retrieve_segment(hub, caplog):
     """位图 miss 的跨机段块置位进绑定位图（D303）。

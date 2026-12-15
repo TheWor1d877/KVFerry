@@ -195,6 +195,11 @@ def cmd_up(args: argparse.Namespace) -> int:
     group = config.resolve_group(args.group)
     if group == "all":
         raise ValueError("up 的 --group 只能取单个组")
+    # 族外执行装置拒绝（D326）：PD 族与 TP 族的组态由各自脚本承载，up 不装配。
+    runtime_error = config.group_runtime_error(group)
+    if runtime_error:
+        _print_error(runtime_error)
+        return 2
     dependency_error = config.group_dependency_error(group)
     if dependency_error:
         _print_error(dependency_error)
@@ -476,6 +481,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         # 组态名解析（D232）：基组名承载副本装配，态承载冷热规程。
         base, state = config.parse_group_config(config_name)
         parsed_configs.append((config_name, base, state))
+
+    # 族外执行装置拒绝（D326）：PD 族与 TP 族的组态由各自脚本承载，run 的
+    # 族编排不拉起这两族；校验在解析组态之后、任何引擎与存储动作之前。
+    for base in dict.fromkeys(base for _, base, _ in parsed_configs):
+        runtime_error = config.group_runtime_error(base)
+        if runtime_error:
+            _print_error(runtime_error)
+            return 2
 
     # reps 按族取值（D261）：族编排未显式传 --reps 时取族级轮数（对照族 5，
     # 其余族 2），显式传值覆盖族值；单格跑缺省 DEFAULT_REPS。

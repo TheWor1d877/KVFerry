@@ -433,13 +433,14 @@ def test_families_layered_configs_and_cells():
     assert config.FAMILIES["layered"]["cells"] == ("p50-lenmid-low", "p50-lenmid-high")
 
 
-def test_families_total_rounds_176():
-    # 每格每态轮数按族取值（D261）：2×4 + 6×5 + 4×1 + 4×2 + 4×2 = 176。
+def test_families_total_rounds_188():
+    # 每格每态轮数按族取值（D261）：2×4 + 6×5 + 4×1 + 4×2 + 4×2 = 176，PD 族
+    # 8 轮与 TP 族 4 轮另计（D326），合计 188。
     total = sum(
         len(spec["configs"]) * len(spec["cells"]) * config.FAMILY_REPS[family]
         for family, spec in config.FAMILIES.items()
     )
-    assert total == 176
+    assert total == 188
 
 
 def test_family_reps_compare_is_five_others_two():

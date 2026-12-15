@@ -663,6 +663,12 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(
             f"未知组: {', '.join(unknown)}（取值 {'/'.join(LAYERED_GROUPS)}）"
         )
+    # 族外执行装置拒绝（D326）：PD 族与 TP 族的组态由各自脚本承载，本入口
+    # 不拉起；校验在解析参数之后、任何引擎与存储动作之前。
+    for group in groups:
+        runtime_error = config.group_runtime_error(group)
+        if runtime_error:
+            raise ValueError(runtime_error)
     trace_overrides: dict[str, Path] = {}
     for item in args.trace:
         cell_id, sep, raw_path = item.partition("=")

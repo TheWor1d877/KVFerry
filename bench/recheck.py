@@ -33,6 +33,7 @@ import os
 import re
 import statistics
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -476,6 +477,12 @@ def run_recheck(
     齐后立即核对，对齐缺行（2）在对齐时核对——任一不符即抛 HardAssertionError
     终止，不进入后续轮次与报告。
     """
+    # 族外执行装置拒绝（D326）：复核三遍组只走 bench 组，PD 族与 TP 族的组态
+    # 由各自脚本承载，本入口不拉起。
+    for group in RECHECK_GROUPS:
+        runtime_error = config.group_runtime_error(group)
+        if runtime_error:
+            raise ValueError(runtime_error)
     artifacts: dict[tuple[str, int], RepArtifacts] = {}
     baseline_sha: str | None = None
     for rep in range(1, plan.reps + 1):
@@ -700,6 +707,14 @@ def make_round_runner(plan: RecheckPlan) -> RoundRunner:
             max_inflight=plan.max_inflight,
             request_timeout_s=plan.request_timeout_s,
         )
+        if plan.mode == "warm":
+            # 热态轮的命中起点：先用同一轨迹把块灌进存储，等清单同步窗，再重
+            # 启引擎清本地前缀缓存并保住存储块。不重启引擎时整段 prompt 在本地
+            # 前缀缓存里命中，连接器在无块可查处提前返回，外部查询一次都不发；
+            # 清存储则当轮无块可命中，两者都让热态轮退化成冷态轮。
+            loadgen.warmup_round(spec)
+            time.sleep(config.WARMUP_SETTLE_S)
+            loadgen.reset_engine(plan.tier, group, clear_storage=False)
         result = loadgen.run_round(spec)
         return collect_rep_artifacts(
             Path(result["run_dir"]), group, rep, mode=plan.mode

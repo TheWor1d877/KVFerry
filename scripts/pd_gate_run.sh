@@ -43,6 +43,12 @@ D_POD="$(pod_of_app "$D_APP")"
   || die "context $CONTEXT 的 namespace $NAMESPACE 内未同时找到 app=$P_APP 与 app=$D_APP 的引擎 Pod（P=$P_POD D=$D_POD）；KVFERRY_PD_P_APP / KVFERRY_PD_D_APP 可覆盖标签，本脚本不创建集群"
 note "P Pod=$P_POD，D Pod=$D_POD"
 
+# 引擎鉴权（deploy/pd 给两引擎注入 VLLM_API_KEY）：从集群 Secret 读 Bearer 凭据，
+# pd_router.py 经 KVFERRY_PD_ENGINE_API_KEY 取值；Secret 缺失时留空，由引擎 401 显式失败。
+ENGINE_API_KEY="$(kubectl --context "$CONTEXT" -n "$NAMESPACE" get secret \
+  kvferry-engine-api-key -o jsonpath='{.data.api-key}' 2>/dev/null | base64 -d || true)"
+export KVFERRY_PD_ENGINE_API_KEY="$ENGINE_API_KEY"
+
 mkdir -p "$EVIDENCE_DIR"
 note "port-forward P→127.0.0.1:$P_LOCAL_PORT，D→127.0.0.1:$D_LOCAL_PORT"
 kubectl --context "$CONTEXT" -n "$NAMESPACE" port-forward "pod/$P_POD" \
