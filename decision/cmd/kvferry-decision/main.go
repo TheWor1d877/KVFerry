@@ -57,9 +57,10 @@ const (
 
 	envDecisionPassiveEnabled = "KVFERRY_DECISION_PASSIVE_ENABLED" // 被动聚合样本登记开关（D167），1 或 true 开启，缺省关闭
 
-	envDecisionTransferPath = "KVFERRY_DECISION_TRANSFER_PATH" // 装配期路径（D183），tcp 或 rdma，缺省 tcp
-	envDecisionRDMATopology = "KVFERRY_DECISION_RDMA_TOPOLOGY" // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
-	envDecisionDirectMode   = "KVFERRY_DECISION_DIRECT_MODE"   // 装配期直连定档（D248），gds、compat 或 disabled，缺省 disabled
+	envDecisionTransferPath  = "KVFERRY_DECISION_TRANSFER_PATH"  // 装配期路径（D183），tcp 或 rdma，缺省 tcp
+	envDecisionRequiredPaths = "KVFERRY_DECISION_REQUIRED_PATHS" // 验证方声明的必需 T1 路径行（D92），逗号分隔，缺省不校验路径行
+	envDecisionRDMATopology  = "KVFERRY_DECISION_RDMA_TOPOLOGY"  // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
+	envDecisionDirectMode    = "KVFERRY_DECISION_DIRECT_MODE"    // 装配期直连定档（D248），gds、compat 或 disabled，缺省 disabled
 
 	// 期限算式口径（D71）：带宽下界与期限上下限随机器与部署形态变，装配期经
 	// 环境变量注入；未设置时用包内缺省。
@@ -187,6 +188,20 @@ func run(args []string) int {
 		NodeID: "decision",
 		Result: string(dm),
 	})
+
+	// 表覆盖自检（D92）：取回选路缺行时命中会一律退回重算，启动期把缺口打出来，
+	// 免得等到上卡看命中日志才发现账目恒重算。必需路径行由验证方声明，装配不按
+	// transfer_path 猜装置形态：单机装置下 tcp-remote 行按 D91 不产出，猜出来的
+	// 必需项会把正常装置挡在启动之外。KVFERRY_DECISION_STRICT_COST_TABLE=1 时
+	// 缺口直接退出。
+	gaps := tables.Coverage(requiredPaths(os.Getenv)...)
+	for _, gap := range gaps {
+		log.Warn("cost table coverage gap", telemetry.Fields{Reason: gap, Result: "gap"})
+	}
+	if len(gaps) > 0 && os.Getenv("KVFERRY_DECISION_STRICT_COST_TABLE") == "1" {
+		fmt.Fprintln(os.Stderr, "cost table coverage incomplete:", gaps)
+		return 1
+	}
 
 	// 决策记录写入器（D93）：落盘路径必填，缺失报错退出；记录与三张事件表分开
 	// 写入（D86）。
@@ -753,6 +768,24 @@ func getenvInt64(v string) int64 {
 		return 0
 	}
 	return n
+}
+
+// requiredPaths 解析验证方声明的必需 T1 路径行（D92）：逗号分隔，空串表示不校验
+// 路径行，只校验与路径无关的 T2/T3/T4 覆盖。取值不做拼写校验——路径名写错在
+// Coverage 里落成缺行，启动期即暴露。
+func requiredPaths(getenv func(string) string) []arbitrate.Path {
+	raw := strings.TrimSpace(getenv(envDecisionRequiredPaths))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]arbitrate.Path, 0, len(parts))
+	for _, part := range parts {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, arbitrate.Path(p))
+		}
+	}
+	return out
 }
 
 // loadTransferPath 读装配期路径与拓扑（D183）：路径取 tcp 或 rdma，缺省 tcp；

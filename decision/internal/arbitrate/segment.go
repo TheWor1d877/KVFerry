@@ -7,8 +7,9 @@ type SegmentRange struct {
 	BlockCount int
 }
 
-// SegmentDecision 是一段的裁决输出（D264）：动作、绝对期限、来源层与位图版本。
-// 重算段期限为零；缺失段不出现在输出中。
+// SegmentDecision 是一段的裁决输出（D264）：动作、绝对期限、来源层、位图版本与
+// 本段两笔账估计耗时。重算段期限为零；缺失段不出现在输出中。两笔账随响应携带
+// 供决策记录（D84），段路径不再只有动作没有数值。
 type SegmentDecision struct {
 	StartBlock    int
 	BlockCount    int
@@ -16,6 +17,8 @@ type SegmentDecision struct {
 	DeadlineMs    int64
 	Layer         Path
 	BitmapVersion uint64
+	RetrieveSec   float64
+	RecomputeSec  float64
 }
 
 // SegmentInput 是段级裁决的输入（D264）：Blocks 与 Bitmap 同源，Blocks 的下标
@@ -74,6 +77,8 @@ func (a *Arbiter) DecideSegments(in SegmentInput) []SegmentDecision {
 			BlockCount:    seg.BlockCount,
 			Action:        ActionRetrieve,
 			BitmapVersion: in.BitmapVersion,
+			RetrieveSec:   retrieve,
+			RecomputeSec:  recompute,
 		}
 		if ok && len(groups) > 0 {
 			decision.Layer = groups[0].Layer

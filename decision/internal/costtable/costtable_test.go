@@ -588,3 +588,22 @@ func TestLoadAcceptsFractionalMinBlock(t *testing.T) {
 		t.Fatalf("最小档 = (%d, %v, %v), want (%d, 0.012, true)", minBytes, minSec, ok, 7<<20)
 	}
 }
+
+// 路径行缺口只在验证方声明后计入（D92、D91）：单机装置下 tcp-remote 行不产出，
+// 空集时不得把它算成缺口，否则正常装置会被启动自检挡在门外。
+func TestCoverageRequiresOnlyDeclaredPaths(t *testing.T) {
+	root, version := writeFixture(t, func(files map[string]map[string]any) {
+		delete(files[t1File]["t1"].(map[string]any), "tcp-remote")
+	}, nil)
+	tb, err := Load(root, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gaps := tb.Coverage(); len(gaps) != 0 {
+		t.Fatalf("空集缺口 = %v, want 空", gaps)
+	}
+	gaps := tb.Coverage(arbitrate.PathTCPRemote, arbitrate.PathDRAM)
+	if len(gaps) != 1 || !strings.Contains(gaps[0], string(arbitrate.PathTCPRemote)) {
+		t.Fatalf("声明后缺口 = %v, want 仅 tcp-remote", gaps)
+	}
+}

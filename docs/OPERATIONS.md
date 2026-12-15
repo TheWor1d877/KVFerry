@@ -194,6 +194,8 @@ kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-adm
 | `KVFERRY_DECISION_RETENTION_EVENT_PATH` | 空 | 驱逐事件表落盘路径，不设置时事件只打点 |
 | `KVFERRY_DECISION_PASSIVE_ENABLED` | 未设置 | 取 `1` 或 `true` 开启被动样本登记，决策查询完成按会话登记间隔样本（D167） |
 | `KVFERRY_DECISION_ADMIN_TOKEN` | 未设置 | 管理端点 Bearer token，`-admin-token` 未给时生效；两者都空不校验（D286） |
+| `KVFERRY_DECISION_REQUIRED_PATHS` | 空 | 启动期覆盖自检的必需 T1 路径行，逗号分隔；空表示只校验 T2/T3/T4（D92） |
+| `KVFERRY_DECISION_STRICT_COST_TABLE` | 未设置 | 取 `1` 时覆盖自检有缺口即退 1；未设置时缺口只打 WARN 后照常启动（D92） |
 
 健康判据：重建窗口关闭且无失联节点；窗口开着或存在失联节点时 grpc.health.v1 报不健康。失联判死时长与滞回周期固定在决策进程内，均为 30 秒，没有配置键。
 

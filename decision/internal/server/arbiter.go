@@ -107,6 +107,10 @@ func (s *ArbiterService) decideSegments(req *api.DecisionQueryRequest) *api.Deci
 			action = api.SegmentAction_SEGMENT_ACTION_RETRIEVE
 			resp.Action = api.DecisionAction_DECISION_ACTION_RETRIEVE
 		}
+		// 两笔账按段累加随响应携带（D84）：段路径此前只回动作，决策记录里取回与
+		// 重算耗时恒零，事后分不出重算来自缺行还是账目比较。
+		resp.RetrieveSec += d.RetrieveSec
+		resp.RecomputeSec += d.RecomputeSec
 		resp.Segments = append(resp.Segments, &api.SegmentDecision{
 			StartBlock:    int64(d.StartBlock),
 			BlockCount:    int64(d.BlockCount),
