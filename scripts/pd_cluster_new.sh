@@ -21,9 +21,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_PREFIX="ghcr.io/thewor1d877/kvferry"
 KIND_NODE_GPU_IMAGE="kindest/node-gpu:v1.37.0"
 DEVICE_PLUGIN_IMAGE="nvidia/k8s-device-plugin:v0.20.2"
-REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:v0.7.1"
-STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:v0.7.1"
-DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:v0.7.1"
+REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:v0.7.2"
+STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:v0.7.2"
+DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:v0.7.2"
 ENGINE_NODE="kvferry-pd-worker"        # P 引擎与本地存储同节点（storage=local）
 DECODE_NODE="kvferry-pd-worker2"       # D 引擎节点
 KIND_TMPDIR="${KVFERRY_CLUSTER_TMPDIR:-/var/tmp/kind-load}"

@@ -240,6 +240,12 @@ GROUPS = (
     "no-layered",
     "nc-on",
     "nc-off",
+    # PD 族与 TP 族各组两臂（D326）：组态由各自执行装置跑，run 族编排路径
+    # 按 runtime 键拒绝。
+    "pd-split",
+    "pd-pool",
+    "tp-replicated",
+    "tp-sharded",
 )
 
 GROUP_SPEC: dict[str, dict[str, Any]] = {
@@ -346,7 +352,72 @@ GROUP_SPEC: dict[str, dict[str, Any]] = {
         "offload": None,
         "non_contiguous_hit": "off",
     },
+    # 族外执行装置两组（D326）：组配置与 kvferry 组同口径，runtime 键指向
+    # 该组的执行装置——PD 族两臂由 PD 闸门脚本跑，TP 族两臂由租机验收脚本跑；
+    # 未登记 runtime 键的组按 bench 解释，即 run 的族编排路径。
+    "pd-split": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "runtime": "pd_gate",
+    },
+    "pd-pool": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "runtime": "pd_gate",
+    },
+    "tp-replicated": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "runtime": "rental",
+    },
+    "tp-sharded": {
+        "storage": "kvferry",
+        "fetch_policy": "online",
+        "needs_fetch_budget": False,
+        "needs_connector_budget": False,
+        "offload": None,
+        "runtime": "rental",
+    },
 }
+
+# 族外执行装置入口（D326）：runtime 取值到执行装置脚本的映射，run、recheck
+# 与 layered_check 三个入口按此给出拒绝信息。
+GROUP_RUNTIME_ENTRIES = {
+    "pd_gate": "scripts/pd_gate_run.sh",
+    "rental": "scripts/rental_run.py",
+}
+
+
+def group_runtime(group: str) -> str:
+    """组执行装置读数（D326）：组配置未登记 runtime 键时返回 "bench"，即 run
+    的族编排路径；组不存在按组名合法集合报错。"""
+    spec = GROUP_SPEC.get(group)
+    if spec is None:
+        raise ValueError(f"未知组: {group}（取值 {'/'.join(GROUPS)}）")
+    return str(spec.get("runtime", "bench"))
+
+
+def group_runtime_error(group: str) -> str | None:
+    """族外装置组的入口拒绝信息（D326）：bench 组返回 None，其余组返回带
+    组名、runtime 值与执行装置入口的错误文案，供三个族入口统一报错。"""
+    runtime = group_runtime(group)
+    if runtime == "bench":
+        return None
+    entry = GROUP_RUNTIME_ENTRIES.get(runtime, runtime)
+    return (
+        f"组 {group} 的执行装置为 {runtime}（{entry}），"
+        "不经 bench 族编排执行"
+    )
+
 
 # force_action 旁路动作枚举值（D125）：与 decision/api/decision.proto 的
 # ForceAction 枚举对齐（RETRIEVE=1、RECOMPUTE=2），0 即不旁路。bench 不依赖
@@ -453,6 +524,20 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "cells": ("p50-lenmid-high", "p80-lenmid-low"),
     },
+    # PD 族（D326）：两臂是 P/D 两段部署与单池部署，读数取自两阶段请求——
+    # prefill 段返回的 kv_transfer_params 交给 decode 段接续，段耗时、
+    # prefill_tokens 与首 token id 落 PD 闸门产物。
+    "pd": {
+        "configs": ("pd-split-warm", "pd-pool-warm"),
+        "cells": ("p50-lenmid-low", "p50-lenlong-low"),
+    },
+    # TP 族（D326）：两臂是租机两种布局，replicated 为 MLA 单片复制、
+    # sharded 为两片非复制，两臂模型不同；读数是分片落点与逐片取回验收，
+    # 不作 TTFT 对照。
+    "tp": {
+        "configs": ("tp-replicated-warm", "tp-sharded-warm"),
+        "cells": ("p50-lenmid-low",),
+    },
 }
 
 # 族级 reps（D261）：对照族每格每态跑 5 轮，三基组对称取同轮数；其余族保持
@@ -463,6 +548,8 @@ FAMILY_REPS: dict[str, int] = {
     "overlap": DEFAULT_REPS,
     "layered": DEFAULT_REPS,
     "noncontig": DEFAULT_REPS,
+    "pd": DEFAULT_REPS,
+    "tp": DEFAULT_REPS,
 }
 
 SUMMARY_COLUMNS = (
@@ -1026,7 +1113,8 @@ def group_non_contiguous_hit(group: str) -> bool:
     下发（D268）：kv_connector_extra_config.non_contiguous_hit_enabled 与
     引擎环境变量 KVFERRY_NON_CONTIGUOUS_HIT_ENABLED。挂 connector 的其余组
     一律显式关（装扩展包后 connector 缺省会静默翻转主干口径），未挂
-    connector 的组无开关语义。"""
+    connector 的组无开关语义。关闭态按连续前缀截断取回，命中查询与决策
+    查询照常发起。"""
     spec = GROUP_SPEC.get(group)
     if spec is None:
         return False

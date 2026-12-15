@@ -3809,11 +3809,6 @@ class KVFerryConnector(KVConnectorBase_V1):
         # 期限锚点（D71）：两条命中路径统一取查询发起时刻。占位路径在
         # _lookup_plan 里生成期限，决策路径期限来自决策服务；锚点差值在
         # update_state_after_alloc 平移，锚点偏晚只让期限偏紧（毫秒级），无碍。
-        if not self._non_contiguous_hit_enabled:
-            # 开关关闭（D268）：不扫描、不建位图、不登记预留，回到连续前缀
-            # 语义与整块交付——不发命中查询与决策查询，不取回，整请求按
-            # 重算放行；输出与开启侧取回装配逐字节一致（KV 等价口径）。
-            return 0, False
         queried_ms = self._clock()
         if self._decision is not None:
             # 同一请求在同一前缀上只查询一次决策服务：重算、缺行、形态不支持
@@ -3853,7 +3848,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             return 0, False
         matched, deadlines, nodes, deadline_ms, bitmap, plan_segments, shard_nodes = plan
         if not self._non_contiguous_hit_enabled:
-            # 开关关闭（D268）：截到连续前缀，外部命中回到引擎原生语义。
+            # 开关关闭（D268）：位图截到连续前缀，外部命中回到引擎原生语义。
+            # 命中查询与决策查询照常发起，缺失块不取回、不登记预留，段动作
+            # 只覆盖连续前缀内的驻留块。
             bitmap = contiguous_prefix_bitmap(bitmap, start_block)
             prefix_blocks = len(resident_block_numbers(bitmap))
             matched = prefix_blocks
