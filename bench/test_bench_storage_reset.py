@@ -82,7 +82,7 @@ class _ResetRecorder:
 def test_reset_storage_posts_admin_path(bench, monkeypatch):
     posts = []
 
-    def fake_post(url, timeout=None):
+    def fake_post(url, timeout=None, headers=None):
         posts.append((url, timeout))
         return SimpleNamespace(status_code=200)
 
@@ -96,7 +96,7 @@ def test_reset_storage_http_error_raises(bench, monkeypatch):
         sys.modules,
         "httpx",
         SimpleNamespace(
-            post=lambda url, timeout=None: SimpleNamespace(status_code=500)
+            post=lambda url, timeout=None, headers=None: SimpleNamespace(status_code=500)
         ),
     )
     with pytest.raises(bench.loadgen.DependencyError, match="HTTP 500"):
@@ -104,7 +104,7 @@ def test_reset_storage_http_error_raises(bench, monkeypatch):
 
 
 def test_reset_storage_unreachable_raises(bench, monkeypatch):
-    def fake_post(url, timeout=None):
+    def fake_post(url, timeout=None, headers=None):
         raise OSError("connection refused")
 
     monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(post=fake_post))

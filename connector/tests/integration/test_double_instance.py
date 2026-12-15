@@ -34,8 +34,9 @@ from kvferry_connector import storage_pb2
 from kvferry_connector.assembly import Assembly
 from kvferry_connector.buffer import PinnedPool
 from kvferry_connector.config import TransferConfig
-from kvferry_connector.conn import connect, send_frame
+from kvferry_connector.conn import connect, send_auth, send_frame
 from kvferry_connector.frame import FRAME_REQUEST, Frame
+from kvferry_connector.layout import BlockKeyScope
 from kvferry_connector.lookup import GrpcLookupClient
 from kvferry_connector.rdma import (
     LANDING_HOST,
@@ -53,6 +54,18 @@ RATE_LIMIT_MBPS = int(os.environ.get("KVFERRY_DEMO_RATE", "20"))
 TRANSFER_PATH = os.environ.get("KVFERRY_DEMO_TRANSFER_PATH", "tcp")
 GRPC_TIMEOUT_S = 20.0
 PORT_WAIT_S = 30.0
+# 存储节点鉴权 token（D316）：gRPC metadata 与数据通道首帧共用同一白名单值。
+# 装置脚本起的是关闭鉴权的本机档时，经 KVFERRY_DEMO_AUTH_REQUIRED=0 告知用例
+# 不发送数据通道首帧；独立运行时缺省开启，保留鉴权路径覆盖。
+AUTH_TOKEN = "kvferry-it-token"
+AUTH_METADATA = (("authorization", f"Bearer {AUTH_TOKEN}"),)
+AUTH_REQUIRED = os.environ.get("KVFERRY_DEMO_AUTH_REQUIRED", "1").lower() not in (
+    "0",
+    "false",
+)
+# 三段键布局与分片（D312）：演练里的实例与客户端共用同一布局指纹与分片，
+# 预置块、查块、取块与两个客户端按它展开块键。
+SCOPE = BlockKeyScope("0123456789abcdef", (0, 0, 0))
 
 
 def _block_payload(block_bytes: int, seq: int) -> bytes:
@@ -115,9 +128,13 @@ def _put_block(channel, spec, block_hash: str, data: bytes, node_id: str) -> Non
     )
     stub(
         storage_pb2.PutBlockRequest(
-            node_id=node_id, block_hash=block_hash, spec=spec, block_data=data
+            node_id=node_id,
+            spec=spec,
+            block_data=data,
+            block_key=SCOPE.key(block_hash).to_proto(),
         ),
         timeout=GRPC_TIMEOUT_S,
+        metadata=AUTH_METADATA,
     )
 
 
@@ -129,10 +146,13 @@ def _lookup_blocks(channel, hashes: list[str]):
         storage_pb2.LookupBlocksResponse,
     )
     resp = stub(
-        storage_pb2.LookupBlocksRequest(block_hashes=hashes), timeout=GRPC_TIMEOUT_S
+        storage_pb2.LookupBlocksRequest(block_keys=SCOPE.protos(hashes)),
+        timeout=GRPC_TIMEOUT_S,
+        metadata=AUTH_METADATA,
     )
     return [
-        (e.block_hash, e.found, e.segment_offset, e.block_bytes) for e in resp.entries
+        (e.block_key.block_hash, e.found, e.segment_offset, e.block_bytes)
+        for e in resp.entries
     ]
 
 
@@ -233,6 +253,8 @@ class Pipeline:
         # 发出的取回指令条数（D56）：路径切换对账按指令与完成事件条数对账。
         self.sent = 0
         self.sock = connect(handle.transfer_addr)
+        if AUTH_REQUIRED:
+            send_auth(self.sock, AUTH_TOKEN)
         self.assembly = Assembly(self.pool, self._copy_to_hbm, self._on_complete)
         self.sched = Scheduler(
             TransferConfig(),
@@ -336,6 +358,13 @@ def _spawn_storage(
                 f"rate_limit_mbps: {rate_mbps}",
                 "heartbeat_interval_s: 30",
                 f"read_cache_bytes: {read_cache_bytes}",
+                # 鉴权缺省开启（D316）：gRPC 与数据通道共用该白名单；装置脚本
+                # 显式关闭时写 auth_required: false，不在用例里放宽生产缺省。
+                (
+                    f'auth_tokens: ["{AUTH_TOKEN}"]'
+                    if AUTH_REQUIRED
+                    else "auth_required: false"
+                ),
             ]
         )
         + "\n",
@@ -354,6 +383,9 @@ def _spawn_storage(
         encoding="utf-8",
     )
     log_path = workdir / f"storage-{node_id}.log"
+    # 决策 RPC token 经环境变量注入（D315）：存储节点上报与心跳带 Bearer。
+    env = dict(os.environ)
+    env["KVFERRY_STORAGE_DECISION_TOKEN"] = AUTH_TOKEN
     with log_path.open("wb") as logf:
         proc = subprocess.Popen(
             [
@@ -362,9 +394,13 @@ def _spawn_storage(
                 str(config_path),
                 "--spec-file",
                 str(spec_path),
+                # 两个本机实例不能共用缺省管理端口（D316），管理面仍绑回环。
+                "--admin-listen",
+                "127.0.0.1:0",
             ],
             stdout=logf,
             stderr=subprocess.STDOUT,
+            env=env,
         )
     try:
         _wait_port(grpc_port, PORT_WAIT_S)
@@ -661,8 +697,12 @@ def _get_block(channel, spec, block_hash: str) -> bytes:
         channel, "GetBlock", storage_pb2.GetBlockRequest, storage_pb2.GetBlockResponse
     )
     resp = stub(
-        storage_pb2.GetBlockRequest(block_hash=block_hash, spec=spec),
+        storage_pb2.GetBlockRequest(
+            spec=spec,
+            block_key=SCOPE.key(block_hash).to_proto(),
+        ),
         timeout=GRPC_TIMEOUT_S,
+        metadata=AUTH_METADATA,
     )
     return resp.block_data
 
@@ -715,7 +755,14 @@ def _run_rdma_round(handle, channel, request_id: str, count: int) -> dict:
     读完成回执触发暂存释放（D184）。返回对账读数。"""
     bb = handle.block_bytes
     hashes = _seed_blocks(handle, channel, count)
-    ledger = _AddrLedger(GrpcLookupClient(channel, timeout_ms=GRPC_TIMEOUT_S * 1000))
+    ledger = _AddrLedger(
+        GrpcLookupClient(
+            channel,
+            timeout_ms=GRPC_TIMEOUT_S * 1000,
+            metadata=AUTH_METADATA,
+            scope=SCOPE,
+        )
+    )
     spec = storage_pb2.KVSpec(
         block_bytes=bb, kv_precision="fp16", bytes_per_token=64, alignment_pad=0
     )
@@ -740,7 +787,12 @@ def _run_rdma_round(handle, channel, request_id: str, count: int) -> dict:
         ),
         block_bytes=bb,
         device=device,
-        receipt=StagingReceiptClient.with_addr(handle.grpc_addr, timeout_ms=2000),
+        receipt=StagingReceiptClient.with_addr(
+            handle.grpc_addr,
+            timeout_ms=2000,
+            cfg=TransferConfig(storage_token=AUTH_TOKEN),
+            scope=SCOPE,
+        ),
         on_request_done=done_events.append,
     )
     try:

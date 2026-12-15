@@ -16,6 +16,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/event"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
@@ -63,7 +65,11 @@ func (s *stubEntryPeer) StoreBlock(ctx context.Context, in *api.StoreBlockReques
 	if s.data == nil {
 		s.data = make(map[string][]byte)
 	}
-	s.data[in.GetBlockHash()] = in.GetBlockData()
+	key, err := block.KeyFromProto(in.GetBlockKey())
+	if err != nil {
+		return nil, err
+	}
+	s.data[key.Canonical()] = in.GetBlockData()
 	return &api.StoreBlockResponse{Success: true, Acks: 1}, nil
 }
 
@@ -72,7 +78,11 @@ func (s *stubEntryPeer) FetchBlock(ctx context.Context, in *api.FetchBlockReques
 	if s.err != nil {
 		return nil, s.err
 	}
-	if d, ok := s.data[in.GetBlockHash()]; ok {
+	key, err := block.KeyFromProto(in.GetBlockKey())
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := s.data[key.Canonical()]; ok {
 		return &api.FetchBlockResponse{BlockData: d, Hit: true}, nil
 	}
 	return &api.FetchBlockResponse{Hit: false}, nil
@@ -100,11 +110,11 @@ func TestEntryClientTriesEntriesInOrder(t *testing.T) {
 		t.Fatal("entry client built a ring, want none")
 	}
 	data := bytes.Repeat([]byte{0x5}, testBlockBytes)
-	acks, err := cl.StoreEntry(context.Background(), "hash-entry", data)
+	acks, err := cl.StoreEntry(context.Background(), blocktest.Key("hash-entry"), data)
 	if err != nil || acks != 1 {
 		t.Fatalf("entry store = acks %d, err %v; want 1, nil", acks, err)
 	}
-	got, hit := cl.FetchEntry(context.Background(), "hash-entry")
+	got, hit := cl.FetchEntry(context.Background(), blocktest.Key("hash-entry"))
 	if !hit || !bytes.Equal(got, data) {
 		t.Fatalf("entry fetch = hit %v, want hit with data", hit)
 	}
@@ -133,10 +143,10 @@ func TestEntryClientAllUnreachable(t *testing.T) {
 		},
 	})
 	defer func() { _ = cl.Close() }()
-	if _, err := cl.StoreEntry(context.Background(), "hash-down", make([]byte, testBlockBytes)); err == nil {
+	if _, err := cl.StoreEntry(context.Background(), blocktest.Key("hash-down"), make([]byte, testBlockBytes)); err == nil {
 		t.Fatal("entry store = success, want error")
 	}
-	if _, hit := cl.FetchEntry(context.Background(), "hash-down"); hit {
+	if _, hit := cl.FetchEntry(context.Background(), blocktest.Key("hash-down")); hit {
 		t.Fatal("entry fetch = hit, want miss")
 	}
 	if dials != 4 {
@@ -187,11 +197,11 @@ func TestPlaceBlockPushesToPeerAndEmitsDemote(t *testing.T) {
 	})
 	defer func() { _ = cl.Close() }()
 	data := bytes.Repeat([]byte{0x5A}, testBlockBytes)
-	acks, err := cl.PlaceBlock(context.Background(), "hash-demote", data)
+	acks, err := cl.PlaceBlock(context.Background(), blocktest.Key("hash-demote"), data)
 	if err != nil || acks != 1 {
 		t.Fatalf("place = acks %d, err %v; want 1, nil", acks, err)
 	}
-	resp, err := peer.Client.GetBlock(context.Background(), &api.GetBlockRequest{BlockHash: "hash-demote", Spec: kvSpecProto(nodeSpec)})
+	resp, err := peer.Client.GetBlock(context.Background(), &api.GetBlockRequest{BlockKey: blocktest.Obj("hash-demote").ToProto(), Spec: kvSpecProto(nodeSpec)})
 	if err != nil {
 		t.Fatalf("peer get: %v", err)
 	}
@@ -202,7 +212,7 @@ func TestPlaceBlockPushesToPeerAndEmitsDemote(t *testing.T) {
 		t.Fatalf("demote events = %d, want 1", events.count(event.KindDemote))
 	}
 	e := events.snapshot()[0]
-	if e.BlockHash != "hash-demote" || e.Layer != "remote" || e.NodeID != "node-1" || e.Reason != "sink" {
+	if e.BlockHash != blocktest.Key("hash-demote") || e.Layer != "remote" || e.NodeID != "node-1" || e.Reason != "sink" {
 		t.Errorf("demote event = %+v", e)
 	}
 }
@@ -223,7 +233,7 @@ func TestPlaceBlockFailsWhenAllTargetsFail(t *testing.T) {
 		Log:  telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = cl.Close() }()
-	acks, err := cl.PlaceBlock(context.Background(), "hash-fallback", bytes.Repeat([]byte{0x9}, testBlockBytes))
+	acks, err := cl.PlaceBlock(context.Background(), blocktest.Key("hash-fallback"), bytes.Repeat([]byte{0x9}, testBlockBytes))
 	if err == nil || acks != 0 {
 		t.Fatalf("place = acks %d, err %v; want 0, error", acks, err)
 	}
@@ -231,7 +241,7 @@ func TestPlaceBlockFailsWhenAllTargetsFail(t *testing.T) {
 	if len(failed) != 1 {
 		t.Fatalf("storage sink logs = %d, want 1", len(failed))
 	}
-	if failed[0].f.BlockHash != "hash-fallback" || failed[0].f.Target != "remote-dead" || failed[0].f.Reason == "" || failed[0].f.Result != "fallback" {
+	if failed[0].f.BlockHash != blocktest.Key("hash-fallback") || failed[0].f.Target != "remote-dead" || failed[0].f.Reason == "" || failed[0].f.Result != "fallback" {
 		t.Errorf("fallback log fields = %+v", failed[0].f)
 	}
 	if events.count(event.KindDemote) != 0 || events.count(event.KindEvict) != 0 {
@@ -250,7 +260,7 @@ func TestPlaceBlockMinAckShortfall(t *testing.T) {
 	nodes := []string{"ack-1", "ack-2"}
 	base := dialNodes(n1, n2)
 	failing := &failingPeer{}
-	first := remote.NewRing(nodes, nil).Replicas("hash-ack", 2)[0]
+	first := remote.NewRing(nodes, nil).Replicas(blocktest.Key("hash-ack"), 2)[0]
 	cl := remote.New(remote.Options{
 		NodeID:            "node-1",
 		Members:           nodes,
@@ -267,7 +277,7 @@ func TestPlaceBlockMinAckShortfall(t *testing.T) {
 		Log:  telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = cl.Close() }()
-	acks, err := cl.PlaceBlock(context.Background(), "hash-ack", bytes.Repeat([]byte{0x2}, testBlockBytes))
+	acks, err := cl.PlaceBlock(context.Background(), blocktest.Key("hash-ack"), bytes.Repeat([]byte{0x2}, testBlockBytes))
 	if err == nil || acks != 1 {
 		t.Fatalf("place = acks %d, err %v; want 1, error", acks, err)
 	}
@@ -293,7 +303,7 @@ func TestFetchRingMissOnFailureSingleCall(t *testing.T) {
 		},
 	})
 	defer func() { _ = cl.Close() }()
-	data, ok := cl.FetchRing(context.Background(), "hash-miss")
+	data, ok := cl.FetchRing(context.Background(), blocktest.Key("hash-miss"))
 	if ok || data != nil {
 		t.Errorf("remote read on failure = ok %v, want miss", ok)
 	}
@@ -331,7 +341,7 @@ func TestRemoteLogHooks(t *testing.T) {
 		t.Fatalf("ring logs = %+v, want one with node_count 1", rings)
 	}
 
-	if _, err := ok.PlaceBlock(context.Background(), "hash-log", bytes.Repeat([]byte{0x7}, testBlockBytes)); err != nil {
+	if _, err := ok.PlaceBlock(context.Background(), blocktest.Key("hash-log"), bytes.Repeat([]byte{0x7}, testBlockBytes)); err != nil {
 		t.Fatalf("place: %v", err)
 	}
 	sunk := logs.byMsg("storage sink")
@@ -347,7 +357,7 @@ func TestRemoteLogHooks(t *testing.T) {
 		t.Errorf("storage sink log line = %s", sunk[0].line)
 	}
 
-	if data, hit := ok.FetchRing(context.Background(), "hash-log"); !hit || !bytes.Equal(data, bytes.Repeat([]byte{0x7}, testBlockBytes)) {
+	if data, hit := ok.FetchRing(context.Background(), blocktest.Key("hash-log")); !hit || !bytes.Equal(data, bytes.Repeat([]byte{0x7}, testBlockBytes)) {
 		t.Fatalf("fetch = hit %v", hit)
 	}
 	hits := logs.byMsg("storage fetch")
@@ -366,7 +376,7 @@ func TestRemoteLogHooks(t *testing.T) {
 		Log: telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = bad.Close() }()
-	if _, err := bad.PlaceBlock(context.Background(), "hash-fail", make([]byte, testBlockBytes)); err == nil {
+	if _, err := bad.PlaceBlock(context.Background(), blocktest.Key("hash-fail"), make([]byte, testBlockBytes)); err == nil {
 		t.Fatal("place on dead peer = success, want error")
 	}
 	failed := logs.byMsg("storage sink")
@@ -376,7 +386,7 @@ func TestRemoteLogHooks(t *testing.T) {
 	if failed[1].level != "warn" || failed[1].f.Result != "fallback" || failed[1].f.DurationMs < 3 {
 		t.Errorf("fallback sink log = %+v", failed[1].f)
 	}
-	if _, hit := bad.FetchRing(context.Background(), "hash-fail"); hit {
+	if _, hit := bad.FetchRing(context.Background(), blocktest.Key("hash-fail")); hit {
 		t.Error("fetch on dead peer = hit, want miss")
 	}
 	reads := logs.byMsg("storage fetch")
@@ -404,17 +414,17 @@ func TestPlaceBlockWritesAllReplicasAndDemotesOnce(t *testing.T) {
 	})
 	defer func() { _ = cl.Close() }()
 	data := bytes.Repeat([]byte{0x3}, testBlockBytes)
-	acks, err := cl.PlaceBlock(context.Background(), "hash-rf2", data)
+	acks, err := cl.PlaceBlock(context.Background(), blocktest.Key("hash-rf2"), data)
 	if err != nil || acks != 2 {
 		t.Fatalf("place = acks %d, err %v; want 2, nil", acks, err)
 	}
-	targets := remote.NewRing(nodes, nil).Replicas("hash-rf2", 2)
+	targets := remote.NewRing(nodes, nil).Replicas(blocktest.Key("hash-rf2"), 2)
 	if len(targets) != 2 {
 		t.Fatalf("replicas = %v, want 2", targets)
 	}
 	byID := map[string]*testNode{"rf-1": n1, "rf-2": n2, "rf-3": n3}
 	for _, target := range targets {
-		resp, err := byID[target].Client.GetBlock(context.Background(), &api.GetBlockRequest{BlockHash: "hash-rf2", Spec: kvSpecProto(nodeSpec)})
+		resp, err := byID[target].Client.GetBlock(context.Background(), &api.GetBlockRequest{BlockKey: blocktest.Obj("hash-rf2").ToProto(), Spec: kvSpecProto(nodeSpec)})
 		if err != nil {
 			t.Fatalf("replica %s get: %v", target, err)
 		}
@@ -438,7 +448,7 @@ func TestPlaceBlockPartialReplicaKeepsGoingAndDemotesOnce(t *testing.T) {
 	nodes := []string{"part-1", "part-2"}
 	base := dialNodes(n1, n2)
 	failing := &failingPeer{}
-	first := remote.NewRing(nodes, nil).Replicas("hash-partial", 2)[0]
+	first := remote.NewRing(nodes, nil).Replicas(blocktest.Key("hash-partial"), 2)[0]
 	cl := remote.New(remote.Options{
 		NodeID:            "node-1",
 		Members:           nodes,
@@ -455,7 +465,7 @@ func TestPlaceBlockPartialReplicaKeepsGoingAndDemotesOnce(t *testing.T) {
 		Log:  telemetry.NewWithHook(logs.record),
 	})
 	defer func() { _ = cl.Close() }()
-	acks, err := cl.PlaceBlock(context.Background(), "hash-partial", bytes.Repeat([]byte{0x4}, testBlockBytes))
+	acks, err := cl.PlaceBlock(context.Background(), blocktest.Key("hash-partial"), bytes.Repeat([]byte{0x4}, testBlockBytes))
 	if err != nil || acks != 1 {
 		t.Fatalf("place = acks %d, err %v; want 1, nil", acks, err)
 	}
@@ -479,7 +489,7 @@ func TestFetchRingFallsBackToSecondReplica(t *testing.T) {
 	base := dialNodes(n1, n2, n3)
 	data := bytes.Repeat([]byte{0x6}, testBlockBytes)
 	failing := &failingPeer{}
-	first := remote.NewRing(nodes, nil).Replicas("hash-fallback", 2)[0]
+	first := remote.NewRing(nodes, nil).Replicas(blocktest.Key("hash-fallback"), 2)[0]
 	dial := func(addr string) (api.BlockStoreClient, func() error, error) {
 		if addr == first {
 			return failing, func() error { return nil }, nil
@@ -488,12 +498,12 @@ func TestFetchRingFallsBackToSecondReplica(t *testing.T) {
 	}
 	seed := remote.New(remote.Options{NodeID: "node-1", Members: nodes, NodeSpec: nodeSpec, Dial: base, ReplicationFactor: 2})
 	defer func() { _ = seed.Close() }()
-	if acks, err := seed.PlaceBlock(context.Background(), "hash-fallback", data); err != nil || acks != 2 {
+	if acks, err := seed.PlaceBlock(context.Background(), blocktest.Key("hash-fallback"), data); err != nil || acks != 2 {
 		t.Fatalf("seed place = acks %d, err %v", acks, err)
 	}
 	cl := remote.New(remote.Options{NodeID: "node-1", Members: nodes, NodeSpec: nodeSpec, Dial: dial, ReplicationFactor: 2})
 	defer func() { _ = cl.Close() }()
-	got, ok := cl.FetchRing(context.Background(), "hash-fallback")
+	got, ok := cl.FetchRing(context.Background(), blocktest.Key("hash-fallback"))
 	if !ok || !bytes.Equal(got, data) {
 		t.Fatalf("fallback read = ok %v, bytes equal %v", ok, bytes.Equal(got, data))
 	}
@@ -544,24 +554,24 @@ func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
 	}
 	if _, err := nodeA.Client.PutBlock(ctx, &api.PutBlockRequest{
 		NodeId:    "node-a",
-		BlockHash: "hash-cross",
+		BlockKey:  blocktest.Obj("hash-cross").ToProto(),
 		Spec:      kvSpecProto(nodeSpec),
 		BlockData: data,
 	}); err != nil {
 		t.Fatalf("local put: %v", err)
 	}
-	acks, err := entryCl.StoreEntry(ctx, "hash-cross", data)
+	acks, err := entryCl.StoreEntry(ctx, blocktest.Key("hash-cross"), data)
 	if err != nil || acks != 1 {
 		t.Fatalf("entry store = acks %d, err %v; want 1, nil", acks, err)
 	}
-	got, ok := entryCl.FetchEntry(ctx, "hash-cross")
+	got, ok := entryCl.FetchEntry(ctx, blocktest.Key("hash-cross"))
 	if !ok {
 		t.Fatal("cross-node read = miss, want hit")
 	}
 	if !bytes.Equal(got, data) {
 		t.Error("cross-node read back bytes differ from written")
 	}
-	resp, err := nodeB.Client.GetBlock(ctx, &api.GetBlockRequest{BlockHash: "hash-cross", Spec: kvSpecProto(nodeSpec)})
+	resp, err := nodeB.Client.GetBlock(ctx, &api.GetBlockRequest{BlockKey: blocktest.Obj("hash-cross").ToProto(), Spec: kvSpecProto(nodeSpec)})
 	if err != nil {
 		t.Fatalf("peer direct get: %v", err)
 	}
@@ -569,7 +579,7 @@ func TestCrossNodeSinkAndReadOverBufconn(t *testing.T) {
 		t.Error("peer stored bytes differ from written")
 	}
 	// 同主机段保留：回收按普通驱逐流程由装配方编排，同主机读回仍成功。
-	if _, _, err := nodeA.Store.Get("hash-cross"); err != nil {
+	if _, _, err := nodeA.Store.Get(blocktest.Key("hash-cross")); err != nil {
 		t.Errorf("local segment after store = %v, want retained", err)
 	}
 	if events.count(event.KindDemote) != 1 {
@@ -618,12 +628,29 @@ func TestRemoteClientCarriesToken(t *testing.T) {
 	})
 	defer func() { _ = cl.Close() }()
 	data := bytes.Repeat([]byte{0x33}, testBlockBytes)
-	acks, err := cl.StoreEntry(context.Background(), "hash-token", data)
+	acks, err := cl.StoreEntry(context.Background(), blocktest.Key("hash-token"), data)
 	if err != nil || acks != 1 {
 		t.Fatalf("entry store with token = acks %d, err %v; want 1, nil", acks, err)
 	}
 	if seen != "Bearer peer-token" {
 		t.Fatalf("peer saw authorization = %q, want Bearer peer-token", seen)
+	}
+
+	// 环内放置走 PutBlock，环内回退读走 GetBlock，两处同样携带 token（D316）。
+	seen = ""
+	acks, err = ringCl.PlaceBlock(context.Background(), blocktest.Key("hash-place"), data)
+	if err != nil || acks != 1 {
+		t.Fatalf("place with token = acks %d, err %v; want 1, nil", acks, err)
+	}
+	if seen != "Bearer peer-token" {
+		t.Fatalf("peer saw PutBlock authorization = %q, want Bearer peer-token", seen)
+	}
+	seen = ""
+	if _, ok := ringCl.FetchRing(context.Background(), blocktest.Key("hash-token")); !ok {
+		t.Fatal("FetchRing with token = miss, want hit")
+	}
+	if seen != "Bearer peer-token" {
+		t.Fatalf("peer saw GetBlock authorization = %q, want Bearer peer-token", seen)
 	}
 
 	noToken := remote.New(remote.Options{
@@ -633,7 +660,7 @@ func TestRemoteClientCarriesToken(t *testing.T) {
 		Dial:     peer.dialOf(),
 	})
 	defer func() { _ = noToken.Close() }()
-	if _, ok := noToken.FetchEntry(context.Background(), "hash-token"); ok {
+	if _, ok := noToken.FetchEntry(context.Background(), blocktest.Key("hash-token")); ok {
 		t.Fatal("FetchEntry without token = hit, want miss after Unauthenticated")
 	}
 }

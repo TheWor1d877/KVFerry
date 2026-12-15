@@ -149,7 +149,7 @@ def _last_lifecycle(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def summarize_ledger(
     paths: str | Path | list[str] | list[Path] | tuple[str | Path, ...],
 ) -> dict[str, Any]:
-    """从 connector 账本汇总每请求观测读数（M1）。
+    """从 connector 账本汇总每请求观测读数。
 
     文件缺失给 skipped 口径不报错；每请求只取最后一段生命周期（最后一次
     register 起，含同段 admission），warmup 段不计。

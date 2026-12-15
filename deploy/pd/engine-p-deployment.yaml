@@ -1,0 +1,195 @@
+# P 引擎（Prefill）：挂 MultiConnector = KVFerryConnector(kv_both) +
+# NixlConnector(kv_producer, transfer_mode pull)。落在与本地存储同节点的
+# kvferry.io/storage=local（kvferry-pd-worker）。
+# 与 real 层单池 StatefulSet 的差别：
+#   - 模板取 kv-transfer-config-p.json，渲染产物名一致（/config-out/...）；
+#   - 引擎参数按 8GB 单卡双实例收缩（fp8、2048 上下文、0.42 显存占比、
+#     enforce-eager、max-num-seqs 2、关前缀缓存）；
+#   - NIXL side channel：VLLM_NIXL_SIDE_CHANNEL_HOST 取 Pod IP、端口 5600；
+#   - connector 由镜像内 site-packages 自带，不挂载宿主工作区源码。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kvferry-engine-p
+  namespace: kvferry-pd
+  labels:
+    app: kvferry-engine-p
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kvferry-engine-p
+  template:
+    metadata:
+      labels:
+        app: kvferry-engine-p
+    spec:
+      nodeSelector:
+        kvferry.io/storage: local
+      initContainers:
+        - name: check-model
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'test -f $(KVFERRY_ENGINE_MODEL_DIR)/config.json || { echo "模型目录 $(KVFERRY_ENGINE_MODEL_DIR) 缺少 config.json" >&2; exit 1; }'
+          env:
+            - name: KVFERRY_ENGINE_MODEL_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: kvferry-cluster-storage
+                  key: KVFERRY_ENGINE_MODEL_DIR
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+        - name: render-config
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'sed -e "s/__SOURCE_NODE__/${POD_NAME}/" -e "s/__STORAGE_ADDR__/${NODE_IP}:9100/" -e "s/__REPLICA_ID__/${KVFERRY_NODE_NAME}/" /config-src/kv-transfer-config-p.json > /config-out/kv-transfer-config.json'
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: config-src
+              mountPath: /config-src
+              readOnly: true
+            - name: config-out
+              mountPath: /config-out
+      containers:
+        - name: kvferry-engine-p
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - 'exec vllm serve $(KVFERRY_ENGINE_MODEL_DIR) --served-model-name Qwen/Qwen3-1.7B --host 0.0.0.0 --port 8000 --quantization fp8 --max-model-len 2048 --gpu-memory-utilization 0.42 --enforce-eager --max-num-seqs 2 --no-enable-prefix-caching --kv-cache-memory-bytes $(KVFERRY_ENGINE_KV_CACHE_MEMORY_BYTES) --kv-transfer-config "$(cat /config-out/kv-transfer-config.json)"'
+          envFrom:
+            - configMapRef:
+                name: kvferry-cluster-storage
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: KVFERRY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: KVFERRY_CONNECTOR_CRC_IMPL
+              value: extension
+            # 引擎 API key（D314）：网关转发时用它覆盖 Authorization，vLLM 按
+            # 同一值校验；只从 Secret 注入。
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-engine-api-key
+                  key: api-key
+            # 决策 RPC 与存储 token（D315、D316）：connector 调决策带 Bearer
+            # metadata，调存储 gRPC 与数据通道鉴权首帧用同一 storage token。
+            - name: KVFERRY_DECISION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-rpc
+                  key: rpc-token
+            - name: KVFERRY_STORAGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-storage-auth
+                  key: token
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+              value: "5600"
+          ports:
+            - containerPort: 8000
+              name: http
+            - containerPort: 5600
+              name: nixl-side
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "4Gi"
+              cpu: "1"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "12Gi"
+              cpu: "8"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: config-out
+              mountPath: /config-out
+              readOnly: true
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: cost-tables
+              mountPath: /var/lib/kvferry/tables
+              readOnly: true
+            # GDS 直读两项（D243）：设备节点与存储数据目录须对引擎容器可见，
+            # 直读段文件按宿主机绝对路径打开。数据目录只读挂载，段文件路径与
+            # 本地存储 DaemonSet 的 data_dir 同值；/var/lib/kvferry/tables 为
+            # 其下嵌套挂载，两者各自成立。
+            - name: nvidia-fs
+              mountPath: /dev/nvidia-fs0
+            - name: kvferry-data
+              mountPath: /var/lib/kvferry
+              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            # 4Gi：KVFerry 接收缓冲 psm_* 占 2GiB（recv_buffer_mib=2048），UCX
+            # 与 CUDA 固定内存还要用 /dev/shm，2Gi 上限会让 mpool 扩容段错误。
+            sizeLimit: 4Gi
+        - name: config-src
+          configMap:
+            name: kvferry-cluster-storage-files
+        - name: config-out
+          emptyDir: {}
+        - name: models
+          hostPath:
+            path: /models
+            type: DirectoryOrCreate
+        - name: cost-tables
+          hostPath:
+            path: /var/lib/kvferry/tables
+            type: DirectoryOrCreate
+        # GDS 直读两项（D243）：设备节点不声明类型，无 GDS 装置时节点上缺该
+        # 路径也不做类型检查，开发集群照常起；数据目录取存储 DaemonSet 的
+        # data_dir 同值，缺失时建空目录，直读装配失败按 pinned 退路处理。
+        - name: nvidia-fs
+          hostPath:
+            path: /dev/nvidia-fs0
+        - name: kvferry-data
+          hostPath:
+            path: /var/lib/kvferry
+            type: DirectoryOrCreate

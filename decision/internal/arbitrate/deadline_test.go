@@ -45,10 +45,10 @@ func newDeadlineArbiter(t *testing.T, f *fakeTables) *Arbiter {
 func TestDeadlineFormulaHandCalculation(t *testing.T) {
 	a := newDeadlineArbiter(t, newFake())
 	d := a.Decide(Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
 		},
 		Snapshot:      deadlineSnap(4, 0.05),
 		FormChunked:   true,
@@ -70,10 +70,10 @@ func TestDeadlineFormulaHandCalculation(t *testing.T) {
 func TestDeadlineTransmitTermReusesRetrieveCost(t *testing.T) {
 	a := newDeadlineArbiter(t, newFake())
 	d := a.Decide(Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h1"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 256000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
 		},
 		Snapshot:      deadlineSnap(2, 0.04),
 		FormChunked:   true,
@@ -105,10 +105,10 @@ func TestDeadlineSameValueAcrossInstructionSplits(t *testing.T) {
 	f.tokenTime = 1e-4
 	a := newDeadlineArbiter(t, f)
 	in := Input{
-		PrefixHashes: []string{"h1", "h2"},
+		PrefixKeys: aks("h1", "h2"),
 		Blocks: []HitBlock{
-			{Hash: "h1", Bytes: 640000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
-			{Hash: "h2", Bytes: 320000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}},
+			{Key: ak("h1"), Bytes: 640000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+			{Key: ak("h2"), Bytes: 320000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}},
 		},
 		Snapshot:      deadlineSnap(2, 0.04),
 		FormChunked:   true,
@@ -144,8 +144,8 @@ func TestDeadlineMissingStepUsesConservativeDefault(t *testing.T) {
 	}
 	decide := func(hash string, step float64) Decision {
 		return a.Decide(Input{
-			PrefixHashes:  []string{hash},
-			Blocks:        []HitBlock{{Hash: hash, Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+			PrefixKeys:    aks(hash),
+			Blocks:        []HitBlock{{Key: ak(hash), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
 			Snapshot:      deadlineSnap(4, step),
 			FormChunked:   true,
 			BytesPerToken: 1000,
@@ -234,8 +234,8 @@ func TestDeadlineOnlyFilledOnRetrieve(t *testing.T) {
 	f.tokenTime = 1e-6 // 重算 = 512000 × 1e-6 × 1.5 = 0.768 < 取回 0.8101，裸比较输出重算
 	a := newDeadlineArbiter(t, f)
 	d := a.Decide(Input{
-		PrefixHashes:  []string{"p-recompute"},
-		Blocks:        []HitBlock{{Hash: "p-recompute", Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
+		PrefixKeys:    aks("p-recompute"),
+		Blocks:        []HitBlock{{Key: ak("p-recompute"), Bytes: 512000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}},
 		Snapshot:      deadlineSnap(4, 0.05),
 		FormChunked:   true,
 		BytesPerToken: 1000,
@@ -247,8 +247,8 @@ func TestDeadlineOnlyFilledOnRetrieve(t *testing.T) {
 		t.Errorf("recompute deadline = %d, want zero", d.DeadlineMs)
 	}
 	d = a.Decide(Input{
-		PrefixHashes:  []string{"p-missing"},
-		Blocks:        []HitBlock{{Hash: "p-missing", Bytes: 64000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}}},
+		PrefixKeys:    aks("p-missing"),
+		Blocks:        []HitBlock{{Key: ak("p-missing"), Bytes: 64000000, Replicas: []Replica{{Layer: PathTCPRemote, Node: "node-2"}}}},
 		Snapshot:      deadlineSnap(4, 0.05),
 		FormChunked:   true,
 		BytesPerToken: 1000,
@@ -259,7 +259,7 @@ func TestDeadlineOnlyFilledOnRetrieve(t *testing.T) {
 	if d.DeadlineMs != 0 {
 		t.Errorf("missing-row deadline = %d, want zero", d.DeadlineMs)
 	}
-	d = a.Decide(Input{FormChunked: false, Snapshot: deadlineSnap(4, 0.05), PrefixHashes: []string{"p-form"}})
+	d = a.Decide(Input{FormChunked: false, Snapshot: deadlineSnap(4, 0.05), PrefixKeys: aks("p-form")})
 	if d.Action != ActionNotRetrievable {
 		t.Fatalf("action = %v, want 不可取回", d.Action)
 	}

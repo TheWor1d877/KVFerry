@@ -208,42 +208,6 @@ func TestStorageMetricsGaugeAbsentWithoutSource(t *testing.T) {
 	}
 }
 
-// TestQuotaRejectedTotalLabels 覆盖按租户的配额拒收计数（D285）：tenant 标签区分
-// 租户，多次拒收累加。
-func TestQuotaRejectedTotalLabels(t *testing.T) {
-	m := NewStorageMetrics("node-1")
-	m.IncQuotaRejected("tenant-a")
-	m.IncQuotaRejected("tenant-a")
-	m.IncQuotaRejected("tenant-b")
-	families, err := m.reg.Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
-	want := map[string]float64{"tenant-a": 2, "tenant-b": 1}
-	for _, fam := range families {
-		if fam.GetName() != "kferry_storage_quota_rejected_total" {
-			continue
-		}
-		for _, mm := range fam.Metric {
-			for tenant, val := range want {
-				if !hasLabel(mm, "tenant", tenant) {
-					continue
-				}
-				if got := mm.GetCounter().GetValue(); got != val {
-					t.Errorf("quota_rejected_total{tenant=%s} = %v, want %v", tenant, got, val)
-				}
-				delete(want, tenant)
-			}
-			if !hasLabel(mm, "module", "storage") {
-				t.Error("quota_rejected_total missing module=storage label")
-			}
-		}
-	}
-	for tenant := range want {
-		t.Errorf("quota_rejected_total{tenant=%s} not gathered", tenant)
-	}
-}
-
 // TestNilStorageMetricsIncIsNoop 覆盖 nil 接收器打点为空操作，未装配路径免判空。
 func TestNilStorageMetricsIncIsNoop(t *testing.T) {
 	var m *StorageMetrics
@@ -252,7 +216,6 @@ func TestNilStorageMetricsIncIsNoop(t *testing.T) {
 	m.IncEvict("watermark_exceeded")
 	m.IncMigration("pushed")
 	m.AddMigration("retained", 2)
-	m.IncQuotaRejected("tenant-a")
 	m.SetSegmentsSource(fakeSegmentsSource{})
 	m.SetEventLagSource(fakeLagSource{})
 }

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
@@ -121,11 +122,17 @@ func (h *Heartbeat) Beat(ctx context.Context) {
 	}
 }
 
+// toProtoEntries 把清单条目转成心跳条目（D48、D312）：只携三段键，规范形态
+// 解不出布局或分片时跳过该条，坏条目不上报。
 func toProtoEntries(entries []manifest.Entry) []*api.ManifestEntry {
 	out := make([]*api.ManifestEntry, 0, len(entries))
 	for _, e := range entries {
+		key, err := block.ParseKey(e.BlockHash)
+		if err != nil {
+			continue
+		}
 		out = append(out, &api.ManifestEntry{
-			BlockHash:  e.BlockHash,
+			BlockKey:   key.ToProto(),
 			Layer:      e.Layer,
 			Offset:     e.Offset,
 			BlockBytes: e.BlockBytes,

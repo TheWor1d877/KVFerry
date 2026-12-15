@@ -102,7 +102,7 @@ func TestQueryDecisionResponseFields(t *testing.T) {
 		TraceId:        "trace-1",
 		RequestId:      "req-1",
 		Session:        "sess-1",
-		PrefixHashes:   []string{"hash-a", "hash-b", "hash-c"},
+		BlockKeys:      keysFor([]string{"hash-a", "hash-b", "hash-c"}),
 		QueueLength:    3,
 		LastCallbackMs: 12,
 	})
@@ -131,12 +131,12 @@ func TestQueryDecisionInvalidRequest(t *testing.T) {
 	defer cancel()
 
 	for _, req := range []*api.DecisionQueryRequest{
-		{PrefixHashes: nil},
-		{PrefixHashes: []string{"hash-a"}, QueueLength: -1},
-		{PrefixHashes: []string{"hash-a"}, LastCallbackMs: -1},
-		{PrefixHashes: []string{"hash-a"}, LastAvgStepMs: -1},
-		{PrefixHashes: []string{"hash-a"}, LastDecodeBatch: -1},
-		{PrefixHashes: []string{"hash-a"}, LastPrefillTokens: -1},
+		{},
+		{BlockKeys: keysFor([]string{"hash-a"}), QueueLength: -1},
+		{BlockKeys: keysFor([]string{"hash-a"}), LastCallbackMs: -1},
+		{BlockKeys: keysFor([]string{"hash-a"}), LastAvgStepMs: -1},
+		{BlockKeys: keysFor([]string{"hash-a"}), LastDecodeBatch: -1},
+		{BlockKeys: keysFor([]string{"hash-a"}), LastPrefillTokens: -1},
 	} {
 		if _, err := client.QueryDecision(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("invalid request %v should be InvalidArgument, got %v", req, err)
@@ -186,11 +186,11 @@ func TestQueryDecisionTimeoutReturnsRecompute(t *testing.T) {
 	defer cancel()
 
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		TraceId:      "trace-2",
-		RequestId:    "req-2",
-		Session:      "sess-2",
-		PrefixHashes: []string{"hash-a"},
-		QueueLength:  1,
+		TraceId:     "trace-2",
+		RequestId:   "req-2",
+		Session:     "sess-2",
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		QueueLength: 1,
 	})
 	if err != nil {
 		t.Fatalf("query decision: %v", err)
@@ -269,7 +269,7 @@ func TestDecisionQueryCoexistsWithStorageReporter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	dq := api.NewDecisionQueryClient(conn)
-	if _, err := dq.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}}); err != nil {
+	if _, err := dq.QueryDecision(ctx, &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"})}); err != nil {
 		t.Fatalf("query decision on shared server: %v", err)
 	}
 	sr := storageapi.NewStorageReporterClient(conn)
@@ -453,12 +453,12 @@ func TestQueryDecisionReplicaIdOptional(t *testing.T) {
 	defer cancel()
 
 	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		ReplicaId:    "replica-1",
+		BlockKeys: keysFor([]string{"hash-a"}),
+		ReplicaId: "replica-1",
 	}); err != nil {
 		t.Errorf("query with replica_id: %v", err)
 	}
-	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}}); err != nil {
+	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"})}); err != nil {
 		t.Errorf("query with empty replica_id: %v", err)
 	}
 }
@@ -485,7 +485,7 @@ func TestQueryDecisionGearBlocksLogged(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, ReplicaId: "replica-1"}); err != nil {
+	if _, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"}), ReplicaId: "replica-1"}); err != nil {
 		t.Fatalf("query decision: %v", err)
 	}
 	levels, fields := logs.snapshot()
@@ -501,7 +501,7 @@ func TestQueryDecisionGearBlocksLogged(t *testing.T) {
 
 	plain := &logCapture{}
 	bare, _ := startDecision(t, WithDecisionLog(telemetry.NewWithHook(plain.hook)))
-	if _, err := bare.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}}); err != nil {
+	if _, err := bare.QueryDecision(ctx, &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"})}); err != nil {
 		t.Fatalf("query decision on placeholder: %v", err)
 	}
 	_, pfields := plain.snapshot()
@@ -547,7 +547,7 @@ func TestReportGearDoesNotAdvanceFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, ReplicaId: "replica-1"})
+	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"}), ReplicaId: "replica-1"})
 	if err != nil {
 		t.Fatalf("query decision: %v", err)
 	}
@@ -574,7 +574,7 @@ func TestReportGearDoesNotAdvanceFallback(t *testing.T) {
 
 	// 档位折扣把决策压向重算（R79）：仲裁输出重算也不进退回窗口。
 	stub.set(api.DecisionAction_DECISION_ACTION_RECOMPUTE)
-	resp, err = svc.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}, ReplicaId: "replica-1"})
+	resp, err = svc.QueryDecision(ctx, &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"}), ReplicaId: "replica-1"})
 	if err != nil {
 		t.Fatalf("query decision after gear change: %v", err)
 	}
@@ -673,10 +673,10 @@ func TestForceActionBypassSkipsArbitration(t *testing.T) {
 
 	// 强制取回：枚举出口未提供，不制造空块列表响应，退回重算语义（D125）。
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a", "hash-b"},
-		Session:      "sess-bp",
-		RequestId:    "req-bp",
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		BlockKeys:   keysFor([]string{"hash-a", "hash-b"}),
+		Session:     "sess-bp",
+		RequestId:   "req-bp",
+		ForceAction: api.ForceAction_FORCE_ACTION_RETRIEVE,
 	})
 	if err != nil {
 		t.Fatalf("bypass query: %v", err)
@@ -693,8 +693,8 @@ func TestForceActionBypassSkipsArbitration(t *testing.T) {
 
 	// 旁路重算：直接输出重算，仲裁仍未被调用。
 	resp, err = client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		ForceAction:  api.ForceAction_FORCE_ACTION_RECOMPUTE,
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		ForceAction: api.ForceAction_FORCE_ACTION_RECOMPUTE,
 	})
 	if err != nil {
 		t.Fatalf("bypass recompute query: %v", err)
@@ -707,7 +707,7 @@ func TestForceActionBypassSkipsArbitration(t *testing.T) {
 	}
 
 	// 正常决策仍走仲裁，来源标 arbiter。
-	_, err = client.QueryDecision(ctx, &api.DecisionQueryRequest{PrefixHashes: []string{"hash-a"}})
+	_, err = client.QueryDecision(ctx, &api.DecisionQueryRequest{BlockKeys: keysFor([]string{"hash-a"})})
 	if err != nil {
 		t.Fatalf("normal query: %v", err)
 	}
@@ -736,7 +736,7 @@ func TestForceActionBypassFallbackStillOverrides(t *testing.T) {
 	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
 	ab.formChunked = true
 	ab.blocks = []arbitrate.HitBlock{
-		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+		{Key: testKey("hash-a"), Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
 	}
 	m := fallback.New(fallback.Config{}, fallback.WithTables(unhealthyTables{}))
 	svc := NewDecisionService(WithArbiter(ab), WithFallback(m), WithTableStatus(unhealthyTables{}))
@@ -744,8 +744,8 @@ func TestForceActionBypassFallbackStillOverrides(t *testing.T) {
 	defer cancel()
 
 	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		ForceAction: api.ForceAction_FORCE_ACTION_RETRIEVE,
 	})
 	if err != nil {
 		t.Fatalf("bypass query under fallback: %v", err)
@@ -771,8 +771,8 @@ func TestForceActionInvalidRejected(t *testing.T) {
 	defer cancel()
 
 	_, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		ForceAction:  api.ForceAction(99),
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		ForceAction: api.ForceAction(99),
 	})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Errorf("code = %v, want InvalidArgument", status.Code(err))
@@ -786,7 +786,7 @@ func TestSessionPolicyInvalidRejected(t *testing.T) {
 	defer cancel()
 
 	_, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"hash-a"},
+		BlockKeys:     keysFor([]string{"hash-a"}),
 		SessionPolicy: api.SessionPolicy(99),
 	})
 	if status.Code(err) != codes.InvalidArgument {
@@ -839,12 +839,12 @@ func TestPromiseMissedOnBypassRecompute(t *testing.T) {
 		t.Fatalf("report gear: %v", err)
 	}
 	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a", "hash-b"},
-		Session:      "sess-m",
-		RequestId:    "req-m",
-		ReplicaId:    "replica-1",
-		MustFetch:    true,
-		ForceAction:  api.ForceAction_FORCE_ACTION_RECOMPUTE,
+		BlockKeys:   keysFor([]string{"hash-a", "hash-b"}),
+		Session:     "sess-m",
+		RequestId:   "req-m",
+		ReplicaId:   "replica-1",
+		MustFetch:   true,
+		ForceAction: api.ForceAction_FORCE_ACTION_RECOMPUTE,
 	}); err != nil {
 		t.Fatalf("bypass recompute query: %v", err)
 	}
@@ -874,8 +874,8 @@ func TestPromiseMissedOnBypassRecompute(t *testing.T) {
 
 	// 非 must_fetch 请求旁路重算不触发违约（D126）。
 	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		ForceAction:  api.ForceAction_FORCE_ACTION_RECOMPUTE,
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		ForceAction: api.ForceAction_FORCE_ACTION_RECOMPUTE,
 	}); err != nil {
 		t.Fatalf("second bypass query: %v", err)
 	}
@@ -895,7 +895,7 @@ func TestPromiseMissedOnFormNotRetrievableAndTableMissing(t *testing.T) {
 	defer cancel()
 
 	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"}, Session: "sess-f", RequestId: "req-f", MustFetch: true,
+		BlockKeys: keysFor([]string{"hash-a"}), Session: "sess-f", RequestId: "req-f", MustFetch: true,
 	}); err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -912,7 +912,7 @@ func TestPromiseMissedOnFormNotRetrievableAndTableMissing(t *testing.T) {
 		WithTableStatus(unhealthyTables{}),
 	)
 	if _, err := svc2.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"}, Session: "sess-t", RequestId: "req-t", MustFetch: true,
+		BlockKeys: keysFor([]string{"hash-a"}), Session: "sess-t", RequestId: "req-t", MustFetch: true,
 	}); err != nil {
 		t.Fatalf("fallback query: %v", err)
 	}
@@ -960,7 +960,7 @@ func TestTableVersionFromEntrySnapshotSameOrigin(t *testing.T) {
 	// 进入时快照 t-entry：must_fetch 不可取回记违约，记录行与违约事件表版本
 	// 同源取该值（D187）。
 	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"}, Session: "sess-es", RequestId: "req-es", MustFetch: true,
+		BlockKeys: keysFor([]string{"hash-a"}), Session: "sess-es", RequestId: "req-es", MustFetch: true,
 	}); err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -978,7 +978,7 @@ func TestTableVersionFromEntrySnapshotSameOrigin(t *testing.T) {
 	src.version = "t-after"
 	src.mu.Unlock()
 	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"}, Session: "sess-es", RequestId: "req-es2", MustFetch: true,
+		BlockKeys: keysFor([]string{"hash-a"}), Session: "sess-es", RequestId: "req-es2", MustFetch: true,
 	}); err != nil {
 		t.Fatalf("query after swap: %v", err)
 	}
@@ -1207,7 +1207,8 @@ func (enumTables) HysteresisBand() float64          { return 0.8 }
 // enumArbiter 模拟装配层的仲裁适配（D67、D125）：正常仲裁与旁路枚举共用同一
 // 块定位（locate）与同一 arbitrate.Arbiter 实例；正常路径调 arbitrate.Decide
 // 做迟滞比较，旁路路径调 arbitrate.EnumerateRetrieve 跳过比较，输出均经
-// FromArbitration 转响应。记录 Decide 调用次数供旁路跳算术断言。
+// FromArbitration 转响应。记录 Decide 调用次数供旁路跳算术断言。前缀链按请求
+// 三段键转成索引键（D312），与命中块同口径。
 type enumArbiter struct {
 	a           *arbitrate.Arbiter
 	formChunked bool
@@ -1226,14 +1227,21 @@ func newEnumArbiter(rows ...arbitrate.Path) *enumArbiter {
 }
 
 func (e *enumArbiter) locate(req *api.DecisionQueryRequest) arbitrate.Input {
-	return arbitrate.Input{
-		PrefixHashes:  req.GetPrefixHashes(),
+	in := arbitrate.Input{
 		Blocks:        e.blocks,
 		Snapshot:      SnapshotFromRequest(req),
 		FormChunked:   e.formChunked,
 		BytesPerToken: 64,
 		ReplicaID:     req.GetReplicaId(),
 	}
+	for _, raw := range req.GetBlockKeys() {
+		key, reason := index.ParseKey(raw)
+		if reason != "" {
+			continue
+		}
+		in.PrefixKeys = append(in.PrefixKeys, key)
+	}
+	return in
 }
 
 func (e *enumArbiter) Decide(_ context.Context, req *api.DecisionQueryRequest) *api.DecisionQueryResponse {
@@ -1264,7 +1272,7 @@ func groupsShape(resp *api.DecisionQueryResponse) [][3]string {
 	for _, lb := range resp.GetLayerBlocks() {
 		hashes := make([]string, 0, len(lb.GetBlocks()))
 		for _, e := range lb.GetBlocks() {
-			hashes = append(hashes, e.GetBlockHash())
+			hashes = append(hashes, e.GetBlockKey().GetBlockHash())
 		}
 		shape = append(shape, [3]string{lb.GetLayer().String(), lb.GetBlocks()[0].GetNodeId(), strings.Join(hashes, ",")})
 	}
@@ -1279,8 +1287,8 @@ func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
 	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
 	ab.formChunked = true
 	ab.blocks = []arbitrate.HitBlock{
-		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
-		{Hash: "hash-b", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-b"}}},
+		{Key: testKey("hash-a"), Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+		{Key: testKey("hash-b"), Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-b"}}},
 	}
 	path := filepath.Join(t.TempDir(), "decision.jsonl")
 	rec, err := record.Open(path)
@@ -1295,7 +1303,7 @@ func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
 	defer cancel()
 
 	req := &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"hash-a", "hash-b"},
+		BlockKeys:     keysFor([]string{"hash-a", "hash-b"}),
 		Session:       "sess-e",
 		QueueLength:   2,
 		LastAvgStepMs: 50,
@@ -1312,7 +1320,7 @@ func TestForceActionBypassRetrieveEnumeratesBlocks(t *testing.T) {
 
 	// 旁路强制取回：同一形态数据下块列表形状与正常仲裁一致。
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"hash-a", "hash-b"},
+		BlockKeys:     keysFor([]string{"hash-a", "hash-b"}),
 		Session:       "sess-e",
 		RequestId:     "req-e",
 		QueueLength:   2,
@@ -1381,7 +1389,7 @@ func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
 	// 形态不支持分块取回（D70）：旁路枚举直接判不可取回。
 	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
 	ab.blocks = []arbitrate.HitBlock{
-		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+		{Key: testKey("hash-a"), Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
 	}
 	svc := NewDecisionService(
 		WithArbiter(ab), WithRecorder(rec), WithPromiseEvents(col),
@@ -1391,11 +1399,11 @@ func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
 	defer cancel()
 
 	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		Session:      "sess-m",
-		RequestId:    "req-m",
-		MustFetch:    true,
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		Session:     "sess-m",
+		RequestId:   "req-m",
+		MustFetch:   true,
+		ForceAction: api.ForceAction_FORCE_ACTION_RETRIEVE,
 	})
 	if err != nil {
 		t.Fatalf("bypass query: %v", err)
@@ -1421,11 +1429,11 @@ func TestForceActionBypassRetrieveMissedFallsBackRecompute(t *testing.T) {
 		WithTableStatus(unhealthyTables{}),
 	)
 	if _, err := svc2.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		Session:      "sess-m",
-		RequestId:    "req-m2",
-		MustFetch:    true,
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		Session:     "sess-m",
+		RequestId:   "req-m2",
+		MustFetch:   true,
+		ForceAction: api.ForceAction_FORCE_ACTION_RETRIEVE,
 	}); err != nil {
 		t.Fatalf("bypass query missing rows: %v", err)
 	}
@@ -1451,7 +1459,7 @@ func TestForceActionBypassRetrieveCoveredByFallback(t *testing.T) {
 	ab := newEnumArbiter(arbitrate.PathNVMeDirect)
 	ab.formChunked = true
 	ab.blocks = []arbitrate.HitBlock{
-		{Hash: "hash-a", Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
+		{Key: testKey("hash-a"), Bytes: 1e6, Replicas: []arbitrate.Replica{{Layer: arbitrate.PathNVMeDirect, Node: "node-a"}}},
 	}
 	path := filepath.Join(t.TempDir(), "decision.jsonl")
 	rec, err := record.Open(path)
@@ -1468,11 +1476,11 @@ func TestForceActionBypassRetrieveCoveredByFallback(t *testing.T) {
 	defer cancel()
 
 	resp, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		Session:      "sess-c",
-		RequestId:    "req-c",
-		MustFetch:    true,
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		BlockKeys:   keysFor([]string{"hash-a"}),
+		Session:     "sess-c",
+		RequestId:   "req-c",
+		MustFetch:   true,
+		ForceAction: api.ForceAction_FORCE_ACTION_RETRIEVE,
 	})
 	if err != nil {
 		t.Fatalf("bypass query: %v", err)
@@ -1500,8 +1508,8 @@ func TestForceActionBypassRetrieveCoveredByFallback(t *testing.T) {
 // 与正常仲裁全未登记输出重算的现状口径一致）。决策记录两行来源均标 bypass。
 func TestForceRetrieveWithRealArbiterServiceEnumeratesBlocks(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-1", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("hash-b"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	ab := newArbiterServiceWith(t, ix)
 	path := filepath.Join(t.TempDir(), "decision.jsonl")
 	rec, err := record.Open(path)
@@ -1513,10 +1521,10 @@ func TestForceRetrieveWithRealArbiterServiceEnumeratesBlocks(t *testing.T) {
 	defer cancel()
 
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a", "hash-b"},
-		Session:      "sess-real",
-		RequestId:    "req-real",
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		BlockKeys:   keysFor([]string{"hash-a", "hash-b"}),
+		Session:     "sess-real",
+		RequestId:   "req-real",
+		ForceAction: api.ForceAction_FORCE_ACTION_RETRIEVE,
 	})
 	if err != nil {
 		t.Fatalf("bypass query: %v", err)
@@ -1531,8 +1539,11 @@ func TestForceRetrieveWithRealArbiterServiceEnumeratesBlocks(t *testing.T) {
 			t.Errorf("deadline = %d, want positive monotonic ms", first)
 		}
 		for _, e := range lb.GetBlocks() {
-			if e.GetBlockHash() != "hash-a" && e.GetBlockHash() != "hash-b" {
-				t.Errorf("block hash = %q, want located prefix hash", e.GetBlockHash())
+			if e.GetBlockKey().GetBlockHash() != testHash("hash-a") && e.GetBlockKey().GetBlockHash() != testHash("hash-b") {
+				t.Errorf("block hash = %q, want located prefix hash", e.GetBlockKey().GetBlockHash())
+			}
+			if e.GetBlockKey().GetLayoutId() != testLayout {
+				t.Errorf("block key = %v, want three-segment key with local layout", e.GetBlockKey())
 			}
 			blocks++
 		}
@@ -1543,10 +1554,10 @@ func TestForceRetrieveWithRealArbiterServiceEnumeratesBlocks(t *testing.T) {
 
 	// 索引无命中：退化输出重算、无块列表、原因留空（bypass 枚举不可行退回语义）。
 	resp2, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-x"},
-		Session:      "sess-real",
-		RequestId:    "req-real-miss",
-		ForceAction:  api.ForceAction_FORCE_ACTION_RETRIEVE,
+		BlockKeys:   keysFor([]string{"hash-x"}),
+		Session:     "sess-real",
+		RequestId:   "req-real-miss",
+		ForceAction: api.ForceAction_FORCE_ACTION_RETRIEVE,
 	})
 	if err != nil {
 		t.Fatalf("bypass query missed: %v", err)
@@ -1581,10 +1592,10 @@ func TestQueryRetentionRejectsInvalidRequest(t *testing.T) {
 		name string
 		req  *api.RetentionQueryRequest
 	}{
-		{"no session", &api.RetentionQueryRequest{BlockHashes: []string{"hash-a"}}},
+		{"no session", &api.RetentionQueryRequest{BlockKeys: keysFor([]string{"hash-a"})}},
 		{"no blocks", &api.RetentionQueryRequest{Session: "sess-r"}},
-		{"negative usage", &api.RetentionQueryRequest{Session: "sess-r", BlockHashes: []string{"hash-a"}, NearUsage: -0.1}},
-		{"usage above one", &api.RetentionQueryRequest{Session: "sess-r", BlockHashes: []string{"hash-a"}, NearUsage: 1.1}},
+		{"negative usage", &api.RetentionQueryRequest{Session: "sess-r", BlockKeys: keysFor([]string{"hash-a"}), NearUsage: -0.1}},
+		{"usage above one", &api.RetentionQueryRequest{Session: "sess-r", BlockKeys: keysFor([]string{"hash-a"}), NearUsage: 1.1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := client.QueryRetention(ctx, tc.req)
@@ -1604,7 +1615,7 @@ func TestQueryRetentionDecidesPerBlock(t *testing.T) {
 		gotUsage = usage
 		return retention.Decision{
 			Session:    req.Session,
-			BlockHash:  req.BlockHash,
+			Key:        req.Key,
 			Action:     retention.ActionDrop,
 			Confidence: retention.ConfidenceHigh,
 		}, nil
@@ -1617,9 +1628,9 @@ func TestQueryRetentionDecidesPerBlock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
-		Session:     "sess-r",
-		BlockHashes: []string{"hash-a", "hash-b"},
-		NearUsage:   0.75,
+		Session:   "sess-r",
+		BlockKeys: keysFor([]string{"hash-a", "hash-b"}),
+		NearUsage: 0.75,
 	})
 	if err != nil {
 		t.Fatalf("retention query: %v", err)
@@ -1632,8 +1643,11 @@ func TestQueryRetentionDecidesPerBlock(t *testing.T) {
 	}
 	for i, want := range []string{"hash-a", "hash-b"} {
 		d := resp.GetDirectives()[i]
-		if d.GetBlockHash() != want {
-			t.Errorf("directive[%d] hash = %s, want %s", i, d.GetBlockHash(), want)
+		if d.GetBlockKey().GetBlockHash() != testHash(want) {
+			t.Errorf("directive[%d] hash = %s, want %s", i, d.GetBlockKey().GetBlockHash(), want)
+		}
+		if d.GetBlockKey().GetLayoutId() != testLayout {
+			t.Errorf("directive[%d] block key = %v, want three-segment key with local layout", i, d.GetBlockKey())
 		}
 		if d.GetAction() != api.RetentionAction_RETENTION_ACTION_DROP {
 			t.Errorf("directive[%d] action = %v, want drop", i, d.GetAction())
@@ -1657,8 +1671,8 @@ func TestQueryRetentionSinkOnFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
-		Session:     "sess-r",
-		BlockHashes: []string{"hash-a"},
+		Session:   "sess-r",
+		BlockKeys: keysFor([]string{"hash-a"}),
 	})
 	if err != nil {
 		t.Fatalf("retention query: %v", err)
@@ -1686,8 +1700,8 @@ func TestQueryRetentionWritesEvictEvents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
-		Session:     "sess-r",
-		BlockHashes: []string{"hash-a"},
+		Session:   "sess-r",
+		BlockKeys: keysFor([]string{"hash-a"}),
 	}); err != nil {
 		t.Fatalf("retention query: %v", err)
 	}
@@ -1699,8 +1713,8 @@ func TestQueryRetentionWritesEvictEvents(t *testing.T) {
 	if err := json.Unmarshal(raw, &e); err != nil {
 		t.Fatalf("unmarshal evict row: %v", err)
 	}
-	if e.Kind != retention.KindRetention || e.SessionID != "sess-r" || e.BlockHash != "hash-a" {
-		t.Errorf("event = %+v, want retention row for sess-r/hash-a", e)
+	if e.Kind != retention.KindRetention || e.SessionID != "sess-r" || e.BlockHash != testHash("hash-a") || e.LayoutID != testLayout {
+		t.Errorf("event = %+v, want retention row for sess-r/hash-a with three-segment key", e)
 	}
 	if e.Action != retention.ActionSink.String() || e.Layer != retention.LayerRemote || e.Confidence != retention.ConfidenceLow.String() {
 		t.Errorf("event = %+v, want sink/remote/low defaults", e)
@@ -1725,17 +1739,17 @@ func TestQueryDecisionAccumulatesRetentionSamples(t *testing.T) {
 	defer cancel()
 	for i := 0; i < 3; i++ {
 		if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-			PrefixHashes: []string{"hash-a"},
-			Session:      "sess-s",
+			BlockKeys: keysFor([]string{"hash-a"}),
+			Session:   "sess-s",
 		}); err != nil {
 			t.Fatalf("decision query %d: %v", i, err)
 		}
 	}
 	// 三次到达只有两个间隔样本，分布不足判低档，块沉远层（D77、D78）。
 	resp, err := svc.QueryRetention(ctx, &api.RetentionQueryRequest{
-		Session:     "sess-s",
-		BlockHashes: []string{"hash-a"},
-		NearUsage:   0.5,
+		Session:   "sess-s",
+		BlockKeys: keysFor([]string{"hash-a"}),
+		NearUsage: 0.5,
 	})
 	if err != nil {
 		t.Fatalf("retention query: %v", err)
@@ -1745,15 +1759,15 @@ func TestQueryDecisionAccumulatesRetentionSamples(t *testing.T) {
 	}
 	// 第四次到达补足第三个样本，间隔恒定分布窄，高档留近层（D77、D78）。
 	if _, err := svc.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes: []string{"hash-a"},
-		Session:      "sess-s",
+		BlockKeys: keysFor([]string{"hash-a"}),
+		Session:   "sess-s",
 	}); err != nil {
 		t.Fatalf("decision query 4: %v", err)
 	}
 	resp, err = svc.QueryRetention(ctx, &api.RetentionQueryRequest{
-		Session:     "sess-s",
-		BlockHashes: []string{"hash-a"},
-		NearUsage:   0.5,
+		Session:   "sess-s",
+		BlockKeys: keysFor([]string{"hash-a"}),
+		NearUsage: 0.5,
 	})
 	if err != nil {
 		t.Fatalf("retention query 2: %v", err)
@@ -1773,8 +1787,8 @@ func TestQueryDecisionAccumulatesRetentionSamples(t *testing.T) {
 // 1e-3 × 1.5。
 func TestQueryDecisionRecordHitsAndCosts(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-1", "hash-a", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
-	ix.Insert("node-1", "hash-b", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKey("hash-b"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
 	ab := newArbiterServiceWith(t, ix)
 	path := filepath.Join(t.TempDir(), "decision.jsonl")
 	rec, err := record.Open(path)
@@ -1786,8 +1800,8 @@ func TestQueryDecisionRecordHitsAndCosts(t *testing.T) {
 	defer cancel()
 
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		RequestId:    "req-hit",
-		PrefixHashes: []string{"hash-a", "hash-miss", "hash-b"},
+		RequestId: "req-hit",
+		BlockKeys: keysFor([]string{"hash-a", "hash-miss", "hash-b"}),
 	})
 	if err != nil {
 		t.Fatalf("query decision: %v", err)
@@ -1841,7 +1855,7 @@ func (rdmaRowTables) HysteresisBand() float64          { return 0.8 }
 // 留空（D84）。
 func TestQueryDecisionRecordPathRowFollowsTransferPath(t *testing.T) {
 	ix := index.New()
-	ix.Insert("node-2", "hash-r", index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 0, Length: 64})
+	ix.Insert("node-2", testKey("hash-r"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 0, Length: 64})
 	q := index.NewQuerier(ix, index.BuildForm(arbForm()), func() bool { return false }, nil)
 	ab := NewArbiterService(q, arbForm(), arbitrate.New(rdmaRowTables{}),
 		WithTransferPath(arbitrate.TransferRDMA, arbitrate.TopologyPinned))
@@ -1855,8 +1869,8 @@ func TestQueryDecisionRecordPathRowFollowsTransferPath(t *testing.T) {
 	defer cancel()
 
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		RequestId:    "req-path",
-		PrefixHashes: []string{"hash-r"},
+		RequestId: "req-path",
+		BlockKeys: keysFor([]string{"hash-r"}),
 	})
 	if err != nil {
 		t.Fatalf("query decision: %v", err)
@@ -1883,8 +1897,8 @@ func TestQueryDecisionRecordPathRowFollowsTransferPath(t *testing.T) {
 
 	// 无块列表的请求（链上全部未登记，输出重算）path_row 留空（D84）。
 	resp, err = client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		RequestId:    "req-noblocks",
-		PrefixHashes: []string{"hash-miss"},
+		RequestId: "req-noblocks",
+		BlockKeys: keysFor([]string{"hash-miss"}),
 	})
 	if err != nil {
 		t.Fatalf("query decision without blocks: %v", err)
@@ -1913,13 +1927,13 @@ func TestQueryDecisionValidatesBitmapAndSegments(t *testing.T) {
 		{
 			name: "negative_bitmap_blocks",
 			req: &api.DecisionQueryRequest{
-				PrefixHashes: []string{"h0"}, BitmapBlocks: -1,
+				BlockKeys: keysFor([]string{"h0"}), BitmapBlocks: -1,
 			},
 		},
 		{
 			name: "bitmap_length_mismatch",
 			req: &api.DecisionQueryRequest{
-				PrefixHashes: []string{"h0", "h1"},
+				BlockKeys:    keysFor([]string{"h0", "h1"}),
 				HitBitmap:    []byte{0x03},
 				BitmapBlocks: 9,
 			},
@@ -1927,22 +1941,22 @@ func TestQueryDecisionValidatesBitmapAndSegments(t *testing.T) {
 		{
 			name: "negative_segment_start",
 			req: &api.DecisionQueryRequest{
-				PrefixHashes: []string{"h0"},
-				Segments:     []*api.SegmentRange{{StartBlock: -1, BlockCount: 1}},
+				BlockKeys: keysFor([]string{"h0"}),
+				Segments:  []*api.SegmentRange{{StartBlock: -1, BlockCount: 1}},
 			},
 		},
 		{
 			name: "zero_segment_count",
 			req: &api.DecisionQueryRequest{
-				PrefixHashes: []string{"h0"},
-				Segments:     []*api.SegmentRange{{StartBlock: 0, BlockCount: 0}},
+				BlockKeys: keysFor([]string{"h0"}),
+				Segments:  []*api.SegmentRange{{StartBlock: 0, BlockCount: 0}},
 			},
 		},
 		{
 			name: "segment_exceeds_prefix",
 			req: &api.DecisionQueryRequest{
-				PrefixHashes: []string{"h0"},
-				Segments:     []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
+				BlockKeys: keysFor([]string{"h0"}),
+				Segments:  []*api.SegmentRange{{StartBlock: 0, BlockCount: 2}},
 			},
 		},
 	}
@@ -1969,7 +1983,7 @@ func TestQueryDecisionTimeoutReturnsRecomputeSegments(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := client.QueryDecision(ctx, &api.DecisionQueryRequest{
-		PrefixHashes:  []string{"h0", "h1", "h2", "h3"},
+		BlockKeys:     keysFor([]string{"h0", "h1", "h2", "h3"}),
 		HitBitmap:     []byte{0x0d}, // 块 0、2、3 驻留
 		BitmapBlocks:  4,
 		BitmapVersion: 3,

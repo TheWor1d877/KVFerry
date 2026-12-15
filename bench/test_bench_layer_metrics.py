@@ -632,7 +632,7 @@ def test_make_round_runner_share_warmup_skips_second_group_warmup(
     assert len(sleeps) == 2
 
 
-# ---- connector 账本汇总（M1） ----
+# ---- connector 账本汇总 ----
 
 
 def _write_ledger(path, events):

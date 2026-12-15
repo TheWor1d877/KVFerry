@@ -14,6 +14,8 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
 	"github.com/TheWor1d877/KVFerry/storage/internal/manifest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
@@ -50,7 +52,11 @@ func (s *reporterStub) registrations() map[string]int64 {
 	out := make(map[string]int64)
 	for _, shard := range s.shards {
 		for _, e := range shard {
-			out[e.GetBlockHash()] = e.GetOffset()
+			key, err := block.KeyFromProto(e.GetBlockKey())
+			if err != nil {
+				continue
+			}
+			out[key.Canonical()] = e.GetOffset()
 		}
 	}
 	return out
@@ -107,11 +113,15 @@ func startNode(t *testing.T, reporter api.StorageReporterClient) *node.Node {
 
 func put(t *testing.T, n *node.Node, hash string, data []byte) *api.PutBlockResponse {
 	t.Helper()
+	key, err := block.ParseKey(hash)
+	if err != nil {
+		t.Fatalf("parse put key %s: %v", hash, err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := n.Client.PutBlock(ctx, &api.PutBlockRequest{
 		NodeId:    "node-1",
-		BlockHash: hash,
+		BlockKey:  key.ToProto(),
 		Spec:      &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8},
 		BlockData: data,
 	})
@@ -123,11 +133,15 @@ func put(t *testing.T, n *node.Node, hash string, data []byte) *api.PutBlockResp
 
 func get(t *testing.T, n *node.Node, hash string) []byte {
 	t.Helper()
+	key, err := block.ParseKey(hash)
+	if err != nil {
+		t.Fatalf("parse get key %s: %v", hash, err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := n.Client.GetBlock(ctx, &api.GetBlockRequest{
-		BlockHash: hash,
-		Spec:      &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8},
+		BlockKey: key.ToProto(),
+		Spec:     &api.KVSpec{BlockBytes: 64, KvPrecision: "fp16", BytesPerToken: 8},
 	})
 	if err != nil {
 		t.Fatalf("get %s: %v", hash, err)
@@ -142,11 +156,11 @@ func TestWriteReadOverBufconn(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i)
 	}
-	resp := put(t, n, "hash-a", data)
+	resp := put(t, n, blocktest.Key("hash-a"), data)
 	if !resp.IsNewWrite {
 		t.Errorf("first put is_new_write = %v, want true", resp.IsNewWrite)
 	}
-	got := get(t, n, "hash-a")
+	got := get(t, n, blocktest.Key("hash-a"))
 	if !bytes.Equal(got, data) {
 		t.Error("read back bytes differ from written")
 	}
@@ -162,7 +176,7 @@ func TestManifestReportMatchesSnapshot(t *testing.T) {
 	data := make([]byte, 64)
 	var seqs []int64
 	for i := 0; i < 5; i++ {
-		resp := put(t, n, "hash-"+string(rune('a'+i)), data)
+		resp := put(t, n, blocktest.Key("hash-"+string(rune('a'+i))), data)
 		seqs = append(seqs, resp.SegmentSeq)
 		saves++
 	}
@@ -190,7 +204,7 @@ func TestManifestReportMatchesSnapshot(t *testing.T) {
 		t.Fatalf("decision registrations = %d, want snapshot blocks %d", len(registrations), len(occupied))
 	}
 	for i, seq := range seqs {
-		hash := "hash-" + string(rune('a'+i))
+		hash := blocktest.Key("hash-" + string(rune('a'+i)))
 		want := n.SegmentOffset(seq)
 		if registrations[hash] != want {
 			t.Errorf("registration %s offset = %d, want %d", hash, registrations[hash], want)
@@ -207,7 +221,7 @@ func TestManifestReportMatchesSnapshot(t *testing.T) {
 	}
 
 	// save 计数继续增长：上报后再写入成功。
-	put(t, n, "hash-f", data)
+	put(t, n, blocktest.Key("hash-f"), data)
 	saves++
 	if saves != 6 {
 		t.Errorf("save count after report = %d, want 6", saves)
@@ -229,13 +243,13 @@ func TestS1AdminPrimitivesListDeleteStats(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	data := make([]byte, 64)
-	for _, h := range []string{"aa01", "aa02"} {
+	for _, h := range []string{blocktest.Key("aa01"), blocktest.Key("aa02")} {
 		if _, _, err := st.Put(h, data); err != nil {
 			t.Fatalf("put %s: %v", h, err)
 		}
 	}
 
-	before, err := st.ListByPrefix("aa", "", 0)
+	before, err := st.ListByPrefix("", nil, "", "", 0)
 	if err != nil {
 		t.Fatalf("list before: %v", err)
 	}
@@ -243,18 +257,18 @@ func TestS1AdminPrimitivesListDeleteStats(t *testing.T) {
 		t.Fatalf("list before = %d, want 2", len(before))
 	}
 
-	if _, ok := st.DropBlock("aa01", segment.ReasonExplicitRelease); !ok {
+	if _, ok := st.DropBlock(blocktest.Key("aa01"), segment.ReasonExplicitRelease); !ok {
 		t.Fatal("drop aa01 = false, want true")
 	}
 
-	after, err := st.ListByPrefix("aa", "", 0)
+	after, err := st.ListByPrefix("", nil, "", "", 0)
 	if err != nil {
 		t.Fatalf("list after: %v", err)
 	}
-	if len(after) != 1 || after[0].BlockHash != "aa02" {
+	if len(after) != 1 || after[0].Key != blocktest.Key("aa02") {
 		t.Fatalf("list after = %+v, want only aa02", after)
 	}
-	if _, _, _, ok := st.Lookup("aa01"); ok {
+	if _, _, _, ok := st.Lookup(blocktest.Key("aa01")); ok {
 		t.Error("lookup aa01 after drop = found, want false")
 	}
 	stats := st.Stats()
@@ -269,7 +283,7 @@ func TestSnapshotReloadMatchesSegmentHeads(t *testing.T) {
 	n := startNode(t, nil)
 	data := make([]byte, 64)
 	for i := 0; i < 4; i++ {
-		put(t, n, "hash-"+string(rune('a'+i)), data)
+		put(t, n, blocktest.Key("hash-"+string(rune('a'+i))), data)
 	}
 	if err := n.Snapshot(); err != nil {
 		t.Fatalf("snapshot: %v", err)
@@ -311,19 +325,19 @@ func TestBlockTTLSweepReleases(t *testing.T) {
 	}
 	defer store.Close()
 
-	if _, _, err := store.Put("aa01", make([]byte, 64)); err != nil {
+	if _, _, err := store.Put(blocktest.Key("aa01"), make([]byte, 64)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	clock.Advance(30 * time.Second)
 	released := store.SweepExpired(clock.Now())
-	if len(released) != 1 || released[0] != "aa01" {
+	if len(released) != 1 || released[0] != blocktest.Key("aa01") {
 		t.Fatalf("released = %v, want [aa01]", released)
 	}
-	blocks, err := store.ListByPrefix("", "", 0)
+	blocks, err := store.ListByPrefix("", nil, "", "", 0)
 	if err != nil || len(blocks) != 0 {
 		t.Fatalf("blocks after sweep = %+v, err = %v, want empty", blocks, err)
 	}
-	if _, _, _, ok := store.Lookup("aa01"); ok {
+	if _, _, _, ok := store.Lookup(blocktest.Key("aa01")); ok {
 		t.Error("lookup after sweep = hit, want miss")
 	}
 }
@@ -343,7 +357,7 @@ func TestBlockTTLRestartRecountsFromStartup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open first: %v", err)
 	}
-	if _, _, err := first.Put("aa01", make([]byte, 64)); err != nil {
+	if _, _, err := first.Put(blocktest.Key("aa01"), make([]byte, 64)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	if err := first.Close(); err != nil {
@@ -360,14 +374,14 @@ func TestBlockTTLRestartRecountsFromStartup(t *testing.T) {
 	if released := second.SweepExpired(clock.Now()); len(released) != 0 {
 		t.Fatalf("released = %v right after restart, want none", released)
 	}
-	blocks, err := second.ListByPrefix("", "", 0)
-	if err != nil || len(blocks) != 1 || blocks[0].BlockHash != "aa01" {
+	blocks, err := second.ListByPrefix("", nil, "", "", 0)
+	if err != nil || len(blocks) != 1 || blocks[0].Key != blocktest.Key("aa01") {
 		t.Fatalf("blocks after restart = %+v, err = %v, want aa01", blocks, err)
 	}
 
 	clock.Advance(30 * time.Second)
 	released := second.SweepExpired(clock.Now())
-	if len(released) != 1 || released[0] != "aa01" {
+	if len(released) != 1 || released[0] != blocktest.Key("aa01") {
 		t.Fatalf("released = %v, want [aa01]", released)
 	}
 }
@@ -434,7 +448,7 @@ func TestRemoteMigrationMovesOwnedBlocks(t *testing.T) {
 
 	var hashes []string
 	for i := 0; i < 20000 && len(hashes) < 2; i++ {
-		hash := fmt.Sprintf("migrate-hash-%d", i)
+		hash := blocktest.Key(fmt.Sprintf("migrate-hash-%d", i))
 		if prev.Pick(hash) != "mig-a" {
 			continue
 		}
@@ -507,7 +521,8 @@ func TestRemoteMigrationMovesOwnedBlocks(t *testing.T) {
 		if !ok || !bytes.Equal(got, want[hash]) {
 			t.Errorf("new replica read %s = ok %v", hash, ok)
 		}
-		resp, err := c.client.GetBlock(context.Background(), &api.GetBlockRequest{BlockHash: hash, Spec: &api.KVSpec{BlockBytes: kv.BlockBytes, KvPrecision: kv.KVPrecision, BytesPerToken: kv.BytesPerToken}})
+		key, _ := block.ParseKey(hash)
+		resp, err := c.client.GetBlock(context.Background(), &api.GetBlockRequest{BlockKey: key.ToProto(), Spec: &api.KVSpec{BlockBytes: kv.BlockBytes, KvPrecision: kv.KVPrecision, BytesPerToken: kv.BytesPerToken}})
 		if err != nil || !bytes.Equal(resp.GetBlockData(), want[hash]) {
 			t.Errorf("new node direct get %s = err %v", hash, err)
 		}

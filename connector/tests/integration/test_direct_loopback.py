@@ -208,7 +208,14 @@ def test_fallback_pinned_assembly_state(tmp_path):
     seg = tmp_path / "seg-3.bin"
     seg.write_bytes(data)
     engine = _make_engine({"h1": _entry("h1", str(seg), crc32c(data))}, None)
+    seen = {}
+
+    def on_done(_event):
+        seen["offsets"] = "h1" in engine._offsets
+        seen["direct"] = "h1" in engine._direct_segments
+
+    engine._on_request_done = on_done
     engine.register(_binding("r1", ("h1",)))
-    assert "h1" in engine._offsets
-    assert engine._direct_segments == {}
+    assert seen["offsets"] is True
+    assert seen["direct"] is False
     engine.close()

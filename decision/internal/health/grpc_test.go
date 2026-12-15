@@ -11,6 +11,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 )
 
 // startGrpcServer 在 bufconn 上起真实 gRPC 栈，探活请求走完整注册与序列化链路。
@@ -47,7 +49,7 @@ func TestGrpcServerCheckServing(t *testing.T) {
 	}
 }
 
-// TestGrpcServerCheckNotServing 覆盖就绪探活失败：ready 为假（重建窗口未关）
+// TestGrpcServerCheckNotServing 覆盖就绪探活失败：ready 为假（进程监听未完成）
 // 时报 NOT_SERVING，消费方不得把未就绪决策服务当可用继续。
 func TestGrpcServerCheckNotServing(t *testing.T) {
 	client := startGrpcServer(t, func() bool { return false })
@@ -72,13 +74,12 @@ func TestGrpcServerCheckNilReady(t *testing.T) {
 	}
 }
 
-// TestGrpcServerCheckFlipsWithReady 覆盖窗口开合翻转（D87）：窗口开着报不健康，
-// 关闭翻转 serving，重开再翻回不健康——窗口开合两次状态翻转两次，每次探针
-// 重新求值判据。
+// TestGrpcServerCheckFlipsWithReady 覆盖调用方注入的 ready 判据翻转（D87）：
+// 判据假报 NOT_SERVING，真翻转 SERVING，再翻回假报 NOT_SERVING，每次探针重新
+// 求值判据。
 func TestGrpcServerCheckFlipsWithReady(t *testing.T) {
-	var windowOpen atomic.Bool
-	windowOpen.Store(true)
-	client := startGrpcServer(t, func() bool { return !windowOpen.Load() })
+	var ready atomic.Bool
+	client := startGrpcServer(t, ready.Load)
 	check := func(want grpc_health_v1.HealthCheckResponse_ServingStatus, when string) {
 		t.Helper()
 		resp, err := client.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
@@ -89,11 +90,11 @@ func TestGrpcServerCheckFlipsWithReady(t *testing.T) {
 			t.Fatalf("status while %s = %s, want %s", when, resp.GetStatus(), want)
 		}
 	}
-	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "window open")
-	windowOpen.Store(false)
-	check(grpc_health_v1.HealthCheckResponse_SERVING, "window closed")
-	windowOpen.Store(true)
-	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "window reopened")
+	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "not ready")
+	ready.Store(true)
+	check(grpc_health_v1.HealthCheckResponse_SERVING, "ready")
+	ready.Store(false)
+	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "not ready again")
 }
 
 // TestGrpcServerWatchFollowsReady 覆盖 Watch 流的翻转推送（D87）：进入即推当前
@@ -125,16 +126,16 @@ func TestGrpcServerWatchFollowsReady(t *testing.T) {
 	}
 }
 
-// TestGrpcServerCheckCombinesWindowAndDisconnect 覆盖判据并存（D87、D51）：窗口
-// 开着或存在失联节点任一成立即不健康，滞回期同算失联，两者解除才报 serving。
-// 判据组合形态与 main.go 装配一致。
-func TestGrpcServerCheckCombinesWindowAndDisconnect(t *testing.T) {
-	var windowOpen atomic.Bool
-	windowOpen.Store(true)
-	clock, tracker, _ := newTracker(30*time.Second, 30*time.Second)
-	client := startGrpcServer(t, func() bool {
-		return !windowOpen.Load() && !tracker.Unhealthy()
-	})
+// TestGrpcServerCheckIndependentOfWindowAndDisconnect 覆盖就绪判据不依赖重建
+// 窗口与节点失联状态（D317）：监听完成前报 NOT_SERVING，监听完成后即使重建窗口
+// 仍开着、节点仍处疑似态，探针也报 SERVING。
+func TestGrpcServerCheckIndependentOfWindowAndDisconnect(t *testing.T) {
+	var serving atomic.Bool
+	ix := index.New()
+	rb := index.StartRebuild(ix, []string{"node-1"}, nil)
+	_, tracker, _ := newTracker(30*time.Second, 30*time.Second)
+	tracker.Disconnected("node-1")
+	client := startGrpcServer(t, serving.Load)
 	check := func(want grpc_health_v1.HealthCheckResponse_ServingStatus, when string) {
 		t.Helper()
 		resp, err := client.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
@@ -145,16 +146,10 @@ func TestGrpcServerCheckCombinesWindowAndDisconnect(t *testing.T) {
 			t.Fatalf("status while %s = %s, want %s", when, resp.GetStatus(), want)
 		}
 	}
-	// 窗口开着、节点正常：不健康（D87）。
-	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "window open")
-	// 窗口关闭、节点疑似：不健康（D51）。
-	windowOpen.Store(false)
-	tracker.Disconnected("node-1")
-	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "suspect node")
-	// 重连进滞回：滞回期仍在调度池外，同报不健康（D51）。
-	tracker.Reconnected("node-1")
-	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "hysteresis node")
-	// 滞回期满回正常、窗口已关：两者解除，报 serving（D87、D51）。
-	clock.Advance(31 * time.Second)
-	check(grpc_health_v1.HealthCheckResponse_SERVING, "recovered and window closed")
+	check(grpc_health_v1.HealthCheckResponse_NOT_SERVING, "listener not ready")
+	serving.Store(true)
+	if !rb.Open() || !tracker.Unhealthy() {
+		t.Fatalf("test setup: window open=%v unhealthy=%v, want both true", rb.Open(), tracker.Unhealthy())
+	}
+	check(grpc_health_v1.HealthCheckResponse_SERVING, "listener ready with open window and suspect node")
 }

@@ -1,0 +1,6 @@
+{
+  "block_bytes": 7340032,
+  "kv_precision": "fp16",
+  "bytes_per_token": 114688,
+  "alignment_pad": 0
+}

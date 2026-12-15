@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
 )
@@ -78,19 +79,24 @@ func NewBuffer(nodeID string, capacity int, dataDir string, log *telemetry.Logge
 }
 
 // Consume 把段层事件转成节点事件写入环形缓冲（D47）：seq 在此分配，写满覆盖最旧并置 resync。
+// 事件里的键取三段键规范形态（D312），出网时按 block_key 逐条填。
 // 回调在段层锁内调用，本方法不得回调回段层。
 func (b *Buffer) Consume(e segment.Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.appendLocked(&api.StorageEvent{
+	ev := &api.StorageEvent{
 		Kind:       e.Kind,
 		NodeId:     b.nodeID,
 		SegmentSeq: e.SegmentSeq,
-		BlockHash:  e.BlockHash,
 		Layer:      layerOf(e.Layer),
 		Reason:     e.Reason,
 		TsMs:       e.TsMs,
-	})
+	}
+	// 规范形态解析失败（如无键事件）时不带 block_key，不构造半段键（D312）。
+	if key, err := block.ParseKey(e.BlockHash); err == nil {
+		ev.BlockKey = key.ToProto()
+	}
+	b.appendLocked(ev)
 }
 
 // Offline 把失联事件写入缓冲（D47、D51）：连接断开时由事件流客户端调用，随重连补传。

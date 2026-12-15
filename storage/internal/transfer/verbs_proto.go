@@ -12,21 +12,17 @@ import (
 // 平台实现见 verbs_linux.go（linux && cgo）与 verbs_stub_other.go（其余形态）。
 
 const (
-	// maxWRPayloadBytes 是单次 RDMA READ work request 的载荷上限（R140）：
-	// Soft-RoCE 内核把单 WR 载荷上限定为 2 GiB，真实网卡上限各不相同，统一按
-	// 该上限保守取值，拆段不按设备分支。
-	maxWRPayloadBytes = int64(2) << 30
 	// defaultStripeThresholdBytes 是条带化阈值缺省值，对应 D60 的
-	// rdma_stripe_threshold_mib 缺省 64 MiB；配置键未接入 storage 配置面，
-	// 当前以该常量为缺省。
+	// rdma_stripe_threshold_mib 缺省 64 MiB；该键已由 storage 配置面接入，
+	// 配置面未给值时以该常量为缺省。
 	defaultStripeThresholdBytes = int64(64) << 20
 	// defaultPollBatch 是 CQ 轮询单批完成事件数缺省值（D60
 	// rdma_cq_poll_batch 缺省 32）。
 	defaultPollBatch = 32
 	// defaultCQDepth 是 CQ 深度缺省值，覆盖单块最大段数与在飞块聚合。
 	defaultCQDepth = 256
-	// defaultQPCount 是 QP 数缺省值（D60 rdma_qp_count 口径）；配置键未接入
-	// storage 配置面，装配取单 QP。
+	// defaultQPCount 是 QP 数缺省值（D60 rdma_qp_count 口径）；该键已由
+	// storage 配置面接入，配置面未给值时装配取单 QP。
 	defaultQPCount = 1
 	// defaultReleaseGrace 是撤读与 rkey 超期触发的暂存释放宽限间隔（R141）：
 	// RTS 重传参数 timeout=14 约 67 毫秒、retry=7 的完整重传序列的量级，单段
@@ -45,36 +41,17 @@ const (
 
 // IB 规范数值，与 libibverbs 实现版本无关，三迁取值与标定探针同口径（D239）。
 const (
-	// ibvPathMTU2048 是 IB 规范 path MTU 编码中 2048 字节的取值，QP 迁 RTR 用。
-	ibvPathMTU2048 = uint32(4)
-	// rtsTimeoutExp 是 RTS 重传超时指数，4.096 微秒乘 2 的 14 次方约 67 毫秒
-	// （IB 规范编码），释放宽限的推导引用该值（R141）。
-	rtsTimeoutExp = uint32(14)
-	// rtsRetryCnt 是 RTS 重传次数，IB 规范取值范围 0 到 7。
-	rtsRetryCnt = uint32(7)
-	// rtsRNRRetryCnt 是 RTS 的 RNR 重试次数；被动方 READ 不消耗接收队列，
-	// RNR 不会发生，取 7 与探针同口径。
-	rtsRNRRetryCnt = uint32(7)
-	// rtsMaxRDAtomic 是发起方未决 RDMA 读请求上限。
-	rtsMaxRDAtomic = uint32(1)
+	// ibvPathMTU1024 是 IB 规范 path MTU 编码中 1024 字节的取值。被动方以它为
+	// 本端 path MTU 上界上报，最终 RTR 取 min(本端, 对端)（D185）；rxe 端口
+	// active MTU 为 1024，硬编码 2048 会与发起方取小值后不一致。
+	ibvPathMTU1024 = uint32(3)
 	// rtrMaxDestRDAtomic 是被动方允许的对端 RDMA 读请求上限，取 1 与探针同口径。
 	rtrMaxDestRDAtomic = uint32(1)
 	// rtrMinRNRTimer 是被动方 RNR 定时器，取 12（640 微秒）与探针同口径。
 	rtrMinRNRTimer = uint32(12)
 )
 
-// DestKind 是 READ 落点分档（R118）：主机中转档完成时整块现算 CRC32C 与源端
-// CRC 比对一次；直落显存档 CPU 不接触数据，不做整块比对，链路层 CRC 兜底。
-type DestKind uint8
-
-const (
-	// DestHost 是主机中转档。
-	DestHost DestKind = iota
-	// DestGPU 是直落显存档。
-	DestGPU
-)
-
-// VerbsConfig 是真实装配器与 READ 发起端的参数（D185）。零值经 withDefaults
+// VerbsConfig 是真实装配器的参数（D185）。零值经 withDefaults
 // 补缺省；数值口径与 D60 的 RDMA 配置键对应，配置键接入后由配置面填入。
 type VerbsConfig struct {
 	// DeviceName 是 verbs 设备名；空取第一台。
@@ -93,8 +70,6 @@ type VerbsConfig struct {
 	PollBatch int
 	// StripeThreshold 是条带化阈值字节（D60 rdma_stripe_threshold_mib），缺省 64 MiB。
 	StripeThreshold int64
-	// MaxWRPayload 是单 WR 载荷上限字节（R140），缺省 2 GiB。
-	MaxWRPayload int64
 	// ReleaseGrace 是撤读与 rkey 超期的释放宽限间隔（R141），缺省 2 秒。
 	ReleaseGrace time.Duration
 }
@@ -116,9 +91,6 @@ func (c VerbsConfig) withDefaults() VerbsConfig {
 	}
 	if c.StripeThreshold <= 0 {
 		c.StripeThreshold = defaultStripeThresholdBytes
-	}
-	if c.MaxWRPayload <= 0 {
-		c.MaxWRPayload = maxWRPayloadBytes
 	}
 	if c.ReleaseGrace <= 0 {
 		c.ReleaseGrace = defaultReleaseGrace
@@ -217,11 +189,12 @@ type verbsAPI interface {
 }
 
 // qpParamsFrameSize 是定长 QP 参数帧长度（D184、D239）。
-const qpParamsFrameSize = 40
+const qpParamsFrameSize = 44
 
-// qpParams 是一帧 QP 参数：六项 gid_index、gid、qpn、psn、rkey、addr，网络
-// 字节序，与标定探针同协议（D184、D239）。传输面交换时 RKey 与 Addr 置零占位，
-// 块级寻址用查询应答的注册地址与 rkey（D184）。
+// qpParams 是一帧 QP 参数：gid_index、gid、qpn、psn、rkey、addr、path_mtu，
+// 网络字节序，与连接器交换协议同布局（D184、D239）。传输面交换时 RKey 与 Addr
+// 置零占位，块级寻址用查询应答的注册地址与 rkey（D184）。PathMTU 是本端 path
+// MTU 编码，两端各取 min(local, peer)（D185）。
 type qpParams struct {
 	GIDIndex uint32
 	GID      [16]byte
@@ -229,10 +202,11 @@ type qpParams struct {
 	PSN      uint32
 	RKey     uint32
 	Addr     uint64
+	PathMTU  uint32
 }
 
-// encodeQPParams 按六项定长布局大端编码：偏移 0 gid_index(4)、4 gid(16)、
-// 20 qpn(4)、24 psn(4)、28 rkey(4)、32 addr(8)。
+// encodeQPParams 按七项定长布局大端编码：偏移 0 gid_index(4)、4 gid(16)、
+// 20 qpn(4)、24 psn(4)、28 rkey(4)、32 addr(8)、40 path_mtu(4)。
 func encodeQPParams(p qpParams) []byte {
 	b := make([]byte, qpParamsFrameSize)
 	binary.BigEndian.PutUint32(b[0:4], p.GIDIndex)
@@ -241,10 +215,11 @@ func encodeQPParams(p qpParams) []byte {
 	binary.BigEndian.PutUint32(b[24:28], p.PSN)
 	binary.BigEndian.PutUint32(b[28:32], p.RKey)
 	binary.BigEndian.PutUint64(b[32:40], p.Addr)
+	binary.BigEndian.PutUint32(b[40:44], p.PathMTU)
 	return b
 }
 
-// decodeQPParams 解码一帧 40 字节 QP 参数，长度不符按解码失败返回。
+// decodeQPParams 解码一帧 44 字节 QP 参数，长度不符按解码失败返回。
 func decodeQPParams(b []byte) (qpParams, error) {
 	if len(b) != qpParamsFrameSize {
 		return qpParams{}, fmt.Errorf("qp params frame %d bytes, want %d", len(b), qpParamsFrameSize)
@@ -256,7 +231,23 @@ func decodeQPParams(b []byte) (qpParams, error) {
 	p.PSN = binary.BigEndian.Uint32(b[24:28])
 	p.RKey = binary.BigEndian.Uint32(b[28:32])
 	p.Addr = binary.BigEndian.Uint64(b[32:40])
+	p.PathMTU = binary.BigEndian.Uint32(b[40:44])
 	return p, nil
+}
+
+// effectivePathMTU 取两端 path MTU 编码的较小值（D185）：编码 1..5 与字节数
+// 单调对应，直接比较编码即可。本端编码非法时回落到 1024，对端非法时用本端。
+func effectivePathMTU(local, peer uint32) uint32 {
+	if local < 1 || local > 5 {
+		local = ibvPathMTU1024
+	}
+	if peer < 1 || peer > 5 {
+		return local
+	}
+	if peer < local {
+		return peer
+	}
+	return local
 }
 
 // readQPParamsFrame 从连接读满一帧 QP 参数。读期限与 TCP 数据通道同口径，
@@ -279,34 +270,54 @@ func writeQPParamsFrame(conn net.Conn, p qpParams) error {
 	return nil
 }
 
-// readSegments 计算一次 RDMA READ 的段长序列（D185、R140）：单块不超过条带化
-// 阈值时单段读完，超过时按 QP 数均分拆段；段长同时受单 WR 载荷上限约束，取
-// 条带均分与上限中的较小值，超上限的传输按该上限继续拆段。
-func readSegments(total int64, qpCount int, stripeThreshold, maxPayload int64) []int64 {
-	if total <= 0 {
-		return nil
+// exchangeMagic 标识 QP 参数交换连接，取 ASCII "KVFX"（D184）。数据通道在读
+// 88 字节帧前 peek 4 字节，命中该魔数即把连接转交交换处理。
+const exchangeMagic uint32 = 0x4B564658
+
+// exchangePreambleSize 是交换前导长度（D184）：定长 40 字节，前 8 字节为魔数与
+// QP 数，其余保留置零，与 QP 参数帧定长一致。
+const exchangePreambleSize = 40
+
+// encodeExchangePreamble 编码交换前导：魔数(4)、QP 数(4) 与保留位。
+func encodeExchangePreamble(qpCount int) []byte {
+	b := make([]byte, exchangePreambleSize)
+	binary.BigEndian.PutUint32(b[0:4], exchangeMagic)
+	binary.BigEndian.PutUint32(b[4:8], uint32(qpCount))
+	return b
+}
+
+// decodeExchangePreamble 校验魔数并返回对端 QP 数；魔数不符按解码失败返回。
+func decodeExchangePreamble(b []byte) (int, error) {
+	if len(b) != exchangePreambleSize {
+		return 0, fmt.Errorf("exchange preamble %d bytes, want %d", len(b), exchangePreambleSize)
 	}
-	if qpCount < 1 {
-		qpCount = 1
+	if binary.BigEndian.Uint32(b[0:4]) != exchangeMagic {
+		return 0, fmt.Errorf("exchange preamble magic mismatch")
 	}
-	if maxPayload <= 0 {
-		maxPayload = maxWRPayloadBytes
+	return int(binary.BigEndian.Uint32(b[4:8])), nil
+}
+
+// matchExchangeMagic 判定 peek 到的 4 字节是否为交换前导魔数。
+func matchExchangeMagic(head []byte) bool {
+	return len(head) >= 4 && binary.BigEndian.Uint32(head[0:4]) == exchangeMagic
+}
+
+// readExchangePreamble 从连接读满交换前导并返回对端 QP 数（D184）。读期限与
+// 帧读同口径，对端挂起不会占死交换。
+func readExchangePreamble(conn net.Conn) (int, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(defaultReadTimeout))
+	buf := make([]byte, exchangePreambleSize)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return 0, fmt.Errorf("read exchange preamble: %w", err)
 	}
-	segLen := total
-	if total > stripeThreshold {
-		segLen = (total + int64(qpCount) - 1) / int64(qpCount)
+	return decodeExchangePreamble(buf)
+}
+
+// writeExchangePreamble 向连接写出交换前导。
+func writeExchangePreamble(conn net.Conn, qpCount int) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(sendWaitTimeout))
+	if _, err := conn.Write(encodeExchangePreamble(qpCount)); err != nil {
+		return fmt.Errorf("write exchange preamble: %w", err)
 	}
-	if segLen > maxPayload {
-		segLen = maxPayload
-	}
-	var segs []int64
-	for left := total; left > 0; {
-		n := segLen
-		if left < n {
-			n = left
-		}
-		segs = append(segs, n)
-		left -= n
-	}
-	return segs
+	return nil
 }

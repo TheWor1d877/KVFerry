@@ -8,17 +8,17 @@ import (
 	"github.com/TheWor1d877/KVFerry/storage/api"
 )
 
-// snapshotIndex 汇总节点登记与确认位点，供批量与逐条应用等价性比对（D168）。
-func snapshotIndex(ix *Index, ap *Applier, node string) (map[string]Record, int64) {
-	out := make(map[string]Record)
-	for _, hash := range ix.Hashes(node) {
-		out[hash], _ = ix.Lookup(node, hash)
+// snapshotIndex 汇总节点登记与确认位点，供批量与逐条应用等价性比对（D168、D312）。
+func snapshotIndex(ix *Index, ap *Applier, node string) (map[Key]Record, int64) {
+	out := make(map[Key]Record)
+	for _, key := range ix.Keys(node) {
+		out[key], _ = ix.Lookup(node, key)
 	}
 	return out, ap.Applied(node)
 }
 
 // assertSameState 断言两份登记与确认位点一致（D168）。
-func assertSameState(t *testing.T, label string, want map[string]Record, wantApplied int64, got map[string]Record, gotApplied int64) {
+func assertSameState(t *testing.T, label string, want map[Key]Record, wantApplied int64, got map[Key]Record, gotApplied int64) {
 	t.Helper()
 	if gotApplied != wantApplied {
 		t.Errorf("%s applied = %d, want %d", label, gotApplied, wantApplied)
@@ -26,10 +26,10 @@ func assertSameState(t *testing.T, label string, want map[string]Record, wantApp
 	if len(got) != len(want) {
 		t.Errorf("%s registrations = %d, want %d", label, len(got), len(want))
 	}
-	for hash, r := range want {
-		g, ok := got[hash]
+	for key, r := range want {
+		g, ok := got[key]
 		if !ok || g != r {
-			t.Errorf("%s hash %s = %+v ok=%v, want %+v", label, hash, g, ok, r)
+			t.Errorf("%s key %s = %+v ok=%v, want %+v", label, key, g, ok, r)
 		}
 	}
 }
@@ -151,9 +151,9 @@ func TestRereportBaselinePlusIncrementMatchesFullReplay(t *testing.T) {
 	for _, e := range history() {
 		apBase.Apply(e)
 	}
-	baseline := make(map[string]Record)
-	for _, hash := range base.Hashes("node-1") {
-		baseline[hash], _ = base.Lookup("node-1", hash)
+	baseline := make(map[Key]Record)
+	for _, key := range base.Keys("node-1") {
+		baseline[key], _ = base.Lookup("node-1", key)
 	}
 	ixInc := New()
 	apInc := NewApplier(ixInc)

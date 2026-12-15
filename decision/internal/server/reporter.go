@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/TheWor1d877/KVFerry/decision/internal/health"
@@ -53,10 +55,10 @@ func WithLog(l *telemetry.Logger) Option {
 }
 
 // nodeReconcile 记录单节点心跳对账的分片收集状态（D48、D54）：片 0 开新周期，
-// 全部片收齐后做登记有而清单无的注销。
+// 全部片收齐后做登记有而清单无的注销；分片集合以三段键为成员（D312）。
 type nodeReconcile struct {
 	total  int64
-	shards map[int64]map[string]struct{}
+	shards map[int64]map[index.Key]struct{}
 }
 
 // Reporter 实现 kvferry.decision.v1.StorageReporter（D41）：ReportManifest 逐片接收交给
@@ -87,8 +89,9 @@ func NewReporter(rebuild *index.Rebuild, opts ...Option) *Reporter {
 	return r
 }
 
-// ReportManifest 逐片接收清单并交给重建（D41、D49）：
-// 分片形态非法按 InvalidArgument 拒绝，逐片收齐后由重建替换该节点登记。
+// ReportManifest 逐片接收清单并交给重建（D41、D49、D312）：
+// 分片形态非法或块条目三段键缺段、格式非法按 InvalidArgument 拒绝，逐片收齐后
+// 由重建替换该节点登记。
 func (r *Reporter) ReportManifest(ctx context.Context, req *api.ReportManifestRequest) (*api.ReportManifestResponse, error) {
 	node := req.GetNodeId()
 	if node == "" {
@@ -101,13 +104,13 @@ func (r *Reporter) ReportManifest(ctx context.Context, req *api.ReportManifestRe
 	if shardIdx < 0 || shardIdx >= total {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("shard_index %d out of range [0, %d)", shardIdx, total))
 	}
-	records := make(map[string]index.Record, len(req.GetEntries()))
+	records := make(map[index.Key]index.Record, len(req.GetEntries()))
 	for _, e := range req.GetEntries() {
-		hash := e.GetBlockHash()
-		if hash == "" {
-			return nil, status.Error(codes.InvalidArgument, "entry block_hash is required")
+		key, reason := index.ParseKey(e.GetBlockKey())
+		if reason != "" {
+			return nil, status.Error(codes.InvalidArgument, "entry "+reason)
 		}
-		records[hash] = index.Record{
+		records[key] = index.Record{
 			Layer:  e.GetLayer(),
 			Offset: e.GetOffset(),
 			Length: e.GetBlockBytes(),
@@ -127,12 +130,31 @@ const eventBatchQueue = 4096
 // 上限只防单批占内存过大。
 const eventBatchLimit = 8192
 
+// streamNodeID 读取事件流入口 metadata 绑定的节点标识（D320）：键为
+// `x-kvferry-node-id`，值为节点自报 `node_id`；缺失或空串返回空，由首条事件回退绑定。
+func streamNodeID(ctx context.Context) string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ""
+	}
+	values := md.Get("x-kvferry-node-id")
+	if len(values) == 0 {
+		return ""
+	}
+	// 纯空白与缺失同义：trim 后为空即回退首条事件绑定，避免用空白节点名拦截合法事件。
+	return strings.TrimSpace(values[0])
+}
+
 // StreamEvents 接收节点事件流（D41、D47、D168）：接收与应用分两个执行体，接收
 // 侧逐条收事件入队，应用侧把传输通道内立即可用的事件攒成一批，一批一次锁提交
-// 与一次确认；批内按到达序逐条走单条应用规则，与逐条应用同结果（D168）。流绑定
-// 首条事件的节点，连接建立与断开驱动失联状态机（D51）。
+// 与一次确认；批内按到达序逐条走单条应用规则，与逐条应用同结果（D168）。流在入口
+// 经 metadata `x-kvferry-node-id` 绑定节点（D320），连接建立与断开驱动失联状态机
+// （D51）；metadata 缺失时回退为首条事件绑定（旧客户端兼容）。
 func (r *Reporter) StreamEvents(stream api.StorageReporter_StreamEventsServer) error {
-	var node string
+	node := streamNodeID(stream.Context())
+	if node != "" && r.health != nil {
+		r.health.Reconnected(node)
+	}
 	defer func() {
 		if node != "" && r.health != nil {
 			r.health.Disconnected(node)
@@ -221,6 +243,9 @@ func (r *Reporter) Heartbeat(ctx context.Context, req *api.HeartbeatRequest) (*a
 	}
 	if r.health != nil {
 		r.health.Reconnected(node)
+		// 心跳到达后做一次只读状态求值（D51、D257）：滞回期满的空闲节点没有事件流
+		// 事件触发惰性迁移，靠心跳把状态推回正常并打出 `node recovered` 日志。
+		r.health.State(node)
 	}
 	r.reconcile(node, req)
 	resp := &api.HeartbeatResponse{}
@@ -241,21 +266,22 @@ func (r *Reporter) Heartbeat(ctx context.Context, req *api.HeartbeatRequest) (*a
 	return resp, nil
 }
 
-// reconcile 做心跳对账（D54）：补登按片即时进行，注销等该节点全部片收齐后按完整清单
-// 差集执行，避免单片清空其余片的登记。
+// reconcile 做心跳对账（D54、D312）：补登按片即时进行，注销等该节点全部片收齐后
+// 按完整清单差集执行，避免单片清空其余片的登记；对账集合以三段键为成员，条目三段
+// 缺段或格式非法时跳过该条、不动映射（不回退裸哈希）。
 func (r *Reporter) reconcile(node string, req *api.HeartbeatRequest) {
 	if r.ix == nil {
 		return
 	}
-	seen := make(map[string]struct{}, len(req.GetEntries()))
+	seen := make(map[index.Key]struct{}, len(req.GetEntries()))
 	for _, e := range req.GetEntries() {
-		hash := e.GetBlockHash()
-		if hash == "" {
+		key, reason := index.ParseKey(e.GetBlockKey())
+		if reason != "" {
 			continue
 		}
-		seen[hash] = struct{}{}
-		if _, ok := r.ix.Lookup(node, hash); !ok {
-			r.ix.Insert(node, hash, index.Record{
+		seen[key] = struct{}{}
+		if _, ok := r.ix.Lookup(node, key); !ok {
+			r.ix.Insert(node, key, index.Record{
 				Layer:  e.GetLayer(),
 				Offset: e.GetOffset(),
 				Length: e.GetBlockBytes(),
@@ -270,22 +296,22 @@ func (r *Reporter) reconcile(node string, req *api.HeartbeatRequest) {
 	defer r.mu.Unlock()
 	rc := r.rc[node]
 	if idx == 0 || rc == nil || rc.total != total {
-		rc = &nodeReconcile{total: total, shards: make(map[int64]map[string]struct{})}
+		rc = &nodeReconcile{total: total, shards: make(map[int64]map[index.Key]struct{})}
 		r.rc[node] = rc
 	}
 	rc.shards[idx] = seen
 	if int64(len(rc.shards)) < total {
 		return
 	}
-	full := make(map[string]struct{})
+	full := make(map[index.Key]struct{})
 	for _, shard := range rc.shards {
-		for hash := range shard {
-			full[hash] = struct{}{}
+		for key := range shard {
+			full[key] = struct{}{}
 		}
 	}
-	for _, hash := range r.ix.Hashes(node) {
-		if _, ok := full[hash]; !ok {
-			r.ix.Delete(node, hash)
+	for _, key := range r.ix.Keys(node) {
+		if _, ok := full[key]; !ok {
+			r.ix.Delete(node, key)
 		}
 	}
 	delete(r.rc, node)

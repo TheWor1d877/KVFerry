@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
+	"github.com/TheWor1d877/KVFerry/storage/internal/block"
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/spec"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
@@ -62,7 +64,11 @@ func (s *reporterStub) registrations() map[string]int64 {
 	out := make(map[string]int64)
 	for _, shard := range s.shards {
 		for _, e := range shard {
-			out[e.GetBlockHash()] = e.GetOffset()
+			key, err := block.KeyFromProto(e.GetBlockKey())
+			if err != nil {
+				continue
+			}
+			out[key.Canonical()] = e.GetOffset()
 		}
 	}
 	return out
@@ -76,6 +82,16 @@ func (s *reporterStub) shardTotal() int64 {
 		total = t
 	}
 	return total
+}
+
+func (s *reporterStub) entries() []*api.ManifestEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*api.ManifestEntry
+	for _, shard := range s.shards {
+		out = append(out, shard...)
+	}
+	return out
 }
 
 func (s *reporterStub) calls() int {
@@ -210,7 +226,7 @@ func TestReportAgainstRealServerMatchesSnapshot(t *testing.T) {
 	store := openStore(t, dir)
 	data := make([]byte, 64)
 	for i := 0; i < 5; i++ {
-		if _, _, err := store.Put("hash-"+string(rune('a'+i)), data); err != nil {
+		if _, _, err := store.Put(blocktest.Key("hash-"+string(rune('a'+i))), data); err != nil {
 			t.Fatalf("put %d: %v", i, err)
 		}
 	}
@@ -251,6 +267,12 @@ func TestReportAgainstRealServerMatchesSnapshot(t *testing.T) {
 			t.Errorf("registration %s not in scan result", hash)
 		}
 	}
+	// 上报条目的块标识只有三段键一条来源，逐条解得出布局与分片（D312）。
+	for _, e := range stub.entries() {
+		if _, err := block.KeyFromProto(e.GetBlockKey()); err != nil {
+			t.Fatalf("manifest entry block_key: %v", err)
+		}
+	}
 	if stub.shardTotal() != 3 {
 		t.Errorf("shard_total = %d, want 3", stub.shardTotal())
 	}
@@ -264,7 +286,7 @@ func TestSnapshotMatchesSegmentHeadsAfterRestart(t *testing.T) {
 	store := openStore(t, dir)
 	data := make([]byte, 64)
 	for i := 0; i < 3; i++ {
-		if _, _, err := store.Put("hash-"+string(rune('a'+i)), data); err != nil {
+		if _, _, err := store.Put(blocktest.Key("hash-"+string(rune('a'+i))), data); err != nil {
 			t.Fatalf("put %d: %v", i, err)
 		}
 	}

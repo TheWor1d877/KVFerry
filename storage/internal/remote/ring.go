@@ -71,7 +71,8 @@ func (r *Ring) buildLocked(nodes []string) {
 	sort.Slice(r.keys, func(i, j int) bool { return r.keys[i] < r.keys[j] })
 }
 
-// Pick 按块哈希返回归属节点（D50）；空环返回空串。
+// Pick 按三段键规范形态返回归属节点（D50、D312）；输入带 layout_id 与分片三维，
+// 同一 block_hash 在不同布局或分片下落到不同节点；空环返回空串。
 func (r *Ring) Pick(blockHash string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -86,9 +87,9 @@ func (r *Ring) Pick(blockHash string) string {
 	return r.owner[r.keys[i]]
 }
 
-// Replicas 按键返回顺时针收集的 n 个不同物理节点（D281）：n 不大于 1 时结果与
-// Pick 一致；n 大于节点数时返回去重后的全部节点，顺序取环上首次出现的顺序；
-// 空环返回空。
+// Replicas 按三段键规范形态返回顺时针收集的 n 个不同物理节点（D281、D312）：
+// 哈希输入含 layout_id 与分片三维；n 不大于 1 时结果与 Pick 一致；
+// n 大于节点数时返回去重后的全部节点，顺序取环上首次出现的顺序；空环返回空。
 func (r *Ring) Replicas(blockHash string, n int) []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

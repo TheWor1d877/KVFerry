@@ -102,11 +102,12 @@ func (a *Arbiter) computeDeadlineMs(nowMs int64, queueLength int, avgDecodeStepS
 	return nowMs + offsetMs
 }
 
-// blocksBytes 汇总块列表的字节和，供期限尾部项按数据量取宽限（D71）。
+// blocksBytes 汇总块列表的字节和，供期限尾部项按数据量取宽限（D71）：命中字节
+// 按实际分片字节计量，每块计单分片块字节乘分片数（PDM2），单分片块即块字节本身。
 func blocksBytes(blocks []HitBlock) int64 {
 	var total int64
 	for _, b := range blocks {
-		total += b.Bytes
+		total += b.Bytes * int64(b.shardCount())
 	}
 	return total
 }

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mmap
 import os
@@ -43,7 +44,10 @@ _SATURATION_BANDWIDTH_RATIO = 0.9  # 并发上限的正向带宽保底：不低�
 _LOOKUP_LOOP_N = 100000  # lookup_s 的查表循环轮数（D28）
 _RPC_PROBE_N = 100  # rpc_s 的探测次数（D28）
 _RPC_TIMEOUT_S = 2
-_RPC_PROBE_HASH = "kvferry-calib-rpc-probe"  # 探测块哈希，固定键幂等覆盖（D38）
+_RPC_PROBE_HASH = hashlib.sha256(
+    b"kvferry-calib-rpc-probe"
+).hexdigest()  # 探测块哈希，固定键幂等覆盖（D38）
+_RPC_PROBE_LAYOUT = hashlib.sha256(b"kvferry-calib-rpc-layout").hexdigest()[:16]
 _RPC_PROBE_NODE_ID = "calib"  # 探测块写入的节点 id，探测块仅单机标定用
 _RPC_PROBE_PIN_TTL_S = 600  # 探测块 pin 时长，保证探测期间不被水位驱逐
 _rpc_probe_spec: tuple[int, str, int, int] | None = None
@@ -506,12 +510,15 @@ class _RpcBlockProbe:
             request_serializer=pb.PutBlockRequest.SerializeToString,
             response_deserializer=pb.PutBlockResponse.FromString,
         )
-        self._get_request = pb.GetBlockRequest(
-            block_hash=_RPC_PROBE_HASH, spec=self._spec
+        self._key = pb.BlockKey(
+            layout_id=_RPC_PROBE_LAYOUT,
+            shard_id=pb.ShardId(pp_rank=0, dcp_rank=0, tp_rank=0),
+            block_hash=_RPC_PROBE_HASH,
         )
+        self._get_request = pb.GetBlockRequest(block_key=self._key, spec=self._spec)
         self._put_request = pb.PutBlockRequest(
             node_id=_RPC_PROBE_NODE_ID,
-            block_hash=_RPC_PROBE_HASH,
+            block_key=self._key,
             spec=self._spec,
             block_data=b"\x00" * block_bytes,
             pin=True,

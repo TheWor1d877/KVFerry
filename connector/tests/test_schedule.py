@@ -82,7 +82,7 @@ def _abort_scenario():
 
 
 def test_tick_flush_hook_runs_once_per_step():
-    """调度步末发送钩子（M3/R130）：tick 的所有出口在 finally 调用一次，
+    """调度步末发送钩子（R130）：tick 的所有出口在 finally 调用一次，
     空队列也调用（无待发时由钩子实现零开销返回）。"""
     sent: list[ScheduledBlock] = []
     flushed: list[int] = []

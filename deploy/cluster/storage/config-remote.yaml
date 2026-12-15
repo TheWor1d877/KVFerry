@@ -16,6 +16,11 @@ listen: __NODE_IP__:9100
 # 心跳发送周期（D42）：部署缺省 30 秒，换机器按部署口径改集群段值；失联判定
 # 时长固定在决策进程（D305），存储侧不设键。
 heartbeat_interval_s: 30
+# verbs 设备定位（D310）：设备名空取第一台，端口缺省 1，GID 索引 0 表示
+# 自动取首个 IPv4-mapped 项；目标端 path MTU 固定 1024，交换时两端取较小值。
+rdma_device: ""
+rdma_port_num: 1
+rdma_gid_index: 0
 # 盘探测四项（D190）：缺省为部署演练实测回填前的临时保守值，实测后逐项回填。
 probe_mode: read
 probe_interval_s: 30
@@ -23,16 +28,14 @@ probe_fail_threshold: 3
 probe_success_threshold: 3
 # T1 产物表文件路径（D253）：空串关闭写入限速，部署按节点表路径填集群段值。
 t1_table_path: ""
-# 安全配置（D283、D285）：auth_required 开启后 gRPC 与管理面校验
-# authorization: Bearer <token>，token 到租户的映射从 auth_tokens_file 读入；
-# 白名单为空时启动报错。auth_required 缺省 false，不校验 token 也不计配额。
-auth_required: false
+# 安全配置（D283、D316）：鉴权缺省开启，gRPC 与数据通道校验
+# authorization: Bearer <token>，白名单取 auth_tokens_file 读入的 token 列表；
+# 白名单为空时启动报错。管理端点始终校验 token（D316）。
+auth_required: true
 auth_tokens_file: /etc/kvferry-auth/tokens.yaml
-# 节点互调 token（D283）：auth_required=true 时入口向成员转发携带该 token，
+# 节点互调 token（D283、D316）：入口向成员转发携带该 token，
 # 须同时写进 tokens.yaml 的白名单。
-remote_token: ""
-# 租户驻留字节上限，键为租户名，值为非负整数；未列出的租户不计配额。
-tenant_quotas: {}
+remote_token_file: /etc/kvferry-auth/remote-token
 # mTLS 三项（D283）：证书、私钥、CA 同配或全空；全空保持明文。
 # 配置后挂载 kvferry-storage-tls Secret 的 tls.crt、tls.key、ca.crt：
 #   tls_cert_file: /etc/kvferry-tls/tls.crt

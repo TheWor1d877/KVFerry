@@ -1,0 +1,8 @@
+{
+  "kv_connector": "NixlConnector",
+  "kv_role": "kv_consumer",
+  "engine_id": "__ENGINE_ID__",
+  "kv_connector_extra_config": {
+    "transfer_mode": "pull"
+  }
+}

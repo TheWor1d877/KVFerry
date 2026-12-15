@@ -31,13 +31,17 @@ type systemClock struct{}
 func (systemClock) Now() time.Time { return time.Now() }
 
 const (
-	manifestFile            = "pin.manifest"
-	manifestTempFile        = "pin.manifest.tmp"
-	hashSlotSize            = 64
-	entrySize               = 2 + hashSlotSize + 8 // 长度前缀 2 + 哈希槽 64 + 到期时刻 8
-	manifestFixed           = 13                   // magic 4 + version 1 + count 8
-	manifestMagic    uint32 = 0x50494E4D
-	manifestVersion  uint8  = 1
+	manifestFile     = "pin.manifest"
+	manifestTempFile = "pin.manifest.tmp"
+	// hashSlotSize 是键槽长度，取 128 字节以容纳三段键规范形态
+	// `layout-pp.dcp.tp-hash` 的最长组合（D312）。
+	hashSlotSize         = 128
+	entrySize            = 2 + hashSlotSize + 8 // 长度前缀 2 + 键槽 128 + 到期时刻 8
+	manifestFixed        = 13                   // magic 4 + version 1 + count 8
+	manifestMagic uint32 = 0x50494E4D
+	// manifestVersion 取 2：键槽从 64 扩到 128 承载三段键（D312），版本 1 的清单
+	// 按版本不符拒绝加载，不做兼容读取。
+	manifestVersion uint8 = 2
 )
 
 // SweepInterval 是 pin 表超期清扫的固定周期（D254）：超期未释放的段 pin 在清扫时

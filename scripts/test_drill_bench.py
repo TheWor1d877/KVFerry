@@ -1,5 +1,5 @@
-"""演练编排的单测（M2 stage 分根、M3 逐段断言与即时终止、M5 已知答案探针、
-违约统计口径、M7 收尾验收、M8 清理归档、M9 重启循环与资源回比、M4 作废哨兵
+"""演练编排的单测（按 --stage 分根、逐段断言与即时终止、已知答案探针、
+违约统计口径、收尾验收、清理归档、重启循环与资源回比、作废哨兵
 接入）。
 
 覆盖点：按行号回读违约事件清单原文统计 reason=storage_unreachable 的条数与
@@ -10,17 +10,17 @@
 各自根、基线不达即停后续段不执行、断窗未跌破即停恢复现场、动作退出码非零
 即停、等式断言失败即停、前置条件（存储 Pod IP、seed 写块）失败即停、main
 当段即停跳过采集、探针读回比对走 verify-read 子命令并把结果写 probe_verification
-不一致进 blockers（M5）、无 seed 哈希的轮跳过探针（M5）、收尾自动验收接线（M7：
-acceptance 段落盘、验收失败写 blockers 非零退出）、跑后清理（M8：/tmp/drillload
+不一致进 blockers、无 seed 哈希的轮跳过探针、收尾自动验收接线（
+acceptance 段落盘、验收失败写 blockers 非零退出）、跑后清理（/tmp/drillload
 与 pf 日志删除、负载日志句柄关闭、SIGTERM 转 SystemExit）、轮目录归档与同名
-避让（M8：archive/registry.jsonl 用途登记）、restart-loop 子命令按次数删除
-并等 Ready、未 Ready 即非零（M9，stub kubectl 与集群命令假件）、显存与进程数采集
-函数解析注入文本（M9）、快照比对容差内外与显存可用性翻转（M9）、生命周期
-彩排经 restart-loop 后回比落 resource_reconcile 段、超容差即终止且不再跑验收
-（M9）、哨兵拉起 argv 注入与拉起失败不阻断（M4）、哨兵命中退出码 2 即
-DrillAbort、异常退出记 blocker 不终止（M4）、子进程按 pid terminate → wait
-超时 kill 的清理与哨兵/负载登记表清空（M4）、drill_bench 日志同步落
-bench_console.log（M4）、drill_run.sh 语法检查。
+避让（archive/registry.jsonl 用途登记）、restart-loop 子命令按次数删除
+并等 Ready、未 Ready 即非零（stub kubectl 与集群命令假件）、显存与进程数采集
+函数解析注入文本、快照比对容差内外与显存可用性翻转、生命周期
+彩排经 restart-loop 后回比落 resource_reconcile 段、超容差即终止且不再跑验收；
+哨兵拉起 argv 注入与拉起失败不阻断、哨兵命中退出码 2 即
+DrillAbort、异常退出记 blocker 不终止、子进程按 pid terminate → wait
+超时 kill 的清理与哨兵/负载登记表清空、drill_bench 日志同步落
+bench_console.log、drill_run.sh 语法检查。
 """
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ def test_ignores_out_of_range_lines_and_other_reasons():
     assert bench._count_unreachable(file_lines, {2}) == (1, 1)
 
 
-# ---- M2：--stage 分根建轮目录 ----
+# ------stage 分根建轮目录 ----
 
 
 def test_build_run_dir_lands_in_stage_roots(tmp_path, monkeypatch):
@@ -162,7 +162,7 @@ def test_build_run_dir_lands_in_stage_roots(tmp_path, monkeypatch):
     assert smoke_dir.is_dir()
 
 
-# ---- M3：等式断言、基线断言与恢复判定门 ----
+# ----等式断言、基线断言与恢复判定门 ----
 
 
 def test_assert_hit_equation_passes_on_hit_or_fail_rows():
@@ -254,7 +254,7 @@ def test_assert_recovered_gates_on_verdict():
         bench.assert_recovered({"recovered": False, "recovery_requests": None})
 
 
-# ---- M3：基线不达即停（后续段不执行）----
+# ----基线不达即停（后续段不执行）----
 
 
 def test_cut_data_plane_stops_on_baseline_miss(tmp_path, monkeypatch):
@@ -300,7 +300,7 @@ def test_cut_data_plane_stops_on_baseline_miss(tmp_path, monkeypatch):
     assert calls["actions"] == 0
 
 
-# ---- M3：断窗段未跌破基线即停（故障未生效）----
+# ----断窗段未跌破基线即停（故障未生效）----
 
 
 def test_cut_data_plane_stops_on_cut_not_effective(tmp_path, monkeypatch):
@@ -417,7 +417,9 @@ def test_cut_heartbeat_stops_on_baseline_miss(tmp_path, monkeypatch):
     # cut 动作已执行、心跳规则已插入，先补 resume 清理再终止，恢复判定
     # 不执行。
     readings = _heartbeat_readings(True)[1:]
-    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
+    monkeypatch.setattr(
+        bench, "seed_heartbeat_blocks", lambda run_dir, node: "h1,h2"
+    )
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(bench.collect, "read_hits", lambda path: readings)
@@ -461,7 +463,9 @@ def test_cut_heartbeat_stops_when_rate_holds(tmp_path, monkeypatch):
         return {"recovered": True, "recovery_requests": 1}
 
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
-    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
+    monkeypatch.setattr(
+        bench, "seed_heartbeat_blocks", lambda run_dir, node: "h1,h2"
+    )
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
         bench.collect, "read_hits", lambda path: _heartbeat_readings(True)
@@ -494,7 +498,7 @@ def test_cut_heartbeat_stops_when_rate_holds(tmp_path, monkeypatch):
 
 
 def test_cut_heartbeat_passes_when_rate_drops(tmp_path, monkeypatch):
-    calls = {"actions": [], "judge": []}
+    calls = {"actions": [], "judge": [], "loads": [], "seed": []}
 
     def count_actions(args, _record_path):
         calls["actions"].append(args[0])
@@ -504,8 +508,16 @@ def test_cut_heartbeat_passes_when_rate_drops(tmp_path, monkeypatch):
         calls["judge"].append(upgrade_index)
         return {"recovered": True, "recovery_requests": 100}
 
-    monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
-    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
+    def seed_blocks(run_dir, node):
+        calls["seed"].append(node)
+        return "h1,h2"
+
+    def capture_load(args, out_path):
+        calls["loads"].append(args)
+        return FakeProc()
+
+    monkeypatch.setattr(bench, "start_load", capture_load)
+    monkeypatch.setattr(bench, "seed_heartbeat_blocks", seed_blocks)
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
         bench.collect, "read_hits", lambda path: _heartbeat_readings(False)
@@ -535,6 +547,14 @@ def test_cut_heartbeat_passes_when_rate_drops(tmp_path, monkeypatch):
     assert calls["actions"] == ["cut-data-plane", "resume-data-plane"]
     # 恢复判定起点对齐 cut 动作时刻（基线段 200 行）。
     assert calls["judge"] == [200]
+    # heartbeat 轮只起 decision 负载，携带 seed 哈希写 hits.jsonl（D228）。
+    assert calls["seed"] == ["node-a"]
+    assert len(calls["loads"]) == 1
+    args = calls["loads"][0]
+    assert args[args.index("-mode") + 1] == "decision"
+    assert args[args.index("-hash") + 1] == "h1,h2"
+    assert args[args.index("-out") + 1] == str(tmp_path / "hits.jsonl")
+    assert "healthz" not in args
 
 
 def test_cut_heartbeat_stops_on_zero_disconnected(tmp_path, monkeypatch):
@@ -549,7 +569,9 @@ def test_cut_heartbeat_stops_on_zero_disconnected(tmp_path, monkeypatch):
         return {"recovered": True, "recovery_requests": 100}
 
     monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
-    monkeypatch.setattr(bench, "wait_decision_healthy", lambda timeout_s=90: None)
+    monkeypatch.setattr(
+        bench, "seed_heartbeat_blocks", lambda run_dir, node: "h1,h2"
+    )
     monkeypatch.setattr(bench, "drill_run", count_actions)
     monkeypatch.setattr(
         bench.collect, "read_hits", lambda path: _heartbeat_readings(False)
@@ -577,7 +599,83 @@ def test_cut_heartbeat_stops_on_zero_disconnected(tmp_path, monkeypatch):
     assert calls["judge"] == 1
 
 
-# ---- M3：前置条件失败即停 ----
+def test_cut_heartbeat_stops_on_zero_recovered(tmp_path, monkeypatch):
+    calls = {"actions": [], "judge": 0}
+
+    def count_actions(args, _record_path):
+        calls["actions"].append(args[0])
+        return 0
+
+    def count_judge(run_dir, hits, upgrade_index):
+        calls["judge"] += 1
+        return {"recovered": True, "recovery_requests": 100}
+
+    monkeypatch.setattr(bench, "start_load", lambda args, out_path: FakeProc())
+    monkeypatch.setattr(
+        bench, "seed_heartbeat_blocks", lambda run_dir, node: "h1,h2"
+    )
+    monkeypatch.setattr(bench, "drill_run", count_actions)
+    monkeypatch.setattr(
+        bench.collect, "read_hits", lambda path: _heartbeat_readings(False)
+    )
+    monkeypatch.setattr(bench, "judge_and_write", count_judge)
+    monkeypatch.setattr(
+        bench,
+        "decision_log_counts",
+        lambda start_iso, window_ts_ms, end_ts_ms: {
+            "disconnected": 1,
+            "dead": 1,
+            "recovered": 0,
+            "connected": 1,
+        },
+    )
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+    bench.record.write_run_meta(tmp_path, {"kind": "drill"})
+    record_path = tmp_path / "record.jsonl"
+    _write_heartbeat_actions(record_path)
+
+    with pytest.raises(bench.DrillAbort) as excinfo:
+        bench.run_cut_heartbeat(tmp_path, "node-a", record_path, "2026-01-01T00:00:00Z")
+    assert "决策日志无恢复打点" in str(excinfo.value)
+    assert calls["judge"] == 1
+
+
+def test_seed_heartbeat_blocks_writes_hashes(tmp_path, monkeypatch):
+    calls = {"cmd": []}
+
+    def fake_run(cmd, *args, **kwargs):
+        calls["cmd"].append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "h1,h2\n", "")
+
+    bench.record.write_run_meta(tmp_path, {"kind": "drill"})
+    monkeypatch.setattr(bench, "storage_pod_ip_on_node", lambda node: "10.0.0.9")
+    monkeypatch.setattr(bench, "drillload_env", lambda: {})
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+
+    hashes = bench.seed_heartbeat_blocks(tmp_path, "node-a")
+    assert hashes == "h1,h2"
+    assert bench.record.read_run_meta(tmp_path)["seed_hashes"] == "h1,h2"
+    cmd = calls["cmd"][0]
+    assert "seed" in cmd
+    assert cmd[cmd.index("-target") + 1] == "10.0.0.9:9100"
+    assert cmd[cmd.index("-node-id") + 1] == "node-a"
+
+
+def test_seed_heartbeat_blocks_stops_on_failure(tmp_path, monkeypatch):
+    def fake_run(cmd, *args, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+    monkeypatch.setattr(bench, "storage_pod_ip_on_node", lambda node: "10.0.0.9")
+    monkeypatch.setattr(bench, "drillload_env", lambda: {})
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+
+    with pytest.raises(bench.DrillAbort) as excinfo:
+        bench.seed_heartbeat_blocks(tmp_path, "node-a")
+    assert "seed 写块失败" in str(excinfo.value)
+    assert "boom" in str(excinfo.value)
+
+
+# ----前置条件失败即停 ----
 
 
 def test_kill_storage_stops_on_missing_storage_ip(tmp_path, monkeypatch):
@@ -661,7 +759,7 @@ def test_cut_data_plane_stops_on_missing_storage_ip(tmp_path, monkeypatch):
     assert calls["fetch"] == 0
 
 
-# ---- M3：动作失败即停 ----
+# ----动作失败即停 ----
 
 
 def test_kill_storage_stops_on_action_failure(tmp_path, monkeypatch):
@@ -710,7 +808,7 @@ def test_kill_storage_stops_on_action_failure(tmp_path, monkeypatch):
     assert calls["judge"] == 0
 
 
-# ---- M3：等式断言失败即停 ----
+# ----等式断言失败即停 ----
 
 
 def test_kill_replica_counts_reroute_bypassed(tmp_path, monkeypatch):
@@ -779,7 +877,7 @@ def test_kill_replica_load_targets_gateway_forwarded_path(tmp_path, monkeypatch)
     assert target.endswith("/v1/models")
 
 
-# ---- M3：main 当段即停跳过采集 + --stage 落位 ----
+# ----main 当段即停跳过采集 + --stage 落位 ----
 
 
 def test_main_aborts_skips_collect_and_lands_stage_root(tmp_path, monkeypatch):
@@ -819,7 +917,7 @@ def test_main_aborts_skips_collect_and_lands_stage_root(tmp_path, monkeypatch):
     assert list((tmp_path / "drills" / "smoke").iterdir()) == []
 
 
-# ---- M5：已知答案探针读回比对接入 verify 通路 ----
+# ----已知答案探针读回比对接入 verify 通路 ----
 
 
 def test_verify_seed_blocks_invokes_verify_read_subcommand(tmp_path, monkeypatch):
@@ -980,7 +1078,7 @@ def test_main_without_seed_hashes_skips_probe(tmp_path, monkeypatch):
     assert meta["acceptance"]["ok"] is True
 
 
-# ---- M7：收尾自动验收接线 ----
+# ----收尾自动验收接线 ----
 
 
 def test_main_acceptance_failure_blocks_run(tmp_path, monkeypatch):
@@ -1008,7 +1106,7 @@ def test_main_acceptance_failure_blocks_run(tmp_path, monkeypatch):
     assert "必填键 node 缺失或为空" in meta["blockers"]
 
 
-# ---- M8：跑后清理 ----
+# ----跑后清理 ----
 
 
 def test_cleanup_removes_drillload_and_pf_logs(tmp_path, monkeypatch):
@@ -1057,7 +1155,7 @@ def test_sigterm_handler_raises_systemexit():
     assert excinfo.value.code == 143
 
 
-# ---- M8：轮目录归档与同名避让 ----
+# ----轮目录归档与同名避让 ----
 
 
 def test_archive_run_dir_moves_and_registers(tmp_path, monkeypatch):
@@ -1108,7 +1206,7 @@ def test_drill_run_sh_syntax():
     assert result.returncode == 0, result.stderr
 
 
-# ---- M9：restart-loop 子命令（shell 层，stub kubectl 与集群命令）----
+# ----restart-loop 子命令（shell 层，stub kubectl 与集群命令）----
 
 
 def _write_stub(path: Path, content: str) -> Path:
@@ -1215,7 +1313,7 @@ def test_restart_loop_rejects_bad_component_and_times(tmp_path, monkeypatch):
     assert zero_times.returncode == 2
 
 
-# ---- M9：资源快照采集与回比比对 ----
+# ----资源快照采集与回比比对 ----
 
 
 def test_read_gpu_memory_sums_cards_and_marks_unavailable():
@@ -1334,7 +1432,7 @@ def test_reconciliation_tolerances_env_override(monkeypatch):
     )
 
 
-# ---- M9：生命周期彩排函数与 main 接线 ----
+# ----生命周期彩排函数与 main 接线 ----
 
 
 def _rehearsal_baseline(counts):
@@ -1520,7 +1618,7 @@ def test_main_rehearsal_rejects_nonpositive_times(tmp_path, monkeypatch):
     assert excinfo.value.code == 2
 
 
-# ---- M4：作废哨兵接入 ----
+# ----作废哨兵接入 ----
 
 
 def test_start_sentinel_injects_expected_argv(tmp_path, monkeypatch):

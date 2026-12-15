@@ -52,16 +52,29 @@ enum FetchFailureKind {
 // D68、R59、D103：升温指令，有则随决策响应携带，无则空；指令结构共用 D56 字段
 // 结构口径（D65），按来源节点拆条随响应携带多条（D56、D103）。
 message WarmupInstruction {
+  reserved 2;
+  reserved "block_hashes";
   string source_node = 1;            // D103、D65：远端块服务节点（D56 source_node 口径）
-  repeated string block_hashes = 2;  // D103：块哈希列表按前缀深度顺序（D56 block_ids 口径）
   int64 rate_limit_mbps = 3;         // D103、D66：限速值 Mbps，0 表示未携带按链路能力发送
+  repeated kvferry.storage.v1.BlockKey block_keys = 4;  // 块标识唯一来源，按前缀深度顺序（D312）
+}
+
+// 分片来源条目（PDM2）：一个逻辑块的某个分片选路后的来源节点与来源层。同一逻辑
+// 块的各分片可落在不同节点，逐分片各带一条。
+message ShardPlacement {
+  kvferry.storage.v1.ShardId shard_id = 1;  // 分片号三元组，顺序与请求布局分片集一致
+  string node_id = 2;                       // 该分片的来源节点标识
+  kvferry.storage.v1.BlockLayer layer = 3;  // 该分片的来源层
 }
 
 // D68、R54：块条目，块期限为绝对时刻，取单调时钟毫秒；来源节点标识供跨节点拆条（D56）。
 message BlockEntry {
-  string block_hash = 1;
+  reserved 1;
+  reserved "block_hash";
   int64 deadline_ms = 2;
-  string node_id = 3; // D68：来源节点标识
+  string node_id = 3; // D68：来源节点标识，取首个分片的来源节点
+  kvferry.storage.v1.BlockKey block_key = 4;  // 块标识唯一来源（D312）
+  repeated ShardPlacement shards = 5;         // 逻辑块全部分片的来源（PDM2），单分片块一条
 }
 
 // D68：按来源层分组的块列表，组内块顺序即前缀深度顺序。
@@ -93,8 +106,8 @@ message SegmentDecision {
   uint64 bitmap_version = 6;   // D264：回显请求版本
 }
 
-// D67：决策查询请求。业务四项为前缀哈希链、当前引擎等待队列长度、上一次决策回调耗时
-// 与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
+// D67：决策查询请求。业务四项为前缀块的三段键链、当前引擎等待队列长度、上一次决策
+// 回调耗时与副本标识；trace_id、request_id、session 供请求级日志关联。HBM 已命中的前缀不进本
 // 请求（D67）。钩子聚合三项随请求携带（D88）：近期平均 decode 步时间、最近 decode 批
 // 与最近 prefill 段量，零值表示无数据，期限估计退回等待队列长度口径（D88）。层号读数
 // 随请求携带（D110）：最近通过的计算层号经非核心钩子聚合上报（D88），层号从 0 起计数，
@@ -103,11 +116,15 @@ message SegmentDecision {
 // 口径）：速率窗口记录全部请求的聚合搬运速率，0 表示无数据或无在途传输，决策侧按
 // 表行稳态带宽换算成在途占用比例进取回账（D173）。命中位图与段范围随请求携带
 // （D262、D263）：位图第 i 位对应前缀块 i，字节内低位在前；段范围按起始块号升序。
+// 布局分片集随请求携带（PDM2）：每个逻辑块的块键按该集合展开成全部分片逐片查
+// 索引，只有全部分片都有副本时该逻辑块才算命中；集合为空表示单分片布局，按块键
+// 自带分片处理。
 message DecisionQueryRequest {
+  reserved 4;
+  reserved "prefix_hashes";
   string trace_id = 1;
   string request_id = 2;
   string session = 3;
-  repeated string prefix_hashes = 4; // D67：前缀哈希链，按前缀深度顺序
   int64 queue_length = 5;            // D67：当前引擎等待队列长度
   double last_callback_ms = 6;       // D67、D136：上一次决策回调耗时，毫秒小数，首请求为 0
   int64 last_avg_step_ms = 7;        // D88：近期平均 decode 步时间，毫秒，0 表示无数据
@@ -124,6 +141,8 @@ message DecisionQueryRequest {
   uint64 bitmap_version = 18;        // D262：位图版本，成功扫描递增，失败为 0
   repeated SegmentRange segments = 19; // D263：驻留段范围，按起始块号升序、段间不重叠
   SessionPolicy session_policy = 20; // D295：会话策略，release 触发立即解除 pin（D296）
+  repeated kvferry.storage.v1.BlockKey block_keys = 21; // 块标识唯一来源，按前缀深度顺序（D312）
+  repeated kvferry.storage.v1.ShardId shards = 22; // 布局分片集，顺序固定；为空表示单分片，按块键自带分片处理（PDM2）
 }
 
 // D68：决策查询响应，五项为动作、来源层块列表与块顺序、每块块期限、原因与升温指令；
@@ -203,22 +222,26 @@ enum RetentionConfidence {
 }
 
 // D129：保留查询请求，save 回调侧在 KV 从 HBM 逐出时发起（D76）。携带会话
-// 编号、本次逐出的块哈希清单与近层当前占用比例；近层占用是引擎侧状态，决策
+// 编号、本次逐出块的三段键链与近层当前占用比例；近层占用是引擎侧状态，决策
 // 服务无法自知，随请求携带，缺省 0 表示无占用。
 message RetentionQueryRequest {
+  reserved 3;
+  reserved "block_hashes";
   string trace_id = 1;              // 请求级日志关联
   string session = 2;               // D76：会话编号
-  repeated string block_hashes = 3; // D76：本次逐出的块哈希清单，按前缀深度顺序
   double near_usage = 4;            // D76：近层当前占用比例 0 到 1，缺省 0
+  repeated kvferry.storage.v1.BlockKey block_keys = 5; // 块标识唯一来源，按前缀深度顺序（D312）
 }
 
 // D129：单块保留处置指令（D76）：动作、置信档与层位；层位沿 D47 口径，留近层
 // 记 local，沉远层记 remote，丢弃输出不落层级记 unspecified。
 message RetentionDirective {
-  string block_hash = 1;
+  reserved 1;
+  reserved "block_hash";
   RetentionAction action = 2;
   RetentionConfidence confidence = 3;
   kvferry.storage.v1.BlockLayer layer = 4;
+  kvferry.storage.v1.BlockKey block_key = 5;  // 块标识唯一来源（D312）
 }
 
 // D129：保留查询响应，逐块条目与请求块序一致；保留决策调用失败或超时逐块

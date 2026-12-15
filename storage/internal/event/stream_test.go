@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/TheWor1d877/KVFerry/storage/api"
@@ -26,6 +27,8 @@ type fakeDecision struct {
 	dropAt    int
 	dropped   bool
 	conns     [][]*api.StorageEvent
+	tokens    []string
+	nodeIDs   []string
 	connReady chan struct{}
 	gsrv      *grpc.Server
 	conn      *grpc.ClientConn
@@ -42,9 +45,20 @@ func (f *fakeDecision) stopFake() {
 }
 
 func (f *fakeDecision) StreamEvents(stream api.StorageReporter_StreamEventsServer) error {
+	token, nodeID := "", ""
+	if md, ok := metadata.FromIncomingContext(stream.Context()); ok {
+		if values := md.Get("authorization"); len(values) > 0 {
+			token = values[0]
+		}
+		if values := md.Get("x-kvferry-node-id"); len(values) > 0 {
+			nodeID = values[0]
+		}
+	}
 	f.mu.Lock()
 	idx := len(f.conns)
 	f.conns = append(f.conns, nil)
+	f.tokens = append(f.tokens, token)
+	f.nodeIDs = append(f.nodeIDs, nodeID)
 	f.mu.Unlock()
 	if f.connReady != nil {
 		f.connReady <- struct{}{}
@@ -89,6 +103,24 @@ func (f *fakeDecision) connEvents(i int) []*api.StorageEvent {
 		return nil
 	}
 	return append([]*api.StorageEvent(nil), f.conns[i]...)
+}
+
+func (f *fakeDecision) connToken(i int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i >= len(f.tokens) {
+		return ""
+	}
+	return f.tokens[i]
+}
+
+func (f *fakeDecision) connNodeID(i int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i >= len(f.nodeIDs) {
+		return ""
+	}
+	return f.nodeIDs[i]
 }
 
 func startFake(t *testing.T, f *fakeDecision) {
@@ -144,6 +176,58 @@ func TestAckAdvancesConfirm(t *testing.T) {
 	}
 }
 
+// TestStreamEventsSendsBearerToken 覆盖流式 RPC 鉴权（D315）：StreamEvents
+// 打开流时携带 authorization: Bearer metadata。
+func TestStreamEventsSendsBearerToken(t *testing.T) {
+	f := &fakeDecision{connReady: make(chan struct{}, 1)}
+	startFake(t, f)
+	b := NewBuffer("node-1", 0, t.TempDir(), nil)
+	s := NewStream("node-1", b, f.client, nil, StreamOptions{
+		Backoff: 10 * time.Millisecond,
+		Tick:    5 * time.Millisecond,
+		Token:   "rpc-secret",
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+
+	select {
+	case <-f.connReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StreamEvents")
+	}
+	if got, want := f.connToken(0), "Bearer rpc-secret"; got != want {
+		t.Fatalf("authorization = %q, want %q", got, want)
+	}
+}
+
+// TestStreamEventsSendsNodeIDMetadataOnEmptyBuffer 覆盖空缓冲建流也带节点标识
+// （D320）：事件流打开即随 metadata 发送 `x-kvferry-node-id`，不依赖首条事件。
+func TestStreamEventsSendsNodeIDMetadataOnEmptyBuffer(t *testing.T) {
+	f := &fakeDecision{connReady: make(chan struct{}, 1)}
+	startFake(t, f)
+	b := NewBuffer("node-7", 0, t.TempDir(), nil)
+	s := NewStream("node-7", b, f.client, nil, StreamOptions{
+		Backoff: 10 * time.Millisecond,
+		Tick:    5 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+
+	select {
+	case <-f.connReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StreamEvents")
+	}
+	if got, want := f.connNodeID(0), "node-7"; got != want {
+		t.Fatalf("x-kvferry-node-id = %q, want %q", got, want)
+	}
+	if got, _ := b.Take(); len(got) != 0 {
+		t.Fatalf("empty buffer sent %d events, want 0", len(got))
+	}
+}
+
 // TestReconnectResumesFromAck 覆盖断线从确认 seq 续传与断线写 offline 事件（D41、D47、D51）。
 func TestReconnectResumesFromAck(t *testing.T) {
 	f := &fakeDecision{ackLimit: 2, dropAt: 3, connReady: make(chan struct{}, 8)}
@@ -196,11 +280,78 @@ func TestOpenFailureDoesNotBufferOffline(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		b.Consume(segment.Event{Kind: KindRegister, BlockHash: "h", SegmentSeq: int64(i)})
 	}
-	// open 失败重试多轮后缓冲 seq 仍是入队事件本身，无 offline 追加。
-	// Backoff 5ms 下 60ms 足够跑约十轮重试。
+	// 连续 open 失败按退避重试多轮后缓冲 seq 仍是入队事件本身，无 offline 追加。
 	time.Sleep(60 * time.Millisecond)
 	if got := b.LastSeq(); got != 3 {
 		t.Fatalf("last seq = %d, want 3 (no offline buffered on open failure)", got)
+	}
+}
+
+// TestNextStreamBackoffGrowsAndCaps 覆盖重连退避按两倍递增并封顶（D318）。
+func TestNextStreamBackoffGrowsAndCaps(t *testing.T) {
+	base := 10 * time.Millisecond
+	capDelay := 50 * time.Millisecond
+	if got := nextStreamBackoff(base, capDelay); got != 20*time.Millisecond {
+		t.Fatalf("next(%v) = %v, want 20ms", base, got)
+	}
+	if got := nextStreamBackoff(20*time.Millisecond, capDelay); got != 40*time.Millisecond {
+		t.Fatalf("next(20ms) = %v, want 40ms", got)
+	}
+	if got := nextStreamBackoff(40*time.Millisecond, capDelay); got != capDelay {
+		t.Fatalf("next(40ms) = %v, want cap 50ms", got)
+	}
+	if got := nextStreamBackoff(capDelay, capDelay); got != capDelay {
+		t.Fatalf("next(cap) = %v, want cap 50ms", got)
+	}
+}
+
+// TestStreamReconnectsAfterOpenFailure 覆盖决策不可达期间连续打开流失败按退避重试、
+// 决策恢复后自动建立新连接并续传未确认事件（D47、D51、D318）。
+func TestStreamReconnectsAfterOpenFailure(t *testing.T) {
+	f := &fakeDecision{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := lis.Addr().String()
+	lis.Close()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	f.client = api.NewStorageReporterClient(conn)
+	b := NewBuffer("node-1", 0, t.TempDir(), nil)
+	s := NewStream("node-1", b, f.client, nil, StreamOptions{
+		Backoff:    10 * time.Millisecond,
+		MaxBackoff: 40 * time.Millisecond,
+		Tick:       5 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+	b.Consume(segment.Event{Kind: KindRegister, BlockHash: "h", SegmentSeq: 0})
+	// 决策端口关闭期间多次打开流失败：按退避重试且不写 offline 事件。
+	time.Sleep(120 * time.Millisecond)
+	if got := b.LastSeq(); got != 1 {
+		t.Fatalf("last seq while unreachable = %d, want 1 (no offline buffered)", got)
+	}
+	// 决策恢复：重新监听同一地址，事件流自动重连并续传未确认事件。
+	lis2, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("relisten %s: %v", addr, err)
+	}
+	gsrv := grpc.NewServer()
+	api.RegisterStorageReporterServer(gsrv, f)
+	go func() { _ = gsrv.Serve(lis2) }()
+	t.Cleanup(func() {
+		gsrv.Stop()
+		_ = lis2.Close()
+	})
+	waitFor(t, "reconnected after decision returns", func() bool { return f.connCount() >= 1 })
+	waitFor(t, "buffered event acked after reconnect", func() bool { return b.Acked() == 1 })
+	if evs := f.connEvents(0); len(evs) == 0 || evs[0].Seq != 1 {
+		t.Fatalf("reconnected events = %+v, want first event seq 1", evs)
 	}
 }
 

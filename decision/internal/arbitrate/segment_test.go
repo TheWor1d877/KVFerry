@@ -29,7 +29,7 @@ func segmentInput(bitmap []byte, bitmapBlocks int, segments ...SegmentRange) Seg
 			continue
 		}
 		blocks[i] = HitBlock{
-			Hash:     string(rune('a' + i)),
+			Key:      ak(string(rune('a' + i))),
 			Bytes:    640000,
 			Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}},
 		}

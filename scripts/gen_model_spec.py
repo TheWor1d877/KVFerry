@@ -8,9 +8,11 @@
 
 算式：bytes_per_token = num_key_value_heads × head_dim × dtype 字节数 × 2
 （K 与 V 各一份）× num_hidden_layers，block_bytes = bytes_per_token ×
-block_tokens。Qwen3-1.7B 算例（8 × 128 × 2 × 2 = 4096 B/token/层，28 层）与
-bench/config.py 档位表 S 档逐值一致，一致性由 scripts/test_gen_model_spec.py
-断言。
+block_tokens。MLA 布局（config 带 kv_lora_rank 与 qk_rope_head_dim）单
+latent 存放，算式取 (kv_lora_rank + qk_rope_head_dim) × dtype 字节数 ×
+num_hidden_layers，KV 头数按 1 计。Qwen3-1.7B 算例（8 × 128 × 2 × 2 =
+4096 B/token/层，28 层）与 bench/config.py 档位表 S 档逐值一致，一致性由
+scripts/test_gen_model_spec.py 断言。
 
 用法：
   python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B
@@ -64,9 +66,11 @@ DEFAULT_DEPLOY_MODEL = "Qwen/Qwen3-1.7B"
 # 副本 configmap 的块字节；站点键一致性落在 base 与 mock 的 decision 段（表库根、
 # 事件落盘路径、直连定档声明）、real 的引擎表库根、三份网关段 config.yaml 的
 # drill.events_path、存储两角色模板的 auth_tokens_file、引擎
-# kv-transfer-config.json 的直连开关与 storage_token、两个 decision-patch 的
-# 管理端点 Secret 名。
-DEPLOY_VERIFY_TARGET_COUNT = 14
+# kv-transfer-config.json 的模型身份三键、直连开关与 storage_token、决策
+# Deployment 的管理端点 Secret 名。
+DEPLOY_VERIFY_TARGET_COUNT = 16
+# 决策管理端点 token 的 Secret 名（D315）：rpc-token 与 admin-token 同在此 Secret。
+DECISION_ADMIN_SECRET = "kvferry-decision-rpc"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -93,8 +97,13 @@ def compute_spec(
     dtype: str,
     block_tokens: int,
     alignment_pad: int,
+    mla: bool = False,
 ) -> dict[str, object]:
-    """按算式推算单模型 KV 口径，返回携带结构参数与四个口径数字的字典。"""
+    """按算式推算单模型 KV 口径，返回携带结构参数与四个口径数字的字典。
+
+    mla=True 时 KV 缓存按单 latent 存放（K 与 V 共用同一份压缩向量），
+    bytes_per_token 不再乘 2，head_dim 取 kv_lora_rank + qk_rope_head_dim。
+    """
     if dtype not in DTYPE_BYTES:
         raise ValueError(f"未知精度 {dtype!r}（取值 {'/'.join(DTYPE_BYTES)}）")
     for name, value in (
@@ -106,12 +115,14 @@ def compute_spec(
     ):
         if value < 0 or (name != "对齐修正 alignment_pad" and value == 0):
             raise ValueError(f"{name} 必须为正整数，got {value}")
-    bytes_per_token = layers * kv_heads * head_dim * DTYPE_BYTES[dtype] * 2
+    kv_copies = 1 if mla else 2
+    bytes_per_token = layers * kv_heads * head_dim * DTYPE_BYTES[dtype] * kv_copies
     return {
         "layers": layers,
         "kv_heads": kv_heads,
         "head_dim": head_dim,
         "dtype": dtype,
+        "mla": mla,
         "bytes_per_token": bytes_per_token,
         "block_tokens": block_tokens,
         "block_bytes": bytes_per_token * block_tokens,
@@ -181,10 +192,19 @@ def spec_from_model_config(
 ) -> dict[str, object]:
     """从 config.json 结构字段取参数后走统一算式；字段缺失逐名报错。
 
-    head_dim 缺失时按 hidden_size 除以 num_attention_heads 推算（头维度未
-    显式声明的模型走该口径）。
+    config 带 kv_lora_rank 与 qk_rope_head_dim 时按 MLA 布局取参：
+    head_dim = kv_lora_rank + qk_rope_head_dim，KV 头数按 1 计，单 latent
+    不乘 2。head_dim 缺失时按 hidden_size 除以 num_attention_heads 推算
+    （头维度未显式声明的模型走该口径）。
     """
     layers = config.get("num_hidden_layers")
+    kv_lora_rank = config.get("kv_lora_rank")
+    qk_rope = config.get("qk_rope_head_dim")
+    if kv_lora_rank and qk_rope:
+        return compute_spec(
+            int(layers), 1, int(kv_lora_rank) + int(qk_rope),
+            dtype, block_tokens, alignment_pad, mla=True,
+        )
     kv_heads = config.get("num_key_value_heads")
     head_dim = config.get("head_dim")
     if head_dim is None:
@@ -342,9 +362,10 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
     的 block_bytes。站点键一致性落点：base 与 mock decision 段的表库根、事件
     落盘路径与直连定档声明同值且声明取 disabled，real 引擎表库根与决策侧同值，
     三份网关段 config.yaml 的 drill.events_path 键在位，存储两角色模板的
-    auth_tokens_file 同值，引擎 kv-transfer-config.json 的直连开关写 false 且
-    storage_token 键在位，两个 decision-patch 引同一管理端点 Secret。文件缺失
-    或键匹配异常都记差异，不静默跳过。
+    auth_tokens_file 同值，引擎 kv-transfer-config.json 的直连开关写 false、
+    storage_token 键在位、model_identity 键在位且名字段等于 Qwen/Qwen3-1.7B、
+    修订号非空，决策 Deployment 的管理端点 token 引 kvferry-decision-rpc。
+    文件缺失或键匹配异常都记差异，不静默跳过。
     """
     diffs: list[str] = []
     block_bytes = int(spec["block_bytes"])
@@ -497,8 +518,9 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
                 f"{path}: auth_tokens_file 为 {found.group(1)}，期望 {auth_tokens_file}"
             )
 
-    # 引擎 kv-transfer-config.json（D306、D283 落点）：直连开关写 false，
-    # storage_token 键在位（空值合法，部署经 Secret 回填）。
+    # 引擎 kv-transfer-config.json（D306、D283、D322 落点）：模型身份键在位、
+    # 名字段取部署引擎模型、修订号非空；直连开关写 false；storage_token 键在位
+    # （空值合法，部署经 Secret 回填）。
     path = (
         deploy_dir
         / "overlays"
@@ -510,6 +532,23 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
     text = _read_text(path, diffs)
     if text is not None:
         found = dict(re.findall(r'"([a-z_]+)":\s*("[^"]*"|[^,\s}]+)', text))
+        identity = found.get("model_identity", "").strip('"')
+        if "model_identity" not in found:
+            diffs.append(f"{path}: 缺少键 model_identity")
+        else:
+            identity_name, separator, identity_revision = identity.rpartition("@")
+            if not separator:
+                diffs.append(
+                    f"{path}: model_identity 为 {identity}，期望 name@revision 形式"
+                )
+            else:
+                if identity_name != DEFAULT_DEPLOY_MODEL:
+                    diffs.append(
+                        f"{path}: model_identity 名字为 {identity_name}，"
+                        f"期望 {DEFAULT_DEPLOY_MODEL}"
+                    )
+                if not identity_revision:
+                    diffs.append(f"{path}: model_identity 修订号为空")
         direct = found.get("direct_read_enabled", "").strip('"')
         if "direct_read_enabled" not in found:
             diffs.append(f"{path}: 缺少键 direct_read_enabled")
@@ -520,23 +559,21 @@ def verify_deploy_values(spec: dict[str, object], deploy_dir: Path) -> list[str]
         if "storage_token" not in found:
             diffs.append(f"{path}: 缺少键 storage_token")
 
-    # 决策管理端点 token 的 Secret 引用（D286 落点）：两个 overlay patch 引
-    # 同一 Secret 名，token 值在 Secret 里。
-    admin_secret = None
-    for target in ("mock", "real"):
-        path = deploy_dir / "overlays" / target / "decision-patch.yaml"
-        text = _read_text(path, diffs)
-        if text is None:
-            continue
-        found = re.search(r"secretKeyRef:\s*\n\s+name:\s*(\S+)", text)
+    # 决策管理端点 token 的 Secret 引用（D315 落点）：Deployment 的
+    # KVFERRY_DECISION_ADMIN_TOKEN 引 kvferry-decision-rpc，token 值在 Secret 里。
+    path = deploy_dir / "decision-deployment.yaml"
+    text = _read_text(path, diffs)
+    if text is not None:
+        found = re.search(
+            r"name:\s*KVFERRY_DECISION_ADMIN_TOKEN\s*\n\s*valueFrom:\s*\n"
+            r"\s*secretKeyRef:\s*\n\s*name:\s*(\S+)",
+            text,
+        )
         if not found:
-            diffs.append(f"{path}: 缺少 secretKeyRef name")
-            continue
-        if admin_secret is None:
-            admin_secret = found.group(1)
-        elif admin_secret != found.group(1):
+            diffs.append(f"{path}: 缺少 KVFERRY_DECISION_ADMIN_TOKEN 的 secretKeyRef name")
+        elif found.group(1) != DECISION_ADMIN_SECRET:
             diffs.append(
-                f"{path}: secretKeyRef name 为 {found.group(1)}，期望 {admin_secret}"
+                f"{path}: secretKeyRef name 为 {found.group(1)}，期望 {DECISION_ADMIN_SECRET}"
             )
 
     return diffs

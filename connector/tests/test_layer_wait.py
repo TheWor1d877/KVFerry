@@ -71,7 +71,10 @@ def _worker_connector(
     compilation_config: SimpleNamespace | None = None,
 ) -> KVFerryConnector:
     now = clock or FakeClock()
-    extra = {"block_size": 4}
+    extra = {
+        "block_size": 4,
+        "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+    }
     if not layered:
         # D113 层间流水降级开关：关闭时等待回调直接返回。
         extra["layered_prefill_enabled"] = False

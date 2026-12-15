@@ -260,7 +260,13 @@ def test_rpc_probe_puts_then_reads():
     probe.prepare()
     assert len(channel.calls) == 1
     put = channel.calls[0][1]
-    assert put.block_hash == interbench._RPC_PROBE_HASH
+    assert put.block_key.block_hash == interbench._RPC_PROBE_HASH
+    assert put.block_key.layout_id == interbench._RPC_PROBE_LAYOUT
+    assert (
+        put.block_key.shard_id.pp_rank,
+        put.block_key.shard_id.dcp_rank,
+        put.block_key.shard_id.tp_rank,
+    ) == (0, 0, 0)
     assert len(put.block_data) == 4096  # 满块写入，半块会被校验拒收
     assert put.spec.block_bytes == 4096
     assert put.spec.kv_precision == "fp16"
@@ -272,7 +278,7 @@ def test_rpc_probe_puts_then_reads():
     assert len(channel.calls) == 2
     method, get, timeout = channel.calls[1]
     assert "GetBlock" in method
-    assert get.block_hash == interbench._RPC_PROBE_HASH
+    assert get.block_key.block_hash == interbench._RPC_PROBE_HASH
     assert get.spec.block_bytes == 4096  # GetBlock 与 PutBlock 同一口径
     assert timeout == 1
 

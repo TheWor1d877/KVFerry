@@ -32,11 +32,11 @@ KVFERRY_CACHE_ROOT="$HOME/.cache/kvferry"
 # GPU 资源上报等待窗口（秒）。
 GPU_WAIT_TIMEOUT_S=120
 
-# 预检目标端口：网关 HTTP :9000、存储业务 gRPC :9100、存储管理端点 :9102、
-# 决策 gRPC :9200、决策管理端点 :9201，与 deploy 清单、deploy/overlays/mock/
-# decision-patch.yaml 及 4.4 手册的端口口径一致；拉起前确认宿主机无残留进程
-# 占用（D193）。
-HOST_PORTS=(9000 9100 9102 9200 9201)
+# 预检目标端口：网关 HTTP :9000、存储业务 gRPC :9100、决策 gRPC :9200、
+# 决策管理端点 :9201，与 deploy 清单、deploy/overlays/mock/decision-patch.yaml
+# 及 4.4 手册的端口口径一致；拉起前确认宿主机无残留进程占用（D193）。存储
+# 管理端点只绑 Pod 回环（D316），不占宿主机端口，不参与预检。
+HOST_PORTS=(9000 9100 9200 9201)
 # docker 数据根所在盘可用空间阈值（GiB），取 4.4 手册「建议可用量不低于
 # 20 GiB」，可用 KVFERRY_CLUSTER_DOCKER_DISK_MIN_GIB 覆盖。
 DOCKER_DISK_MIN_GIB="${KVFERRY_CLUSTER_DOCKER_DISK_MIN_GIB:-20}"
@@ -354,7 +354,7 @@ EOF
   fi
 }
 
-# label_storage_roles 按存储角色给节点打标签（M5、D281）：引擎副本跑在 worker
+# label_storage_roles 按存储角色给节点打标签（D281）：引擎副本跑在 worker
 # 上，取 worker 列表第一个节点打 kvferry.io/storage=local，其余节点（控制面与
 # 另一个 worker）打 kvferry.io/storage=remote。本地存储 DaemonSet 与真副本
 # StatefulSet 的 nodeSelector 都取 local，二者因此同机；标签覆盖写，重复执行幂等。
@@ -573,8 +573,9 @@ stage_apply() {
 }
 
 # wait_http 就绪窗口内轮询容器内 HTTP 端点到 200（D193）：网关 GET /health
-# （D23）、决策 GET /healthz（D87，经 -admin-listen :9201 注入的管理端点，
-# D203）。超时以退出码 1 结束，已 apply 的资源保留现场（D194）。
+# （D23）、决策 GET /healthz（D87、D317，经 -admin-listen :9201 的管理端点，
+# D203；判据是进程装配与 gRPC 监听完成，重建窗口与失联状态不参与）。
+# 超时以退出码 1 结束，已 apply 的资源保留现场（D194）。
 wait_http() { # wait_http <deadline> <deployment> <容器端口> <路径>
   local deadline="$1" deploy="$2" port="$3" path="$4"
   while [ "$SECONDS" -lt "$deadline" ]; do

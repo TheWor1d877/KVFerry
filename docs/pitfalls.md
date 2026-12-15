@@ -25,12 +25,12 @@
 | 哨兵把编排正常停引擎的停机竞态报错判为致命    | layered_check 每轮收尾正常停引擎时 APIServer output_handler 打 EngineDeadError 栈（引擎被 SIGTERM 前一毫秒仍在正常 put block），哨兵按 Traceback 关键词判致命误杀编排，整轮作废重跑（误杀轮） | 引擎日志致命判据只认 EngineCore 进程行并排除停机噪音（async_llm.py、EngineDeadError、[shutdown]）；bench console 的 Traceback 仍判致命；杀 bench 后补清 vLLM 与决策孤儿（按 ss/ps 查 pid） |
 | 手动拉起验证进程后只 kill 后台包装 shell      | 预检带 env 验证决策无拒载，kill $! 杀的是后台包装进程，decision 孙进程残留占 :9200，bench 起跑按地雷秒退 | 验证用进程经 setsid 直接起拿真 pid 再 kill；清理后 ss 核对目标端口已释放才继续；后台起装置脚本用绝对路径与显式 cwd，不依赖当前 shell 环境 |
 | 新增 bench 组只改 config 三处，漏改 loadgen 的 KVFERRY_CONNECTOR_GROUPS 分组元组 | 引擎裸跑：无 KVFerryConnector、无 lookup、无决策查询，轮照常完成且判定可能通过，对照静默失效，数字全作废 | 加组同步四处：config 的 GROUPS、GROUP_SPEC、GROUP_DEPENDENCIES 加 loadgen 的 KVFERRY_CONNECTOR_GROUPS；单测走 _group_transfer_config 分组路径断言装配非 None（直调 _kvferry_connector_transfer 绕过分组判断测不出）；识别特征：轮内引擎日志无 lookup 行、decision.jsonl 空表 |
-| 新对照编排入口给轮加「判定必须有效」断言 | 起跑第一轮即终止：低压档压力判定（队列非空占比阈值）在 S 档是常态不过，M0 起全部轮落 quarantine，误判装置故障 | 轮判定沿 recheck 口径：quarantine 轮照样进对照，组间完成数一致与轨迹指纹一致兜底；新编排动笔前先核对既有编排对轮 valid 的处理 |
+| 新对照编排入口给轮加「判定必须有效」断言 | 起跑第一轮即终止：低压档压力判定（队列非空占比阈值）在 S 档是常态不过，加该断言后全部轮落 quarantine，误判装置故障 | 轮判定沿 recheck 口径：quarantine 轮照样进对照，组间完成数一致与轨迹指纹一致兜底；新编排动笔前先核对既有编排对轮 valid 的处理 |
 | 外部终止 bench 驱动进程（kill、工具中断），finally 不执行 | 按轮启动的决策服务残留占 :9200，下次起跑显式报端口占用即停；vLLM 同理残留占显存 | 外部终止后重跑前按 pid 清理决策服务与 vLLM 残留（ss/ps 查 pid，禁 pkill -f）；正常结束的残留清理见坑「recheck 结束后 vLLM 残留」 |
 | 只验证过一条放行口径的真实命中就开跑两态对照 | 主干形态（层间流水开关关，命中回 async 门禁）装配失败触发重算回滚时 EngineCore 调度断言崩溃，整轮作废且对照不成立；同步口径（层间流水开）同负载稳定 | 两条放行口径各自经真实命中验证后再开对照（冒烟实测：同步口径 30/30 稳定，async 口径必现崩溃）；对照编排的组间完成数一致性断言兜住该崩溃，不静默产坏报告 |
 | warmup 与紧随其后的对照轮共用引擎、零间隔开轮 | warmup 尾批写块的决策清单还在传播，立即开轮命中未就绪块装配失败 | warmup 后留清单同步窗（config.WARMUP_SETTLE_S，5 秒）；recheck 组间引擎重启间隔（约 5 分钟）自然覆盖该窗口，共用引擎的编排必须显式等待 |
 | 跨组件日志对照按同一时间戳模式过滤 | engine-8000.log 用 `12-02 HH:MM` 简式、storage.log 用 ISO 8601，按一种格式 grep 另一侧得零行，误判「该窗口无活动」致归因走偏（如误判发送未发生，实际已发送） | 跨组件对照前先看各文件首尾行确认时间格式，按各自格式分别过滤再对账 |
-| 单机 rxe0 跑 RDMA 标定按五档全量产表 | rxe 内核单 MR 注册上限约 1 GiB（rxe_reg_user_mr 返回 -12，memlock unlimited 也拦不住），2048 与 4096 MiB 档注册失败，build_t1_with_mr 整轮失败退出不落表，单机产不出完整 T1 | 单机联调降档：sink 用 --mem-mib（如 8 或 1024）、探针用 --blocks 只跑 8/64/256/1024 MiB 档；完整五档标定在真实 RoCE 网卡环境执行 |
+| 标定档位超过设备单 MR 注册上限 | 超上限档位注册失败（返回 -12，memlock unlimited 也拦不住），build_t1_with_mr 整轮失败退出不落表 | 按设备单 MR 注册上限裁剪档位：sink 用 --mem-mib、探针用 --blocks 只跑不超过上限的档位；完整档位在单 MR 注册上限足够的设备执行 |
 | layered_check 传单格 ID 起跑 | 早期工具校验硬性要求短/长队列两档（low/high 各一），单格抛 ValueError 即停，等到超时才发现根本没跑 | 冒烟切片轨迹允许单格（临时开关）；两档仍是短/长队列对照的缺省口径，跑正式对照前先对照工具校验 |
 | 上轮编排残留引擎不清直接跑下轮 | 残留引擎占显存与 :8000 端口，下轮拉起可能 OOM 或请求打到旧引擎，现象与代码缺陷混淆不可归因 | 冒烟起跑前 `pgrep -af 'vllm serve|EngineCore'` 查残留，按 pid kill 后 `nvidia-smi` 确认归零再跑 |
 | 自建表版本只改数据文件的带宽值 | D30 拒载：文件内 version、manifest 条目 version、manifest 顶层 version 仍是旧号，决策起不来，bench 在决策健康检查处反复秒退 | 复制表目录后四处同步：各 json 文件内 version、manifest 每个 files 条目的 version 与 sha256、manifest 顶层 version；起跑前手动带 env 拉一次决策确认无「拒绝加载」 |
@@ -40,6 +40,10 @@
 | 决策进程 env 沿用操作者 shell，FORM 精度与对齐键缺失 | 登记记录 spec 与决策 form.Spec 不匹配，决策索引命中全空、恒判重算且 reason 空，现象与「表带宽口径错」难区分 | 起决策（常驻或经 bench 沿用环境）带全 FORM 五键：BLOCK_BYTES、BYTES_PER_TOKEN、CHUNKED、KV_PRECISION、ALIGNMENT_PAD；恒判重算时先核对决策 spec 四项与 storage 登记的 spec 逐项相等 |
 | 起跑前不归档上一跑的轮目录产物（smoke/runs/S/） | bench 撞「轮目录已有产物，拒绝覆盖」保护异常退出（bench/loadgen.py ensure_round_dir_available），本轮未起跑 | 起跑前归档或清理上一跑的轮目录产物，确认轮目录无同名产物再开跑 |
 | 真服务探针的负载构造与真跑负载档不一致 | 零负载下 T3 干扰表正向折扣取钳界边界格 1.0，判向与真跑（prefill 段量 1024 档折扣 0.9）相反；探针判取回通过不代表真跑判向成立，按探针口径校准的分界深度全错 | 探针构造负载对齐真跑命中的 T3 干扰表正向子表档位（D176），校准与判向复验按真跑档位口径 |
+| MLA tiny 模型把 kv_lora_rank 随 hidden/heads 一起缩 | vllm 0.34 非 Blackwell 下 MLA 有两道维度闸门：解码侧 head_size = kv_lora_rank + qk_rope_head_dim 必须落在 {320, 512, 576}，预填侧 (qk_nope, qk_rope, v_head) 必须在 FLASH_ATTN 白名单 {(128,64,128),(192,64,256),(64,64,128),(256,0,256)}；缩 kv_lora_rank 到 64 使 head_size=128，引擎构造即失败，第一道修完还会撞第二道，GPU 机器时间空烧 | MLA 四键保持 DeepSeek-V3 原值（512/128/64/128，head_size=576），只缩 hidden/heads/layers/intermediate；生成模型前用 MLACommonBackend.supports_head_size 与 FlashAttnPrefillBackend.supports_mla_dimensions 在 CPU 上过一遍两道校验（scripts/pd_make_tiny.py 的 mla 分支已按此定稿） |
+
+| 本地合成代价表 t1 缺 tcp-loopback 行 | 决策对同主机登记块取 tcp-loopback 行算取回账，缺行时期限算成 0，恒判重算；connector 侧同时报 `admission capacity ... result=row_missing`，现象与「账目输不起取回」难区分 | scripts/start_local.sh 的合成表 t1 补齐 tcp-loopback 与 nvme-staged 行；恒判重算时先看决策侧有无缺行事件，再用 decision/cmd/kvferry-costcheck 按目标路径行预演账目（退出码 0 取回、1 重算、2 缺行） |
+| connector 的 replica_id 与存储节点 node_id 不同名 | 决策判跨机的条件是 `replica_id != "" && rec.Node != replicaID`（decision/internal/server/arbiter.go 的 pathOfLayerFor），同机块被按 tcp-remote 行算账，取回账 2.512 ms 输给重算 0.862 ms，于是恒判重算、matched=0、hit_depth 为空 | 同机部署时 replica_id 填与存储 node_id 同名的节点名；部署清单里引擎 source_node 与存储 node_id 逐项对齐后再起引擎 |
 
 ## 最小块存储
 
@@ -84,6 +88,10 @@
 | libcudart 的模块管理入口符号按 CUDA 版本增删，kernel 装配路径直接调 | 新版 CUDA 移除 cudaModuleLoad 后 AttributeError 装配期炸出，直连通道装配失败堆栈而非记原因退 pinned | 模块装载按 cudart 入口与驱动 API cuModuleLoadData 候选回退，编译与装载异常统一包装 DirectError 走整体退 pinned（D245），逐级失败原因进装配日志 |
 | 对显存中转池按槽 deregister 或重复注册 | 整池注册态被破坏，后续 cuFileRead 全部失败，块批量退重算 | 注册与注销都以整池基址为操作对象一次执行（D247），运行期只按槽复用不再注册 |
 | 池满时把直连块置失败 | 池满抖动直接触发整批重算，背压语义与既有接收暂停不一致，期限余量充足的请求被无谓作废 | 池满批次放回待发队列下个 tick 重试（D247），块保持在飞态由期限兜底，不置失败 |
+| 多分片布局按逻辑块整块记账 | 缺一片时把已到的其余片当整块命中放行，装配端读到残缺布局；逐片来源节点也用不上 | 调度器与传输引擎按分片块记账，块 id 为「哈希段#分片下标」，全分片终态才算完成（D323） |
+| 分片终态事件直接透给上游 | 上游按分片块计前缀深度，缺一片的逻辑块被算进前缀，撤读与改判口径错位 | 事件在引擎边界翻译回逻辑块口径，前缀按逻辑块重算，任一片失败整块失败（D323、R177） |
+| 每个分片各建一条传输连接 | 同节点上的多片占多条连接，连接数随分片数增长，单连接故障面扩大到整块 | 连接按来源节点复用，一个节点一条连接与一个接收线程，节点不可达只失败该节点分片（R178） |
+| 复制布局每个 rank 都保存自己分片 | 同分片字节相同的多个 rank 写同一个键，存储写带宽被放大且同键写入互相覆盖 | 保存只由组内首个 rank 执行，非 owner 空提交并回报完成（D324、R179） |
 
 ## 层间流水
 
@@ -106,6 +114,8 @@
 | force_action 强制取回用空块列表表达 | 连接器按零产出放弃取回，强制取回对照组实际不取回 | force_action 强制取回经枚举出口产出真实块列表，形态或索引判不可取回时退回重算语义（R84） |
 | 把账本条目清除当成撤除下发 | 清除路径补发 Unpin，节点对已无会话依据的块执行无谓撤除，与快照差分 release 语义重复冲突 | 账本清除只删决策侧登记（D256），节点侧未到期 pin 靠自身 TTL 到期释放，撤除只来自快照差分 release |
 | 快照或账本清理放进决策响应与心跳下发的同步路径 | 清扫遍历快照全表（上限 10000 条），决策响应与心跳下发延迟随清理开销抖动 | 清理只在异步执行体执行（D256），登记路径按限频触发异步清扫，Pending 只过滤存留条目，清除动作进独立执行体 |
+| 分片查询只查本块一个分片的索引 | 其余分片缺失时按命中输出，调用方取回缺片字节，整块不可用 | 请求携带布局分片集，索引按分片逐一展开，全分片命中才进输出，缺一片整块按未命中（D325、R176） |
+| 分片成本按整块字节算一次再乘节点数 | 多片落不同节点时取回账偏低，期限按虚低耗时下发，传输中途撤读 | 取回账逐片按自身放置与字节累加，重算账按单分片字节算一次（D325） |
 
 ## 重叠执行
 
@@ -135,3 +145,6 @@
 |------|------|------|
 | 集群未配 nvidia device plugin 或漏 rslave 挂载传播 | GPU 副本 Pending 或起不来，演练做不了 | 按顺序配：节点容器挂 /dev/nvidia* 与驱动库，装 nvidia device plugin，副本 Pod 声明 nvidia.com/gpu 资源，节点挂载传播用 rslave；四步缺一即复现 |
 | 演练采集接口做成拉取即清空 | 没人按时拉，故障期间事件堆在内存里丢，演练记录缺事件 | 事件落盘追加，采集接口只读取增量，不消费事件 |
+| 装置配置只在真机上现查：表缺 tcp-loopback 行、connector 的 replica_id 与存储 node_id 不同名 | 命中恒判重算，链路日志只显示 result=decision_recompute，看不出是装置缺陷，白跑一轮租机 | 起服务前跑 `python3 scripts/deploy_precheck.py --env dec.env --spec spec.json --connector engine-connector.json --storage single.yaml --costcheck bin/kvferry-costcheck`，五项逐条过，退出码非 0 不起服务（scripts/test_deploy_precheck.py 用负向用例锁住两处历史缺陷） |
+| 分片判据只在真机上人工跑，删一片与跨节点落片没有自动回归 | 每次换机器重排一遍，缺陷暴露在租机时段，成本高 | `connector/tests/integration/test_shard_lifecycle_local.py` 本机起两个真实 storage 进程，覆盖全片命中与逐片取回、删一片整块未命中、两片落不同节点；逐出留给 `storage/internal/segment/store_test.go` 的 TestWatermarkEvictionFillsAndDrains |
+| 验收靠人到机器上翻日志：写入腿、命中深度、取回动作、装配帧分散在引擎日志与决策记录里 | 每次租机都要人读一遍，判据口径不稳定，漏看一项就带着问题往下走 | `scripts/accept_engine_kv.py` 把四项写成断言，只读文本给退出码；`scripts/accept_decision_shards.py` 用真实决策加两个存储验分片落点与逐片取回；整机准备到验收用 `scripts/rental_run.py --stage all --layout replicated` 一条命令跑完 |

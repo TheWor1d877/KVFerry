@@ -31,11 +31,11 @@ func TestStreamEventsBulkReplayThroughput(t *testing.T) {
 	go func() {
 		for i := 1; i <= total; i++ {
 			ev := &api.StorageEvent{
-				Kind:      index.KindRegister,
-				NodeId:    "node-1",
-				Seq:       int64(i),
-				BlockHash: fmt.Sprintf("hash-%d", i),
-				Layer:     api.BlockLayer_BLOCK_LAYER_LOCAL,
+				Kind:     index.KindRegister,
+				NodeId:   "node-1",
+				Seq:      int64(i),
+				BlockKey: testBlockKey(fmt.Sprintf("hash-%d", i)),
+				Layer:    api.BlockLayer_BLOCK_LAYER_LOCAL,
 			}
 			if err := stream.Send(ev); err != nil {
 				sent <- err

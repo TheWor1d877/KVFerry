@@ -1,0 +1,30 @@
+# 决策服务 PD 口径 patch：保留 -admin-listen :9201 与表库 hostPath 挂载
+# （与 real 层 decision-patch 同形，命名空间换 kvferry-pd）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kvferry-decision
+  namespace: kvferry  # 匹配 base 清单载入时的命名空间，由 kustomize namespace 变换统一改写为 kvferry-pd
+spec:
+  template:
+    spec:
+      containers:
+        - name: kvferry-decision
+          args:
+            - "-listen"
+            - ":9200"
+            - "-nodes"
+            - "$(KVFERRY_CLUSTER_NODES)"
+            - "-sink-addr"
+            - "$(KVFERRY_CLUSTER_SINK_ADDR)"
+            - "-admin-listen"
+            - ":9201"
+          volumeMounts:
+            - name: cost-tables
+              mountPath: /var/lib/kvferry/tables
+              readOnly: true
+      volumes:
+        - name: cost-tables
+          hostPath:
+            path: /var/lib/kvferry/tables
+            type: DirectoryOrCreate

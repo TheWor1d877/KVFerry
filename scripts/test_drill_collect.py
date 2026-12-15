@@ -1,10 +1,10 @@
-"""演练记录采集与交叉对账的单测（D209、D201、M6）。
+"""演练记录采集与交叉对账的单测（D209、D201）。
 
 覆盖点：两路事件按 ts_ms 升序转写成事件行（D201）、events 元素网关记原文与
 决策记文件名行号两形态（D201）、KVFERRY_DRILL_RECORD_PATH 未设置退出码 2
 （D209）、采集后幂等重放与事件表无改动（D201、R124）、负载读数与事件数交叉
-对账三量一致判过、读数等式破与源事件差额判不过并列三量与差额（M6，R126）、
-容忍阈值可配、count_hit_fail 命中限 ok 为真（M3 等式断言同一写点）。
+对账三量一致判过、读数等式破与源事件差额判不过并列三量与差额（R126）、
+容忍阈值可配、count_hit_fail 命中限 ok 为真（等式断言同一写点）。
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ def test_transcribe_same_ts_keeps_gateway_first():
     assert rows[1]["events"][0]["source"] == "fallback-events.jsonl"
 
 
-# ---- 等式断言计数唯一写点（M3 同一算法、M6 交叉对账共用）----
+# ---- 等式断言计数唯一写点（等式断言与交叉对账共用同一算法）----
 
 
 def test_count_hit_fail_limits_hits_to_ok_rows():
@@ -110,7 +110,7 @@ def test_count_hit_fail_limits_hits_to_ok_rows():
     assert collect.count_hit_fail(hits) == {"hit": 1, "fail": 2, "bypassed": 1}
 
 
-# ---- 追加写与交叉对账（D209、R124、M6）----
+# ---- 追加写与交叉对账（D209、R124）----
 
 
 def test_reconcile_roundtrip_passes(tmp_path):
@@ -280,7 +280,7 @@ def test_reconcile_tolerance_absorbs_small_diff(tmp_path):
     assert report["ok"] is False
 
 
-# ---- 入口行为：未设置记录路径退出码 2（D209）、容忍阈值 env 可配（M6）----
+# ---- 入口行为：未设置记录路径退出码 2（D209）、容忍阈值 env 可配 ----
 
 
 def test_missing_record_path_exits_2(tmp_path):
@@ -315,7 +315,7 @@ def test_collect_appends_transcribed_rows(tmp_path, monkeypatch):
         "KVFERRY_DRILL_DECISION_EVENT_FILES", str(tmp_path / "none.jsonl")
     )
     monkeypatch.setattr(
-        collect, "fetch_gateway_events", lambda addr: list(GATEWAY_EVENTS)
+        collect, "fetch_gateway_events", lambda addr, token: list(GATEWAY_EVENTS)
     )
     monkeypatch.setattr(
         collect, "read_decision_events", lambda ns, files: list(DECISION_EVENTS)
@@ -343,7 +343,7 @@ def test_main_verify_cross_check_exit_codes(tmp_path, monkeypatch):
         "KVFERRY_DRILL_DECISION_EVENT_FILES", str(tmp_path / "none.jsonl")
     )
     monkeypatch.setattr(
-        collect, "fetch_gateway_events", lambda addr: list(GATEWAY_EVENTS)
+        collect, "fetch_gateway_events", lambda addr, token: list(GATEWAY_EVENTS)
     )
     monkeypatch.setattr(
         collect, "read_decision_events", lambda ns, files: list(DECISION_EVENTS)

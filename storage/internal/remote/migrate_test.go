@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/storage/internal/blocktest"
 	"github.com/TheWor1d877/KVFerry/storage/internal/remote"
 	"github.com/TheWor1d877/KVFerry/storage/internal/segment"
 	"github.com/TheWor1d877/KVFerry/storage/internal/telemetry"
@@ -18,7 +19,7 @@ import (
 func migrateCandidates(prev, next *remote.Ring, local string, rf, want int) []string {
 	var out []string
 	for i := 0; i < 20000 && len(out) < want; i++ {
-		hash := fmt.Sprintf("migrate-%d", i)
+		hash := blocktest.Key(fmt.Sprintf("migrate-%d", i))
 		if prev.Pick(hash) != local {
 			continue
 		}
@@ -69,7 +70,7 @@ func TestMigrateMovesOldOwnedBlocks(t *testing.T) {
 	// 旧环归属其他节点的块不迁移：即使落在本地也保留。
 	control := ""
 	for i := 0; i < 20000 && control == ""; i++ {
-		hash := fmt.Sprintf("control-%d", i)
+		hash := blocktest.Key(fmt.Sprintf("control-%d", i))
 		if prev.Pick(hash) == "mig-2" {
 			control = hash
 		}
@@ -130,7 +131,7 @@ func TestMigrateSkipsWhenLocalNotInPrevRing(t *testing.T) {
 	n1 := startTestNode(t, migrateLocal, nodeSpec, 64*4096, nil)
 	prev := remote.NewRing([]string{"mig-2", "mig-3"}, nil)
 	next := remote.NewRing([]string{"mig-1", "mig-2", "mig-3"}, nil)
-	hashes := []string{"keep-1", "keep-2"}
+	hashes := []string{blocktest.Key("keep-1"), blocktest.Key("keep-2")}
 	migrateSeed(t, n1, hashes)
 	stats := remote.Migrate(context.Background(), remote.MigrateOptions{
 		NodeID:   migrateLocal,

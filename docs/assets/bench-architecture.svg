@@ -65,7 +65,7 @@
     <text x="656" y="156" class="t">网关</text>
     <text x="656" y="176" class="s">复用正式项目 · 不改代码</text>
     <text x="656" y="202" class="b">透传 session_id · 策略</text>
-    <text x="656" y="226" class="b">sticky 路由</text>
+    <text x="656" y="226" class="b">确定性路由</text>
     <text x="656" y="250" class="b">探针摘除 · 改路</text>
   </g>
 
@@ -164,7 +164,7 @@
   </g>
   <text x="314" y="203" class="lab" fill="#334155" text-anchor="middle">轨迹文件</text>
   <text x="599" y="203" class="lab" fill="#334155" text-anchor="middle">回放请求 · 会话头</text>
-  <text x="869" y="203" class="lab" fill="#334155" text-anchor="middle">sticky 路由</text>
+  <text x="869" y="203" class="lab" fill="#334155" text-anchor="middle">确定性路由</text>
 
   <!-- 数据流箭头 -->
   <g fill="none" stroke="#0D9488" stroke-width="1.1" stroke-linejoin="round" stroke-linecap="round">

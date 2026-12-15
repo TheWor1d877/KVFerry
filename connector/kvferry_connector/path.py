@@ -1,7 +1,7 @@
 """数据通道路径选择（D60）。
 
 tcp 复用既有连接与帧实现；rdma 走 verbs 的 RDMA READ，装配期按注入的探测
-判定放行：本机无 IB 网卡时系统探测失败按装配失败拒绝，不静默退化成 TCP
+判定放行：系统探测失败按装配失败拒绝，不静默退化成 TCP
 （D121）。切换开关不改变指令与完成事件的字段（D56），TCP 行为也不受影响。
 """
 
@@ -47,11 +47,11 @@ class RdmaTransport:
         return "rdma"
 
     def send(self, *_args: object, **_kwargs: object) -> None:
-        """空实现，固定抛 RdmaUnavailable。"""
+        """运行期防线：固定抛 RdmaUnavailable，阻止把 rdma 当 TCP 收发口用。"""
         raise RdmaUnavailable("rdma transport not implemented: send")
 
     def recv(self, *_args: object, **_kwargs: object) -> None:
-        """空实现，固定抛 RdmaUnavailable。"""
+        """运行期防线：固定抛 RdmaUnavailable，阻止把 rdma 当 TCP 收发口用。"""
         raise RdmaUnavailable("rdma transport not implemented: recv")
 
 

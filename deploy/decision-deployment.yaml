@@ -12,6 +12,13 @@ metadata:
     app: kvferry-decision
 spec:
   replicas: 1
+  # 单副本滚动发布（D317、R173）：新副本先拉起并就绪后再终止旧副本，不用 Recreate；
+  # 就绪判据不依赖存储节点重连，避免存储长连接钉在旧副本时发布卡住。单副本不设 PDB。
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: kvferry-decision
@@ -23,7 +30,7 @@ spec:
       containers:
         - name: kvferry-decision
           # 版本标签与仓库 git tag 逐字一致（CLAUDE.md 版本规范）。
-          image: ghcr.io/thewor1d877/kvferry/kvferry-decision:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-decision:v0.7.1
           imagePullPolicy: IfNotPresent
           args:
             - "-listen"
@@ -37,6 +44,10 @@ spec:
             # 存储管理端点不在此列。
             - "-sink-addr"
             - "$(KVFERRY_CLUSTER_SINK_ADDR)"
+            # 管理端点（D203、D315、D317）：/healthz 与 /admin/* 由此监听暴露，
+            # readinessProbe 轮询 /healthz；overlay 与 PD patch 整体替换 args 时保留本参数。
+            - "-admin-listen"
+            - ":9201"
           env:
             # 登记节点名单与下沉地址（D49、D76）：值取集群段 nodes ConfigMap，
             # args 的 $(VAR) 展开引用本 env。
@@ -50,6 +61,23 @@ spec:
                 configMapKeyRef:
                   name: kvferry-cluster-nodes
                   key: KVFERRY_CLUSTER_SINK_ADDR
+            # RPC、管理端与存储调用 token（D315、D316）：分别供 gRPC
+            # 拦截器、/admin/* 与 sink 调用使用，只从 Secret 注入。
+            - name: KVFERRY_DECISION_RPC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-rpc
+                  key: rpc-token
+            - name: KVFERRY_DECISION_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-rpc
+                  key: admin-token
+            - name: KVFERRY_DECISION_STORAGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-storage-auth
+                  key: token
           envFrom:
             # 决策段键值（D49、D122、D208）：记录与事件路径、表库根、形态五键、
             # 期限与升温口径整段注入。
@@ -58,6 +86,15 @@ spec:
           ports:
             - containerPort: 9200
               name: grpc
+            - containerPort: 9201
+              name: admin
+          # 就绪探针指向管理端点 /healthz（D87、D203、D317）：判据为进程装配与
+          # gRPC 监听完成，不依赖重建窗口关闭与存储节点重连；探针通过才进入 Ready，
+          # 单副本 RollingUpdate 等新副本 Ready 后再终止旧副本。
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9201
           resources:
             requests:
               memory: "128Mi"

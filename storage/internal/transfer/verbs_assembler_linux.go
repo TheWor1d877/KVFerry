@@ -3,13 +3,10 @@
 package transfer
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/TheWor1d877/KVFerry/storage/internal/cache"
@@ -168,7 +165,6 @@ func (s *VerbsStaging) open(stagingBytes int64) error {
 		if err := api.QPToInit(qp, qpInitParams{PortNum: s.cfg.PortNum}); err != nil {
 			return fmt.Errorf("qp %d to INIT: %w", i, err)
 		}
-		s.qpPSNs = append(s.qpPSNs, stagingPSNBase+uint32(i))
 	}
 	region, err := api.RegMR(s.res.pd, stagingBytes, true)
 	if err != nil {
@@ -188,7 +184,6 @@ type VerbsStaging struct {
 	res    verbsResources
 	gid    [16]byte
 	region mrReg
-	qpPSNs []uint32
 	log    *telemetry.Logger
 
 	mu      sync.Mutex
@@ -264,11 +259,26 @@ func (s *VerbsStaging) ReleaseAfter(region cache.Region, grace time.Duration) {
 	}()
 }
 
-// ServeExchange 执行被动方地址交换（D184、D185）：逐帧收对端参数迁 RTR、回己方
-// 参数；帧内 rkey 与 addr 置零占位，块级寻址用查询应答值（D184）。双方 QP 数
-// 一致时帧序列逐帧对齐，发起方发完全部帧后交换结束。
+// ServeExchange 执行被动方地址交换（D184、D185）：每条交换连接独立建立并持有
+// 自己的 QP 组，读前导校验 QP 数后逐帧收对端参数迁 RTR、回己方参数；帧内 rkey
+// 与 addr 置零占位，块级寻址用查询应答值（D184）。交换连接即该组会话，连接断开
+// 后回收本组 QP；MR 为 PD 级资源，由所有连接共享。
 func (s *VerbsStaging) ServeExchange(conn net.Conn) error {
-	for i, qp := range s.res.qps {
+	peerQPCount, err := readExchangePreamble(conn)
+	if err != nil {
+		return err
+	}
+	if peerQPCount != s.cfg.QPCount {
+		return fmt.Errorf("exchange qp count %d mismatches local %d", peerQPCount, s.cfg.QPCount)
+	}
+	qps, psns, err := s.newConnectionQPs()
+	if err != nil {
+		return err
+	}
+	defer s.destroyQPs(qps)
+	for i := range qps {
+		qp := qps[i]
+		psn := psns[i]
 		peer, err := readQPParamsFrame(conn)
 		if err != nil {
 			return err
@@ -277,9 +287,9 @@ func (s *VerbsStaging) ServeExchange(conn net.Conn) error {
 			DestQPN:         peer.QPN,
 			DGID:            peer.GID,
 			SGIDIndex:       uint8(s.cfg.GIDIndex),
-			RQPSN:           s.qpPSNs[i],
+			RQPSN:           psn,
 			PortNum:         s.cfg.PortNum,
-			PathMTU:         ibvPathMTU2048,
+			PathMTU:         effectivePathMTU(ibvPathMTU1024, peer.PathMTU),
 			MaxDestRDAtomic: rtrMaxDestRDAtomic,
 			MinRNRTimer:     rtrMinRNRTimer,
 		}
@@ -291,13 +301,50 @@ func (s *VerbsStaging) ServeExchange(conn net.Conn) error {
 			GIDIndex: uint32(s.cfg.GIDIndex),
 			GID:      s.gid,
 			QPN:      s.api.QPNum(qp),
-			PSN:      s.qpPSNs[i],
+			PSN:      psn,
+			PathMTU:  ibvPathMTU1024,
 		}
 		if err := writeQPParamsFrame(conn, mine); err != nil {
 			return err
 		}
 	}
-	return nil
+	// 交换连接持有到发起方关闭：本组 QP 在其存活期间供 RDMA READ 使用，断开后
+	// 由 defer 回收，避免与其它 connector 的连接互相重置。
+	_ = conn.SetReadDeadline(time.Time{})
+	buf := make([]byte, 1)
+	for {
+		if _, err := conn.Read(buf); err != nil {
+			return nil
+		}
+	}
+}
+
+// newConnectionQPs 为一条交换连接建立独立 QP 组并迁 INIT（D185）；失败回收已建
+// QP，PSN 从基值逐 QP 递增。
+func (s *VerbsStaging) newConnectionQPs() ([]uintptr, []uint32, error) {
+	qps := make([]uintptr, 0, s.cfg.QPCount)
+	psns := make([]uint32, 0, s.cfg.QPCount)
+	for i := 0; i < s.cfg.QPCount; i++ {
+		qp, err := s.api.CreateQP(s.res.pd, s.res.cq, 1, 1)
+		if err != nil {
+			s.destroyQPs(qps)
+			return nil, nil, fmt.Errorf("create connection qp %d: %w", i, err)
+		}
+		qps = append(qps, qp)
+		if err := s.api.QPToInit(qp, qpInitParams{PortNum: s.cfg.PortNum}); err != nil {
+			s.destroyQPs(qps)
+			return nil, nil, fmt.Errorf("connection qp %d to INIT: %w", i, err)
+		}
+		psns = append(psns, stagingPSNBase+uint32(i))
+	}
+	return qps, psns, nil
+}
+
+// destroyQPs 回收一条连接持有的 QP 组（D185）。
+func (s *VerbsStaging) destroyQPs(qps []uintptr) {
+	for _, qp := range qps {
+		_ = s.api.DestroyQP(qp)
+	}
 }
 
 // Close 关闭通道：先等待宽限释放收尾，再释放账本残留块级注册与全部 verbs
@@ -317,380 +364,6 @@ func (s *VerbsStaging) Close() error {
 		_ = s.api.DeregMR(m)
 	}
 	return s.res.teardown(s.api)
-}
-
-// verbsReader 是 RDMA READ 发起端（D185）：主动方地址交换迁 RTR 与 RTS，落点
-// 注册按缓冲区复用，CQ 轮询线程按段聚合完成事件，落点分档校验（R118）。
-type VerbsReader struct {
-	api    verbsAPI
-	cfg    VerbsConfig
-	res    verbsResources
-	gid    [16]byte
-	qpPSNs []uint32
-
-	mu     sync.Mutex
-	blocks map[uint64]*readBlock
-	sinks  []*readSink
-	closed bool
-
-	nextBlockID atomic.Uint64
-
-	done      chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
-}
-
-// readSink 是一次注册的 READ 落点（D185：落点 MR 各注册一次按缓冲区复用）。
-type readSink struct {
-	mr   mrReg
-	view []byte
-}
-
-// Addr 返回落点注册地址。
-func (k *readSink) Addr() uint64 { return k.mr.Addr }
-
-// LKey 返回本地键，post READ 时写本地 SGE。
-func (k *readSink) LKey() uint32 { return k.mr.LKey }
-
-// View 返回落点缓冲视图：READ 数据由网卡直写进注册内存，完成后经视图消费与校验。
-func (k *readSink) View() []byte { return k.view }
-
-// readBlock 是一个在飞 READ 块的聚合状态：段完成事件收齐后按落点分档校验。
-type readBlock struct {
-	mu        sync.Mutex
-	remaining int
-	sink      *readSink
-	total     int64
-	sourceCRC uint32
-	kind      DestKind
-	done      chan error
-}
-
-// report 投递块级结果，首次生效；期限摘除后的重复收尾丢弃。
-func (b *readBlock) report(err error) bool {
-	select {
-	case b.done <- err:
-		return true
-	default:
-		return false
-	}
-}
-
-// verify 按落点分档校验（R118）：主机中转档对整块现算 CRC32C 与地址交换捎带的
-// 源端 CRC 比对一次（D200）；直落显存档 CPU 不接触数据，不做整块比对。
-func (b *readBlock) verify() error {
-	if b.kind == DestGPU {
-		return nil
-	}
-	got := crc32.Checksum(b.sink.view[:b.total], crc32cTable)
-	if got != b.sourceCRC {
-		return fmt.Errorf("rdma read crc mismatch: got 0x%08x, want 0x%08x", got, b.sourceCRC)
-	}
-	return nil
-}
-
-// NewVerbsReader 建立 READ 发起端（D185）：打开设备、建保护域与完成队列、建
-// 发起端 QP 组并迁 INIT，随后起 CQ 轮询线程。资源建立失败返回包装
-// ErrRDMAUnavailable 的错误（D121）。
-func NewVerbsReader(cfg VerbsConfig, log *telemetry.Logger) (*VerbsReader, error) {
-	return newVerbsReaderWithAPI(newCgoAPI(), cfg, uverbsDevicePresent, log)
-}
-
-// newVerbsReaderWithAPI 以注入的调用面与探测函数建立发起端，测试用（R139）。
-func newVerbsReaderWithAPI(api verbsAPI, cfg VerbsConfig, probe func() bool, log *telemetry.Logger) (*VerbsReader, error) {
-	_ = log
-	cfg = cfg.withDefaults()
-	if !probe() {
-		return nil, fmt.Errorf("%w: no ib_uverbs device", ErrRDMAUnavailable)
-	}
-	r := &VerbsReader{
-		api:    api,
-		cfg:    cfg,
-		blocks: make(map[uint64]*readBlock),
-		done:   make(chan struct{}),
-	}
-	name := cfg.DeviceName
-	if name == "" {
-		var err error
-		if _, err = api.DeviceCount(); err != nil {
-			_ = r.res.teardown(api)
-			return nil, fmt.Errorf("count verbs devices: %w", err)
-		}
-		if name, err = api.DeviceName(0); err != nil {
-			_ = r.res.teardown(api)
-			return nil, fmt.Errorf("query verbs device name: %w", err)
-		}
-	}
-	dev, err := api.OpenDevice(name)
-	if err != nil {
-		_ = r.res.teardown(api)
-		return nil, fmt.Errorf("open device %s: %w", name, err)
-	}
-	r.res.dev = dev
-	gidIndex := cfg.GIDIndex
-	if gidIndex == 0 {
-		// GIDIndex 缺省自动选择，与标定探针缺省口径一致（D237）。
-		gidIndex, err = pickGIDIndex(api, r.res.dev, cfg.PortNum)
-		if err != nil {
-			_ = r.res.teardown(api)
-			return nil, fmt.Errorf("pick gid index: %w", err)
-		}
-		r.cfg.GIDIndex = gidIndex
-	}
-	gid, err := api.QueryGID(r.res.dev, cfg.PortNum, gidIndex)
-	if err != nil {
-		_ = r.res.teardown(api)
-		return nil, fmt.Errorf("query gid: %w", err)
-	}
-	r.gid = gid
-	pd, err := api.AllocPD(r.res.dev)
-	if err != nil {
-		_ = r.res.teardown(api)
-		return nil, fmt.Errorf("alloc pd: %w", err)
-	}
-	r.res.pd = pd
-	ch, err := api.CreateCompChannel(r.res.dev)
-	if err != nil {
-		_ = r.res.teardown(api)
-		return nil, fmt.Errorf("create comp channel: %w", err)
-	}
-	r.res.ch = ch
-	cq, err := api.CreateCQ(r.res.dev, r.res.ch, cfg.CQDepth)
-	if err != nil {
-		_ = r.res.teardown(api)
-		return nil, fmt.Errorf("create cq: %w", err)
-	}
-	r.res.cq = cq
-	for i := 0; i < cfg.QPCount; i++ {
-		qp, err := api.CreateQP(r.res.pd, r.res.cq, 64, 1)
-		if err != nil {
-			_ = r.res.teardown(api)
-			return nil, fmt.Errorf("create qp %d: %w", i, err)
-		}
-		r.res.qps = append(r.res.qps, qp)
-		// INIT 访问标志由实现统一置 LOCAL_WRITE 与 REMOTE_READ（D239）。
-		if err := api.QPToInit(qp, qpInitParams{PortNum: cfg.PortNum}); err != nil {
-			_ = r.res.teardown(api)
-			return nil, fmt.Errorf("qp %d to INIT: %w", i, err)
-		}
-		// 起始 PSN 与被动端同基值逐 QP 递增：RC 的请求与响应共用同一 PSN 序列，
-		// 被动方响应流从其 rq_psn（发起方帧内 PSN）派生，两侧对称才能对齐。
-		r.qpPSNs = append(r.qpPSNs, stagingPSNBase+uint32(i))
-	}
-	r.wg.Add(1)
-	go r.pollLoop()
-	return r, nil
-}
-
-// Exchange 执行发起方地址交换（D184、D185）：逐帧发己方参数（rkey 与 addr 置零
-// 占位）、收对端参数迁 RTR，再迁 RTS（本地重传参数）；任一步迁移失败整组装配
-// 失败（D185）。
-func (r *VerbsReader) Exchange(conn net.Conn) error {
-	for i, qp := range r.res.qps {
-		mine := qpParams{
-			GIDIndex: uint32(r.cfg.GIDIndex),
-			GID:      r.gid,
-			QPN:      r.api.QPNum(qp),
-			PSN:      r.qpPSNs[i],
-		}
-		if err := writeQPParamsFrame(conn, mine); err != nil {
-			return err
-		}
-		peer, err := readQPParamsFrame(conn)
-		if err != nil {
-			return err
-		}
-		rtr := qpRTRParams{
-			DestQPN:         peer.QPN,
-			DGID:            peer.GID,
-			SGIDIndex:       uint8(r.cfg.GIDIndex),
-			RQPSN:           peer.PSN,
-			PortNum:         r.cfg.PortNum,
-			PathMTU:         ibvPathMTU2048,
-			MaxDestRDAtomic: rtrMaxDestRDAtomic,
-			MinRNRTimer:     rtrMinRNRTimer,
-		}
-		if err := r.api.QPToRTR(qp, rtr); err != nil {
-			return fmt.Errorf("qp %d to RTR: %w", i, err)
-		}
-		rts := qpRTSParams{
-			SQPSN:       r.qpPSNs[i],
-			Timeout:     rtsTimeoutExp,
-			RetryCnt:    rtsRetryCnt,
-			RNRRetryCnt: rtsRNRRetryCnt,
-			MaxRDAtomic: rtsMaxRDAtomic,
-		}
-		if err := r.api.QPToRTS(qp, rts); err != nil {
-			return fmt.Errorf("qp %d to RTS: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// RegisterSink 注册 READ 落点（D185：落点 MR 注册后按缓冲区复用，传输路径不再
-// 注册）。落点大小按一次可能的最大整块取，后续 Read 复用同一落点。
-func (r *VerbsReader) RegisterSink(size int64) (*readSink, error) {
-	m, err := r.api.RegMR(r.res.pd, size, false)
-	if err != nil {
-		return nil, fmt.Errorf("register read sink: %w", err)
-	}
-	k := &readSink{mr: m, view: r.api.MRView(m, int(size))}
-	r.mu.Lock()
-	r.sinks = append(r.sinks, k)
-	r.mu.Unlock()
-	return k, nil
-}
-
-// Read 发起一次 RDMA READ（D185）：按段拆分逐段 post，等待全部段完成事件聚合；
-// 主机中转档整块现算 CRC32C 与源端 CRC 比对一次，直落显存档不做整块比对
-// （R118）。post 失败按段失败、整块失败（D185）；期限到期按整块失败返回，
-// 语义与 TCP 口径一致（D185）。
-func (r *VerbsReader) Read(ctx context.Context, sink *readSink, remoteAddr uint64, rkey uint32, total int64, sourceCRC uint32, kind DestKind) error {
-	if sink == nil || total <= 0 || total > int64(len(sink.view)) {
-		return errors.New("rdma read sink or length invalid")
-	}
-	segs := readSegments(total, r.cfg.QPCount, r.cfg.StripeThreshold, r.cfg.MaxWRPayload)
-	id := r.nextBlockID.Add(1)
-	blk := &readBlock{
-		remaining: len(segs),
-		sink:      sink,
-		total:     total,
-		sourceCRC: sourceCRC,
-		kind:      kind,
-		done:      make(chan error, 1),
-	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return errors.New("verbs reader closed")
-	}
-	r.blocks[id] = blk
-	r.mu.Unlock()
-
-	if err := r.postSegments(id, sink, remoteAddr, rkey, segs); err != nil {
-		// post 失败按段失败、整块失败（D185），已 post 段的完成事件随摘除丢弃。
-		r.mu.Lock()
-		delete(r.blocks, id)
-		r.mu.Unlock()
-		return err
-	}
-	select {
-	case err := <-blk.done:
-		return err
-	case <-ctx.Done():
-		// 期限摘除后，迟到段完成事件在 dispatch 里按未知块丢弃。
-		r.mu.Lock()
-		delete(r.blocks, id)
-		r.mu.Unlock()
-		return fmt.Errorf("rdma read deadline exceeded: %w", ctx.Err())
-	case <-r.done:
-		r.mu.Lock()
-		delete(r.blocks, id)
-		r.mu.Unlock()
-		return errors.New("verbs reader closed")
-	}
-}
-
-// postSegments 把段序列逐段 post 到 QP 组：段按 QP 数轮转，段 i 落在落点缓冲
-// 偏移 off 起始的区间（D185）。
-func (r *VerbsReader) postSegments(id uint64, sink *readSink, remoteAddr uint64, rkey uint32, segs []int64) error {
-	var off int64
-	for i, n := range segs {
-		qp := r.res.qps[i%len(r.res.qps)]
-		wrID := id<<32 | uint64(i)
-		err := r.api.PostRead(qp, wrID, sink.mr.Addr+uint64(off), sink.mr.LKey,
-			uint32(n), remoteAddr+uint64(off), rkey)
-		if err != nil {
-			return fmt.Errorf("post read segment %d: %w", i, err)
-		}
-		off += n
-	}
-	return nil
-}
-
-// pollLoop 是 CQ 轮询线程（D185）：按 rdma_cq_poll_batch 口径批量取完成事件，
-// 逐条分发给在飞块聚合；轮询错误时全部在飞块按失败上报。
-func (r *VerbsReader) pollLoop() {
-	defer r.wg.Done()
-	for {
-		select {
-		case <-r.done:
-			return
-		default:
-		}
-		wcs, err := r.api.PollCQ(r.res.cq, r.cfg.PollBatch)
-		if err != nil {
-			r.failAll(fmt.Errorf("poll cq: %w", err))
-			time.Sleep(time.Millisecond)
-			continue
-		}
-		for _, wc := range wcs {
-			r.dispatch(wc)
-		}
-		if len(wcs) == 0 {
-			time.Sleep(200 * time.Microsecond)
-		}
-	}
-}
-
-// dispatch 处理一条完成事件：WrID 高 32 位是块号、低 32 位是段号；状态错误按
-// 段失败、整块失败（D185），段收齐后按落点分档校验（R118）。
-func (r *VerbsReader) dispatch(wc wcEntry) {
-	id := wc.WrID >> 32
-	r.mu.Lock()
-	blk, ok := r.blocks[id]
-	r.mu.Unlock()
-	if !ok {
-		return
-	}
-	var err error
-	if wc.Status != wcSuccess {
-		err = fmt.Errorf("rdma read segment %d failed with status %d", uint32(wc.WrID), wc.Status)
-	} else {
-		blk.mu.Lock()
-		blk.remaining--
-		done := blk.remaining <= 0
-		blk.mu.Unlock()
-		if !done {
-			return
-		}
-		err = blk.verify()
-	}
-	if !blk.report(err) {
-		return
-	}
-	r.mu.Lock()
-	delete(r.blocks, id)
-	r.mu.Unlock()
-}
-
-// failAll 把全部在飞块按失败收尾，CQ 轮询不可恢复时兜底（D185）。
-func (r *VerbsReader) failAll(cause error) {
-	r.mu.Lock()
-	blocks := r.blocks
-	r.blocks = make(map[uint64]*readBlock)
-	r.mu.Unlock()
-	for _, blk := range blocks {
-		blk.report(fmt.Errorf("rdma read aborted: %w", cause))
-	}
-}
-
-// Close 关闭发起端：停轮询线程、释放落点注册与全部 verbs 资源，可重复调用。
-func (r *VerbsReader) Close() error {
-	r.closeOnce.Do(func() {
-		r.mu.Lock()
-		r.closed = true
-		sinks := r.sinks
-		r.sinks = nil
-		r.mu.Unlock()
-		close(r.done)
-		r.wg.Wait()
-		for _, k := range sinks {
-			_ = r.api.DeregMR(k.mr)
-		}
-		_ = r.res.teardown(r.api)
-	})
-	return nil
 }
 
 // pickGIDIndex 自动选择 gid index：取 gid 表首个 IPv4 mapped 项（前缀

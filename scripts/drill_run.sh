@@ -8,8 +8,8 @@
 # 本节点内经转发与本节点内探测流量；--heartbeat 变体在目标节点 OUTPUT 链丢弃
 # 存储 Pod 出向到决策服务 :9200 的心跳流量；--all 同断。演练规则带 kvferry-drill
 # 注释，resume-data-plane 遍历全部集群节点按注释清除演练规则。
-# restart-loop 按次数反复重启目标节点上指定组件的 Pod 并等待重新 Ready（M9
-# 生命周期彩排），每次间隔与 Ready 超时可经 env 调整。退出码：0 成功，1 目标
+# restart-loop 按次数反复重启目标节点上指定组件的 Pod 并等待重新 Ready
+# （生命周期彩排），每次间隔与 Ready 超时可经 env 调整。退出码：0 成功，1 目标
 # 节点不存在或动作失败或 Pod 未回 Ready，2 参数非法（含
 # KVFERRY_DRILL_RECORD_PATH 未读取到）。
 #
@@ -28,7 +28,7 @@ NAMESPACE="kvferry"
 DRILL_COMMENT="kvferry-drill"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# restart-loop 参数（M9）：每次重启间隔、组件回 Ready 超时与就绪轮询间隔，
+# restart-loop 参数：每次重启间隔、组件回 Ready 超时与就绪轮询间隔，
 # env 可调，间隔也可作 restart-loop 第 4 个位置参数显式传入。
 RESTART_INTERVAL_S="${KVFERRY_DRILL_RESTART_INTERVAL_S:-5}"
 RESTART_READY_TIMEOUT_S="${KVFERRY_DRILL_RESTART_READY_TIMEOUT_S:-150}"
@@ -69,7 +69,7 @@ check_node() { # check_node <节点名>
   fi
 }
 
-# STORAGE_APP_SELECTOR 两个存储工作负载的 app 标签集合选择器（M5）：数据面
+# STORAGE_APP_SELECTOR 两个存储工作负载的 app 标签集合选择器：数据面
 # 演练要覆盖本地与远端两种角色的存储 Pod。
 STORAGE_APP_SELECTOR='app in (kvferry-storage-local,kvferry-storage-remote)'
 
@@ -121,7 +121,7 @@ replica_app_label() {
   fi
 }
 
-# storage_app_label 存储组件 app 标签按节点角色取（M5）：节点标签
+# storage_app_label 存储组件 app 标签按节点角色取：节点标签
 # kvferry.io/storage=remote 取 kvferry-storage-remote，其余取
 # kvferry-storage-local。
 storage_app_label() { # storage_app_label <节点名>
@@ -135,7 +135,7 @@ storage_app_label() { # storage_app_label <节点名>
   fi
 }
 
-# component_app_label 组件短名映射 Pod app 标签（M9 restart-loop）：storage、
+# component_app_label 组件短名映射 Pod app 标签（restart-loop 子命令）：storage、
 # replica、decision 三个短名，其余值判参数非法；replica 随部署形态取，
 # storage 随目标节点角色取。
 component_app_label() { # component_app_label <组件短名> <节点名>
@@ -163,7 +163,7 @@ wait_component_ready() { # wait_component_ready <app 标签> <超时秒>
   return 1
 }
 
-# restart_loop 按次数反复重启目标节点上指定组件的 Pod（M9 生命周期彩排）：
+# restart_loop 按次数反复重启目标节点上指定组件的 Pod（生命周期彩排）：
 # 每轮 delete_pods_on_node 后等待 Pod 重新 Ready，就绪后按配置间隔进入下一
 # 轮；任一轮未在超时内回 Ready 以退出码 1 结束。每轮向演练记录追加动作行。
 restart_loop() { # restart_loop <节点名> <组件短名> <次数> [间隔秒]
@@ -316,7 +316,7 @@ main() {
   esac
 }
 
-# 跑后兜底清理（M8）：仅异常退出（rc 非 0）时兜底清除演练规则；正常退出
+# 跑后兜底清理：仅异常退出（rc 非 0）时兜底清除演练规则；正常退出
 # （cut 成功 rc=0）必须保留规则——drill_bench 的 cut 与 resume 是两次独立
 # 调用进程，规则要活到后续 resume-data-plane 才清理，正常退出就清会让
 # cut-data-plane 的故障注入从未生效。DRILL_RULES_NODE 记插过规则的节点集

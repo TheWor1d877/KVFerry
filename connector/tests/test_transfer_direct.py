@@ -142,12 +142,41 @@ def test_direct_register_records_segment_path(tmp_path):
     pool = DeviceBufferPool(BLOCK_BYTES, BLOCK_BYTES)
     channel = _make_channel(pool, _FakeReceipt())
     engine = _make_engine({"h1": _entry("h1", str(seg), crc32c(data))}, channel)
+    seen = {}
+
+    def on_done(_event):
+        seen["direct"] = engine._direct_segments.get("h1")
+        seen["offsets"] = "h1" in engine._offsets
+
+    engine._on_request_done = on_done
     engine.register(_binding("r1", ("h1",)))
-    account = engine._direct_segments["h1"]
+    account = seen["direct"]
+    assert account is not None
     assert account.segment_path == str(seg)
     assert account.source_crc == crc32c(data)
     assert account.segment_offset == 0
-    assert "h1" not in engine._offsets
+    assert seen["offsets"] is False
+    assert engine._direct_segments == {}
+    engine.close()
+    pool.close()
+
+
+def test_request_keys_released_after_done(tmp_path):
+    """请求终态释放按块登记的映射（D323）：按块表不随请求数增长。"""
+    data = b"a" * BLOCK_BYTES
+    seg = _write_segment(tmp_path, "seg-keys.bin", data)
+    pool = DeviceBufferPool(BLOCK_BYTES, BLOCK_BYTES)
+    channel = _make_channel(pool, _FakeReceipt())
+    engine = _make_engine({"h1": _entry("h1", str(seg), crc32c(data))}, channel)
+    engine.register(_binding("r1", ("h1",)))
+    assert engine._shard_bases == {}
+    assert engine._base_to_shard == {}
+    assert engine._logical_shards == {}
+    assert engine._block_requests == {}
+    assert engine._request_keys == {}
+    assert engine._hash_refs == {}
+    assert engine._shard_refs == {}
+    assert engine._base_refs == {}
     engine.close()
     pool.close()
 
@@ -346,9 +375,16 @@ def test_frame_path_uses_segment_offset_ledger(tmp_path):
     pool = DeviceBufferPool(BLOCK_BYTES, BLOCK_BYTES)
     channel = _make_channel(pool, _FakeReceipt())
     engine = _make_engine({"h1": _entry("h1", None, None)}, channel)
+    seen = {}
+
+    def on_done(_event):
+        seen["offsets"] = "h1" in engine._offsets
+        seen["direct"] = "h1" in engine._direct_segments
+
+    engine._on_request_done = on_done
     engine.register(_binding("r1", ("h1",)))
-    assert "h1" in engine._offsets
-    assert "h1" not in engine._direct_segments
+    assert seen["offsets"] is True
+    assert seen["direct"] is False
     engine.close()
     pool.close()
 
@@ -360,9 +396,16 @@ def test_missing_source_crc_falls_back_to_frame(tmp_path):
     pool = DeviceBufferPool(BLOCK_BYTES, BLOCK_BYTES)
     channel = _make_channel(pool, _FakeReceipt())
     engine = _make_engine({"h1": _entry("h1", str(seg), None)}, channel)
+    seen = {}
+
+    def on_done(_event):
+        seen["offsets"] = "h1" in engine._offsets
+        seen["direct"] = "h1" in engine._direct_segments
+
+    engine._on_request_done = on_done
     engine.register(_binding("r1", ("h1",)))
-    assert "h1" in engine._offsets
-    assert "h1" not in engine._direct_segments
+    assert seen["offsets"] is True
+    assert seen["direct"] is False
     engine.close()
     pool.close()
 
@@ -400,7 +443,13 @@ def test_lookup_result_with_segment_path_registers_direct(tmp_path):
     pool = DeviceBufferPool(BLOCK_BYTES, BLOCK_BYTES)
     receipt = _FakeReceipt()
     channel = _make_channel(pool, receipt)
-    done_events: list = []
+    seen = {}
+
+    def on_done(_event):
+        seen["h1"] = engine._direct_segments.get("h1")
+        seen["offsets"] = "h2" in engine._offsets
+        seen["h2_direct"] = "h2" in engine._direct_segments
+
     engine = _make_engine(
         {
             "h1": LookupResult(
@@ -419,14 +468,14 @@ def test_lookup_result_with_segment_path_registers_direct(tmp_path):
             ),
         },
         channel,
-        on_request_done=done_events.append,
+        on_request_done=on_done,
     )
     engine.register(_binding("r1", ("h1", "h2")))
-    assert engine._direct_segments["h1"].segment_path == str(seg)
-    assert engine._direct_segments["h1"].source_crc == crc32c(data)
+    assert seen["h1"].segment_path == str(seg)
+    assert seen["h1"].source_crc == crc32c(data)
     assert engine.state("r1", "h1") == "done"
     assert receipt.completes == [("r1", ["h1"], "ok")]
-    assert "h2" in engine._offsets
-    assert "h2" not in engine._direct_segments
+    assert seen["offsets"] is True
+    assert seen["h2_direct"] is False
     engine.close()
     pool.close()

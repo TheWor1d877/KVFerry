@@ -239,7 +239,10 @@ def _build_llm(extra_config: dict):
             "kv_connector_module_path": "kvferry_connector.upstream",
             "kv_role": "kv_consumer",
             "kv_load_failure_policy": "recompute",
-            "kv_connector_extra_config": extra_config,
+            "kv_connector_extra_config": {
+                "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+                **extra_config,
+            },
         },
     )
 

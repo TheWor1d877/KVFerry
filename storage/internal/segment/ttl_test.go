@@ -35,7 +35,7 @@ func openTTLStore(t *testing.T, dir string, clock *fakeClock, ttl time.Duration)
 
 func putBlock(t *testing.T, s *Store, hash string) {
 	t.Helper()
-	if _, _, err := s.Put(hash, make([]byte, testSpec().BlockBytes)); err != nil {
+	if _, _, err := s.Put(testKeyStr(hash), make([]byte, testSpec().BlockBytes)); err != nil {
 		t.Fatalf("put %s: %v", hash, err)
 	}
 }
@@ -51,14 +51,14 @@ func TestSweepExpiredReleasesOnlyExpired(t *testing.T) {
 	clock.Advance(5 * time.Second)
 
 	released := s.SweepExpired(clock.Now())
-	if len(released) != 2 || released[0] != "aa01" || released[1] != "aa02" {
-		t.Fatalf("released = %v, want [aa01 aa02]", released)
+	if len(released) != 2 || !containsKey(released, testKeyStr("aa01")) || !containsKey(released, testKeyStr("aa02")) {
+		t.Fatalf("released = %v, want aa01 and aa02", released)
 	}
-	blocks, err := s.ListByPrefix("", "", 0)
+	blocks, err := s.ListByPrefix("", nil, "", "", 0)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if len(blocks) != 1 || blocks[0].BlockHash != "bb01" {
+	if len(blocks) != 1 || blocks[0].Key != testKeyStr("bb01") {
 		t.Fatalf("remaining = %+v, want only bb01", blocks)
 	}
 	snap := s.Snapshot()
@@ -78,7 +78,7 @@ func TestSweepExpiredDisabled(t *testing.T) {
 	if released := s.SweepExpired(clock.Now()); len(released) != 0 {
 		t.Fatalf("released = %v, want none with TTL disabled", released)
 	}
-	if _, _, err := s.Get("aa01"); err != nil {
+	if _, _, err := s.Get(testKeyStr("aa01")); err != nil {
 		t.Fatalf("block should remain: %v", err)
 	}
 }
@@ -97,7 +97,7 @@ func TestPutRefreshResetsTTL(t *testing.T) {
 
 	clock.Advance(5 * time.Second)
 	released := s.SweepExpired(clock.Now())
-	if len(released) != 1 || released[0] != "aa01" {
+	if len(released) != 1 || released[0] != testKeyStr("aa01") {
 		t.Fatalf("released = %v, want [aa01]", released)
 	}
 }
@@ -126,14 +126,14 @@ func TestRestartResetsTTLFromStartup(t *testing.T) {
 	if released := second.SweepExpired(clock.Now()); len(released) != 0 {
 		t.Fatalf("released = %v, want none right after restart", released)
 	}
-	blocks, err := second.ListByPrefix("", "", 0)
+	blocks, err := second.ListByPrefix("", nil, "", "", 0)
 	if err != nil || len(blocks) != 1 {
 		t.Fatalf("blocks after restart = %+v, err = %v, want aa01", blocks, err)
 	}
 
 	clock.Advance(10 * time.Second)
 	released := second.SweepExpired(clock.Now())
-	if len(released) != 1 || released[0] != "aa01" {
+	if len(released) != 1 || released[0] != testKeyStr("aa01") {
 		t.Fatalf("released = %v, want [aa01] after full TTL", released)
 	}
 }

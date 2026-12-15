@@ -1,0 +1,51 @@
+# PD 共存闸门最小栈（新集群 kvferry-pd / 新命名空间 kvferry-pd）。
+# 自成一套 kustomization：base 清单引 ../../ 下既有文件（只读引用，不修改），
+# 集群段 ConfigMap 的站点值全部落在本目录 cluster/ 下，命名空间一律 kvferry-pd。
+# 与 deploy/overlays/real 的差异：不含网关工作负载；四个鉴权 Secret 与决策
+# 管理 NetworkPolicy 随本 kustomization 一并产出（命名空间变换为 kvferry-pd）；
+# storage-files 段引本目录的 config-local/config-remote 模板（decision_endpoint
+# 指向 kvferry-pd 命名空间）与 PD 两份 connector 模板；引擎为 P
+# （MultiConnector=KVFerry+Nixl 生产者）与 D（Nixl 消费者）两个 Deployment，
+# 使用镜像内自带的 connector。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kvferry-pd
+resources:
+  - ../storage-local-daemonset.yaml
+  - ../storage-remote-daemonset.yaml
+  - ../decision-deployment.yaml
+  - ../secret-gateway-auth.yaml
+  - ../secret-decision-rpc.yaml
+  - ../secret-storage-auth.yaml
+  - ../secret-engine-api-key.yaml
+  - ../decision-admin-networkpolicy.yaml
+  - engine-p-service.yaml
+  - engine-p-deployment.yaml
+  - engine-d-service.yaml
+  - engine-d-deployment.yaml
+patches:
+  - path: storage-local-memory-patch.yaml
+  - path: decision-patch.yaml
+  # NetworkPolicy 的 namespaceSelector 标签值不随 kustomize namespace 变换改写，
+  # PD 命名空间下单独把 9201 的来源限制改到 kvferry-pd。
+  - path: decision-admin-networkpolicy-patch.yaml
+    target:
+      kind: NetworkPolicy
+      name: kvferry-decision-admin
+configMapGenerator:
+  - name: kvferry-cluster-nodes
+    envs:
+      - cluster/nodes.env
+  - name: kvferry-cluster-storage
+    envs:
+      - cluster/storage/save-env.env
+  - name: kvferry-cluster-storage-files
+    files:
+      - cluster/storage/config-local.yaml
+      - cluster/storage/config-remote.yaml
+      - cluster/storage/spec.json
+      - cluster/storage/kv-transfer-config-p.json
+      - cluster/storage/kv-transfer-config-d.json
+  - name: kvferry-cluster-decision
+    envs:
+      - cluster/decision.env

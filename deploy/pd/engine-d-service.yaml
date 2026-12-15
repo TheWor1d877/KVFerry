@@ -1,0 +1,14 @@
+# D 引擎 headless Service（同上，命名空间 kvferry-pd）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvferry-engine-d
+  namespace: kvferry-pd
+spec:
+  clusterIP: None
+  selector:
+    app: kvferry-engine-d
+  ports:
+    - port: 8000
+      targetPort: 8000
+      name: http

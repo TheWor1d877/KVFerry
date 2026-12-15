@@ -12,12 +12,13 @@ import (
 	"os"
 	"time"
 
+	"github.com/TheWor1d877/KVFerry/internal/auth"
 	"github.com/TheWor1d877/KVFerry/internal/config"
 	"github.com/TheWor1d877/KVFerry/internal/drill"
 	"github.com/TheWor1d877/KVFerry/internal/health"
 	"github.com/TheWor1d877/KVFerry/internal/probe"
 	"github.com/TheWor1d877/KVFerry/internal/proxy"
-	"github.com/TheWor1d877/KVFerry/internal/sticky"
+	"github.com/TheWor1d877/KVFerry/internal/telemetry"
 )
 
 // version 由构建期 -ldflags "-X main.version=<tag>" 注入（docs/RELEASE.md），缺省 dev。
@@ -37,6 +38,19 @@ func run(args []string) int {
 		return 1
 	}
 
+	// 入口 token 与引擎 key 从 Secret 挂载文件读取，缺失或为空按配置错误在
+	// 监听之前退出（D314）。
+	token, err := auth.LoadTokenFile(cfg.AuthTokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "auth.token_file: %v\n", err)
+		return 1
+	}
+	engineAPIKey, err := auth.LoadTokenFile(cfg.EngineAPIKeyFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "engine.api_key_file: %v\n", err)
+		return 1
+	}
+
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
 	// 监听地址单一来源在 config.Load 的代码缺省（:9000），文件与 --set 可覆盖；
@@ -51,7 +65,6 @@ func run(args []string) int {
 		"version", version,
 	)
 
-	table := sticky.NewTable()
 	events := drill.NewBuffer(1024)
 
 	// 落盘写入器挂到 drill 事件出口，事件同步追加写文件，重启后历史事件保留（D16、R12）。
@@ -66,27 +79,14 @@ func run(args []string) int {
 	defer func() { _ = sink.Close() }()
 	events.Attach(sink)
 
-	probes := probe.NewManager(cfg, probe.Callbacks{
-		OnRemove: func(node string) {
-			table.DropNode(node)
-			events.Record(drill.Event{TsMs: time.Now().UnixMilli(), Node: node, Action: drill.ActionRemove})
-		},
-		OnRecover: func(node string) {
-			events.Record(drill.Event{TsMs: time.Now().UnixMilli(), Node: node, Action: drill.ActionRecover})
-		},
-	})
+	metrics := telemetry.NewMetrics(len(cfg.Upstreams))
+	probes := probe.NewManager(cfg, probeCallbacks(metrics, events))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go probes.Start(ctx)
 
-	mux := http.NewServeMux()
-	mux.Handle("/health", health.Handler())
-	mux.Handle("/drill-events", drill.Handler(events))
-	mux.Handle("/admin/config", configEntriesHandler(entries))
-	mux.Handle("/", proxy.New(cfg, table, probes, events))
-
-	srv := &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{Addr: addr, Handler: newMux(token, engineAPIKey, cfg, entries, probes, events, metrics)}
 	if err := srv.ListenAndServe(); err != nil {
 		slog.Error("gateway stopped",
 			"component", "gateway",
@@ -114,9 +114,35 @@ func loadConfig(args []string) (config.Config, []config.Entry, error) {
 	return config.Load(configPath, overrides)
 }
 
+// probeCallbacks 把探针摘除与恢复同时记进演练事件与指标（D20、D21）。
+func probeCallbacks(metrics *telemetry.Metrics, events *drill.Buffer) probe.Callbacks {
+	return probe.Callbacks{
+		OnRemove: func(node string) {
+			metrics.Remove(node)
+			events.Record(drill.Event{TsMs: time.Now().UnixMilli(), Node: node, Action: drill.ActionRemove})
+		},
+		OnRecover: func(node string) {
+			metrics.Recover(node)
+			events.Record(drill.Event{TsMs: time.Now().UnixMilli(), Node: node, Action: drill.ActionRecover})
+		},
+	}
+}
+
+// newMux 装配网关路由：/health 与 /metrics 豁免鉴权，/drill-events、
+// /admin/config 与代理入口统一校验入口 Bearer token（D314）。
+func newMux(token, engineAPIKey string, cfg config.Config, entries []config.Entry, probes *probe.Manager, events *drill.Buffer, metrics *telemetry.Metrics) http.Handler {
+	protect := func(next http.Handler) http.Handler { return auth.Bearer(token, next) }
+	mux := http.NewServeMux()
+	mux.Handle("/health", health.Handler())
+	mux.Handle("/metrics", metrics.Handler())
+	mux.Handle("/drill-events", protect(drill.Handler(events)))
+	mux.Handle("/admin/config", protect(configEntriesHandler(entries)))
+	mux.Handle("/", protect(proxy.New(cfg, engineAPIKey, probes, events, metrics)))
+	return mux
+}
+
 // configEntriesHandler 服务 GET /admin/config：返回每个配置键的生效值、来源层
-// 与来源文件。网关现状无 token 校验，本端点与 /health、/drill-events 同口径
-// 放行。
+// 与来源文件。入口鉴权由 main 的 Bearer 中间件统一完成（D314）。
 func configEntriesHandler(entries []config.Entry) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

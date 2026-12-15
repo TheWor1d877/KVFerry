@@ -5,6 +5,8 @@ import (
 	"math"
 	"strconv"
 	"sync"
+
+	"github.com/TheWor1d877/KVFerry/decision/internal/index"
 )
 
 // hysteresisShards 是迟滞表分片数：按前缀哈希分片降锁竞争（D72）。
@@ -52,14 +54,15 @@ func (h *hysteresis) resolve(key uint64, retrieveSec, recomputeSec, band float64
 	return action
 }
 
-// prefixKey 由前缀哈希链算迟滞键（D67）：链内逐个哈希以分隔字节混入，链长参与，
-// 不同深度的前缀互不同键。
-func prefixKey(hashes []string) uint64 {
+// prefixKey 由前缀三段键链算迟滞键（D67、键空间升级）：链内逐个键以分隔字节
+// 混入布局、分片与块哈希三段，链长参与；不同深度的前缀互不同键，同一块哈希链
+// 在布局或分片不同时也互不同键，迟滞沿用不跨布局、不跨分片。
+func prefixKey(keys []index.Key) uint64 {
 	h := fnv.New64a()
-	for _, s := range hashes {
+	for _, k := range keys {
 		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte(k.String()))
 	}
-	_, _ = h.Write([]byte(strconv.Itoa(len(hashes))))
+	_, _ = h.Write([]byte(strconv.Itoa(len(keys))))
 	return h.Sum64()
 }

@@ -17,11 +17,21 @@ resources:
   - ../../decision-deployment.yaml
   - ../../gateway-deployment.yaml
   - ../../gateway-service.yaml
+  - ../../gateway-pdb.yaml
+  - ../../secret-gateway-auth.yaml
+  - ../../secret-decision-rpc.yaml
+  - ../../secret-storage-auth.yaml
+  - ../../secret-engine-api-key.yaml
+  - ../../decision-admin-networkpolicy.yaml
   - engine-service.yaml
   - engine-statefulset.yaml
 patches:
   - path: decision-patch.yaml
   - path: storage-local-memory-patch.yaml
+  # 两份 storage DaemonSet 的 RDMA 设备挂载与 IPC_LOCK 只在真副本部署注入；
+  # base 清单保持与 RDMA 无关，mock overlay 整份不引入。
+  - path: storage-local-rdma-patch.yaml
+  - path: storage-remote-rdma-patch.yaml
 configMapGenerator:
   - name: kvferry-cluster-nodes
     envs:
@@ -43,4 +53,4 @@ configMapGenerator:
       - cluster/gateway/config.yaml
 images:
   - name: ghcr.io/thewor1d877/kvferry/kvferry-replica
-    newTag: v0.6.2
+    newTag: v0.7.1

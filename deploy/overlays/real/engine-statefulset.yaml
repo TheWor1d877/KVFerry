@@ -30,6 +30,11 @@ spec:
       # 写的块落本机存储；标签由 scripts/cluster.sh 或部署方按引擎节点打。
       nodeSelector:
         kvferry.io/storage: local
+      # RoCE 组网要求引擎直接用节点网卡收发（D185）：hostNetwork 让 RDMA
+      # 通道拿到的 GID 与节点地址一致，storage_addr 的节点地址也直接可达；
+      # 走 hostNetwork 后集群 DNS 需要 ClusterFirstWithHostNet 才解析服务名。
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       initContainers:
         # 模型目录检查（D219）：一键拉起脚本创建集群时把宿主机模型目录经
         # extraMounts 只读挂进节点；目录缺失或为空时在此显式失败，不留
@@ -86,7 +91,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-replica
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -125,6 +130,30 @@ spec:
             # （纯 Python 实现把取回吞吐压到约 12MB/s，等于关闭取回能力）
             - name: KVFERRY_CONNECTOR_CRC_IMPL
               value: extension
+            # 引擎 API key（D314）：网关转发时用它覆盖 Authorization，vLLM 按
+            # 同一值校验；只从 Secret 注入。
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-engine-api-key
+                  key: api-key
+            # 决策 RPC 与存储 token（D315、D316）：connector 调决策带 Bearer
+            # metadata，调存储 gRPC 与数据通道鉴权首帧用同一 storage token。
+            - name: KVFERRY_DECISION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-rpc
+                  key: rpc-token
+            - name: KVFERRY_STORAGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-storage-auth
+                  key: token
+          # 注册 MR 与收发完成需要锁页内存（D185）：IPC_LOCK 允许进程对
+          # 暂存区做 mlock，缺该权限时 MR 注册失败、装配期退出。
+          securityContext:
+            capabilities:
+              add: ["IPC_LOCK"]
           ports:
             - containerPort: 8000
               name: http
@@ -159,13 +188,12 @@ spec:
             - name: config-out
               mountPath: /config-out
               readOnly: true
+            # RDMA 设备节点（D185）：verbs 通过 /dev/infiniband 下的 uverbs
+            # 字符设备访问网卡，缺失时装配器按设备不可用失败，不退化 TCP。
+            - name: infiniband
+              mountPath: /dev/infiniband
             - name: model
               mountPath: /models/qwen3-1.7b
-              readOnly: true
-            # 可选存储安全 Secret（D283）：缺失时挂载为空目录，不阻塞启动；
-            # 部署方把 storage_token 与三项文件路径填进集群段引擎模板。
-            - name: storage-auth
-              mountPath: /etc/kvferry/storage-auth
               readOnly: true
             # 表库（P13）：节点上由一键拉起脚本复制最新表版本（D208），与
             # 决策服务的 hostPath 同源；只读挂载供准入读取 T1 带宽，表库根
@@ -173,9 +201,23 @@ spec:
             - name: cost-tables
               mountPath: /var/lib/kvferry/tables
               readOnly: true
+            # GDS 直读两项（D243）：设备节点与存储数据目录须对引擎容器可见，
+            # 直读段文件按宿主机绝对路径打开。数据目录只读挂载，路径与本地
+            # 存储的 data_dir 同值；/var/lib/kvferry/tables 为其下嵌套挂载。
+            - name: nvidia-fs
+              mountPath: /dev/nvidia-fs0
+            - name: kvferry-data
+              mountPath: /var/lib/kvferry
+              readOnly: true
             - name: shm
               mountPath: /dev/shm
       volumes:
+        # RDMA 设备节点（D185）：由节点上的驱动创建，Pod 不能自行生成，
+        # 类型取 Directory，节点无设备时显式失败而不是静默走空目录。
+        - name: infiniband
+          hostPath:
+            path: /dev/infiniband
+            type: Directory
         - name: shm
           emptyDir:
             medium: Memory
@@ -191,15 +233,19 @@ spec:
             # DirectoryOrCreate：节点未挂载模型时不让 kubelet 目录检查把 Pod
             # 卡在 ContainerCreating，缺失由 check-model 显式报错（D219）。
             type: DirectoryOrCreate
-        # 可选 Secret（D283）：键 token、ca.crt、client.crt、client.key；缺失时
-        # optional 让挂载为空目录，引擎按四项全空走明文。
-        - name: storage-auth
-          secret:
-            secretName: kvferry-engine-storage-auth
-            optional: true
         # 表库目录（P13）：节点由一键拉起脚本种子（D208），缺失时由 kubelet
         # 建空目录，connector 按表缺失退回兜底，不阻塞引擎启动。
         - name: cost-tables
           hostPath:
             path: /var/lib/kvferry/tables
+            type: DirectoryOrCreate
+        # GDS 直读两项（D243）：设备节点不声明类型，无 GDS 装置时节点上缺该
+        # 路径也不做类型检查，开发集群照常起；数据目录取存储 data_dir 同值，
+        # 缺失时建空目录，直读装配失败按 pinned 退路处理。
+        - name: nvidia-fs
+          hostPath:
+            path: /dev/nvidia-fs0
+        - name: kvferry-data
+          hostPath:
+            path: /var/lib/kvferry
             type: DirectoryOrCreate
