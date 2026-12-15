@@ -112,7 +112,10 @@ def stage_preflight(args, layout: dict, paths: dict) -> None:
         capture_output=True, text=True, timeout=60,
     )
     if out.returncode != 0:
-        raise RuntimeError(f"nvidia-smi 查询失败：{out.stderr.strip()}")
+        raise RuntimeError(
+            "nvidia-smi 查询失败（无驱动或无 GPU）："
+            f"{out.stderr.strip() or '无输出'}"
+        )
     gpus = [line for line in out.stdout.strip().splitlines() if line.strip()]
     if len(gpus) < layout["tp"]:
         raise RuntimeError(f"GPU 数 {len(gpus)} 少于 TP={layout['tp']}：{gpus}")
