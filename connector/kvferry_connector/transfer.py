@@ -1842,6 +1842,7 @@ class TransferEngine:
                 logger.warning(
                     "kvferry transfer receive failed reason=%s result=closed",
                     type(exc).__name__,
+                    exc_info=True,
                 )
                 break
             if not ok:
