@@ -139,9 +139,14 @@ def stage_preflight(args, layout: dict, paths: dict) -> None:
     paths["go"] = go
 
 
+def _bin_dir(args) -> Path:
+    """二进制目录：默认在装置目录下，多套装置可共享同一份构建产物。"""
+    return Path(args.bin_dir) if args.bin_dir else Path(args.workdir) / "bin"
+
+
 def stage_build(args, layout: dict, paths: dict) -> None:
     """构建三个二进制：决策、存储、账目预演。"""
-    bin_dir = Path(args.workdir) / "bin"
+    bin_dir = _bin_dir(args)
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name, pkg in (
         ("kvferry-decision", "./decision/cmd/kvferry-decision"),
@@ -251,7 +256,7 @@ def stage_precheck(args, layout: dict, paths: dict) -> None:
         "--spec", str(workdir / "spec.json"),
         "--connector", str(workdir / "engine-connector.json"),
         "--storage", str(workdir / "single.yaml"),
-        "--costcheck", str(Path(args.workdir) / "bin" / "kvferry-costcheck"),
+        "--costcheck", str(_bin_dir(args) / "kvferry-costcheck"),
         "--shards", str(layout["shards"]),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -269,7 +274,7 @@ def stage_stack(args, layout: dict, paths: dict) -> None:
     cmd = [
         str(python),
         str(REPO / "scripts" / "accept_decision_shards.py"),
-        "--bin-dir", str(Path(args.workdir) / "bin"),
+        "--bin-dir", str(_bin_dir(args)),
         "--tables-root", str(paths["tables_root"]),
         "--tables-version", str(paths["tables_version"]),
         "--block-bytes", str(layout["block_bytes"]),
@@ -339,9 +344,9 @@ def stage_engine(args, layout: dict, paths: dict) -> None:
         [
             "bash", "-c",
             f"set -a; . {workdir}/dec.env; set +a; "
-            f"{Path(args.workdir) / 'bin' / 'kvferry-decision'} -listen 127.0.0.1:9200 "
+            f"{_bin_dir(args) / 'kvferry-decision'} -listen 127.0.0.1:9200 "
             f"-admin-listen 127.0.0.1:9201 -nodes node-1 & "
-            f"{Path(args.workdir) / 'bin' / 'kvferry-storage'} "
+            f"{_bin_dir(args) / 'kvferry-storage'} "
             f"--config {workdir}/single.yaml --spec-file {workdir}/spec.json "
             f"-admin-listen 127.0.0.1:9102 & wait",
         ],
@@ -436,6 +441,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", default="all", choices=("all",) + ORDER)
     parser.add_argument("--layout", default="replicated", choices=tuple(LAYOUTS))
     parser.add_argument("--workdir", default="/home/howardhe/kvf/gpu-run", help="装置目录")
+    parser.add_argument("--bin-dir", default="", help="二进制目录，空则用 <workdir>/bin")
     parser.add_argument("--models-dir", default="/home/howardhe/models", help="模型根目录")
     parser.add_argument("--tables-root", default="", help="复用已有代价表根目录")
     parser.add_argument("--tables-version", default="", help="复用已有表版本")
