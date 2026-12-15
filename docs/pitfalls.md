@@ -145,3 +145,5 @@
 |------|------|------|
 | 集群未配 nvidia device plugin 或漏 rslave 挂载传播 | GPU 副本 Pending 或起不来，演练做不了 | 按顺序配：节点容器挂 /dev/nvidia* 与驱动库，装 nvidia device plugin，副本 Pod 声明 nvidia.com/gpu 资源，节点挂载传播用 rslave；四步缺一即复现 |
 | 演练采集接口做成拉取即清空 | 没人按时拉，故障期间事件堆在内存里丢，演练记录缺事件 | 事件落盘追加，采集接口只读取增量，不消费事件 |
+| 装置配置只在真机上现查：表缺 tcp-loopback 行、connector 的 replica_id 与存储 node_id 不同名 | 命中恒判重算，链路日志只显示 result=decision_recompute，看不出是装置缺陷，白跑一轮租机 | 起服务前跑 `python3 scripts/deploy_precheck.py --env dec.env --spec spec.json --connector engine-connector.json --storage single.yaml --costcheck bin/kvferry-costcheck`，五项逐条过，退出码非 0 不起服务（scripts/test_deploy_precheck.py 用负向用例锁住两处历史缺陷） |
+| 分片判据只在真机上人工跑，删一片与跨节点落片没有自动回归 | 每次换机器重排一遍，缺陷暴露在租机时段，成本高 | `connector/tests/integration/test_shard_lifecycle_local.py` 本机起两个真实 storage 进程，覆盖全片命中与逐片取回、删一片整块未命中、两片落不同节点；逐出留给 `storage/internal/segment/store_test.go` 的 TestWatermarkEvictionFillsAndDrains |
