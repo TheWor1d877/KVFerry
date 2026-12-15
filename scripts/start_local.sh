@@ -93,6 +93,8 @@ payload = tables.CostTables(
     t1={
         "dram": fit(20.0, 1e-4, 8, 5e-4),
         "nvme-direct": fit(3.0, 2e-4, 8, 3.4e-3),
+        "nvme-staged": fit(6.0, 3e-4, 8, 2.6e-3),
+        "tcp-loopback": fit(12.0, 2e-4, 8, 8e-4),
         "tcp-remote": fit(1.2, 1e-3, 8, 1e-2),
         "rdma-hbm": fit(12.0, 2e-4, 8, 1e-3),
         "rdma-pinned": fit(6.0, 3e-4, 8, 2e-3),

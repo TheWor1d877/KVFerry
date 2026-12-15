@@ -42,6 +42,9 @@
 | 真服务探针的负载构造与真跑负载档不一致 | 零负载下 T3 干扰表正向折扣取钳界边界格 1.0，判向与真跑（prefill 段量 1024 档折扣 0.9）相反；探针判取回通过不代表真跑判向成立，按探针口径校准的分界深度全错 | 探针构造负载对齐真跑命中的 T3 干扰表正向子表档位（D176），校准与判向复验按真跑档位口径 |
 | MLA tiny 模型把 kv_lora_rank 随 hidden/heads 一起缩 | vllm 0.34 非 Blackwell 下 MLA 有两道维度闸门：解码侧 head_size = kv_lora_rank + qk_rope_head_dim 必须落在 {320, 512, 576}，预填侧 (qk_nope, qk_rope, v_head) 必须在 FLASH_ATTN 白名单 {(128,64,128),(192,64,256),(64,64,128),(256,0,256)}；缩 kv_lora_rank 到 64 使 head_size=128，引擎构造即失败，第一道修完还会撞第二道，GPU 机器时间空烧 | MLA 四键保持 DeepSeek-V3 原值（512/128/64/128，head_size=576），只缩 hidden/heads/layers/intermediate；生成模型前用 MLACommonBackend.supports_head_size 与 FlashAttnPrefillBackend.supports_mla_dimensions 在 CPU 上过一遍两道校验（scripts/pd_make_tiny.py 的 mla 分支已按此定稿） |
 
+| 本地合成代价表 t1 缺 tcp-loopback 行 | 决策对同主机登记块取 tcp-loopback 行算取回账，缺行时期限算成 0，恒判重算；connector 侧同时报 `admission capacity ... result=row_missing`，现象与「账目输不起取回」难区分 | scripts/start_local.sh 的合成表 t1 补齐 tcp-loopback 与 nvme-staged 行；恒判重算时先看决策侧有无缺行事件，再用 decision/cmd/kvferry-costcheck 按目标路径行预演账目（退出码 0 取回、1 重算、2 缺行） |
+| connector 的 replica_id 与存储节点 node_id 不同名 | 决策判跨机的条件是 `replica_id != "" && rec.Node != replicaID`（decision/internal/server/arbiter.go 的 pathOfLayerFor），同机块被按 tcp-remote 行算账，取回账 2.512 ms 输给重算 0.862 ms，于是恒判重算、matched=0、hit_depth 为空 | 同机部署时 replica_id 填与存储 node_id 同名的节点名；部署清单里引擎 source_node 与存储 node_id 逐项对齐后再起引擎 |
+
 ## 最小块存储
 
 | 陷阱                                        | 后果                                                           | 预防                                              |
