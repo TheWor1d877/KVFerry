@@ -339,6 +339,8 @@ class Assembly:
         slot_provider: Callable[[str], object | None] | None = None,
         num_layers: int = 1,
         block_offset_of: Callable[[str], int] | None = None,
+        block_bases_of: Callable[[str], Sequence[int]] | None = None,
+        block_id_of_base: Callable[[str, int], str] | None = None,
         on_segment_failed: Callable[[str, int, str], None] | None = None,
         on_segment_assembled: Callable[[str, str, int], None] | None = None,
     ) -> None:
@@ -363,6 +365,11 @@ class Assembly:
         self._num_layers = max(int(num_layers), 1)
         self._layer_bytes = pool.block_bytes // self._num_layers
         self._block_offset_of = block_offset_of
+        # 多分片布局的帧只带逻辑块哈希（分片两段不进帧），单值偏移查不到
+        # 分片槽位；按块登记全部分片槽基址，接收时用时序区间反查。
+        self._block_bases_of = block_bases_of
+        # 槽基址到分片块 id 的反查：帧只带逻辑哈希，槽账本与调度记账要分片 id。
+        self._block_id_of_base = block_id_of_base
         self._on_segment_failed = on_segment_failed
         self._on_segment_assembled = on_segment_assembled
         self._segments: dict[str, _SegmentLedger] = {}
@@ -483,12 +490,26 @@ class Assembly:
         crc: int,
     ) -> bool:
         """层段接收（D149）：段按块内相对偏移写进同块槽位，段收齐才算块完成。"""
+        # 帧里的块 id 只带逻辑哈希（D58/D312）；多分片布局的槽账本、槽预占与
+        # 调度记账都按分片块 id 登记，这里按槽基址解析回分片块 id，回执仍用
+        # 帧里的原 id。
+        wire_id = block_id
         # 段寻址本地推导（D146/D148）：帧偏移换算块内相对偏移再推段号。
-        rel = (
-            offset - self._block_offset_of(block_id)
-            if self._block_offset_of
-            else offset
-        )
+        base = self._block_offset_of(block_id) if self._block_offset_of else None
+        if base is None and self._block_bases_of is not None:
+            # 多分片布局：按帧偏移落在哪个分片槽区间反查基址（同块两片
+            # 基址不同，单值查表取不到；帧本身不带分片下标）。
+            span = self._pool.block_bytes
+            bases = [
+                value
+                for value in self._block_bases_of(block_id)
+                if value <= offset < value + span
+            ]
+            if bases:
+                base = max(bases)
+        if base is not None and self._block_id_of_base is not None:
+            block_id = self._block_id_of_base(wire_id, base) or wire_id
+        rel = offset - base if base is not None else offset
         if (
             length == 0
             or length > self._layer_bytes
@@ -498,7 +519,7 @@ class Assembly:
         ):
             if length:
                 _recv_exact(sock, length)
-            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._send_ack(sock, wire_id, RESULT_FAILED)
             self._log(
                 request_id, block_id, source_node, length, "failed", "bad_segment"
             )
@@ -510,7 +531,7 @@ class Assembly:
             # R91 块已失败即时上报，后续在飞段照常到达但不记账不拷贝。
             if length:
                 _recv_exact(sock, length)
-            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._send_ack(sock, wire_id, RESULT_FAILED)
             self._log(request_id, block_id, source_node, length, "failed", "discarded")
             return False
 
@@ -523,7 +544,7 @@ class Assembly:
             if slot is None:
                 if length:
                     _recv_exact(sock, length)
-                self._send_ack(sock, block_id, RESULT_FAILED)
+                self._send_ack(sock, wire_id, RESULT_FAILED)
                 self._log(
                     request_id,
                     block_id,
@@ -542,7 +563,7 @@ class Assembly:
         got = self._pool.recv_into(slot, sock, length, offset=rel, mark_ready=False)
         if got != length:
             # 半段：字节不完整，段失败按块级失败上报（R91），槽随块级清账释放。
-            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._send_ack(sock, wire_id, RESULT_FAILED)
             self._log(request_id, block_id, source_node, got, "failed", "short")
             self._segment_failed(request_id, block_id, rel, "short")
             return False
@@ -550,7 +571,7 @@ class Assembly:
         payload = slot.view[rel : rel + length]
         if crc32c(payload) != crc:
             # 段 CRC 不符按块级失败上报（R91），槽随块级清账释放。
-            self._send_ack(sock, block_id, RESULT_FAILED)
+            self._send_ack(sock, wire_id, RESULT_FAILED)
             self._log(request_id, block_id, source_node, got, "failed", "crc_mismatch")
             self._segment_failed(request_id, block_id, rel, "crc_mismatch")
             return False
@@ -562,7 +583,7 @@ class Assembly:
 
         if len(ledger.received) < self._num_layers:
             # 段未收齐：不产生块级完成事件，等待剩余段。
-            self._send_ack(sock, block_id, RESULT_OK)
+            self._send_ack(sock, wire_id, RESULT_OK)
             self._log(request_id, block_id, source_node, length, "received", "ok")
             return True
 
@@ -573,7 +594,7 @@ class Assembly:
         slot.state = SlotState.READY_TO_COPY
         if self._defer_slot_release:
             self._pending_slots[block_id] = slot
-            self._send_ack(sock, block_id, RESULT_OK)
+            self._send_ack(sock, wire_id, RESULT_OK)
             now_ms = time.monotonic_ns() // 1_000_000
             if self._on_data_complete is not None:
                 self._on_data_complete(
@@ -598,7 +619,7 @@ class Assembly:
         self._copy_to_hbm(slot.view[: self._pool.block_bytes], block_id, 0)
         if self._owns_slot:
             self._pool.mark_copied(slot)
-        self._send_ack(sock, block_id, RESULT_OK)
+        self._send_ack(sock, wire_id, RESULT_OK)
         event = BlockCompleteEvent(
             block_id=block_id,
             completed_at_ms=time.monotonic_ns() // 1_000_000,

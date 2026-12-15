@@ -397,7 +397,7 @@ class NonContiguousHitConfig:
     @classmethod
     def from_extra(
         cls, extra: Mapping[str, Any], environ: Mapping[str, str] | None = None
-    ) -> "NonContiguousHitConfig":
+    ) -> NonContiguousHitConfig:
         return cls(enabled=non_contiguous_hit_from_extra(extra, environ))
 
 

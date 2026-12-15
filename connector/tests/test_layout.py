@@ -585,3 +585,92 @@ def test_worker_rank_reports_missing_field():
 
     with pytest.raises(LayoutError, match="parallel_config.rank"):
         worker_rank(parallel_config)
+
+
+# --------------------------------------------------------------- 布局分片集
+
+
+def test_shard_set_enumerates_pp_dcp_tp_in_ascending_order():
+    """布局分片集按 pp、dcp、tp_shard 三重升序（D312）：2×2×2 得到 8 片，
+    本实例分片在集合内的下标即装配偏移下标。"""
+    config = _vllm_config(tp_size=2, pp_size=2, dcp_size=2)
+    kv_cache_config = _kv_cache_config(_full_attention_spec(2))
+
+    layout = describe_runtime(
+        config, kv_cache_config, rank=(1, 1, 1)
+    )
+
+    assert layout.shard_count == 8
+    assert tuple(layout.shards) == (
+        (0, 0, 0),
+        (0, 0, 1),
+        (0, 1, 0),
+        (0, 1, 1),
+        (1, 0, 0),
+        (1, 0, 1),
+        (1, 1, 0),
+        (1, 1, 1),
+    )
+    assert layout.own_shard_index == 7
+    # 分片集随 scope 一并带出，查询与装配按同一顺序展开。
+    assert layout.scope.shard_set.shards == layout.shards.shards
+
+
+@pytest.mark.parametrize("tp_size", [2, 8])
+def test_shard_set_width_follows_tp_size(tp_size):
+    """普通注意力每 TP rank 各成一片：分片数等于 tp_size。"""
+    config = _vllm_config(tp_size)
+    kv_cache_config = _kv_cache_config(_full_attention_spec(tp_size))
+
+    layout = describe_runtime(config, kv_cache_config, rank=(0, 0, tp_size - 1))
+
+    assert layout.shard_count == tp_size
+    assert layout.own_shard_index == tp_size - 1
+
+
+def test_mla_shard_set_is_single_shard_for_every_rank():
+    """MLA 复制布局（replicas=tp_size）全 rank 落同一分片，分片集只有一项；
+    每个 rank 的装配下标都是 0，读的是同一份分片块。"""
+    config = _vllm_config(TP)
+    kv_cache_config = _kv_cache_config(_mla_spec())
+
+    for tp_rank in range(TP):
+        layout = describe_runtime(config, kv_cache_config, rank=(0, 0, tp_rank))
+        assert layout.shard_count == 1
+        assert tuple(layout.shards) == ((0, 0, 0),)
+        assert layout.own_shard_index == 0
+
+
+@pytest.mark.parametrize(
+    "spec,tp_size,rank,expected",
+    [
+        # 普通注意力副本宽度 1：每个 rank 都是自己分片的 owner。
+        ("full", 2, (0, 0, 0), True),
+        ("full", 2, (0, 0, 1), True),
+        # MLA 副本宽度 tp_size：只有组内首个 rank（tp_rank % replicas == 0）落储。
+        ("mla", 2, (0, 0, 0), True),
+        ("mla", 2, (0, 0, 1), False),
+        ("mla", 8, (0, 0, 7), False),
+    ],
+)
+def test_owns_save_only_for_replica_group_leader(spec, tp_size, rank, expected):
+    """保存归属（D312）：复制布局同分片字节相同，只由组内首个 rank 落储。"""
+    config = _vllm_config(tp_size)
+    kv_cache_config = _kv_cache_config(
+        _full_attention_spec(tp_size) if spec == "full" else _mla_spec(tp_size)
+    )
+
+    layout = describe_runtime(config, kv_cache_config, rank=rank)
+
+    assert layout.owns_save is expected
+
+
+def test_shards_index_rejects_foreign_shard():
+    """分片不在集合内时按布局错误拒绝，不返回 -1 让调用点误算偏移。"""
+    config = _vllm_config(2)
+    kv_cache_config = _kv_cache_config(_full_attention_spec(2))
+
+    layout = describe_runtime(config, kv_cache_config, rank=(0, 0, 0))
+
+    with pytest.raises(LayoutError, match="分片不在本布局的分片集内"):
+        layout.shards.index((0, 0, 2))

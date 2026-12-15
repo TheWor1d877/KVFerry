@@ -40,6 +40,10 @@
 | 决策进程 env 沿用操作者 shell，FORM 精度与对齐键缺失 | 登记记录 spec 与决策 form.Spec 不匹配，决策索引命中全空、恒判重算且 reason 空，现象与「表带宽口径错」难区分 | 起决策（常驻或经 bench 沿用环境）带全 FORM 五键：BLOCK_BYTES、BYTES_PER_TOKEN、CHUNKED、KV_PRECISION、ALIGNMENT_PAD；恒判重算时先核对决策 spec 四项与 storage 登记的 spec 逐项相等 |
 | 起跑前不归档上一跑的轮目录产物（smoke/runs/S/） | bench 撞「轮目录已有产物，拒绝覆盖」保护异常退出（bench/loadgen.py ensure_round_dir_available），本轮未起跑 | 起跑前归档或清理上一跑的轮目录产物，确认轮目录无同名产物再开跑 |
 | 真服务探针的负载构造与真跑负载档不一致 | 零负载下 T3 干扰表正向折扣取钳界边界格 1.0，判向与真跑（prefill 段量 1024 档折扣 0.9）相反；探针判取回通过不代表真跑判向成立，按探针口径校准的分界深度全错 | 探针构造负载对齐真跑命中的 T3 干扰表正向子表档位（D176），校准与判向复验按真跑档位口径 |
+| MLA tiny 模型把 kv_lora_rank 随 hidden/heads 一起缩 | vllm 0.34 非 Blackwell 下 MLA 有两道维度闸门：解码侧 head_size = kv_lora_rank + qk_rope_head_dim 必须落在 {320, 512, 576}，预填侧 (qk_nope, qk_rope, v_head) 必须在 FLASH_ATTN 白名单 {(128,64,128),(192,64,256),(64,64,128),(256,0,256)}；缩 kv_lora_rank 到 64 使 head_size=128，引擎构造即失败，第一道修完还会撞第二道，GPU 机器时间空烧 | MLA 四键保持 DeepSeek-V3 原值（512/128/64/128，head_size=576），只缩 hidden/heads/layers/intermediate；生成模型前用 MLACommonBackend.supports_head_size 与 FlashAttnPrefillBackend.supports_mla_dimensions 在 CPU 上过一遍两道校验（scripts/pd_make_tiny.py 的 mla 分支已按此定稿） |
+
+| 本地合成代价表 t1 缺 tcp-loopback 行 | 决策对同主机登记块取 tcp-loopback 行算取回账，缺行时期限算成 0，恒判重算；connector 侧同时报 `admission capacity ... result=row_missing`，现象与「账目输不起取回」难区分 | scripts/start_local.sh 的合成表 t1 补齐 tcp-loopback 与 nvme-staged 行；恒判重算时先看决策侧有无缺行事件，再用 decision/cmd/kvferry-costcheck 按目标路径行预演账目（退出码 0 取回、1 重算、2 缺行） |
+| connector 的 replica_id 与存储节点 node_id 不同名 | 决策判跨机的条件是 `replica_id != "" && rec.Node != replicaID`（decision/internal/server/arbiter.go 的 pathOfLayerFor），同机块被按 tcp-remote 行算账，取回账 2.512 ms 输给重算 0.862 ms，于是恒判重算、matched=0、hit_depth 为空 | 同机部署时 replica_id 填与存储 node_id 同名的节点名；部署清单里引擎 source_node 与存储 node_id 逐项对齐后再起引擎 |
 
 ## 最小块存储
 
@@ -84,6 +88,10 @@
 | libcudart 的模块管理入口符号按 CUDA 版本增删，kernel 装配路径直接调 | 新版 CUDA 移除 cudaModuleLoad 后 AttributeError 装配期炸出，直连通道装配失败堆栈而非记原因退 pinned | 模块装载按 cudart 入口与驱动 API cuModuleLoadData 候选回退，编译与装载异常统一包装 DirectError 走整体退 pinned（D245），逐级失败原因进装配日志 |
 | 对显存中转池按槽 deregister 或重复注册 | 整池注册态被破坏，后续 cuFileRead 全部失败，块批量退重算 | 注册与注销都以整池基址为操作对象一次执行（D247），运行期只按槽复用不再注册 |
 | 池满时把直连块置失败 | 池满抖动直接触发整批重算，背压语义与既有接收暂停不一致，期限余量充足的请求被无谓作废 | 池满批次放回待发队列下个 tick 重试（D247），块保持在飞态由期限兜底，不置失败 |
+| 多分片布局按逻辑块整块记账 | 缺一片时把已到的其余片当整块命中放行，装配端读到残缺布局；逐片来源节点也用不上 | 调度器与传输引擎按分片块记账，块 id 为「哈希段#分片下标」，全分片终态才算完成（D323） |
+| 分片终态事件直接透给上游 | 上游按分片块计前缀深度，缺一片的逻辑块被算进前缀，撤读与改判口径错位 | 事件在引擎边界翻译回逻辑块口径，前缀按逻辑块重算，任一片失败整块失败（D323、R177） |
+| 每个分片各建一条传输连接 | 同节点上的多片占多条连接，连接数随分片数增长，单连接故障面扩大到整块 | 连接按来源节点复用，一个节点一条连接与一个接收线程，节点不可达只失败该节点分片（R178） |
+| 复制布局每个 rank 都保存自己分片 | 同分片字节相同的多个 rank 写同一个键，存储写带宽被放大且同键写入互相覆盖 | 保存只由组内首个 rank 执行，非 owner 空提交并回报完成（D324、R179） |
 
 ## 层间流水
 
@@ -106,6 +114,8 @@
 | force_action 强制取回用空块列表表达 | 连接器按零产出放弃取回，强制取回对照组实际不取回 | force_action 强制取回经枚举出口产出真实块列表，形态或索引判不可取回时退回重算语义（R84） |
 | 把账本条目清除当成撤除下发 | 清除路径补发 Unpin，节点对已无会话依据的块执行无谓撤除，与快照差分 release 语义重复冲突 | 账本清除只删决策侧登记（D256），节点侧未到期 pin 靠自身 TTL 到期释放，撤除只来自快照差分 release |
 | 快照或账本清理放进决策响应与心跳下发的同步路径 | 清扫遍历快照全表（上限 10000 条），决策响应与心跳下发延迟随清理开销抖动 | 清理只在异步执行体执行（D256），登记路径按限频触发异步清扫，Pending 只过滤存留条目，清除动作进独立执行体 |
+| 分片查询只查本块一个分片的索引 | 其余分片缺失时按命中输出，调用方取回缺片字节，整块不可用 | 请求携带布局分片集，索引按分片逐一展开，全分片命中才进输出，缺一片整块按未命中（D325、R176） |
+| 分片成本按整块字节算一次再乘节点数 | 多片落不同节点时取回账偏低，期限按虚低耗时下发，传输中途撤读 | 取回账逐片按自身放置与字节累加，重算账按单分片字节算一次（D325） |
 
 ## 重叠执行
 
@@ -135,3 +145,6 @@
 |------|------|------|
 | 集群未配 nvidia device plugin 或漏 rslave 挂载传播 | GPU 副本 Pending 或起不来，演练做不了 | 按顺序配：节点容器挂 /dev/nvidia* 与驱动库，装 nvidia device plugin，副本 Pod 声明 nvidia.com/gpu 资源，节点挂载传播用 rslave；四步缺一即复现 |
 | 演练采集接口做成拉取即清空 | 没人按时拉，故障期间事件堆在内存里丢，演练记录缺事件 | 事件落盘追加，采集接口只读取增量，不消费事件 |
+| 装置配置只在真机上现查：表缺 tcp-loopback 行、connector 的 replica_id 与存储 node_id 不同名 | 命中恒判重算，链路日志只显示 result=decision_recompute，看不出是装置缺陷，白跑一轮租机 | 起服务前跑 `python3 scripts/deploy_precheck.py --env dec.env --spec spec.json --connector engine-connector.json --storage single.yaml --costcheck bin/kvferry-costcheck`，五项逐条过，退出码非 0 不起服务（scripts/test_deploy_precheck.py 用负向用例锁住两处历史缺陷） |
+| 分片判据只在真机上人工跑，删一片与跨节点落片没有自动回归 | 每次换机器重排一遍，缺陷暴露在租机时段，成本高 | `connector/tests/integration/test_shard_lifecycle_local.py` 本机起两个真实 storage 进程，覆盖全片命中与逐片取回、删一片整块未命中、两片落不同节点；逐出留给 `storage/internal/segment/store_test.go` 的 TestWatermarkEvictionFillsAndDrains |
+| 验收靠人到机器上翻日志：写入腿、命中深度、取回动作、装配帧分散在引擎日志与决策记录里 | 每次租机都要人读一遍，判据口径不稳定，漏看一项就带着问题往下走 | `scripts/accept_engine_kv.py` 把四项写成断言，只读文本给退出码；`scripts/accept_decision_shards.py` 用真实决策加两个存储验分片落点与逐片取回；整机准备到验收用 `scripts/rental_run.py --stage all --layout replicated` 一条命令跑完 |

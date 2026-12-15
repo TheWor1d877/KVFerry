@@ -158,7 +158,7 @@ def segment_done_from_block(block_done: object, segment: object) -> SegmentDoneE
     )
     failed = bool(getattr(block_done, "failed", False))
     if hasattr(block_done, "ok"):
-        failed = failed or not bool(getattr(block_done, "ok"))
+        failed = failed or not bool(block_done.ok)
     state = getattr(block_done, "state", None)
     if getattr(state, "value", None) == BlockState.FAILED.value:
         failed = True

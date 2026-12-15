@@ -792,3 +792,243 @@ func TestArbiterServiceSegmentsMissedBlocksNeedReplicaID(t *testing.T) {
 		t.Errorf("segments = %+v, want none", resp.GetSegments())
 	}
 }
+
+// shardsTP2 返回 TP=2 的布局分片集（pp、dcp 取零，tp 取 0 与 1），顺序固定（PDM2）。
+func shardsTP2() []*storageapi.ShardId {
+	return []*storageapi.ShardId{{TpRank: 0}, {TpRank: 1}}
+}
+
+// shardReq 按标签链与布局分片集构造决策查询请求（PDM2）：块键分片取分片集首项，
+// 逻辑块按集合展开由服务端完成，请求只携带块键与分片集。
+func layoutShardReq(shards []*storageapi.ShardId, labels ...string) *api.DecisionQueryRequest {
+	req := &api.DecisionQueryRequest{Shards: shards}
+	for _, label := range labels {
+		key := testKey(label)
+		if len(shards) > 0 {
+			key = key.WithShard(shards[0].GetPpRank(), shards[0].GetDcpRank(), shards[0].GetTpRank())
+		}
+		req.BlockKeys = append(req.BlockKeys, key.ToBlockKey())
+	}
+	return req
+}
+
+// blockEntries 按层分组顺序收集响应里的全部块条目，供逐逻辑块断言分片来源（PDM2）。
+func blockEntries(resp *api.DecisionQueryResponse) []*api.BlockEntry {
+	var out []*api.BlockEntry
+	for _, lb := range resp.GetLayerBlocks() {
+		out = append(out, lb.GetBlocks()...)
+	}
+	return out
+}
+
+// TestArbiterServiceSingleShardKeepsSinglePlacement 覆盖布局分片集缺省的单分片回归
+// （PDM2）：不带 shards 时每个逻辑块按块键自带分片查索引，响应每块一条分片来源，
+// 分片号与块键一致，命中深度与取回账维持单分片口径。
+// 手算：同主机块按 tcp-loopback 行（5e8、2e-4），有效带宽系数 0.8，
+// 取回 = 2e-4 + 64 ÷ 4e8 = 2.0016e-4；重算 = 8 token × 1e-3 × 1.5 = 0.012。
+func TestArbiterServiceSingleShardKeepsSinglePlacement(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", testKey("hash-a"), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	resp := s.Decide(context.Background(), arbReq("hash-a"))
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	entries := blockEntries(resp)
+	if len(entries) != 1 || resp.GetHitDepth() != 1 {
+		t.Fatalf("entries = %d, hit_depth = %d, want 1/1", len(entries), resp.GetHitDepth())
+	}
+	shards := entries[0].GetShards()
+	if len(shards) != 1 {
+		t.Fatalf("placements = %+v, want 单分片一条", shards)
+	}
+	shard := shards[0]
+	if shard.GetShardId().GetPpRank() != 0 || shard.GetShardId().GetDcpRank() != 0 || shard.GetShardId().GetTpRank() != 0 {
+		t.Errorf("shard_id = %+v, want 块键自带零分片", shard.GetShardId())
+	}
+	if shard.GetNodeId() != "node-1" || shard.GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
+		t.Errorf("placement = (%q, %v), want node-1/local", shard.GetNodeId(), shard.GetLayer())
+	}
+	if entries[0].GetNodeId() != "node-1" {
+		t.Errorf("entry node = %q, want node-1", entries[0].GetNodeId())
+	}
+	if math.Abs(resp.GetRetrieveSec()-2.0016e-4) > 1e-12 {
+		t.Errorf("retrieve = %v, want 2.0016e-4", resp.GetRetrieveSec())
+	}
+	if math.Abs(resp.GetRecomputeSec()-0.012) > 1e-12 {
+		t.Errorf("recompute = %v, want 0.012", resp.GetRecomputeSec())
+	}
+}
+
+// TestArbiterServiceAllShardsHitOneBlockEntry 覆盖 TP=2 两分片全命中的响应口径
+// （PDM2）：一个逻辑块展开成两个分片逐片查索引，全部分片都有副本时输出一条块条目，
+// 条目携带两个分片的来源节点；命中深度按逻辑块计 1，不按分片计 2。
+// 手算：两分片同在 node-1 走 tcp-loopback 行，固定开销取该节点最大值 2e-4 各计
+// 一次，取回 = 2 × 2e-4 + 2 × 64 ÷ 4e8 = 4.0032e-4；重算仍按单分片块字节计 0.012。
+func TestArbiterServiceAllShardsHitOneBlockEntry(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", testKeyShard("hash-a", 0, 0, 0), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-1", testKeyShard("hash-a", 0, 0, 1), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	resp := s.Decide(context.Background(), layoutShardReq(shardsTP2(), "hash-a"))
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	entries := blockEntries(resp)
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1（按逻辑块一条）", len(entries))
+	}
+	if got := resp.GetHitDepth(); got != 1 {
+		t.Errorf("hit_depth = %d, want 1（命中深度按逻辑块计）", got)
+	}
+	shards := entries[0].GetShards()
+	if len(shards) != 2 {
+		t.Fatalf("placements = %+v, want 两条分片来源", shards)
+	}
+	for i, want := range []uint32{0, 1} {
+		if shards[i].GetShardId().GetTpRank() != want {
+			t.Errorf("placement[%d] shard tp = %d, want %d（顺序与请求分片集一致）", i, shards[i].GetShardId().GetTpRank(), want)
+		}
+		if shards[i].GetNodeId() != "node-1" {
+			t.Errorf("placement[%d] node = %q, want node-1", i, shards[i].GetNodeId())
+		}
+		if shards[i].GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
+			t.Errorf("placement[%d] layer = %v, want local", i, shards[i].GetLayer())
+		}
+	}
+	if math.Abs(resp.GetRetrieveSec()-4.0032e-4) > 1e-12 {
+		t.Errorf("retrieve = %v, want 4.0032e-4（两分片各计固定开销与字节项）", resp.GetRetrieveSec())
+	}
+	if math.Abs(resp.GetRecomputeSec()-0.012) > 1e-12 {
+		t.Errorf("recompute = %v, want 0.012（不随分片数放大）", resp.GetRecomputeSec())
+	}
+}
+
+// TestArbiterServiceMissingShardDropsBlock 覆盖分片缺一即整块不命中（PDM2）：两分片
+// 只登记一个、或登记后删除一个，逻辑块都不算命中；前缀中段块缺分片时按截断口径
+// 只保留前面的完整逻辑块，命中深度按逻辑块计。
+func TestArbiterServiceMissingShardDropsBlock(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(ix *index.Index)
+		want  int64
+	}{
+		{
+			name: "missing from the start",
+			setup: func(ix *index.Index) {
+				ix.Insert("node-1", testKeyShard("hash-a", 0, 0, 0), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+			},
+			want: 0,
+		},
+		{
+			name: "evicted after both registered",
+			setup: func(ix *index.Index) {
+				key := testKeyShard("hash-a", 0, 0, 1)
+				ix.Insert("node-1", testKeyShard("hash-a", 0, 0, 0), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+				ix.Insert("node-1", key, index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+				ix.Delete("node-1", key)
+			},
+			want: 0,
+		},
+		{
+			name: "prefix keeps complete blocks only",
+			setup: func(ix *index.Index) {
+				ix.Insert("node-1", testKeyShard("hash-a", 0, 0, 0), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+				ix.Insert("node-1", testKeyShard("hash-a", 0, 0, 1), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 64, Length: 64})
+				ix.Insert("node-1", testKeyShard("hash-b", 0, 0, 0), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 128, Length: 64})
+			},
+			want: 1,
+		},
+	}
+	for _, tc := range cases {
+		ix := index.New()
+		tc.setup(ix)
+		s := newArbiterServiceWith(t, ix)
+		resp := s.Decide(context.Background(), layoutShardReq(shardsTP2(), "hash-a", "hash-b"))
+		if got := resp.GetHitDepth(); got != tc.want {
+			t.Errorf("%s: hit_depth = %d, want %d", tc.name, got, tc.want)
+		}
+		entries := blockEntries(resp)
+		if int64(len(entries)) != tc.want {
+			t.Errorf("%s: entries = %d, want %d", tc.name, len(entries), tc.want)
+		}
+		if tc.want == 0 && resp.GetAction() != api.DecisionAction_DECISION_ACTION_RECOMPUTE {
+			t.Errorf("%s: action = %v, want recompute", tc.name, resp.GetAction())
+		}
+	}
+}
+
+// TestArbiterServiceShardsPickOwnSourceNode 覆盖分片各选各的来源节点（PDM2）：两分片
+// 落不同节点时，块条目的分片来源节点分别正确——同主机分片走 tcp-loopback 行，
+// 跨机分片走 tcp-remote 行，条目 node_id 取首分片的来源节点。
+// 手算：固定开销 2e-4 + 1e-3，字节项 64 ÷ 4e8 + 64 ÷ 8e7，取回 = 1.20096e-3。
+func TestArbiterServiceShardsPickOwnSourceNode(t *testing.T) {
+	ix := index.New()
+	ix.Insert("node-1", testKeyShard("hash-a", 0, 0, 0), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: 0, Length: 64})
+	ix.Insert("node-2", testKeyShard("hash-a", 0, 0, 1), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_REMOTE, Offset: 64, Length: 64})
+	s := newArbiterServiceWith(t, ix)
+	resp := s.Decide(context.Background(), layoutShardReq(shardsTP2(), "hash-a"))
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	entries := blockEntries(resp)
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1（按逻辑块一条）", len(entries))
+	}
+	shards := entries[0].GetShards()
+	if len(shards) != 2 {
+		t.Fatalf("placements = %+v, want 两条分片来源", shards)
+	}
+	if shards[0].GetNodeId() != "node-1" || shards[0].GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
+		t.Errorf("shard tp=0 = (%q, %v), want node-1/local", shards[0].GetNodeId(), shards[0].GetLayer())
+	}
+	if shards[1].GetNodeId() != "node-2" || shards[1].GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_REMOTE {
+		t.Errorf("shard tp=1 = (%q, %v), want node-2/remote", shards[1].GetNodeId(), shards[1].GetLayer())
+	}
+	if entries[0].GetNodeId() != "node-1" {
+		t.Errorf("entry node = %q, want 首分片来源 node-1", entries[0].GetNodeId())
+	}
+	if len(resp.GetLayerBlocks()) != 1 || resp.GetLayerBlocks()[0].GetLayer() != storageapi.BlockLayer_BLOCK_LAYER_LOCAL {
+		t.Errorf("layer blocks = %+v, want 一条按首分片层分组", resp.GetLayerBlocks())
+	}
+	if math.Abs(resp.GetRetrieveSec()-1.20096e-3) > 1e-12 {
+		t.Errorf("retrieve = %v, want 1.20096e-3（两分片各按自身路径计）", resp.GetRetrieveSec())
+	}
+}
+
+// TestArbiterServiceHitDepthCountsLogicalBlocks 覆盖命中深度与命中字节按逻辑块计量
+// （PDM2）：两个逻辑块各两个分片全部命中时命中深度为 2 而不是 4，块列表两条、每条
+// 两个分片来源；取回账按四个分片累加，重算账仍按两个单分片块计。
+// 手算：取回 = 4 × 2e-4 + 4 × 64 ÷ 4e8 = 8.0064e-4；重算 = 2 × 8 token × 1e-3 ×
+// 1.5 = 0.024。
+func TestArbiterServiceHitDepthCountsLogicalBlocks(t *testing.T) {
+	ix := index.New()
+	for i, label := range []string{"hash-a", "hash-b"} {
+		offset := int64(i * 128)
+		ix.Insert("node-1", testKeyShard(label, 0, 0, 0), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: offset, Length: 64})
+		ix.Insert("node-1", testKeyShard(label, 0, 0, 1), index.Record{Layer: storageapi.BlockLayer_BLOCK_LAYER_LOCAL, Offset: offset + 64, Length: 64})
+	}
+	s := newArbiterServiceWith(t, ix)
+	resp := s.Decide(context.Background(), layoutShardReq(shardsTP2(), "hash-a", "hash-b"))
+	if resp.GetAction() != api.DecisionAction_DECISION_ACTION_RETRIEVE {
+		t.Fatalf("action = %v reason %q, want retrieve", resp.GetAction(), resp.GetReason())
+	}
+	if got := resp.GetHitDepth(); got != 2 {
+		t.Errorf("hit_depth = %d, want 2（按逻辑块计，不按分片计 4）", got)
+	}
+	entries := blockEntries(resp)
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+	for i, entry := range entries {
+		if len(entry.GetShards()) != 2 {
+			t.Errorf("entry %d placements = %+v, want 两条", i, entry.GetShards())
+		}
+	}
+	if math.Abs(resp.GetRetrieveSec()-8.0064e-4) > 1e-12 {
+		t.Errorf("retrieve = %v, want 8.0064e-4（四个分片累加）", resp.GetRetrieveSec())
+	}
+	if math.Abs(resp.GetRecomputeSec()-0.024) > 1e-12 {
+		t.Errorf("recompute = %v, want 0.024（两个单分片块）", resp.GetRecomputeSec())
+	}
+}

@@ -19,6 +19,24 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class ShardLookup:
+    """一个逻辑块在某一分片上的查询结果。
+
+    分片块的字节只覆盖该引擎秩持有的部分，``block_bytes`` 是这一部分的长度；
+    一个逻辑块的字节总量是全部分片之和。
+    """
+
+    shard_id: tuple[int, int, int]
+    found: bool
+    segment_offset: int = 0
+    block_bytes: int = 0
+    mem_addr: int = 0
+    rkey: int = 0
+    source_crc: int | None = None
+    segment_path: str = ""
+
+
+@dataclass(frozen=True)
 class LookupResult:
     """单块查询结果；未命中时偏移与长度为零（D57）。
 
@@ -27,6 +45,10 @@ class LookupResult:
     整块比对一次，直落显存档 CPU 不接触数据不做整块比对，链路层 CRC 兜底
     （R118）。segment_path 是直读命中项的段文件路径（D246），非直读定档或
     开关关闭时不携带（空串），登记侧据此按块选面。
+
+    ``found`` 表示该逻辑块的全部分片都命中；``shards`` 按布局分片集顺序给出
+    逐分片的偏移与长度，单分片布局下与 ``block_hash`` 一项等价。标量字段取
+    首个分片的值，供按块计量的调用点使用。
     """
 
     block_hash: str
@@ -37,6 +59,7 @@ class LookupResult:
     rkey: int = 0
     source_crc: int | None = None
     segment_path: str = ""
+    shards: tuple[ShardLookup, ...] = ()
 
 
 class LookupClient:
@@ -129,9 +152,10 @@ class GrpcLookupClient(LookupClient):
 
     def _grpc_call(self, block_hashes: list[str], timeout: float) -> list[LookupResult]:
         scope = require_scope(self._scope, "lookup")
-        # 块标识只带三段键（D312），逐块展开。
+        # 块标识只带三段键（D312），逐块展开布局全部分片：一次请求携带全部
+        # 分片块键，一个逻辑块的命中要求它的每个分片都命中。
         request = storage_pb2.LookupBlocksRequest(
-            block_keys=scope.protos(block_hashes),
+            block_keys=scope.shard_protos(block_hashes),
         )
         if self._metadata:
             response = self._stub(request, timeout=timeout, metadata=self._metadata)
@@ -158,9 +182,23 @@ class GrpcLookupClient(LookupClient):
                     # proto3 字符串零值即空串：segment_path 空串表示未携带（D246），
                     # 登记侧按空串保守走帧面。
                     segment_path=entry.segment_path,
+                    shards=(
+                        ShardLookup(
+                            shard_id=key.shard_id,
+                            found=entry.found,
+                            segment_offset=entry.segment_offset,
+                            block_bytes=entry.block_bytes,
+                            mem_addr=entry.mem_addr,
+                            rkey=entry.rkey,
+                            source_crc=entry.source_crc or None,
+                            segment_path=entry.segment_path,
+                        ),
+                    ),
                 )
             )
-        return entries
+        if len(scope.shard_set) == 1:
+            return entries
+        return _aggregate_shards(entries, block_hashes, scope)
 
     def get_block(
         self,
@@ -220,3 +258,44 @@ class GrpcLookupClient(LookupClient):
         except grpc.RpcError:
             return False
         return True
+
+
+def _aggregate_shards(
+    entries: Sequence[LookupResult],
+    block_hashes: Sequence[str],
+    scope: BlockKeyScope,
+) -> list[LookupResult]:
+    """把逐分片条目聚合回逐逻辑块结果，全分片命中才算命中。
+
+    响应按块序回带全部分片；缺条目的分片按未命中处理，一个分片未命中即整块
+    未命中。聚合结果与 ``block_hashes`` 同条同序。
+    """
+    shard_ids = tuple(scope.shard_set)
+    by_hash: dict[str, dict[tuple[int, int, int], ShardLookup]] = {}
+    for entry in entries:
+        per_shard = by_hash.setdefault(entry.block_hash, {})
+        for shard in entry.shards:
+            per_shard[shard.shard_id] = shard
+    results: list[LookupResult] = []
+    for block_hash in block_hashes:
+        per_shard = by_hash.get(block_hash, {})
+        shards = tuple(
+            per_shard.get(shard, ShardLookup(shard_id=shard, found=False))
+            for shard in shard_ids
+        )
+        found = all(shard.found for shard in shards)
+        first = shards[0] if shards else ShardLookup(shard_id=(0, 0, 0), found=False)
+        results.append(
+            LookupResult(
+                block_hash=block_hash,
+                found=found,
+                segment_offset=first.segment_offset,
+                block_bytes=first.block_bytes,
+                mem_addr=first.mem_addr,
+                rkey=first.rkey,
+                source_crc=first.source_crc,
+                segment_path=first.segment_path,
+                shards=shards,
+            )
+        )
+    return results

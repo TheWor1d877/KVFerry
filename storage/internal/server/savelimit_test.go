@@ -54,8 +54,10 @@ func saveLimitReq(hash string) *api.PutBlockRequest {
 // save 写速率按比例口径受限，块字节超过桶容量时写入等待令牌补满后落盘；
 // 限速器关闭或未注入时写入按盘能力执行，响应不受限速影响。
 func TestPutBlockRateLimiterThrottlesWrites(t *testing.T) {
-	// 桶容量 64 字节（一块），速率 1 Mbps：首块吃满桶，后续块等待补桶。
-	limiter := transfer.NewLimiter(1, 64)
+	// 桶容量 1 字节，速率 1 Mbps：一块 64 字节要分 64 段补桶，每段都等不足额的
+	// 那一字节，限速等待必然为正。块字节等于桶容量时判据依赖机器速度：慢机上两次
+	// 写入间隔已超过补满一块的时间，令牌每轮都是满的，等待恒为零。
+	limiter := transfer.NewLimiter(1, 1)
 	s := newSaveLimitServer(t, limiter)
 	ctx := context.Background()
 	for i := 0; i < 4; i++ {

@@ -117,6 +117,9 @@ class DecisionBlock:
     deadline_ms: int
     node_id: str = ""
     layer_no: int | None = None
+    # 逐分片来源（D312）：按布局分片集顺序给出每个分片号与所在存储节点。
+    # 分片可落不同节点，传输按此逐分片下发；空表示单分片，按 node_id 取来源。
+    shard_nodes: tuple[tuple[tuple[int, int, int], str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -212,8 +215,24 @@ def _parse(response: decision_pb2.DecisionQueryResponse) -> DecisionOutcome:
             if not entry.HasField("block_key"):
                 raise LayoutMismatchError("决策响应逐块条目缺块键：拒绝取回")
             block_hash = entry.block_key.block_hash
+            shard_nodes = tuple(
+                (
+                    (
+                        int(getattr(shard.shard_id, "pp_rank", 0)),
+                        int(getattr(shard.shard_id, "dcp_rank", 0)),
+                        int(getattr(shard.shard_id, "tp_rank", 0)),
+                    ),
+                    str(getattr(shard, "node_id", "") or ""),
+                )
+                for shard in getattr(entry, "shards", ())
+            )
             blocks.append(
-                DecisionBlock(block_hash, int(entry.deadline_ms), entry.node_id)
+                DecisionBlock(
+                    block_hash,
+                    int(entry.deadline_ms),
+                    entry.node_id,
+                    shard_nodes=shard_nodes,
+                )
             )
             layers.append((block_hash, layer))
     segments = tuple(
@@ -322,13 +341,22 @@ class DecisionClient:
         （D263），逐段携带起始块号与块数；默认空值保持连续前缀查询口径。
         """
         hashes = list(prefix_hashes)
+        scope = require_scope(self._scope, "decision query")
         request = decision_pb2.DecisionQueryRequest(
             trace_id=trace_id,
             request_id=request_id,
             session=session,
             # 块标识只带三段键（D312）：决策侧缺段或非法直接拒绝，本侧不补
             # 裸哈希口径。
-            block_keys=require_scope(self._scope, "decision query").protos(hashes),
+            block_keys=scope.protos(hashes),
+            # 布局分片集（D312）：决策侧把每个逻辑块展开成全部分片查索引，
+            # 全分片命中才算命中。
+            shards=[
+                storage_pb2.ShardId(
+                    pp_rank=shard[0], dcp_rank=shard[1], tp_rank=shard[2]
+                )
+                for shard in scope.shard_set
+            ],
             queue_length=int(queue_length),
             last_callback_ms=self._last_callback_ms,
             last_avg_step_ms=max(0, int(last_avg_step_ms)),

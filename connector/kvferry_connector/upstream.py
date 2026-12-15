@@ -54,6 +54,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 
+from . import storage_pb2
 from .baseline import (
     StepTimeBaseline,
     load_fetch_capacity_bytes_per_ms,
@@ -66,6 +67,7 @@ from .config import (
     ModelIdentity,
     NonContiguousHitConfig,
     TransferConfig,
+    build_storage_channel,
     decision_token_from_extra,
     direct_config_from_extra,
     merge_save_env,
@@ -122,7 +124,6 @@ from .layout import (
     worker_rank,
 )
 from .ledger import get_ledger
-from . import storage_pb2
 from .lookup import GrpcLookupClient, LookupResult
 from .metrics import (
     MODE_OVERLAP,
@@ -131,7 +132,6 @@ from .metrics import (
     OverlapMetrics,
 )
 from .path import RdmaUnavailable, select_path
-from .config import build_storage_channel
 from .putblock import GrpcPutBlockClient, KVSpec, SaveUploader
 from .rdma import RdmaError
 from .report import (
@@ -742,6 +742,10 @@ class Binding:
     block_deadlines: tuple[int, ...] = ()
     # 决策输出的逐块来源节点（D68）；空串回退统一来源节点，跨节点拆条以此分组（D56）。
     block_nodes: tuple[str, ...] = ()
+    # 决策输出的逐块逐分片来源节点（D312）：与 block_hashes 对齐，每项按布局
+    # 分片集顺序给出该逻辑块各分片所在存储节点。分片可落不同节点，传输按
+    # 此逐分片下发；空项回退 block_nodes 与统一来源节点。
+    block_shard_nodes: tuple[tuple[str, ...], ...] = ()
 
     phase: BindingPhase = BindingPhase.PENDING
     mappings: list[BlockMapping] = field(default_factory=list)
@@ -919,6 +923,10 @@ class LoadPlan:
     # （在途或失败），worker 据此判定块状态并从共享区取数据。空表示调度侧
     # 未走共享区形态（降级或单进程快照），worker 按既有接收视图路径装配。
     block_offsets: tuple[int, ...] = ()
+    # 逐块逐分片槽偏移（D312）：与 block_hashes 对齐，每项按布局分片集顺序给出
+    # 该逻辑块各分片在共享中转区的槽字节偏移。worker 取本实例分片那一个偏移，
+    # 多分片布局下分片落不同槽；空表示单分片形态，按 block_offsets 取偏移。
+    block_shard_offsets: tuple[tuple[int, ...], ...] = ()
     # 非连续命中位图（D262、D273）：绝对块号位图、块数与版本随计划下发，worker
     # 侧补丁据此按缺失段重写 prefill 输入。空位图表示该请求未走非连续命中，
     # worker 维持原生连续前缀路径。
@@ -1162,9 +1170,15 @@ class SharedRegionFetchView:
         offset_provider: Callable[[str], int | None] | None = None,
         segment_received_provider: Callable[[str, int], bool] | None = None,
         segment_data_provider: Callable[[str, int], memoryview | None] | None = None,
+        shard_index: int = 0,
+        shard_count: int = 1,
     ) -> None:
         self._region = region
         self._block_bytes = block_bytes
+        # 本实例分片与布局分片数（D312）：worker 只搬自己那一份，槽偏移按
+        # 自身分片取，回执按分片块 id 回流，调度侧据此释放该分片的槽。
+        self._shard_index = shard_index
+        self._shard_count = shard_count
         # 同进程引擎的实时槽偏移来源：单进程形态下块在 forward 等待期间到达，
         # 计划账本要等下一步 meta 才刷新，实时来源让等待侧当场看到已收块。
         self._offset_provider = offset_provider
@@ -1178,30 +1192,50 @@ class SharedRegionFetchView:
         self._receipts: list[tuple[str, str]] = []
         self._receipt_seen: set[tuple[str, str]] = set()
 
+    def _block_id(self, block_hash: str) -> str:
+        """逻辑块到本实例分片块 id；单分片布局就是块哈希。"""
+        if self._shard_count == 1:
+            return block_hash
+        return f"{block_hash}#{self._shard_index}"
+
     def block_bytes(self) -> int:
         return self._block_bytes
 
     def update_plan(self, plan: LoadPlan) -> None:
-        """喂入本步装配计划：登记已收块偏移、终态失败集合与层数（D148）。"""
+        """喂入本步装配计划：登记已收块偏移、终态失败集合与层数（D148）。
+
+        多分片布局按计划的逐分片偏移矩阵取本实例分片那一个偏移。
+        """
         if plan.num_layers > 1:
             self._num_layers = plan.num_layers
-        if not plan.block_offsets:
-            return
-        for index, block_hash in enumerate(plan.block_hashes):
-            offset = (
-                plan.block_offsets[index] if index < len(plan.block_offsets) else -1
-            )
-            if offset >= 0:
-                self._offsets[block_hash] = offset
+        if plan.block_shard_offsets:
+            for index, block_hash in enumerate(plan.block_hashes):
+                if index >= len(plan.block_shard_offsets):
+                    break
+                offsets = plan.block_shard_offsets[index]
+                if self._shard_index < len(offsets) and offsets[self._shard_index] >= 0:
+                    self._offsets[self._block_id(block_hash)] = offsets[
+                        self._shard_index
+                    ]
+        elif plan.block_offsets:
+            for index, block_hash in enumerate(plan.block_hashes):
+                offset = (
+                    plan.block_offsets[index]
+                    if index < len(plan.block_offsets)
+                    else -1
+                )
+                if offset >= 0:
+                    self._offsets[self._block_id(block_hash)] = offset
         self._failed.update(plan.failed_hashes)
 
     def _offset_of(self, block_hash: str) -> int | None:
         """块在共享区的槽偏移：实时来源优先，其次计划账本。"""
+        block_id = self._block_id(block_hash)
         if self._offset_provider is not None:
-            offset = self._offset_provider(block_hash)
+            offset = self._offset_provider(block_id)
             if offset is not None:
                 return offset
-        return self._offsets.get(block_hash)
+        return self._offsets.get(block_id)
 
     def state(self, request_id: str, block_hash: str) -> str:
         if block_hash in self._failed:
@@ -1219,7 +1253,7 @@ class SharedRegionFetchView:
     def segment_received(self, block_hash: str, layer_no: int) -> bool:
         """段就绪查询（D149）：同进程段账本优先，块级 done 蕴含全部段就绪。"""
         if self._segment_received_provider is not None and (
-            self._segment_received_provider(block_hash, layer_no)
+            self._segment_received_provider(self._block_id(block_hash), layer_no)
         ):
             return True
         return self._offset_of(block_hash) is not None
@@ -1227,7 +1261,7 @@ class SharedRegionFetchView:
     def segment_data(self, block_hash: str, layer_no: int) -> memoryview | None:
         """段数据切片（D149）：段账本槽视图优先，其次按块内相对偏移切段。"""
         if self._segment_data_provider is not None:
-            data = self._segment_data_provider(block_hash, layer_no)
+            data = self._segment_data_provider(self._block_id(block_hash), layer_no)
             if data is not None:
                 return data
         offset = self._offset_of(block_hash)
@@ -1238,8 +1272,12 @@ class SharedRegionFetchView:
         return self._region.view[lo : lo + segment_bytes]
 
     def note_assembled(self, request_id: str, block_hash: str) -> None:
-        """拷进 HBM 后记装配回执（D64），随 stats 通道回流调度进程。"""
-        key = (request_id, block_hash)
+        """拷进 HBM 后记装配回执（D64），随 stats 通道回流调度进程。
+
+        回执按分片块 id 记：调度侧分片各自释放自己的槽，一个逻辑块的全部
+        分片回执齐才算装配完成。
+        """
+        key = (request_id, self._block_id(block_hash))
         if key not in self._receipt_seen:
             self._receipt_seen.add(key)
             self._receipts.append(key)
@@ -1983,6 +2021,9 @@ class KVFerryConnector(KVConnectorBase_V1):
         self._scope: BlockKeyScope | None = (
             None if self._runtime is None else self._runtime.scope
         )
+        # 复制布局的保存归属（D312）：同分片的多个 rank 字节相同，只由组内
+        # 首个 rank 落储；非 owner 仍回报完成，调度侧 delay_free 照常释放。
+        self._save_owner = True if self._runtime is None else self._runtime.owns_save
         self._lookup = lookup or self._hub.lookup or self._build_lookup(extra)
 
         # force_action 旁路动作（D125）：强制对照组由 bench 装配层经
@@ -2615,8 +2656,6 @@ class KVFerryConnector(KVConnectorBase_V1):
                         f"rdma device assembly failed: {exc}"
                     ) from exc
                 engine_cls = RdmaTransferEngine
-                # 回执与撤读的 block_keys 由装配期推得的块键两段展开（D312）。
-                engine_kwargs["scope"] = self._scope
             engine = engine_cls(
                 storage_addr=str(storage_addr),
                 transfer_addr=transfer_addr,
@@ -2635,6 +2674,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 # 跨机段块数据面回源（D303）：登记期对本机无段的块经 GetBlock
                 # 自动转远端取回并回写段层，帧面装配复用既有通路。
                 datapath=self._build_datapath(extra),
+                # 布局分片集（D312）：登记与出队按分片块展开，来源节点逐分片。
+                scope=self._scope,
                 **engine_kwargs,
             )
         except (RdmaUnavailable, RdmaError):
@@ -2860,6 +2901,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             deadline_ms,
             bitmap,
             _resident_binding_segments(bitmap, start_block, deadline_ms),
+            (),
         )
 
     @staticmethod
@@ -3048,6 +3090,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         positions: list[int] = []
         deadline_of: dict[int, int] = {}
         node_of: dict[int, str] = {}
+        shard_of: dict[int, dict[tuple[int, int, int], str]] = {}
         for block in outcome.blocks:
             position = position_of.get(block.block_hash)
             if position is None:
@@ -3063,6 +3106,8 @@ class KVFerryConnector(KVConnectorBase_V1):
             positions.append(absolute)
             deadline_of[absolute] = block.deadline_ms
             node_of[absolute] = block.node_id
+            if block.shard_nodes:
+                shard_of[absolute] = dict(block.shard_nodes)
 
         # 段动作换回绝对块号：请求按前缀内偏移发送，响应同口径返回（D264）。
         decision_segments = tuple(
@@ -3169,6 +3214,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                 deadline_of.get(block) or uniform_ms for block in resident
             )
         nodes = tuple(node_of.get(block, self._source_node) for block in resident)
+        shard_nodes = self._shard_nodes_matrix(resident, node_of, shard_of)
         count = len(resident)
         self._log_bitmap_scan(
             request_id, len(hashes), bitmap, "hit", start_block=start_block
@@ -3277,6 +3323,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             min(deadlines),
             binding_bitmap,
             binding_segments,
+            shard_nodes,
         )
 
     def _admission_overrun(
@@ -3410,12 +3457,20 @@ class KVFerryConnector(KVConnectorBase_V1):
         return reader()
 
     def _admission_block_bytes(self) -> int:
-        """准入折算用的单块字节：配置/缓存布局推导值优先，其次装配中心读数。"""
+        """准入折算用的单块字节：单分片字节乘布局分片数（D312）。
+
+        准入按实际要搬运的分片字节计量：一个逻辑块的全部 shard 都要取回，
+        只按单分片字节算会把传输时间低估成 1/分片数。
+        """
         block_bytes = int(self._block_bytes or 0)
         if block_bytes <= 0:
             raw_bytes = self._hub.block_bytes
             block_bytes = int(raw_bytes) if raw_bytes else 0
-        return block_bytes
+        if block_bytes <= 0:
+            return 0
+        runtime = getattr(self, "_runtime", None)
+        shard_count = runtime.shard_count if runtime is not None else 1
+        return block_bytes * shard_count
 
     def _reserved_rate_demand(self) -> int:
         """已放行未完成请求按剩余期限折算的速率需求份额，字节/毫秒（P15）。
@@ -3682,6 +3737,12 @@ class KVFerryConnector(KVConnectorBase_V1):
                                 for index in keep
                                 if index < len(binding.block_nodes)
                             )
+                        if binding.block_shard_nodes:
+                            binding.block_shard_nodes = tuple(
+                                binding.block_shard_nodes[index]
+                                for index in keep
+                                if index < len(binding.block_shard_nodes)
+                            )
 
                     logger.warning(
                         "kvferry upstream lookup request_id=%s start_block=%d "
@@ -3790,7 +3851,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             if self._decision is not None:
                 self._note_decision_settled(request_id)
             return 0, False
-        matched, deadlines, nodes, deadline_ms, bitmap, plan_segments = plan
+        matched, deadlines, nodes, deadline_ms, bitmap, plan_segments, shard_nodes = plan
         if not self._non_contiguous_hit_enabled:
             # 开关关闭（D268）：截到连续前缀，外部命中回到引擎原生语义。
             bitmap = contiguous_prefix_bitmap(bitmap, start_block)
@@ -3800,6 +3861,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 deadlines = deadlines[:prefix_blocks]
             if len(nodes) > prefix_blocks:
                 nodes = nodes[:prefix_blocks]
+            if len(shard_nodes) > prefix_blocks:
+                shard_nodes = shard_nodes[:prefix_blocks]
             plan_segments = ()
         # external_tokens 改为驻留段 token 总数（D263）：重复查询按该值幂等回放。
         segments = build_resident_segments(bitmap, start_block)
@@ -3815,6 +3878,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             deadline_anchor_ms=queried_ms,
             block_deadlines=deadlines,
             block_nodes=nodes,
+            block_shard_nodes=shard_nodes,
             num_computed_tokens=num_computed_tokens,
             external_tokens=external_tokens,
             bitmap=bitmap,
@@ -4166,6 +4230,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             event = binding.done_event
             failed = tuple(event.failed_block_ids) if event else ()
         offsets = self._block_offsets_of(hashes)
+        shard_offsets = self._block_shard_offsets_of(hashes)
         bitmap = getattr(binding, "bitmap", None)
         bitmap_words = b""
         bitmap_blocks = 0
@@ -4187,6 +4252,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             num_layers=self._num_layers if self._layered_prefill else 0,
             block_deadlines=deadlines,
             block_offsets=offsets,
+            block_shard_offsets=shard_offsets,
             bitmap=bitmap_words,
             bitmap_blocks=bitmap_blocks,
             bitmap_version=int(getattr(binding, "bitmap_version", 0) or 0),
@@ -4213,6 +4279,52 @@ class KVFerryConnector(KVConnectorBase_V1):
             offset = reader(block_hash)
             offsets.append(int(offset) if offset is not None else -1)
         return tuple(offsets)
+
+    def _shard_nodes_matrix(
+        self,
+        resident: Sequence[int],
+        node_of: dict[int, str],
+        shard_of: dict[int, dict[tuple[int, int, int], str]],
+    ) -> tuple[tuple[str, ...], ...]:
+        """驻留块的逐分片来源节点矩阵（D312）；单分片布局返回空。
+
+        决策响应按分片给出节点，缺分片按块级来源节点回退；矩阵与驻留块
+        同序，分片顺序与布局分片集一致。
+        """
+        runtime = getattr(self, "_runtime", None)
+        if runtime is None or runtime.shard_count == 1:
+            return ()
+        matrix: list[tuple[str, ...]] = []
+        for block in resident:
+            placements = shard_of.get(block, {})
+            node = node_of.get(block, self._source_node)
+            matrix.append(
+                tuple(
+                    placements.get(shard, node) or node
+                    for shard in runtime.shards
+                )
+            )
+        return tuple(matrix)
+
+    def _block_shard_offsets_of(
+        self, hashes: tuple[str, ...]
+    ) -> tuple[tuple[int, ...], ...]:
+        """逐块逐分片的共享区槽偏移（D312）；单分片或非共享区形态返回空。
+
+        worker 从矩阵里取本实例分片那一个偏移：调度侧与 worker 分片不同，
+        单一偏移值无法同时服务全部 rank。
+        """
+        engine = getattr(self, "_transfer_engine", None)
+        reader = getattr(engine, "received_offsets", None)
+        runtime = getattr(self, "_runtime", None)
+        if not callable(reader) or runtime is None:
+            return ()
+        if runtime.shard_count == 1:
+            return ()
+        return tuple(
+            tuple(int(offset) if offset is not None else -1 for offset in reader(hash_))
+            for hash_ in hashes
+        )
 
     def _report_completion(
         self,
@@ -4685,6 +4797,7 @@ class KVFerryConnector(KVConnectorBase_V1):
         segment_source = self._hub.fetch
         segment_received = getattr(segment_source, "segment_received", None)
         segment_data = getattr(segment_source, "segment_data", None)
+        runtime = getattr(self, "_runtime", None)
         self._shared_view = SharedRegionFetchView(
             region,
             block_bytes,
@@ -4693,6 +4806,8 @@ class KVFerryConnector(KVConnectorBase_V1):
                 segment_received if callable(segment_received) else None
             ),
             segment_data_provider=segment_data if callable(segment_data) else None,
+            shard_index=runtime.own_shard_index if runtime is not None else 0,
+            shard_count=runtime.shard_count if runtime is not None else 1,
         )
         self._fetch = self._shared_view
         logger.info(
@@ -5366,6 +5481,18 @@ class KVFerryConnector(KVConnectorBase_V1):
             return
         meta = self._get_connector_metadata()
         if not isinstance(meta, KVFerryConnectorMetadata):
+            return
+        if not self._save_owner:
+            # 复制布局下非 owner rank 不重复写同一分片键（D312）：空提交回报
+            # 完成，调度侧释放块，等待侧不被非 owner 的保存拖住。
+            for plan in getattr(meta, "saves", ()) or ():
+                logger.info(
+                    "kvferry save skipped request_id=%s blocks=%d "
+                    "reason=replica_owner result=skipped",
+                    plan.request_id,
+                    len(plan.block_hashes),
+                )
+                uploader.submit(plan.request_id, (), self._hub.read_block)
             return
         for plan in getattr(meta, "saves", ()) or ():
             if self._save_plan_rejected(plan):

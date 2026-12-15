@@ -21,9 +21,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_PREFIX="ghcr.io/thewor1d877/kvferry"
 KIND_NODE_GPU_IMAGE="kindest/node-gpu:v1.37.0"
 DEVICE_PLUGIN_IMAGE="nvidia/k8s-device-plugin:v0.20.2"
-REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:v0.7.0"
-STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:v0.7.0"
-DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:v0.7.0"
+REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:v0.7.1"
+STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:v0.7.1"
+DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:v0.7.1"
 ENGINE_NODE="kvferry-pd-worker"        # P 引擎与本地存储同节点（storage=local）
 DECODE_NODE="kvferry-pd-worker2"       # D 引擎节点
 KIND_TMPDIR="${KVFERRY_CLUSTER_TMPDIR:-/var/tmp/kind-load}"
@@ -80,7 +80,7 @@ containerdConfigPatches:
 nodes:
 EOF
     # GPU 驱动库挂载与旧集群一致：libnvidia-ml / libcuda 的 .so.1 与实文件都挂。
-    local lib_dir="/usr/lib/x86_64-linux-gnu" lib link target gpu_mounts=""
+    local lib_dir="/usr/lib/x86_64-linux-gnu" lib link target gpu_mounts="" gds_mounts=""
     for lib in libnvidia-ml libcuda; do
       link="$lib_dir/${lib}.so.1"
       target="$(readlink -f "$link" 2>/dev/null || true)"
@@ -92,6 +92,19 @@ EOF
 "
     done
     local node_role
+    # GDS 直读两项（D243）：设备节点与存储数据目录须对引擎容器可见。设备节点
+    # 仅当宿主机存在时挂：无 GDS 的开发机上 docker 会把缺失的源路径建成目录，
+    # 在宿主机 /dev 下留一个同名目录，真机验收时设备节点被占。数据目录缺失时
+    # 由 docker 建同名目录，与节点内 prepare_data_dirs 的落点同源。
+    gds_mounts=""
+    if [ -e /dev/nvidia-fs0 ]; then
+      gds_mounts="      - hostPath: \"/dev/nvidia-fs0\"
+        containerPath: \"/dev/nvidia-fs0\"
+"
+    fi
+    gds_mounts="$gds_mounts      - hostPath: \"/var/lib/kvferry\"
+        containerPath: \"/var/lib/kvferry\"
+"
     for node_role in control-plane worker worker; do
       echo "  - role: $node_role"
       cat <<EOF
@@ -99,7 +112,7 @@ EOF
       - hostPath: "$HOME/models"
         containerPath: /models
         readOnly: true
-$gpu_mounts
+$gpu_mounts$gds_mounts
 EOF
     done
   } > "$KIND_CONFIG_TMP"

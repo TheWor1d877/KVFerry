@@ -212,8 +212,8 @@ func TestDecideSingleLayerMatchesWholeSegment(t *testing.T) {
 	if len(d.Layers) != 1 || d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" {
 		t.Fatalf("layers = %+v, want dram/node-1", d.Layers)
 	}
-	if len(d.Layers[0].Keys) != 2 || d.Layers[0].Keys[0] != ak("h1") || d.Layers[0].Keys[1] != ak("h2") {
-		t.Errorf("hashes = %v, want prefix order [h1 h2]", d.Layers[0].Keys)
+	if len(d.Layers[0].Blocks) != 2 || d.Layers[0].Blocks[0].Key != ak("h1") || d.Layers[0].Blocks[1].Key != ak("h2") {
+		t.Errorf("hashes = %v, want prefix order [h1 h2]", d.Layers[0].Blocks)
 	}
 }
 
@@ -248,10 +248,10 @@ func TestDecideLayeredMixedAcrossNodes(t *testing.T) {
 	if len(d.Layers) != 2 {
 		t.Fatalf("layers = %+v, want two groups", d.Layers)
 	}
-	if d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" || len(d.Layers[0].Keys) != 1 || d.Layers[0].Keys[0] != ak("h1") {
+	if d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" || len(d.Layers[0].Blocks) != 1 || d.Layers[0].Blocks[0].Key != ak("h1") {
 		t.Errorf("layer[0] = %+v, want dram/node-1/[h1]", d.Layers[0])
 	}
-	if d.Layers[1].Layer != PathTCPRemote || d.Layers[1].Node != "node-2" || len(d.Layers[1].Keys) != 1 || d.Layers[1].Keys[0] != ak("h2") {
+	if d.Layers[1].Layer != PathTCPRemote || d.Layers[1].Node != "node-2" || len(d.Layers[1].Blocks) != 1 || d.Layers[1].Blocks[0].Key != ak("h2") {
 		t.Errorf("layer[1] = %+v, want tcp-remote/node-2/[h2]", d.Layers[1])
 	}
 }
@@ -739,13 +739,13 @@ func TestEnumerateRetrieveMatchesDecideShape(t *testing.T) {
 	}
 	for i, want := range normal.Layers {
 		got := enum.Layers[i]
-		if got.Layer != want.Layer || got.Node != want.Node || len(got.Keys) != len(want.Keys) {
+		if got.Layer != want.Layer || got.Node != want.Node || len(got.Blocks) != len(want.Blocks) {
 			t.Errorf("enum group %d = %+v, want %+v", i, got, want)
 			continue
 		}
-		for j, h := range want.Keys {
-			if got.Keys[j] != h {
-				t.Errorf("enum group %d hash %d = %s, want %s", i, j, got.Keys[j], h)
+		for j, h := range want.Blocks {
+			if got.Blocks[j].Key != h.Key {
+				t.Errorf("enum group %d hash %d = %s, want %s", i, j, got.Blocks[j].Key, h.Key)
 			}
 		}
 	}
@@ -815,7 +815,7 @@ func TestRetrieveCostTruncatesAtMissingRow(t *testing.T) {
 	if !almostEq(total, want) {
 		t.Errorf("totalSec = %v, want %v", total, want)
 	}
-	if len(groups) != 1 || groups[0].Node != "node-1" || len(groups[0].Keys) != 1 || groups[0].Keys[0] != ak("h1") {
+	if len(groups) != 1 || groups[0].Node != "node-1" || len(groups[0].Blocks) != 1 || groups[0].Blocks[0].Key != ak("h1") {
 		t.Errorf("groups = %+v, want 仅 node-1 的 h1", groups)
 	}
 }
@@ -891,7 +891,7 @@ func TestEnumerateRetrieveTruncatesAtMissingRow(t *testing.T) {
 	}
 	blocks := 0
 	for _, g := range d.Layers {
-		blocks += len(g.Keys)
+		blocks += len(g.Blocks)
 	}
 	if blocks != 1 {
 		t.Errorf("enumerated blocks = %d, want 1", blocks)
@@ -931,7 +931,7 @@ func TestDecideTruncatesAndBillsUsablePrefix(t *testing.T) {
 	}
 	blocks := 0
 	for _, g := range d.Layers {
-		blocks += len(g.Keys)
+		blocks += len(g.Blocks)
 	}
 	if blocks != 1 {
 		t.Errorf("layers blocks = %d, want 1", blocks)
@@ -1088,5 +1088,112 @@ func TestEnumerateRetrieveAppliesInflightRate(t *testing.T) {
 	}
 	if d1.DeadlineMs != 101315 {
 		t.Errorf("rate deadline = %d, want 101315", d1.DeadlineMs)
+	}
+}
+
+// TestEnumerateRetrieveBillsEachShardAndRecomputePerBlock 覆盖分片累加口径
+// （PDM2）：一个逻辑块按布局分片集展开成两个分片，各分片在自身候选里选最优来源，
+// 固定开销与字节/带宽项按分片各计一次；重算口径仍按单分片块字节计，不随分片数
+// 放大。手算（排队延迟与在途占用取零，有效带宽系数 0.8）：分片 0 取 dram 行
+// （1e9、1e-4），分片 1 取 nvme-direct 行（5e8、2e-4），两分片同节点 node-1，
+// 固定开销取该节点候选最大值 2e-4 各计一次，取回 = 2 × 2e-4 + 1e8 ÷ 8e8 +
+// 1e8 ÷ 4e8 = 0.3754；重算 = 100000 token × 2e-6 × 1.5 = 0.3。
+func TestEnumerateRetrieveBillsEachShardAndRecomputePerBlock(t *testing.T) {
+	block := ak("h1")
+	sharded := HitBlock{
+		Key:   block,
+		Bytes: 100000000,
+		Shards: []ShardHit{
+			{Key: block.WithShard(0, 0, 0), Replicas: []Replica{
+				{Layer: PathNVMeStaged, Node: "node-2"},
+				{Layer: PathDRAM, Node: "node-1"},
+			}},
+			{Key: block.WithShard(0, 0, 1), Replicas: []Replica{{Layer: PathNVMeDirect, Node: "node-1"}}},
+		},
+	}
+	sharded.Replicas = sharded.Shards[0].Replicas
+	in := Input{
+		PrefixKeys:    aks("h1"),
+		Blocks:        []HitBlock{sharded},
+		Snapshot:      Snapshot{DecodeBatch: 8, PrefillTokens: 1024},
+		FormChunked:   true,
+		BytesPerToken: 1000,
+	}
+	a := New(newFake())
+	d, ok := a.EnumerateRetrieve(in)
+	if !ok || d.Action != ActionRetrieve {
+		t.Fatalf("enumerate = (%+v, %v), want 取回", d, ok)
+	}
+	if !almostEq(d.RetrieveSec, 0.3754) {
+		t.Errorf("RetrieveSec = %v, want 0.3754（两分片各计固定开销与字节项）", d.RetrieveSec)
+	}
+	if !almostEq(d.RecomputeSec, 0.3) {
+		t.Errorf("RecomputeSec = %v, want 0.3（按单分片块字节计，不乘分片数）", d.RecomputeSec)
+	}
+	if len(d.Layers) != 1 || d.Layers[0].Layer != PathDRAM || d.Layers[0].Node != "node-1" {
+		t.Fatalf("layers = %+v, want 一组 dram/node-1", d.Layers)
+	}
+	if len(d.Layers[0].Blocks) != 1 {
+		t.Fatalf("blocks = %+v, want 一个逻辑块", d.Layers[0].Blocks)
+	}
+	placed := d.Layers[0].Blocks[0]
+	if placed.Key != block || len(placed.Shards) != 2 {
+		t.Fatalf("placed = %+v, want 逻辑块键与两个分片来源", placed)
+	}
+	if placed.Shards[0].Key != block.WithShard(0, 0, 0) || placed.Shards[0].Layer != PathDRAM ||
+		placed.Shards[0].Node != "node-1" {
+		t.Errorf("shard[0] = %+v, want tp=0 选 dram/node-1（同分片候选取最小耗时项）", placed.Shards[0])
+	}
+	if placed.Shards[1].Key != block.WithShard(0, 0, 1) || placed.Shards[1].Layer != PathNVMeDirect ||
+		placed.Shards[1].Node != "node-1" {
+		t.Errorf("shard[1] = %+v, want tp=1 选 nvme-direct/node-1", placed.Shards[1])
+	}
+
+	// 同一逻辑块按单分片口径（分片集为空）只计一份固定开销与一份字节项，
+	// 重算账与分片口径一致（PDM2 重算口径与并行切分无关）。
+	single := HitBlock{Key: block, Bytes: 100000000, Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}}
+	in.Blocks = []HitBlock{single}
+	d, ok = a.EnumerateRetrieve(in)
+	if !ok || !almostEq(d.RetrieveSec, 0.1251) {
+		t.Fatalf("single retrieve = (%+v, %v), want 0.1251", d, ok)
+	}
+	if !almostEq(d.RecomputeSec, 0.3) {
+		t.Errorf("single RecomputeSec = %v, want 0.3（与分片口径同值）", d.RecomputeSec)
+	}
+	if len(d.Layers) != 1 || len(d.Layers[0].Blocks) != 1 || d.Layers[0].Blocks[0].Shards[0].Key != block {
+		t.Errorf("single layers = %+v, want 单分片来源回带块键", d.Layers)
+	}
+}
+
+// TestDecideDropsBlockWhenAnyShardMissing 覆盖分片级缺行截断（PDM2、D92）：一个逻辑块
+// 的两个分片里有一个没有可用候选时，整个逻辑块不命中，按截断口径退回重算。
+func TestDecideDropsBlockWhenAnyShardMissing(t *testing.T) {
+	block := ak("h1")
+	a := New(newFake())
+	d := a.Decide(Input{
+		PrefixKeys: aks("h1"),
+		Blocks: []HitBlock{{
+			Key:   block,
+			Bytes: 100000000,
+			Replicas: []Replica{
+				{Layer: PathDRAM, Node: "node-1"},
+			},
+			Shards: []ShardHit{
+				{Key: block.WithShard(0, 0, 0), Replicas: []Replica{{Layer: PathDRAM, Node: "node-1"}}},
+				{Key: block.WithShard(0, 0, 1)},
+			},
+		}},
+		Snapshot:      Snapshot{DecodeBatch: 8, PrefillTokens: 1024},
+		FormChunked:   true,
+		BytesPerToken: 1000,
+	})
+	if d.Action != ActionRecompute {
+		t.Fatalf("action = %v, want 重算（分片缺行整块不命中）", d.Action)
+	}
+	if d.Layers != nil || d.RetrieveSec != 0 {
+		t.Errorf("decision = %+v, want 无来源层块列表", d)
+	}
+	if !almostEq(d.RecomputeSec, 0.3) {
+		t.Errorf("RecomputeSec = %v, want 0.3（整块退回重算）", d.RecomputeSec)
 	}
 }

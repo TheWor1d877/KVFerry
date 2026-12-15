@@ -54,7 +54,7 @@ RDMA 行与 MR 注册记录随版本目录表文件落盘（D180、D181）：rdm
 | `hit_remote`      | 远端命中     |
 | `failed`          | 读回失败，reason 为块不存在或段复用的计数即未命中 |
 
-写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch、explicit_release、ttl_expired，下沉回收不计入（D157、D279）。逐块校验计数在管理端与对账的逐块校验路径递增，result 取 ok 与 fail（D279）。盘路径探测计数按每次探测结论递增，result 取 ok 与 failed（D190），翻转与恢复的打点见 docs/logging.md 存储节点节。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。
+写入计数 result 取 saved 与 rejected；驱逐计数 reason 取 watermark_exceeded、pin_quota_exceeded、audit_hash_mismatch、explicit_release、ttl_expired，下沉回收不计入（D157、D279）。逐块校验计数在管理端与对账的逐块校验路径递增，result 取 ok 与 fail（D279）。盘路径探测计数按每次探测结论递增，result 取 ok 与 failed（D190），翻转与恢复的打点见 docs/logging.md 存储节点节。两个 gauge 在抓取时读段层位图占用段数与事件缓冲 lastSeq 减确认位点的差值，采集只读业务状态（D158、D159）。未启用指标端点时，命中率分层统计仍可从读回打点日志的 result 字段聚合（docs/logging.md 存储节点节）。分片布局下读回计数按分片块累计：一个逻辑块的取回在存储节点上表现为多条读回，命中率分层口径同样按分片块算（D323）。
 
 RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占读缓存比例上限）与回执、撤读、rkey 超期三源任一到达即释放的观测走存储节点日志的 staging_bytes 与 staging_pct 字段（docs/logging.md 存储节点节暂存释放、暂存超期释放行）。接入 Prometheus 时在本节按通用约定补暂存驻留字节 gauge。
 
@@ -81,6 +81,8 @@ RDMA 暂存不产指标族（D182、D184）：暂存水位（驻留字节与占�
 | `not_retrievable` | 形态或索引判不可取回（D70）                                   |
 | `timeout`         | 决策查询超时，按重算处理以 timeout 标签记（D69）             |
 
+分片查询的一次请求仍按一次裁决计数，块级口径是逻辑块：请求携带的布局分片集只影响逐块查索引的次数，不改变计数单位（D325）。
+
 退回进入计数 reason 取值（D74 触发原因）：
 
 | reason 取值     | 含义                       |
@@ -103,7 +105,7 @@ RDMA 路径行选择不产指标（D183）：行映射随装配期 transfer_path
 
 ## 取回组件
 
-connector 当前不暴露 /metrics 端点：档位回路的观测走 get_kv_connector_stats 统计通道（vLLM 引擎既有 stats 接口，调度器侧每步返回 decode 步时间读数喂回路窗口，读数取相邻两次调用的时钟差，单位秒，与反向子表基线行同口径，首步与时钟未推进的步无读数；worker 侧返回层号读数与装配回执集合），失败与状态迁移的观测走日志。每层等待时长按层序号逐条记录（D114，指标名 `layer_wait_ms`，单位毫秒），worker 侧落记录并在等待回调返回时打点，等待时长为零的层不计；bench 装置按轮时间窗解析后按层聚合出分布，层间流水对照的两组分开报。接入 Prometheus 时在本节按通用约定补指标族与标签，候选为取回请求计数（result 标签取 ok、partial、failed）、撤读计数、改判计数、在飞块数 gauge 与中转区槽占用 gauge。模型身份不新增指标：它只改变查询与保存出口的块 ID，观测走启动日志的 model_identity 字段（docs/logging.md 传输引擎接收端节）。
+connector 当前不暴露 /metrics 端点：档位回路的观测走 get_kv_connector_stats 统计通道（vLLM 引擎既有 stats 接口，调度器侧每步返回 decode 步时间读数喂回路窗口，读数取相邻两次调用的时钟差，单位秒，与反向子表基线行同口径，首步与时钟未推进的步无读数；worker 侧返回层号读数与装配回执集合），失败与状态迁移的观测走日志。每层等待时长按层序号逐条记录（D114，指标名 `layer_wait_ms`，单位毫秒），worker 侧落记录并在等待回调返回时打点，等待时长为零的层不计；bench 装置按轮时间窗解析后按层聚合出分布，层间流水对照的两组分开报。在飞块数、撤读与中转区槽占用按分片块计：多分片布局下一个逻辑块占 `shard_count` 份额度与槽，折算逻辑块时除以分片数（D323）。接入 Prometheus 时在本节按通用约定补指标族与标签，候选为取回请求计数（result 标签取 ok、partial、failed）、撤读计数、改判计数、在飞块数 gauge 与中转区槽占用 gauge。模型身份不新增指标：它只改变查询与保存出口的块 ID，观测走启动日志的 model_identity 字段（docs/logging.md 传输引擎接收端节）。
 
 RDMA 数据通道不产指标族（D185）：通道装配读数（QP 数、MR 槽数、落点档位）走 RDMA 通道装配打点，段完成与失败按段聚合回块后走块级打点，落点选择在装配期按拓扑与 ACS 状态判定一次（R119），观测见 docs/logging.md 传输引擎接收端节。RDMA 通道不新增指标。
 

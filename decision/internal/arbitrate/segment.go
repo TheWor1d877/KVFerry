@@ -7,8 +7,9 @@ type SegmentRange struct {
 	BlockCount int
 }
 
-// SegmentDecision 是一段的裁决输出（D264）：动作、绝对期限、来源层与位图版本。
-// 重算段期限为零；缺失段不出现在输出中。
+// SegmentDecision 是一段的裁决输出（D264）：动作、绝对期限、来源层、位图版本与
+// 本段两笔账估计耗时。重算段期限为零；缺失段不出现在输出中。两笔账随响应携带
+// 供决策记录（D84），段路径不再只有动作没有数值。
 type SegmentDecision struct {
 	StartBlock    int
 	BlockCount    int
@@ -16,6 +17,8 @@ type SegmentDecision struct {
 	DeadlineMs    int64
 	Layer         Path
 	BitmapVersion uint64
+	RetrieveSec   float64
+	RecomputeSec  float64
 }
 
 // SegmentInput 是段级裁决的输入（D264）：Blocks 与 Bitmap 同源，Blocks 的下标
@@ -74,6 +77,8 @@ func (a *Arbiter) DecideSegments(in SegmentInput) []SegmentDecision {
 			BlockCount:    seg.BlockCount,
 			Action:        ActionRetrieve,
 			BitmapVersion: in.BitmapVersion,
+			RetrieveSec:   retrieve,
+			RecomputeSec:  recompute,
 		}
 		if ok && len(groups) > 0 {
 			decision.Layer = groups[0].Layer
@@ -112,7 +117,7 @@ func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool 
 				return false
 			}
 		}
-		if b.Key.IsZero() || len(b.Replicas) == 0 {
+		if b.Key.IsZero() || len(b.shards()[0].Replicas) == 0 {
 			return false
 		}
 	}
@@ -120,14 +125,17 @@ func segmentResident(blocks []HitBlock, seg SegmentRange, in SegmentInput) bool 
 }
 
 // hasRemoteReplica 判断块候选是否有跨机登记（D303）：候选登记节点不等于查询
-// 方 replica_id 即跨机；replica_id 为空恒为 false，避免缺 replica_id 部署误判。
+// 方 replica_id 即跨机；任一分片有跨机候选即算跨机；replica_id 为空恒为 false，
+// 避免缺 replica_id 部署误判。
 func hasRemoteReplica(b HitBlock, replicaID string) bool {
 	if replicaID == "" {
 		return false
 	}
-	for _, r := range b.Replicas {
-		if r.Node != replicaID {
-			return true
+	for _, sh := range b.shards() {
+		for _, r := range sh.Replicas {
+			if r.Node != replicaID {
+				return true
+			}
 		}
 	}
 	return false

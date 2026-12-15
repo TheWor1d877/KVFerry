@@ -30,7 +30,7 @@ spec:
         kvferry.io/storage: local
       initContainers:
         - name: check-model
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -46,7 +46,7 @@ spec:
               mountPath: /models
               readOnly: true
         - name: render-config
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -72,7 +72,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-engine-p
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -152,6 +152,15 @@ spec:
             - name: cost-tables
               mountPath: /var/lib/kvferry/tables
               readOnly: true
+            # GDS 直读两项（D243）：设备节点与存储数据目录须对引擎容器可见，
+            # 直读段文件按宿主机绝对路径打开。数据目录只读挂载，段文件路径与
+            # 本地存储 DaemonSet 的 data_dir 同值；/var/lib/kvferry/tables 为
+            # 其下嵌套挂载，两者各自成立。
+            - name: nvidia-fs
+              mountPath: /dev/nvidia-fs0
+            - name: kvferry-data
+              mountPath: /var/lib/kvferry
+              readOnly: true
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -173,4 +182,14 @@ spec:
         - name: cost-tables
           hostPath:
             path: /var/lib/kvferry/tables
+            type: DirectoryOrCreate
+        # GDS 直读两项（D243）：设备节点不声明类型，无 GDS 装置时节点上缺该
+        # 路径也不做类型检查，开发集群照常起；数据目录取存储 DaemonSet 的
+        # data_dir 同值，缺失时建空目录，直读装配失败按 pinned 退路处理。
+        - name: nvidia-fs
+          hostPath:
+            path: /dev/nvidia-fs0
+        - name: kvferry-data
+          hostPath:
+            path: /var/lib/kvferry
             type: DirectoryOrCreate

@@ -339,6 +339,29 @@ def test_save_plan_with_matching_layout_uploads(hub, no_transfer):
     assert [call[1] for call in put.calls] == ["h0", "h1"]
 
 
+def test_replica_peer_skips_save_and_reports_done(hub, no_transfer):
+    """复制布局非 owner rank 不重复写同一分片键（D312）：空提交回报完成，
+    调度侧释放块，等待侧不被非 owner 的保存拖住。"""
+    put = FakePutClient()
+    connector = _worker_connector(put)
+    scope = BlockKeyScope("0123456789abcdef", (0, 0, 1), ((0, 0, 0), (0, 0, 1)))
+    connector._scope = scope
+    connector._save_owner = False
+    _bind_regions(hub)
+    plan = SavePlan(
+        request_id="r1",
+        block_hashes=("h0",),
+        vllm_block_ids=(7,),
+        block_keys=scope.keys(("h0",)),
+    )
+    connector.bind_connector_metadata(KVFerryConnectorMetadata(saves=(plan,)))
+
+    connector.wait_for_save()
+
+    assert _wait_saving(connector) == {"r1"}
+    assert put.calls == []
+
+
 def test_put_failure_skips_block_and_finalizes(hub, no_transfer):
     put = FakePutClient(fail_hashes=("h0",))
     connector = _worker_connector(put)

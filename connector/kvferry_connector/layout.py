@@ -111,26 +111,94 @@ class BlockKey:
 
 
 @dataclass(frozen=True)
+class LayoutShards:
+    """一个布局在全部引擎秩上的分片号集合。
+
+    枚举顺序固定为 pp、dcp、tp_shard 三重升序。查询按这个顺序把逻辑块展开成
+    全部分片块键，装配偏移按同一个下标对齐；复制布局（MLA）的 tp 宽度为一，
+    全部 rank 落在同一个分片上。
+    """
+
+    shards: tuple[tuple[int, int, int], ...]
+
+    def __len__(self) -> int:
+        return len(self.shards)
+
+    def __iter__(self):
+        return iter(self.shards)
+
+    def contains(self, shard: tuple[int, int, int]) -> bool:
+        return shard in self.shards
+
+    def index(self, shard: tuple[int, int, int]) -> int:
+        """分片在集合内的下标；不在集合内抛 LayoutError，不返回 -1 让调用点误算偏移。"""
+        try:
+            return self.shards.index(shard)
+        except ValueError as exc:
+            raise LayoutError(
+                f"分片不在本布局的分片集内：shard={shard} shards={self.shards}"
+            ) from exc
+
+
+@dataclass(frozen=True)
 class BlockKeyScope:
     """三段键的布局与分片两段，块哈希由调用点逐块补上（D312）。
 
     一个连接器实例在一次运行内布局与分片固定，出网请求的每条块键都由此展开：
-    调度侧分片取 ``(0, 0, 0)``，worker 侧取各自真实分片。
+    调度侧分片取 ``(0, 0, 0)``，worker 侧取各自真实分片。``shards`` 是一个布局
+    在全部引擎秩上的分片集，查询侧据此把一个逻辑块展开成全部分片块键；单分片
+    形态保持``shard_id`` 一项，展开结果与逐块键相同。
     """
 
     layout_id: str
     shard_id: tuple[int, int, int] = (0, 0, 0)
+    shards: tuple[tuple[int, int, int], ...] = ()
+
+    @property
+    def shard_set(self) -> LayoutShards:
+        """本布局的分片集；未声明时按单一分片处理。"""
+        if self.shards:
+            return LayoutShards(self.shards)
+        return LayoutShards((self.shard_id,))
+
+    def shard_index(self, shard: tuple[int, int, int]) -> int:
+        """分片在集合内的下标，装配偏移与计划按它对齐。"""
+        return self.shard_set.index(shard)
+
+    @property
+    def own_index(self) -> int:
+        """本实例分片在集合内的下标。"""
+        return self.shard_index(self.shard_id)
 
     def key(self, block_hash: str) -> BlockKey:
         return BlockKey(self.layout_id, self.shard_id, block_hash)
+
+    def key_of(self, shard: tuple[int, int, int], block_hash: str) -> BlockKey:
+        """指定分片的块键。"""
+        return BlockKey(self.layout_id, shard, block_hash)
 
     def keys(self, block_hashes: Iterable[str]) -> tuple[BlockKey, ...]:
         """按同序展开一组块键，条数与入参一致。"""
         return tuple(self.key(block_hash) for block_hash in block_hashes)
 
+    def shard_keys(self, block_hash: str) -> tuple[BlockKey, ...]:
+        """把一个逻辑块展开成布局全部分片的块键，顺序与分片集一致。"""
+        return tuple(
+            self.key_of(shard, block_hash) for shard in self.shard_set
+        )
+
     def protos(self, block_hashes: Iterable[str]) -> list[storage_pb2.BlockKey]:
         """按同序展开一组出网块键消息，与 block_hashes 同条数。"""
         return [key.to_proto() for key in self.keys(block_hashes)]
+
+    def shard_protos(
+        self, block_hashes: Iterable[str]
+    ) -> list[storage_pb2.BlockKey]:
+        """按块序展开全部分片块键：每个逻辑块连续跟它的全部分片，条数为块数乘分片数。"""
+        protos: list[storage_pb2.BlockKey] = []
+        for block_hash in block_hashes:
+            protos.extend(key.to_proto() for key in self.shard_keys(block_hash))
+        return protos
 
     def check(self, key: BlockKey, where: str) -> None:
         """校验一条块键的布局段与本实例一致，不一致抛 LayoutMismatchError（D312）。
@@ -157,11 +225,41 @@ class RuntimeLayout:
     pp_size: int
     dcp_size: int
     mode: str
+    # 本 rank 是否负责保存自己的分片：复制布局下同分片的多个 rank 算出相同
+    # 字节，只由组内首个 rank 落储，避免同键重复写（D312）。
+    owns_save: bool = True
+
+    @property
+    def shards(self) -> LayoutShards:
+        """本布局的全部分片号，按 pp、dcp、tp_shard 升序。
+
+        tp 宽度取 ``tp_size // replicas``：复制布局（MLA 类）下相邻副本落同一
+        分片，宽度为一；非复制布局每个 TP rank 各自成 shard。
+        """
+        tp_shards = self.tp_size // self.replicas
+        return LayoutShards(
+            tuple(
+                (pp_rank, dcp_rank, tp_shard)
+                for pp_rank in range(self.pp_size)
+                for dcp_rank in range(self.dcp_size)
+                for tp_shard in range(tp_shards)
+            )
+        )
+
+    @property
+    def shard_count(self) -> int:
+        """一个逻辑块覆盖的分片数。"""
+        return len(self.shards)
+
+    @property
+    def own_shard_index(self) -> int:
+        """本实例分片在分片集内的下标，装配与计划按它取偏移。"""
+        return self.shards.index(self.shard_id)
 
     @property
     def scope(self) -> BlockKeyScope:
-        """出网请求的块键两段（布局与分片）。"""
-        return BlockKeyScope(self.layout_id, self.shard_id)
+        """出网请求的块键两段（布局与分片）与布局分片集。"""
+        return BlockKeyScope(self.layout_id, self.shard_id, self.shards.shards)
 
 
 def _field(obj: Any, name: str, path: str) -> Any:
@@ -529,4 +627,5 @@ def describe_runtime(
             else getattr(vllm_config, "kv_transfer_config", None),
             parallel_config,
         ),
+        owns_save=rank is None or rank[2] % max(1, replicas) == 0,
     )

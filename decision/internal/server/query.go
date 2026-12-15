@@ -429,6 +429,11 @@ func (s *DecisionService) QueryDecision(ctx context.Context, req *api.DecisionQu
 	if _, err := validateBlockKeys(req.GetBlockKeys()); err != nil {
 		return nil, err
 	}
+	// 布局分片集校验（PDM2）：分片项缺失或分片号重复按 InvalidArgument 拒绝，
+	// 顺序由调用方固定、服务端不改写；空集表示单分片布局，按块键自带分片处理。
+	if err := validateShards(req.GetShards()); err != nil {
+		return nil, err
+	}
 	// force_action 枚举值校验（D125）：只接受未指定与旁路两值，未知值非法拒绝。
 	switch req.GetForceAction() {
 	case api.ForceAction_FORCE_ACTION_UNSPECIFIED, api.ForceAction_FORCE_ACTION_RETRIEVE, api.ForceAction_FORCE_ACTION_RECOMPUTE:
@@ -1368,8 +1373,10 @@ func SnapshotFromRequest(req *api.DecisionQueryRequest) arbitrate.Snapshot {
 
 // FromArbitration 把仲裁输出转成决策查询响应（D68、D312）：来源层块列表按（层路径，来源节点）
 // 分组，组内块序即前缀深度顺序，每块携带来源节点标识（D68）与三段键（D312），每块期限取同值
-// （D71、D56、R54）。两笔账随响应携带（D84），决策记录行直取当次值；动作非取回时无块列表，
-// 原因随仲裁输出透传（D68）。
+// （D71、D56、R54）。每个逻辑块一条块条目，条目按分片顺序携带全部来源分片的分片号、
+// 来源节点与来源层（PDM2），同块各分片可落在不同节点，node_id 取首个分片的来源节点；
+// 两笔账随响应携带（D84），决策记录行直取当次值；动作非取回时无块列表，原因随仲裁
+// 输出透传（D68）。
 func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 	resp := &api.DecisionQueryResponse{
 		Action:       actionFromArbitration(d.Action),
@@ -1382,12 +1389,24 @@ func FromArbitration(d arbitrate.Decision) *api.DecisionQueryResponse {
 	}
 	for _, group := range d.Layers {
 		lb := &api.LayerBlocks{Layer: layerFromArbitration(group.Layer)}
-		for _, key := range group.Keys {
-			lb.Blocks = append(lb.Blocks, &api.BlockEntry{
-				BlockKey:   key.ToBlockKey(),
+		for _, placed := range group.Blocks {
+			entry := &api.BlockEntry{
+				BlockKey:   placed.Key.ToBlockKey(),
 				DeadlineMs: d.DeadlineMs,
 				NodeId:     group.Node,
-			})
+			}
+			for _, shard := range placed.Shards {
+				entry.Shards = append(entry.Shards, &api.ShardPlacement{
+					ShardId: &storageapi.ShardId{
+						PpRank:  shard.Key.PPRank,
+						DcpRank: shard.Key.DCPRank,
+						TpRank:  shard.Key.TPRank,
+					},
+					NodeId: shard.Node,
+					Layer:  layerFromArbitration(shard.Layer),
+				})
+			}
+			lb.Blocks = append(lb.Blocks, entry)
 		}
 		resp.LayerBlocks = append(resp.LayerBlocks, lb)
 	}
@@ -1406,6 +1425,29 @@ func validateBlockKeys(keys []*storageapi.BlockKey) ([]index.Key, error) {
 		out = append(out, key)
 	}
 	return out, nil
+}
+
+// shardIDKey 是分片号三元组的比较键，供布局分片集查重。
+type shardIDKey struct {
+	pp, dcp, tp uint32
+}
+
+// validateShards 校验请求携带的布局分片集（PDM2）：分片项不得缺失、分片号三元组
+// 不得重复，顺序由调用方固定，本函数只校验不改写；空集表示单分片布局，按块键自带
+// 分片处理。
+func validateShards(shards []*storageapi.ShardId) error {
+	seen := make(map[shardIDKey]struct{}, len(shards))
+	for i, sh := range shards {
+		if sh == nil {
+			return status.Errorf(codes.InvalidArgument, "shards[%d] is required", i)
+		}
+		id := shardIDKey{pp: sh.GetPpRank(), dcp: sh.GetDcpRank(), tp: sh.GetTpRank()}
+		if _, dup := seen[id]; dup {
+			return status.Errorf(codes.InvalidArgument, "shards[%d] repeats a shard id", i)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
 }
 
 // blockKeysOf 把索引键链转成协议三段键链（D312）：块标识只回填三段键，供调用方

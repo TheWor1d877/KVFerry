@@ -121,3 +121,51 @@ func TestQueryRetentionRejectsMalformedBlockKey(t *testing.T) {
 		}
 	}
 }
+
+// TestQueryDecisionValidatesLayoutShards 覆盖决策查询的布局分片集校验（PDM2）：
+// 空集表示单分片按块键自带分片处理，顺序固定的分片号集合放行；分片项缺失与分片号
+// 重复按 InvalidArgument 拒绝。
+func TestQueryDecisionValidatesLayoutShards(t *testing.T) {
+	svc := NewDecisionService()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cases := []struct {
+		name   string
+		shards []*storageapi.ShardId
+		code   codes.Code
+	}{
+		{
+			name: "empty shards is single shard",
+			code: codes.OK,
+		},
+		{
+			name:   "tp two shards",
+			shards: []*storageapi.ShardId{{TpRank: 0}, {TpRank: 1}},
+			code:   codes.OK,
+		},
+		{
+			name:   "pp and dcp ranks",
+			shards: []*storageapi.ShardId{{PpRank: 0, DcpRank: 0, TpRank: 0}, {PpRank: 1, DcpRank: 1, TpRank: 0}},
+			code:   codes.OK,
+		},
+		{
+			name:   "missing shard entry",
+			shards: []*storageapi.ShardId{{TpRank: 0}, nil},
+			code:   codes.InvalidArgument,
+		},
+		{
+			name:   "repeated shard",
+			shards: []*storageapi.ShardId{{TpRank: 0}, {TpRank: 0}},
+			code:   codes.InvalidArgument,
+		},
+	}
+	for _, tc := range cases {
+		req := &api.DecisionQueryRequest{
+			BlockKeys: []*storageapi.BlockKey{testBlockKey("hash-a")},
+			Shards:    tc.shards,
+		}
+		if _, err := svc.QueryDecision(ctx, req); status.Code(err) != tc.code {
+			t.Errorf("%s: code = %v (err %v), want %v", tc.name, status.Code(err), err, tc.code)
+		}
+	}
+}

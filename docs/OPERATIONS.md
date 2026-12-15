@@ -210,6 +210,8 @@ kvferry-decision [-listen ADDR] [-nodes LIST] [-decision_rpc_timeout_ms N] [-adm
 | `KVFERRY_DECISION_RPC_TOKEN` | 未设置 | 决策 gRPC Bearer token，`-rpc-token` 未给时生效；始终必填（D315） |
 | `KVFERRY_DECISION_ADMIN_TOKEN` | 未设置 | 管理端点 Bearer token，`-admin-token` 未给时生效；配置 `-admin-listen` 时必填（D315） |
 | `KVFERRY_DECISION_STORAGE_TOKEN` | 未设置 | 发往存储的 Bearer token，`-storage-token` 未给时生效；配置 `-sink-addr` 时必填（D315） |
+| `KVFERRY_DECISION_REQUIRED_PATHS` | 空 | 启动期覆盖自检的必需 T1 路径行，逗号分隔；空表示只校验 T2/T3/T4（D92） |
+| `KVFERRY_DECISION_STRICT_COST_TABLE` | 未设置 | 取 `1` 时覆盖自检有缺口即退 1；未设置时缺口只打 WARN 后照常启动（D92） |
 
 健康判据：进程装配与 gRPC 监听完成即就绪（D87、D317），`/healthz` 与 grpc.health.v1 共用同一判据；索引重建窗口开着或存在失联节点时仍就绪，窗口内命中查询按未命中返回，失联节点摘出调度池。失联判死时长与滞回周期固定在决策进程内，均为 30 秒，没有配置键。
 
@@ -682,6 +684,8 @@ curl -s -H "Authorization: Bearer $GATEWAY_TOKEN" http://127.0.0.1:9000/admin/co
 
 `model_identity` 必填，取值 `name@revision`，缺失或非法时 connector 装配失败。部署清单写在 `deploy/overlays/real/cluster/storage/kv-transfer-config.json` 的 `kv_connector_extra_config` 内；值由发布流水线写入，模型名与引擎 `--served-model-name` 同源，修订号取发布模型版本。
 
+分片布局下的容量口径（D323、D324）：`inflight_blocks_cap` 与 `recv_buffer_mib` 按分片块计，一个逻辑块占 `shard_count` 份，折算成逻辑块并发时除以分片数；准入的单块字节取单分片字节乘分片数。复制布局（MLA 类，replicas 等于 tp_size）的分片宽度为一，全部 rank 读同一份分片块，保存只由组内首个 rank 执行，非 owner rank 空提交回报完成。分片来源节点不同时每个节点各建一条数据连接，部署时按分片分布核对存储节点端口与传输端口（gRPC 端口加一）的连通关系。
+
 ## 装置与脚本 token
 
 bench、drillload 与演练脚本按调用方向读取下列环境变量，值由部署清单从对应 Secret 注入，不写 ConfigMap，也不落日志。
@@ -695,4 +699,4 @@ bench、drillload 与演练脚本按调用方向读取下列环境变量，值�
 | `KVFERRY_DECISION_ADMIN_TOKEN` | 决策管理端点 Bearer（`/healthz` 除外）；bench 与演练脚本健康检查 | `kvferry-decision-rpc` / `admin-token` |
 | `KVFERRY_STORAGE_DECISION_TOKEN` | 存储节点向决策服务发送 `StreamEvents` 的 Bearer | `kvferry-decision-rpc` / `rpc-token` |
 
-本地装置脚本 `scripts/demo_transfer_double.sh` 与 `scripts/start_local.sh` 使用装置档：存储配置显式写 `auth_required: false`，不改变生产缺省；`demo_transfer_double.sh` 与 `start_local.sh smoke` 以 `--admin-listen 127.0.0.1:0` 起存储，避开本机缺省管理端口冲突。`start_local.sh` 在运行时生成一次性 RPC token，传给决策 `-rpc-token` 与存储 `KVFERRY_STORAGE_DECISION_TOKEN`，不写文件；未设置 `KVFERRY_COST_TABLE_ROOT` 时在临时目录生成结构自洽的装置档占位表，并补齐决策的 `KVFERRY_DECISION_RECORD_PATH` 与形态环境变量。
+本地装置脚本 `scripts/demo_transfer_double.sh` 与 `scripts/start_local.sh` 使用装置档：存储配置显式写 `auth_required: false`，不改变生产缺省；`demo_transfer_double.sh` 与 `start_local.sh smoke` 以 `--admin-listen 127.0.0.1:0` 起存储，避开本机缺省管理端口冲突。`start_local.sh` 在运行时生成一次性 RPC token，传给决策 `-rpc-token` 与存储 `KVFERRY_STORAGE_DECISION_TOKEN`，不写文件；在 `KVFERRY_COST_TABLE_ROOT` 指向的目录（未设置时取临时目录）生成结构自洽的合成代价表，并补齐决策的 `KVFERRY_DECISION_RECORD_PATH` 与形态环境变量。

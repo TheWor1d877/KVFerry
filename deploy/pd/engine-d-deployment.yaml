@@ -26,7 +26,7 @@ spec:
         kvferry.io/storage: remote
       initContainers:
         - name: check-model
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -42,7 +42,7 @@ spec:
               mountPath: /models
               readOnly: true
         - name: render-config
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -55,7 +55,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-engine-d
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -126,6 +126,13 @@ spec:
             - name: models
               mountPath: /models
               readOnly: true
+            # GDS 直读两项（D243）：设备节点与存储数据目录对引擎容器可见，
+            # 直读段文件按宿主机绝对路径打开；数据目录只读挂载。
+            - name: nvidia-fs
+              mountPath: /dev/nvidia-fs0
+            - name: kvferry-data
+              mountPath: /var/lib/kvferry
+              readOnly: true
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -143,4 +150,14 @@ spec:
         - name: models
           hostPath:
             path: /models
+            type: DirectoryOrCreate
+        # GDS 直读两项（D243）：设备节点不声明类型，无 GDS 装置时节点上缺该
+        # 路径也不做类型检查，开发集群照常起；数据目录取存储 DaemonSet 的
+        # data_dir 同值，缺失时建空目录，直读装配失败按 pinned 退路处理。
+        - name: nvidia-fs
+          hostPath:
+            path: /dev/nvidia-fs0
+        - name: kvferry-data
+          hostPath:
+            path: /var/lib/kvferry
             type: DirectoryOrCreate
