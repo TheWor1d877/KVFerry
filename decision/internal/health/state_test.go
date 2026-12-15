@@ -256,8 +256,9 @@ func TestReconnectedLogsOnlyOnTransition(t *testing.T) {
 	}
 }
 
-// TestUnhealthyReflectsFourStates 覆盖失联四态并入健康判据（D51）：任一节点处于
-// 疑似、判死或滞回即失联，全部正常才解除；求值与 Skip 同口径。
+// TestUnhealthyReflectsFourStates 覆盖失联四态汇总（D51）：任一节点处于疑似、
+// 判死或滞回即失联，全部正常才解除；求值与 Skip 同口径，状态不参与就绪判据
+// （D317）。
 func TestUnhealthyReflectsFourStates(t *testing.T) {
 	clock, tracker, _ := newTracker(30*time.Second, 30*time.Second)
 	if tracker.Unhealthy() {
@@ -285,7 +286,7 @@ func TestUnhealthyReflectsFourStates(t *testing.T) {
 	if tracker.Unhealthy() {
 		t.Fatal("recovered node must not count as unhealthy")
 	}
-	// 多节点场景：一节点滞回、其余正常，任一失联即不健康（D51）。
+	// 多节点场景：一节点滞回、其余正常，汇总仍报告失联（D51）。
 	tracker.Disconnected("node-2")
 	tracker.Reconnected("node-2")
 	if !tracker.Unhealthy() {

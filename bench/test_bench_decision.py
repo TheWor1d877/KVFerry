@@ -182,6 +182,53 @@ def test_start_decision_injects_round_env_and_command(
     assert item["log_path"] == loadgen.config.logs_dir("S") / "decision-kvferry-1.log"
 
 
+def test_start_decision_passes_log_offset_to_ready_wait(
+    loadgen, monkeypatch, tmp_path
+):
+    _setup_round_root(loadgen, monkeypatch, tmp_path)
+    monkeypatch.setattr(loadgen, "_decision_port_free", lambda port: True)
+    log_path = loadgen.config.logs_dir("S") / "decision-kvferry-1.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    old = b'{"msg":"rebuild completed"}\n'
+    log_path.write_bytes(old)
+    monkeypatch.setattr(loadgen, "_spawn", lambda *a, **k: _FakeProc(62001))
+    monkeypatch.setattr(loadgen, "_stop_pids", lambda *a, **k: None)
+    waited: list[dict] = []
+    monkeypatch.setattr(
+        loadgen,
+        "_wait_decision_ready",
+        lambda *a, **k: waited.append({"args": a, "kwargs": k}),
+    )
+    loadgen.start_decision_for_round("S", "kvferry", "c", "hot", 1)
+    assert len(waited) == 1
+    assert waited[0]["args"][1] == 62001
+    assert waited[0]["kwargs"] == {"log_path": log_path, "log_offset": len(old)}
+
+
+def test_wait_decision_ready_requires_rebuild_completed_log(
+    loadgen, monkeypatch, tmp_path
+):
+    import httpx
+
+    class _Response:
+        status_code = 200
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _Response())
+    monkeypatch.setattr(loadgen, "_pid_alive", lambda pid: True)
+    log_path = tmp_path / "decision.log"
+    old = b'{"msg":"rebuild completed"}\n'
+    log_path.write_bytes(old)
+    with pytest.raises(loadgen.DecisionError, match="重建窗口"):
+        loadgen._wait_decision_ready(
+            "127.0.0.1:9202", 123, 0.05, log_path=log_path, log_offset=len(old)
+        )
+    with open(log_path, "ab") as handle:
+        handle.write(b'{"msg":"rebuild completed"}\n')
+    loadgen._wait_decision_ready(
+        "127.0.0.1:9202", 123, 1.0, log_path=log_path, log_offset=len(old)
+    )
+
+
 # ---- 端口占用：显式失败，不启动进程 ----
 
 
@@ -205,7 +252,7 @@ def test_start_decision_cleans_up_on_ready_failure(
     _setup_round_root(loadgen, monkeypatch, tmp_path)
     _, stopped = decision_stubs
 
-    def boom(port, pid, timeout_s):
+    def boom(port, pid, timeout_s, **kwargs):
         raise loadgen.DecisionError(f"决策服务端口 {port} 就绪检查未通过: 超时")
 
     monkeypatch.setattr(loadgen, "_wait_decision_ready", boom)

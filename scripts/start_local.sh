@@ -23,6 +23,14 @@ die() {
   exit 1
 }
 
+# local_token 生成本机装置用的 RPC token；只用于本次进程，不写文件。
+local_token() {
+  python3 - <<'PY'
+import secrets
+print(secrets.token_urlsafe(16))
+PY
+}
+
 # pick_free_port 返回一个暂未被占用的本地端口；拉起前占用可能被抢，仅用于冒烟。
 pick_free_port() {
   python3 - <<'PY'
@@ -177,6 +185,8 @@ listen: 127.0.0.1:9100
 heartbeat_interval_s: 30
 read_cache_bytes: 1073741824
 nvme_watermark_pct: 90
+# 本地装置档：显式关闭存储鉴权，不放宽生产默认（生产缺省 auth_required true）。
+auth_required: false
 EOF
   echo "[start_local] 示例配置已生成：$dir/config.yaml 与 $dir/spec.json"
   echo "[start_local] 拉起：bash scripts/start_local.sh start --config $dir/config.yaml --spec-file $dir/spec.json"
@@ -197,21 +207,26 @@ cmd_start() {
   [ -n "$config" ] || die "start 需要 --config <yaml>"
   [ -n "$spec_file" ] || die "start 需要 --spec-file <json>"
 
-  local tmp
+  local tmp rpc_token cost_root
   tmp="$(mktemp -d /tmp/kvferry-local.XXXXXX)"
+  rpc_token="$(local_token)"
   build_bins "$tmp"
 
+  # 决策进程的必填运行参数：表库根（D36、D123）、记录落盘路径（D93）与形态
+  # （D122）。未提供表库时在临时目录生成合成代价表，不读仓库外标定产物。
   local tables_version
-  tables_version="$(ensure_tables "$tmp/tables")"
-  decision_env "$tmp/tables" "$tables_version" "$tmp/decision-record.jsonl" "$spec_file"
-  echo "[start_local] 代价表已生成：$tmp/tables/$tables_version"
+  cost_root="${KVFERRY_COST_TABLE_ROOT:-$tmp/tables}"
+  tables_version="$(ensure_tables "$cost_root")"
+  decision_env "$cost_root" "$tables_version" "$tmp/decision-record.jsonl" "$spec_file"
+  echo "[start_local] 代价表已生成：$cost_root/$tables_version"
 
   echo "[start_local] 拉起决策服务：$decision_listen"
-  "$tmp/kvferry-decision" -listen "$decision_listen" -nodes "$nodes" &
+  "$tmp/kvferry-decision" -listen "$decision_listen" -nodes "$nodes" -rpc-token "$rpc_token" &
   dec_pid=$!
 
   echo "[start_local] 拉起存储节点（配置：$config）"
-  "$tmp/kvferry-storage" --config "$config" --spec-file "$spec_file" &
+  KVFERRY_STORAGE_DECISION_TOKEN="$rpc_token" \
+    "$tmp/kvferry-storage" --config "$config" --spec-file "$spec_file" &
   sto_pid=$!
 
   trap 'kill "$dec_pid" "$sto_pid" 2>/dev/null || true; wait "$dec_pid" "$sto_pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT INT TERM
@@ -225,6 +240,7 @@ cmd_smoke() {
   tmp="$(mktemp -d /tmp/kvferry-smoke.XXXXXX)"
   dec_port="$(pick_free_port)"
   sto_port="$(pick_free_port)"
+  tx_port="$(pick_free_port)"
 
   cleanup() {
     for pid in "${dec_pid:-}" "${sto_pid:-}"; do
@@ -235,7 +251,8 @@ cmd_smoke() {
   }
   trap cleanup EXIT
 
-  local data_dir="$tmp/data"
+  local data_dir="$tmp/data" rpc_token
+  rpc_token="$(local_token)"
   mkdir -p "$data_dir"
   cat > "$tmp/spec.json" <<'JSON'
 {
@@ -254,22 +271,30 @@ data_dir: $data_dir
 capacity_bytes: 10485760
 engine_endpoint: 127.0.0.1:0
 listen: 127.0.0.1:$sto_port
+transfer_listen: 127.0.0.1:$tx_port
 read_cache_bytes: 0
 heartbeat_interval_s: 1
+# 本地冒烟档：显式关闭存储鉴权，不放宽生产默认（生产缺省 auth_required true）。
+auth_required: false
 EOF
 
   build_bins "$tmp"
 
-  local tables_version
-  tables_version="$(ensure_tables "$tmp/tables")"
-  decision_env "$tmp/tables" "$tables_version" "$tmp/decision-record.jsonl" "$tmp/spec.json"
+  # 决策进程必填运行参数：表库根（D36、D123）、记录落盘路径（D93）与形态
+  # （D122）。冒烟用临时合成代价表，不依赖仓库外标定产物。
+  local tables_version cost_root
+  cost_root="${KVFERRY_COST_TABLE_ROOT:-$tmp/tables}"
+  tables_version="$(ensure_tables "$cost_root")"
+  decision_env "$cost_root" "$tables_version" "$tmp/decision-record.jsonl" "$tmp/spec.json"
 
   echo "[start_local] 冒烟：决策服务 127.0.0.1:$dec_port，存储节点 127.0.0.1:$sto_port"
-  "$tmp/kvferry-decision" -listen "127.0.0.1:$dec_port" -nodes node-1 > "$tmp/decision.log" 2>&1 &
+  "$tmp/kvferry-decision" -listen "127.0.0.1:$dec_port" -nodes node-1 -rpc-token "$rpc_token" > "$tmp/decision.log" 2>&1 &
   dec_pid=$!
   wait_port "$dec_port" "决策服务"
 
-  "$tmp/kvferry-storage" --config "$tmp/config.yaml" --spec-file "$tmp/spec.json" > "$tmp/storage.log" 2>&1 &
+  KVFERRY_STORAGE_DECISION_TOKEN="$rpc_token" \
+    "$tmp/kvferry-storage" --config "$tmp/config.yaml" --spec-file "$tmp/spec.json" \
+    --admin-listen 127.0.0.1:0 > "$tmp/storage.log" 2>&1 &
   sto_pid=$!
   wait_port "$sto_port" "存储节点"
 

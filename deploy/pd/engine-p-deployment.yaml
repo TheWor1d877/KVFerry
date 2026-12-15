@@ -6,9 +6,7 @@
 #   - 引擎参数按 8GB 单卡双实例收缩（fp8、2048 上下文、0.42 显存占比、
 #     enforce-eager、max-num-seqs 2、关前缀缓存）；
 #   - NIXL side channel：VLLM_NIXL_SIDE_CHANNEL_HOST 取 Pod IP、端口 5600；
-#   - 代码热更新：hostPath /kvferry-src/kvferry_connector 覆盖镜像内
-#     /usr/local/lib/python3.12/dist-packages/kvferry_connector（镜像装在此处），
-#     PYTHONPATH 另指 /kvferry-src 兜底，引擎加载工作区代码。
+#   - connector 由镜像内 site-packages 自带，不挂载宿主工作区源码。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -32,7 +30,7 @@ spec:
         kvferry.io/storage: local
       initContainers:
         - name: check-model
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -48,7 +46,7 @@ spec:
               mountPath: /models
               readOnly: true
         - name: render-config
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -74,7 +72,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-engine-p
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -93,8 +91,25 @@ spec:
                   fieldPath: spec.nodeName
             - name: KVFERRY_CONNECTOR_CRC_IMPL
               value: extension
-            - name: PYTHONPATH
-              value: /kvferry-src
+            # 引擎 API key（D314）：网关转发时用它覆盖 Authorization，vLLM 按
+            # 同一值校验；只从 Secret 注入。
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-engine-api-key
+                  key: api-key
+            # 决策 RPC 与存储 token（D315、D316）：connector 调决策带 Bearer
+            # metadata，调存储 gRPC 与数据通道鉴权首帧用同一 storage token。
+            - name: KVFERRY_DECISION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-rpc
+                  key: rpc-token
+            - name: KVFERRY_STORAGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-storage-auth
+                  key: token
             - name: VLLM_NIXL_SIDE_CHANNEL_HOST
               valueFrom:
                 fieldRef:
@@ -146,9 +161,6 @@ spec:
             - name: kvferry-data
               mountPath: /var/lib/kvferry
               readOnly: true
-            - name: kvferry-connector-src
-              mountPath: /usr/local/lib/python3.12/dist-packages/kvferry_connector
-              readOnly: true
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -181,8 +193,3 @@ spec:
           hostPath:
             path: /var/lib/kvferry
             type: DirectoryOrCreate
-        # 工作区 connector 源码（节点内由 kind extraMounts 挂在 /kvferry-src）。
-        - name: kvferry-connector-src
-          hostPath:
-            path: /kvferry-src/kvferry_connector
-            type: Directory

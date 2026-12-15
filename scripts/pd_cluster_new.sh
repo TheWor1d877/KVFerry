@@ -5,8 +5,7 @@
 #   - 集群名 kvferry-pd，命名空间 kvferry-pd（与旧集群 kvferry 隔离），
 #     所有 kubectl 走 --context kind-kvferry-pd，避免双集群 context 混淆；
 #   - extraMounts 把 /home/howardhe/models 整目录挂到节点 /models（引擎按需
-#     选子目录），并把工作区 connector 源码挂到节点 /kvferry-src，供 Pod 以
-#     hostPath 覆盖镜像内 site-packages 的 kvferry_connector（连接器代码热更新）；
+#     选子目录）；
 #   - 只导入 kvferry-storage / kvferry-decision / kvferry-replica 三个镜像，
 #     initContainer 复用 kvferry-replica 镜像，不再灌 25.7GB 的 vllm 底座；
 #   - 阶段拆分：up 建集群+灌镜像，apply 渲染并 apply deploy/pd，wait 等就绪，
@@ -22,9 +21,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_PREFIX="ghcr.io/thewor1d877/kvferry"
 KIND_NODE_GPU_IMAGE="kindest/node-gpu:v1.37.0"
 DEVICE_PLUGIN_IMAGE="nvidia/k8s-device-plugin:v0.20.2"
-REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:v0.6.2"
-STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:v0.6.2"
-DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:v0.6.2"
+REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:v0.7.0"
+STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:v0.7.0"
+DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:v0.7.0"
 ENGINE_NODE="kvferry-pd-worker"        # P 引擎与本地存储同节点（storage=local）
 DECODE_NODE="kvferry-pd-worker2"       # D 引擎节点
 KIND_TMPDIR="${KVFERRY_CLUSTER_TMPDIR:-/var/tmp/kind-load}"
@@ -58,7 +57,6 @@ stage_prereqs() {
   docker image inspect "$DEVICE_PLUGIN_IMAGE" >/dev/null 2>&1 \
     || die "缺 device plugin 镜像 $DEVICE_PLUGIN_IMAGE"
   [ -d "$HOME/models" ] || die "缺模型源目录 $HOME/models"
-  [ -d "$REPO_ROOT/connector/kvferry_connector" ] || die "缺工作区 connector 源码"
 }
 
 stage_cluster() {
@@ -113,9 +111,6 @@ EOF
     extraMounts:
       - hostPath: "$HOME/models"
         containerPath: /models
-        readOnly: true
-      - hostPath: "$REPO_ROOT/connector"
-        containerPath: /kvferry-src
         readOnly: true
 $gpu_mounts$gds_mounts
 EOF

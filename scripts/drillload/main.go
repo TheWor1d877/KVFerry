@@ -1,8 +1,9 @@
 // 演练负载工具：三类故障演练的命中率负载与探测。四种模式按观测面划分：
 //
 //	decision  决策查询命中率口径：周期发 DecisionQuery，cached_tokens 取响应
-//	          hit_depth，n_input 取前缀块数；断链路后决策侧失联跳过命中查询，
-//	          hit_depth 回零，恢复后回升（杀存储节点与 --heartbeat 断心跳演练用）。
+//	          hit_depth，n_input 取前缀块数；断链路后节点失联被摘出调度池，
+//	          块命中查询回零，恢复后回升（杀存储节点与 --heartbeat 断心跳
+//	          演练用，目标节点先写演练块并把哈希传给负载）。
 //	lookup    直连存储命中率口径：周期对目标存储节点 LookupBlocks，cached_tokens
 //	          取 found 块数；目标 Pod 不可达或未就绪记零（杀存储节点演练用，
 //	          影响范围限定单节点）。
@@ -13,12 +14,8 @@
 //	gateway   网关负载口径：周期打网关 HTTP，200 记满命中；改路请求由演练
 //	          编排按 /drill-events 的 reroute 事件 request_id 事后修正为零
 //	          （杀副本演练用）。
-//	healthz   决策就绪翻转口径：周期 GET 决策 /healthz（D87 判据含失联节点），
-//	          200 记满命中、非 200 记零；失联四态与命中查询的调度池摘除同源
-//	          （D51 的 Skip 与 Unhealthy 同一评估），供断心跳演练观测失联
-//	          窗口的命中率回落与恢复。
 //
-// 子命令 verify-read 为已知答案探针（M5）：按 seed 写块顺序的哈希清单抽样经
+// 子命令 verify-read 为已知答案探针：按 seed 写块顺序的哈希清单抽样经
 // GetBlock 读回，与期望字节逐字节比对（第 i 块整块字节为 i），供演练编排
 // --verify 通路调用。
 //
@@ -45,6 +42,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 
 	dapi "github.com/TheWor1d877/KVFerry/decision/api"
 	sapi "github.com/TheWor1d877/KVFerry/storage/api"
@@ -74,17 +72,42 @@ const (
 	// 演练消息上限：S 档 block_bytes 7.3MB 超 gRPC 默认 4MB，PutBlock 与
 	// GetBlock 的单条消息收发都放开到 64MB。
 	drillMsgLimit = 64 << 20
+
+	// 演练侧鉴权 token 环境变量（D314、D315、D316）：与部署 Secret 注入的
+	// 环境变量同名；命令行 flag 优先于环境变量。
+	decisionTokenEnv = "KVFERRY_DECISION_RPC_TOKEN"
+	storageTokenEnv  = "KVFERRY_STORAGE_TOKEN"
+	gatewayTokenEnv  = "KVFERRY_GATEWAY_TOKEN"
 )
 
-// dialOpts 汇总演练侧 gRPC 拨号选项：不加密连接加消息上下限，全部连接点
-// 共用，避免单点漏配消息上限。
-func dialOpts() []grpc.DialOption {
-	return []grpc.DialOption{
+// tokenDefault 取 token flag 的环境变量缺省值。
+func tokenDefault(name string) string {
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+// dialOpts 汇总演练侧 gRPC 拨号选项：不加密连接加消息上下限，token 非空时
+// 给全部一元调用附加 authorization: Bearer metadata；全部连接点共用，避免
+// 单点漏配消息上限或鉴权。演练侧没有流式 RPC。
+func dialOpts(token string) []grpc.DialOption {
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(drillMsgLimit),
 			grpc.MaxCallSendMsgSize(drillMsgLimit),
 		),
+	}
+	if token != "" {
+		opts = append(opts, grpc.WithUnaryInterceptor(bearerUnaryInterceptor(token)))
+	}
+	return opts
+}
+
+// bearerUnaryInterceptor 给演练侧 gRPC 一元调用附加 Bearer metadata（D315、
+// D316）。
+func bearerUnaryInterceptor(token string) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoker grpc.UnaryInvoker, callOpts ...grpc.CallOption) error {
+		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+		return invoker(ctx, method, req, reply, conn, callOpts...)
 	}
 }
 
@@ -238,6 +261,7 @@ func cmdSeed(args []string) error {
 	target := fs.String("target", "", "目标存储节点地址 ip:9100")
 	n := fs.Int("n", 8, "写入块数")
 	nodeID := fs.String("node-id", "", "PutBlock 请求携带的节点标识（必填，取目标节点 nodeName，D210）")
+	storageToken := fs.String("storage-token", tokenDefault(storageTokenEnv), "存储 gRPC Bearer token（缺省取 "+storageTokenEnv+"）")
 	keys := bindKeyFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -252,7 +276,7 @@ func cmdSeed(args []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := grpc.NewClient(*target, dialOpts()...)
+	conn, err := grpc.NewClient(*target, dialOpts(*storageToken)...)
 	if err != nil {
 		return fmt.Errorf("连接 %s: %w", *target, err)
 	}
@@ -321,6 +345,9 @@ func cmdLoad(args []string) error {
 	out := fs.String("out", "", "读数 JSONL 输出路径（追加写，分段负载共用同一文件）")
 	session := fs.String("session", "drill", "gateway 模式的 X-Session-ID")
 	dialTimeoutMs := fs.Int("dial-timeout-ms", 2000, "fetch 模式的数据面探测超时毫秒")
+	decisionToken := fs.String("decision-token", tokenDefault(decisionTokenEnv), "决策 gRPC Bearer token（缺省取 "+decisionTokenEnv+"）")
+	storageToken := fs.String("storage-token", tokenDefault(storageTokenEnv), "存储 gRPC Bearer token（缺省取 "+storageTokenEnv+"）")
+	gatewayToken := fs.String("gateway-token", tokenDefault(gatewayTokenEnv), "网关 HTTP Bearer token（缺省取 "+gatewayTokenEnv+"）")
 	keyOpt := bindKeyFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -351,15 +378,13 @@ func cmdLoad(args []string) error {
 	interval := time.Duration(*intervalMs) * time.Millisecond
 	switch *mode {
 	case "decision":
-		err = loadDecision(*target, keys, stop, interval, enc, file)
+		err = loadDecision(*target, *decisionToken, keys, stop, interval, enc, file)
 	case "lookup":
-		err = loadLookup(*target, keys, stop, interval, enc, file)
+		err = loadLookup(*target, *storageToken, keys, stop, interval, enc, file)
 	case "fetch":
-		err = loadFetch(*target, *probeTarget, time.Duration(*dialTimeoutMs)*time.Millisecond, keys, stop, interval, enc, file)
+		err = loadFetch(*target, *probeTarget, time.Duration(*dialTimeoutMs)*time.Millisecond, *decisionToken, keys, stop, interval, enc, file)
 	case "gateway":
-		err = loadGateway(*target, *session, stop, interval, enc, file)
-	case "healthz":
-		err = loadHealthz(*target, stop, interval, enc, file)
+		err = loadGateway(*target, *session, *gatewayToken, stop, interval, enc, file)
 	default:
 		err = fmt.Errorf("未知模式 %q", *mode)
 	}
@@ -389,8 +414,8 @@ func actionName(a dapi.DecisionAction) string {
 }
 
 // loadDecision 决策查询命中率：hit_depth 为 cached_tokens，请求失败或超时记零。
-func loadDecision(addr string, keys []*sapi.BlockKey, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
-	conn, err := grpc.NewClient(addr, dialOpts()...)
+func loadDecision(addr, token string, keys []*sapi.BlockKey, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
+	conn, err := grpc.NewClient(addr, dialOpts(token)...)
 	if err != nil {
 		return fmt.Errorf("连接决策 %s: %w", addr, err)
 	}
@@ -421,8 +446,8 @@ func loadDecision(addr string, keys []*sapi.BlockKey, stop time.Time, interval t
 
 // loadLookup 直连存储命中率：found 块数为 cached_tokens，调用失败记零；单节点
 // 观测口径，不依赖决策侧连接状态。
-func loadLookup(addr string, keys []*sapi.BlockKey, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
-	conn, err := grpc.NewClient(addr, dialOpts()...)
+func loadLookup(addr, token string, keys []*sapi.BlockKey, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
+	conn, err := grpc.NewClient(addr, dialOpts(token)...)
 	if err != nil {
 		return fmt.Errorf("连接存储 %s: %w", addr, err)
 	}
@@ -455,11 +480,11 @@ func loadLookup(addr string, keys []*sapi.BlockKey, stop time.Time, interval tim
 // loadFetch 数据面取回口径：TCP 探测判定数据面可达性，可达时经 must_fetch 决策
 // 查询后回填取回成功，不可达时回填取回失败（传输失败触发违约事件），命中读数
 // 取探测结果映射。
-func loadFetch(decisionAddr, probeTarget string, dialTimeout time.Duration, keys []*sapi.BlockKey, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
+func loadFetch(decisionAddr, probeTarget string, dialTimeout time.Duration, token string, keys []*sapi.BlockKey, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
 	if probeTarget == "" {
 		return fmt.Errorf("fetch 模式需要 -probe-target")
 	}
-	conn, err := grpc.NewClient(decisionAddr, dialOpts()...)
+	conn, err := grpc.NewClient(decisionAddr, dialOpts(token)...)
 	if err != nil {
 		return fmt.Errorf("连接决策 %s: %w", decisionAddr, err)
 	}
@@ -529,35 +554,9 @@ func loadFetch(decisionAddr, probeTarget string, dialTimeout time.Duration, keys
 	return nil
 }
 
-// loadHealthz 决策就绪翻转口径：GET /healthz 200 记满命中、其余记零；读数与
-// 失联四态的调度池摘除同源（D51、D87），断心跳演练用。
-func loadHealthz(url string, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
-	client := &http.Client{Timeout: 5 * time.Second}
-	for seq := 0; time.Now().Before(stop); seq++ {
-		requestID := fmt.Sprintf("drill-%d", seq)
-		line := hitLine{TsMs: time.Now().UnixMilli(), RequestID: requestID, NInput: 8, CachedTokens: 8}
-		resp, err := client.Get(url)
-		if err != nil {
-			line.Detail = err.Error()
-			line.CachedTokens = 0
-		} else {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			line.OK = resp.StatusCode == http.StatusOK
-			line.Action = fmt.Sprintf("http_%d", resp.StatusCode)
-			if resp.StatusCode != http.StatusOK {
-				line.CachedTokens = 0
-			}
-		}
-		emit(enc, line)
-		time.Sleep(interval)
-	}
-	return nil
-}
-
 // loadGateway 网关负载：HTTP GET 记状态码，200 记满命中；请求带 X-Session-ID
 // 与 X-Request-Id，改路事件按 X-Request-Id 与 reroute 事件 request_id 对账。
-func loadGateway(url, session string, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
+func loadGateway(url, session, token string, stop time.Time, interval time.Duration, enc *json.Encoder, file io.Writer) error {
 	client := &http.Client{Timeout: 5 * time.Second}
 	for seq := 0; time.Now().Before(stop); seq++ {
 		requestID := fmt.Sprintf("drill-%d", seq)
@@ -568,6 +567,9 @@ func loadGateway(url, session string, stop time.Time, interval time.Duration, en
 		} else {
 			req.Header.Set("X-Session-ID", session)
 			req.Header.Set("X-Request-Id", requestID)
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
 			resp, err := client.Do(req)
 			if err != nil {
 				line.Detail = err.Error()
@@ -588,14 +590,14 @@ func loadGateway(url, session string, stop time.Time, interval time.Duration, en
 	return nil
 }
 
-// blockDiff 首个字节差异（M5）：差异偏移与两侧字节值，读回缺失一侧字节记 -1。
+// blockDiff 首个字节差异：差异偏移与两侧字节值，读回缺失一侧字节记 -1。
 type blockDiff struct {
 	Offset   int64
 	WantByte int
 	GotByte  int
 }
 
-// probeResult 单块探针读回比对结果（M5）：逐块 JSON 行输出，diff 三字段仅在
+// probeResult 单块探针读回比对结果：逐块 JSON 行输出，diff 三字段仅在
 // 不一致块有意义（读回缺失一侧字节记 -1）。
 type probeResult struct {
 	Hash       string `json:"hash"`
@@ -613,7 +615,7 @@ func expectedBlockByte(index int) byte {
 	return byte(index)
 }
 
-// compareBlockData 比对读回块与期望块字节（M5）：期望第 i 块整块字节为
+// compareBlockData 比对读回块与期望块字节：期望第 i 块整块字节为
 // expectedBlockByte(i)；不一致返回首个差异——长度差异取最短长度为偏移，
 // 读回缺失一侧字节记 -1，读回超长侧多出字节同样记 -1 期望值；一致返回 nil。
 func compareBlockData(index int, blockBytes int64, got []byte) *blockDiff {
@@ -636,7 +638,7 @@ func compareBlockData(index int, blockBytes int64, got []byte) *blockDiff {
 	return nil
 }
 
-// sampleIndices 从 n 块中抽样（M5 探针）：sample 取 0 或不小于 n 时返回全部
+// sampleIndices 从 n 块中抽样（探针）：sample 取 0 或不小于 n 时返回全部
 // 块序号；否则返回首块 0、末块 n-1 与中间序号抽样（shuffle 打乱中间序号后取
 // 前 sample-2 个，sample 不足 2 时中间取 0 个、首末照取），结果按序号升序。
 func sampleIndices(n, sample int, shuffle func(items []int)) []int {
@@ -662,7 +664,7 @@ func sampleIndices(n, sample int, shuffle func(items []int)) []int {
 	return picked
 }
 
-// verifyOneBlock 读回单块并比对（M5）：GetBlock 读回失败与字节不一致都判
+// verifyOneBlock 读回单块并比对：GetBlock 读回失败与字节不一致都判
 // 不一致；字节不一致记录首个差异偏移与两侧字节值。
 func verifyOneBlock(
 	client sapi.BlockStoreClient, spec *sapi.KVSpec, hashes []string, keys []*sapi.BlockKey, index int,
@@ -691,7 +693,7 @@ func verifyOneBlock(
 	return result
 }
 
-// cmdVerifyRead 已知答案探针读回比对（M5）：按 seed 写块顺序的哈希清单抽样
+// cmdVerifyRead 已知答案探针读回比对：按 seed 写块顺序的哈希清单抽样
 // 经 GetBlock 读回，与期望字节逐字节比对（第 i 块整块字节为 i，与 cmdSeed
 // 写块口径一致）；逐块结果 JSON 行输出到 stdout，末行汇总，存在不一致块时
 // 退出码非零。
@@ -701,6 +703,7 @@ func cmdVerifyRead(args []string) error {
 	hashList := fs.String("hash", "", "块哈希逗号串（seed 写块顺序）")
 	hashFile := fs.String("hash-file", "", "块哈希清单文件（seed 写块顺序）")
 	sample := fs.Int("sample", 0, "抽样块数：首块、末块与其余随机；0 或超出块数取全部")
+	storageToken := fs.String("storage-token", tokenDefault(storageTokenEnv), "存储 gRPC Bearer token（缺省取 "+storageTokenEnv+"）")
 	keyOpt := bindKeyFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -720,7 +723,7 @@ func cmdVerifyRead(args []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := grpc.NewClient(*target, dialOpts()...)
+	conn, err := grpc.NewClient(*target, dialOpts(*storageToken)...)
 	if err != nil {
 		return fmt.Errorf("连接 %s: %w", *target, err)
 	}

@@ -35,16 +35,16 @@ func adminKeyWith(layoutID string, shard block.Shard, hash string) string {
 }
 
 // TestAdminBlockBytesRoundTrip 覆盖 PUT /admin/blocks/{hash} 与
-// GET /admin/blocks/{hash}/bytes（M4）：原始字节落盘后可按同一哈希读回。
+// GET /admin/blocks/{hash}/bytes：原始字节落盘后可按同一哈希读回。
 func TestAdminBlockBytesRoundTrip(t *testing.T) {
 	s := openAdminStore(t)
 	data := bytes.Repeat([]byte{0x5a}, 64)
 	hash := contentHash(data)
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	key := adminKey(hash)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/admin/blocks/"+key, bytes.NewReader(data))
+	req := adminReq(http.MethodPut, "/admin/blocks/"+key, bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -56,7 +56,7 @@ func TestAdminBlockBytesRoundTrip(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks/"+key+"/bytes", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks/"+key+"/bytes", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get status = %d, want 200", rec.Code)
 	}
@@ -68,17 +68,17 @@ func TestAdminBlockBytesRoundTrip(t *testing.T) {
 	}
 }
 
-// TestAdminPutBlockOpaqueHash 覆盖块哈希按调用方给出（M4）：哈希不是块字节的
+// TestAdminPutBlockOpaqueHash 覆盖块哈希按调用方给出：哈希不是块字节的
 // 内容哈希也接受；块长度不符仍回 400，且不落盘。
 func TestAdminPutBlockOpaqueHash(t *testing.T) {
 	s := openAdminStore(t)
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	data := bytes.Repeat([]byte{0x11}, 64)
 	opaqueHash := contentHash(bytes.Repeat([]byte{0x22}, 64))
 	opaqueKey := adminKey(opaqueHash)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/admin/blocks/"+opaqueKey, bytes.NewReader(data)))
+	handler.ServeHTTP(rec, adminReq(http.MethodPut, "/admin/blocks/"+opaqueKey, bytes.NewReader(data)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("opaque hash status = %d, want 200", rec.Code)
 	}
@@ -93,7 +93,7 @@ func TestAdminPutBlockOpaqueHash(t *testing.T) {
 	short := bytes.Repeat([]byte{0x33}, 32)
 	shortHash := contentHash(short)
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/admin/blocks/"+adminKey(shortHash), bytes.NewReader(short)))
+	handler.ServeHTTP(rec, adminReq(http.MethodPut, "/admin/blocks/"+adminKey(shortHash), bytes.NewReader(short)))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("short block status = %d, want 400", rec.Code)
 	}
@@ -111,10 +111,10 @@ func TestAdminDeleteClearsReadCache(t *testing.T) {
 		t.Fatalf("put block: %v", err)
 	}
 	lru.Put(key, data)
-	handler := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{cache: lru})
+	handler := testAdminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{cache: lru})
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/"+key, nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/"+key, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete status = %d, want 200", rec.Code)
 	}
@@ -126,7 +126,7 @@ func TestAdminDeleteClearsReadCache(t *testing.T) {
 	cachedOnly := adminKey(contentHash(bytes.Repeat([]byte{0x55}, 64)))
 	lru.Put(cachedOnly, bytes.Repeat([]byte{0x55}, 64))
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/admin/blocks/"+cachedOnly, nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodDelete, "/admin/blocks/"+cachedOnly, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("cached-only delete status = %d, want 200", rec.Code)
 	}
@@ -138,31 +138,31 @@ func TestAdminDeleteClearsReadCache(t *testing.T) {
 	}
 }
 
-// TestAdminBlockBytesNotFound 覆盖块不存在时 GET bytes 回 404（M4）。
+// TestAdminBlockBytesNotFound 覆盖块不存在时 GET bytes 回 404。
 func TestAdminBlockBytesNotFound(t *testing.T) {
 	s := openAdminStore(t)
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks/"+adminKey(strings.Repeat("0", 64))+"/bytes", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks/"+adminKey(strings.Repeat("0", 64))+"/bytes", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("missing block status = %d, want 404", rec.Code)
 	}
 }
 
-// TestAdminSinkRoleGate 覆盖下沉端点的角色门（M4）：本地注入 sink 回 202，
+// TestAdminSinkRoleGate 覆盖下沉端点的角色门（M4、D312）：本地注入 sink 回 202，
 // 远端（sink 为 nil）回 409 并说明角色，缺 block_key 回 400。
 func TestAdminSinkRoleGate(t *testing.T) {
 	s := openAdminStore(t)
 	var sunk []string
-	local := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
+	local := testAdminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
 		role: "local",
 		sink: func(hash string) { sunk = append(sunk, hash) },
 	})
 
 	key := adminKey(strings.Repeat("ab", 32))
 	rec := httptest.NewRecorder()
-	local.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/sink?block_key="+key, nil))
+	local.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/sink?block_key="+key, nil))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("local sink status = %d body = %q, want 202", rec.Code, rec.Body.String())
 	}
@@ -170,9 +170,9 @@ func TestAdminSinkRoleGate(t *testing.T) {
 		t.Errorf("sink calls = %v, want [%s]", sunk, key)
 	}
 
-	remote := adminMuxWithOptions(s, "node-2", adminQuietLogger(), adminOptions{role: "remote"})
+	remote := testAdminMuxWithOptions(s, "node-2", adminQuietLogger(), adminOptions{role: "remote"})
 	rec = httptest.NewRecorder()
-	remote.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/sink?block_key="+key, nil))
+	remote.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/sink?block_key="+key, nil))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("remote sink status = %d, want 409", rec.Code)
 	}
@@ -181,23 +181,23 @@ func TestAdminSinkRoleGate(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	local.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/sink", nil))
+	local.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/sink", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("missing hash status = %d, want 400", rec.Code)
 	}
 }
 
-// TestAdminRingJSON 覆盖环端点（M4）：本地角色 members 为空、rf 与 min_ack 为 0；
+// TestAdminRingJSON 覆盖环端点：本地角色 members 为空、rf 与 min_ack 为 0；
 // 远端角色输出成员、rf、min_ack 与入口数。
 func TestAdminRingJSON(t *testing.T) {
 	s := openAdminStore(t)
 
-	local := adminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
+	local := testAdminMuxWithOptions(s, "node-1", adminQuietLogger(), adminOptions{
 		role:             "local",
 		remoteEntryCount: 2,
 	})
 	rec := httptest.NewRecorder()
-	local.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/ring", nil))
+	local.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/ring", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ring status = %d, want 200", rec.Code)
 	}
@@ -212,14 +212,14 @@ func TestAdminRingJSON(t *testing.T) {
 		t.Errorf("local ring body = %q, want empty members array", rec.Body.String())
 	}
 
-	remote := adminMuxWithOptions(s, "node-2", adminQuietLogger(), adminOptions{
+	remote := testAdminMuxWithOptions(s, "node-2", adminQuietLogger(), adminOptions{
 		role:              "remote",
 		members:           []string{"n1", "n2", "n3"},
 		replicationFactor: 2,
 		minAck:            1,
 	})
 	rec = httptest.NewRecorder()
-	remote.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/ring", nil))
+	remote.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/ring", nil))
 	got = adminRing{}
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode ring: %v", err)
@@ -229,26 +229,26 @@ func TestAdminRingJSON(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	local.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/ring", nil))
+	local.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/ring", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("ring POST status = %d, want 405", rec.Code)
 	}
 }
 
-// TestAdminBlockRouteMethods 覆盖单块路由的方法约束（M4）：bytes 只接受 GET，
+// TestAdminBlockRouteMethods 覆盖单块路由的方法约束：bytes 只接受 GET，
 // 裸哈希只接受 PUT 与 DELETE。
 func TestAdminBlockRouteMethods(t *testing.T) {
 	s := openAdminStore(t)
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/admin/blocks/aa01/bytes", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodPut, "/admin/blocks/aa01/bytes", nil))
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
 		t.Errorf("bytes PUT status = %d Allow = %q, want 405 with GET", rec.Code, rec.Header().Get("Allow"))
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks/aa01", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks/aa01", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("hash GET status = %d, want 405", rec.Code)
 	}
@@ -257,7 +257,7 @@ func TestAdminBlockRouteMethods(t *testing.T) {
 	}
 }
 
-// TestAdminPutLogsDebugMarker 覆盖导入日志的调试标记（M4）：管理面导入打点的
+// TestAdminPutLogsDebugMarker 覆盖导入日志的调试标记：管理面导入打点的
 // 消息含 debug=true，与数据面正常写入区分。
 func TestAdminPutLogsDebugMarker(t *testing.T) {
 	s := openAdminStore(t)
@@ -265,12 +265,12 @@ func TestAdminPutLogsDebugMarker(t *testing.T) {
 	log := telemetry.NewWithHook(func(level, msg string, f telemetry.Fields, line []byte) {
 		messages = append(messages, msg)
 	})
-	handler := adminMuxWithOptions(s, "node-1", log, adminOptions{})
+	handler := testAdminMuxWithOptions(s, "node-1", log, adminOptions{})
 
 	data := bytes.Repeat([]byte{0x44}, 64)
 	hash := contentHash(data)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/admin/blocks/"+adminKey(hash), bytes.NewReader(data)))
+	handler.ServeHTTP(rec, adminReq(http.MethodPut, "/admin/blocks/"+adminKey(hash), bytes.NewReader(data)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("put status = %d, want 200", rec.Code)
 	}
@@ -285,8 +285,8 @@ func TestAdminPutLogsDebugMarker(t *testing.T) {
 	}
 }
 
-// TestAdminConfigEndpoint 覆盖 GET /admin/config：authRequired 开启时校验
-// Bearer token（D283），未认证回 401，认证后输出配置来源条目，Secret 类值以
+// TestAdminConfigEndpoint 覆盖 GET /admin/config：管理端点始终校验 Bearer
+// token（D283、D316），未认证回 401，认证后输出配置来源条目，Secret 类值以
 // 脱敏形态返回。
 func TestAdminConfigEndpoint(t *testing.T) {
 	entries := []config.Entry{
@@ -294,7 +294,6 @@ func TestAdminConfigEndpoint(t *testing.T) {
 		{Key: "remote_token", Value: "***", Layer: "L2", Source: "config.yaml"},
 	}
 	handler := adminMuxWithOptions(nil, "node-1", adminQuietLogger(), adminOptions{
-		authRequired:  true,
 		verifier:      server.NewTokenVerifier([]string{"secret-token"}),
 		configEntries: entries,
 	})
@@ -332,9 +331,9 @@ func TestAdminConfigEndpoint(t *testing.T) {
 // TestAdminConfigMethodNotAllowed 覆盖 /admin/config 的方法校验：非 GET 回 405
 // 并带 Allow 头（D276）。
 func TestAdminConfigMethodNotAllowed(t *testing.T) {
-	handler := adminMuxWithOptions(nil, "node-1", adminQuietLogger(), adminOptions{})
+	handler := testAdminMuxWithOptions(nil, "node-1", adminQuietLogger(), adminOptions{})
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/config", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/config", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405", rec.Code)
 	}
@@ -361,7 +360,7 @@ func TestAdminBlocksFilterByLayoutAndShard(t *testing.T) {
 			t.Fatalf("put %s: %v", key, err)
 		}
 	}
-	handler := adminMux(s, "node-1", adminQuietLogger())
+	handler := testAdminMux(s, "node-1", adminQuietLogger())
 
 	cases := []struct {
 		name  string
@@ -377,7 +376,7 @@ func TestAdminBlocksFilterByLayoutAndShard(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks"+tc.query, nil))
+			handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks"+tc.query, nil))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d body = %q, want 200", rec.Code, rec.Body.String())
 			}
@@ -392,7 +391,7 @@ func TestAdminBlocksFilterByLayoutAndShard(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/blocks?layout_id=bad", nil))
+	handler.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/blocks?layout_id=bad", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("bad layout status = %d, want 400", rec.Code)
 	}

@@ -27,7 +27,7 @@ type adminStub struct {
 	reqBody     []byte
 }
 
-// stubRequest 是 stub 收到的一次请求快照（M4）。
+// stubRequest 是 stub 收到的一次请求快照。
 type stubRequest struct {
 	method      string
 	path        string
@@ -202,7 +202,7 @@ func TestRunHTTPErrorExitsOne(t *testing.T) {
 	}
 }
 
-// TestRunGet 覆盖 get 子命令（M4）：GET /admin/blocks/{hash}/bytes 的原始字节
+// TestRunGet 覆盖 get 子命令：GET /admin/blocks/{hash}/bytes 的原始字节
 // 写到 --out 文件。
 func TestRunGet(t *testing.T) {
 	stub := &adminStub{body: "raw-bytes"}
@@ -230,7 +230,7 @@ func TestRunGet(t *testing.T) {
 	}
 }
 
-// TestRunPut 覆盖 put 子命令（M4）：文件字节作为 PUT 请求体，Content-Type 为
+// TestRunPut 覆盖 put 子命令：文件字节作为 PUT 请求体，Content-Type 为
 // application/octet-stream。
 func TestRunPut(t *testing.T) {
 	stub := &adminStub{body: `{"block_key":"0123456789abcdef-0.0.0-aa01","segment_seq":0,"block_bytes":4}` + "\n"}
@@ -260,7 +260,7 @@ func TestRunPut(t *testing.T) {
 	}
 }
 
-// TestRunCopy 覆盖 copy 子命令（M4）：先从源读原始字节，再按同一哈希写到目标。
+// TestRunCopy 覆盖 copy 子命令：先从源读原始字节，再按同一哈希写到目标。
 func TestRunCopy(t *testing.T) {
 	src := &adminStub{body: "payload"}
 	dst := &adminStub{body: `{"block_hash":"aa01"}` + "\n"}
@@ -353,7 +353,7 @@ func TestRunKeyParamContract(t *testing.T) {
 	}
 }
 
-// TestRunDeleteMultiple 覆盖 delete 子命令的多哈希与 --hash-file（M4）：重复
+// TestRunDeleteMultiple 覆盖 delete 子命令的多哈希与 --hash-file：重复
 // --hash、位置参数与文件行都各发一次 DELETE。
 func TestRunDeleteMultiple(t *testing.T) {
 	stub := &adminStub{body: `{"deleted":true,"segment_seq":1}` + "\n"}
@@ -448,7 +448,7 @@ func TestRunWhere(t *testing.T) {
 	}
 }
 
-// TestRunRing 覆盖 ring 子命令（M4）：GET /admin/ring 的 JSON 原样写到 stdout。
+// TestRunRing 覆盖 ring 子命令：GET /admin/ring 的 JSON 原样写到 stdout。
 func TestRunRing(t *testing.T) {
 	stub := &adminStub{body: `{"role":"local","members":[],"replication_factor":0,"min_ack":0,"remote_entry_count":1}` + "\n"}
 	addr := newStubServer(t, stub)
@@ -466,7 +466,7 @@ func TestRunRing(t *testing.T) {
 	}
 }
 
-// TestRunNewCommandsMissingArgs 覆盖新子命令的参数校验退出码 2（M4）。
+// TestRunNewCommandsMissingArgs 覆盖新子命令的参数校验退出码 2。
 func TestRunNewCommandsMissingArgs(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cases := [][]string{

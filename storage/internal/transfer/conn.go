@@ -2,6 +2,9 @@ package transfer
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -46,12 +49,19 @@ type ConnRegistry interface {
 // Server 在解码 88 字节帧之前把连接转交该处理函数。返回非 nil 表示交换失败。
 type ExchangeHandler func(net.Conn) error
 
+// AuthVerifier 校验数据通道 Bearer token（D316）。
+type AuthVerifier interface {
+	Verify(token string) bool
+}
+
 // Server 是发送端的数据通道监听。每条连接一个 goroutine 跑读循环，解码后的帧
 // 交给 Handler；Server 不做业务应答，数据帧回发送属于发送端。
 type Server struct {
 	maxBlockBytes uint32
 	handler       Handler
 	log           *telemetry.Logger
+	authRequired  bool
+	verifier      AuthVerifier
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -91,6 +101,21 @@ func (s *Server) exchangeHandler() ExchangeHandler {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.exchange
+}
+
+// SetAuth 配置连接鉴权（D316）：required 为 true 时每条连接的首个数据帧必须是
+// 鉴权帧，token 不在白名单即断开；required 为 false 时不要求鉴权帧。
+func (s *Server) SetAuth(required bool, verifier AuthVerifier) {
+	s.mu.Lock()
+	s.authRequired = required
+	s.verifier = verifier
+	s.mu.Unlock()
+}
+
+func (s *Server) authConfig() (bool, AuthVerifier) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authRequired, s.verifier
 }
 
 // Listen 在 addr 上监听并阻塞服务，直到 Close 被调用。需要读取实际监听地址
@@ -220,14 +245,37 @@ func (s *Server) readLoop(c net.Conn) {
 	}()
 
 	br := bufio.NewReader(c)
+	authRequired, verifier := s.authConfig()
+	authenticated := !authRequired
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(defaultReadTimeout))
-		// 先 peek 4 字节区分交换连接与数据帧（D184）：命中交换魔数时把连接
-		// （连同已缓冲字节）转交交换处理，否则按 88 字节帧继续解码。
-		if peek, err := br.Peek(4); err != nil {
+		peek, err := br.Peek(4)
+		if err != nil {
 			s.logDisconnect(connID, "", err)
 			return
-		} else if matchExchangeMagic(peek) {
+		}
+		// 鉴权帧必须是连接上的首帧，先于交换前导与 88 字节业务帧（D316）：
+		// 缺失、格式错误或 token 不符都断开，交换连接与数据帧连接同一口径。
+		if !authenticated {
+			if !matchAuthMagic(peek) {
+				s.logAuthRejected(connID, "missing_token", "")
+				return
+			}
+			token, err := readAuthFrame(br, c)
+			if err != nil {
+				s.logAuthRejected(connID, "invalid_auth_frame", "")
+				return
+			}
+			if verifier == nil || !verifier.Verify(token) {
+				s.logAuthRejected(connID, "unknown_token", tokenDigest(token))
+				return
+			}
+			authenticated = true
+			continue
+		}
+		// 鉴权通过后 peek 4 字节区分交换连接与数据帧（D184）：命中交换魔数时
+		// 把连接（连同已缓冲字节）转交交换处理，否则按 88 字节帧继续解码。
+		if matchExchangeMagic(peek) {
 			if handler := s.exchangeHandler(); handler != nil {
 				exchangeErr := handler(&bufferedConn{Conn: c, r: br})
 				if exchangeErr != nil {
@@ -318,6 +366,52 @@ func (s *Server) logDisconnect(connID, frameType string, err error) {
 	s.log.Warn("transfer connection failed", f)
 }
 
+// readAuthFrame 读取并解析一条鉴权帧（D316）：8 字节头后接 token 与 CRC32C。
+func readAuthFrame(br *bufio.Reader, c net.Conn) (string, error) {
+	head := make([]byte, AuthHeaderSize)
+	_ = c.SetReadDeadline(time.Now().Add(defaultReadTimeout))
+	if _, err := io.ReadFull(br, head); err != nil {
+		return "", err
+	}
+	if binary.BigEndian.Uint32(head[0:4]) != AuthMagic || head[4] != FrameAuth {
+		return "", ErrBadMagic
+	}
+	length := int(binary.BigEndian.Uint16(head[6:8]))
+	if length == 0 || length > AuthTokenMax {
+		return "", fmt.Errorf("%w: token length %d", ErrFrameTooLarge, length)
+	}
+	tail := make([]byte, length+4)
+	_ = c.SetReadDeadline(time.Now().Add(defaultReadTimeout))
+	if _, err := io.ReadFull(br, tail); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 0, AuthHeaderSize+length+4)
+	buf = append(buf, head...)
+	buf = append(buf, tail...)
+	return DecodeAuth(buf)
+}
+
+func matchAuthMagic(head []byte) bool {
+	return len(head) >= 4 && binary.BigEndian.Uint32(head[0:4]) == AuthMagic
+}
+
+// logAuthRejected 记录数据通道鉴权失败（D316）：reason 记缺失、格式错误或 token
+// 不符，token 只输出摘要前缀。
+func (s *Server) logAuthRejected(connID, reason, digest string) {
+	s.log.Warn("transfer auth rejected", telemetry.Fields{
+		ConnID:      connID,
+		Path:        "tcp",
+		Result:      "unauthenticated",
+		Reason:      reason,
+		TokenDigest: digest,
+	})
+}
+
+func tokenDigest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:8])
+}
+
 func remoteAddr(c net.Conn) string {
 	if a := c.RemoteAddr(); a != nil {
 		return a.String()
@@ -333,6 +427,8 @@ func frameTypeName(t uint8) string {
 		return "data"
 	case FrameAck:
 		return "ack"
+	case FrameAuth:
+		return "auth"
 	}
 	return fmt.Sprintf("unknown(%d)", t)
 }

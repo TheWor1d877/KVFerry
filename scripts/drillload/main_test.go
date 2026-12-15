@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	sapi "github.com/TheWor1d877/KVFerry/storage/api"
 )
@@ -89,7 +90,7 @@ func TestSpecOfInvalidValuesFail(t *testing.T) {
 	}
 }
 
-// ---- M5：已知答案探针逐字节比对 ----
+// ---- 已知答案探针逐字节比对 ----
 
 func TestExpectedBlockByteWrapsPast255(t *testing.T) {
 	// 期望字节与 cmdSeed 写块口径一致：第 i 块整块字节为 byte(i)，块序号按
@@ -256,6 +257,26 @@ func TestVerifyOneBlockReportsFirstDiff(t *testing.T) {
 	}
 	if !strings.Contains(result.Detail, "首个差异偏移 5") {
 		t.Fatalf("result.Detail = %q, want 含首个差异偏移", result.Detail)
+	}
+}
+
+func TestBearerUnaryInterceptorAddsMetadata(t *testing.T) {
+	var got string
+	invoker := func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		if md, ok := metadata.FromOutgoingContext(ctx); ok {
+			if values := md.Get("authorization"); len(values) > 0 {
+				got = values[0]
+			}
+		}
+		return nil
+	}
+	if err := bearerUnaryInterceptor("drill-secret")(
+		context.Background(), "/x", nil, nil, nil, invoker,
+	); err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	if got != "Bearer drill-secret" {
+		t.Fatalf("authorization = %q, want Bearer drill-secret", got)
 	}
 }
 

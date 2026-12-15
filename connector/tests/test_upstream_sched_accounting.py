@@ -112,6 +112,7 @@ def _make_connector(
             "deadline_ms": 1000,
             "block_size": BLOCK_SIZE,
             "layered_prefill_enabled": layered,
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
         },
     )
     return KVFerryConnector(
@@ -123,6 +124,7 @@ def _make_connector(
         None,
         lookup=lookup or FakeLookup(found),
         block_size=BLOCK_SIZE,
+        hash_to_id=upstream._hash_to_text,
     )
 
 

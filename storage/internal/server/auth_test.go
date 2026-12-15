@@ -74,6 +74,73 @@ func TestUnaryAuthInterceptorDisabled(t *testing.T) {
 	}
 }
 
+// testServerStream 是流式拦截器测试用的最小 grpc.ServerStream。
+type testServerStream struct {
+	ctx context.Context
+}
+
+func (s *testServerStream) SetHeader(metadata.MD) error  { return nil }
+func (s *testServerStream) SendHeader(metadata.MD) error { return nil }
+func (s *testServerStream) SetTrailer(metadata.MD)       {}
+func (s *testServerStream) Context() context.Context     { return s.ctx }
+func (s *testServerStream) SendMsg(any) error            { return nil }
+func (s *testServerStream) RecvMsg(any) error            { return nil }
+
+// TestStreamAuthInterceptor 覆盖流式 RPC 鉴权（D316）：缺 token 与错 token 回
+// Unauthenticated，正确 Bearer 放行，health Watch 无 token 放行。
+func TestStreamAuthInterceptor(t *testing.T) {
+	verifier := NewTokenVerifier([]string{"token-a"})
+	interceptor := StreamAuthInterceptor(true, verifier)
+	called := false
+	handler := func(any, grpc.ServerStream) error {
+		called = true
+		return nil
+	}
+	info := &grpc.StreamServerInfo{FullMethod: "/storage.api.StorageReporter/StreamEvents"}
+
+	if err := interceptor(nil, &testServerStream{ctx: context.Background()}, info, handler); status.Code(err) != codes.Unauthenticated {
+		t.Errorf("missing token error = %v, want Unauthenticated", err)
+	}
+	badCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer bad"))
+	if err := interceptor(nil, &testServerStream{ctx: badCtx}, info, handler); status.Code(err) != codes.Unauthenticated {
+		t.Errorf("bad token error = %v, want Unauthenticated", err)
+	}
+	goodCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer token-a"))
+	if err := interceptor(nil, &testServerStream{ctx: goodCtx}, info, handler); err != nil {
+		t.Fatalf("good token error = %v, want nil", err)
+	}
+	if !called {
+		t.Fatal("handler not called with good token")
+	}
+
+	called = false
+	health := &grpc.StreamServerInfo{FullMethod: healthWatchMethod}
+	if err := interceptor(nil, &testServerStream{ctx: context.Background()}, health, handler); err != nil {
+		t.Fatalf("health watch error = %v, want nil", err)
+	}
+	if !called {
+		t.Fatal("handler not called for health watch")
+	}
+}
+
+// TestStreamAuthInterceptorDisabled 覆盖关闭鉴权时流式 RPC 直接放行（D316）。
+func TestStreamAuthInterceptorDisabled(t *testing.T) {
+	interceptor := StreamAuthInterceptor(false, NewTokenVerifier([]string{"token-a"}))
+	called := false
+	err := interceptor(nil, &testServerStream{ctx: context.Background()}, &grpc.StreamServerInfo{
+		FullMethod: "/storage.api.StorageReporter/StreamEvents",
+	}, func(any, grpc.ServerStream) error {
+		called = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	if !called {
+		t.Fatal("handler not called when auth disabled")
+	}
+}
+
 func TestParseBearerToken(t *testing.T) {
 	if got := ParseBearerToken("Bearer secret"); got != "secret" {
 		t.Errorf("ParseBearerToken = %q, want secret", got)

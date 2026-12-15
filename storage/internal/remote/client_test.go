@@ -636,6 +636,23 @@ func TestRemoteClientCarriesToken(t *testing.T) {
 		t.Fatalf("peer saw authorization = %q, want Bearer peer-token", seen)
 	}
 
+	// 环内放置走 PutBlock，环内回退读走 GetBlock，两处同样携带 token（D316）。
+	seen = ""
+	acks, err = ringCl.PlaceBlock(context.Background(), blocktest.Key("hash-place"), data)
+	if err != nil || acks != 1 {
+		t.Fatalf("place with token = acks %d, err %v; want 1, nil", acks, err)
+	}
+	if seen != "Bearer peer-token" {
+		t.Fatalf("peer saw PutBlock authorization = %q, want Bearer peer-token", seen)
+	}
+	seen = ""
+	if _, ok := ringCl.FetchRing(context.Background(), blocktest.Key("hash-token")); !ok {
+		t.Fatal("FetchRing with token = miss, want hit")
+	}
+	if seen != "Bearer peer-token" {
+		t.Fatalf("peer saw GetBlock authorization = %q, want Bearer peer-token", seen)
+	}
+
 	noToken := remote.New(remote.Options{
 		NodeID:   "node-1",
 		Entries:  []string{"remote-1"},

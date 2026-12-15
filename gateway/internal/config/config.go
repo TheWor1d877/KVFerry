@@ -32,22 +32,34 @@ const (
 	sourceSet     = "--set"
 )
 
-// Config 是网关运行配置，字段口径见 D16 与 D21。
+// Config 是网关运行配置，字段口径见 D16、D21 与 D314。
 type Config struct {
-	Listen          string
-	Upstreams       []string
-	ProbeInterval   time.Duration
-	ProbeThreshold  int
-	ProbeTimeout    time.Duration
-	ProbePath       string
-	DrillEventsPath string
+	Listen           string
+	Upstreams        []string
+	ProbeInterval    time.Duration
+	ProbeThreshold   int
+	ProbeTimeout     time.Duration
+	ProbePath        string
+	DrillEventsPath  string
+	AuthTokenFile    string
+	EngineAPIKeyFile string
 }
 
 type fileConfig struct {
-	Listen    string          `yaml:"listen"`
-	Upstreams []string        `yaml:"upstreams"`
-	Probe     fileProbeConfig `yaml:"probe"`
-	Drill     fileDrillConfig `yaml:"drill"`
+	Listen    string           `yaml:"listen"`
+	Upstreams []string         `yaml:"upstreams"`
+	Probe     fileProbeConfig  `yaml:"probe"`
+	Drill     fileDrillConfig  `yaml:"drill"`
+	Auth      fileAuthConfig   `yaml:"auth"`
+	Engine    fileEngineConfig `yaml:"engine"`
+}
+
+type fileAuthConfig struct {
+	TokenFile string `yaml:"token_file"`
+}
+
+type fileEngineConfig struct {
+	APIKeyFile string `yaml:"api_key_file"`
 }
 
 type fileDrillConfig struct {
@@ -125,6 +137,14 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 		cfg.DrillEventsPath = fc.Drill.EventsPath
 		fromFile["drill.events_path"] = true
 	}
+	if fc.Auth.TokenFile != "" {
+		cfg.AuthTokenFile = fc.Auth.TokenFile
+		fromFile["auth.token_file"] = true
+	}
+	if fc.Engine.APIKeyFile != "" {
+		cfg.EngineAPIKeyFile = fc.Engine.APIKeyFile
+		fromFile["engine.api_key_file"] = true
+	}
 
 	for _, ov := range overrides {
 		if err := applyOverride(&cfg, ov); err != nil {
@@ -146,6 +166,12 @@ func Load(path string, overrides []string) (Config, []Entry, error) {
 	}
 	if cfg.DrillEventsPath == "" {
 		return Config{}, nil, errors.New("drill.events_path is required")
+	}
+	if cfg.AuthTokenFile == "" {
+		return Config{}, nil, errors.New("auth.token_file is required")
+	}
+	if cfg.EngineAPIKeyFile == "" {
+		return Config{}, nil, errors.New("engine.api_key_file is required")
 	}
 
 	return cfg, resolveEntries(cfg, fromFile, setKeys, path), nil
@@ -172,6 +198,8 @@ func resolveEntries(cfg Config, fromFile, setKeys map[string]bool, path string) 
 		entry("probe.timeout", cfg.ProbeTimeout.String()),
 		entry("probe.path", cfg.ProbePath),
 		entry("drill.events_path", cfg.DrillEventsPath),
+		entry("auth.token_file", cfg.AuthTokenFile),
+		entry("engine.api_key_file", cfg.EngineAPIKeyFile),
 	}
 }
 
@@ -237,6 +265,10 @@ func applyOverride(cfg *Config, raw string) error {
 		cfg.ProbePath = value
 	case "drill.events_path":
 		cfg.DrillEventsPath = value
+	case "auth.token_file":
+		cfg.AuthTokenFile = value
+	case "engine.api_key_file":
+		cfg.EngineAPIKeyFile = value
 	default:
 		return fmt.Errorf("unknown override key %q", key)
 	}

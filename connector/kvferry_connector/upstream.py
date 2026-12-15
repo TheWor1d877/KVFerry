@@ -27,6 +27,7 @@ hub 永远缺 worker 一侧，命中守卫按未装配拒绝命中，不再静�
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import threading
@@ -62,10 +63,13 @@ from .buffer import AttachedPinnedRegion, SharedPinnedAllocator
 from .config import (
     DIRECT_CFG_KEYS,
     ConfigError,
+    ModelIdentity,
     NonContiguousHitConfig,
     TransferConfig,
+    decision_token_from_extra,
     direct_config_from_extra,
     merge_save_env,
+    model_identity_from_extra,
     non_contiguous_hit_from_extra,
     storage_metadata,
     storage_security_config_from_extra,
@@ -297,6 +301,25 @@ def _hash_to_text(block_hash: object) -> str:
     return str(block_hash)
 
 
+def _namespaced_hash_to_id(
+    identity: ModelIdentity,
+) -> Callable[[object], str]:
+    """按模型身份派生块 ID（D322）：SHA-256(身份 + 0x00 + 原始块哈希)。
+
+    返回 64 个小写十六进制字符，与数据帧块 id 定长槽上限一致（D58）。
+    """
+    prefix = str(identity).encode("utf-8") + b"\x00"
+
+    def convert(block_hash: object) -> str:
+        if isinstance(block_hash, (bytes, bytearray, memoryview)):
+            raw = bytes(block_hash)
+        else:
+            raw = str(block_hash).encode("utf-8")
+        return hashlib.sha256(prefix + raw).hexdigest()
+
+    return convert
+
+
 def _step_stats_enabled(extra: dict[str, Any]) -> bool:
     """从 connector extra_config 解析 stats 装配开关（10.1）：缺省 true。"""
     return bool(extra.get(STEP_STATS_ENABLED_KEY, DEFAULT_STEP_STATS_ENABLED))
@@ -368,6 +391,8 @@ def _build_transfer_config(
     # 存储安全四项（D283）：token 与 TLS 文件路径随传输配置携带，供直连与
     # RDMA 回执通道共用。
     values.update(storage_security_from_extra(extra))
+    # 模型身份（D322）：必填，缺失或非法在装配期抛 ConfigError。
+    values["model_identity"] = model_identity_from_extra(extra)
     # 非连续命中开关（D268）：env 优先于 extra_config，缺省 true。
     values["non_contiguous_hit_enabled"] = non_contiguous_hit_from_extra(extra)
     if "recv_buffer_mib" not in extra:
@@ -1071,8 +1096,7 @@ _DEADLINE_CONVERGE_POLLS = 20
 @dataclass(frozen=True)
 class LayerWaitRecord:
     """单层等待读数（D114）：指标名 layer_wait_ms，单位毫秒，按层序号逐条
-    记录；等待时长为零的层不计（D114）。bench 侧聚合分布归后续里程碑，
-    connector 侧只落记录与打点。
+    记录；等待时长为零的层不计（D114）。connector 侧只落记录与打点。
     """
 
     request_id: str
@@ -1926,6 +1950,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         extra: dict[str, Any] = merge_save_env(
             getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
         )
+        # 模型身份（D322）：必填，两个角色都在构造期解析，缺失或非法即失败。
+        self._model_identity = model_identity_from_extra(extra)
         self._clock = clock or _monotonic_ms
         # stats 聚合点（10.1 引擎内接线与 decode 步时间挂点）：显式注入
         # 优先（demo 与测试注入口径）；未注入时调度进程侧按 extra_config 开关
@@ -1949,7 +1975,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             self._overlap = OverlapMetrics(mode=MODE_OVERLAP, clock=self._clock)
         else:
             self._overlap = None
-        self._hash_to_id = hash_to_id or _hash_to_text
+        self._hash_to_id = hash_to_id or _namespaced_hash_to_id(self._model_identity)
         self._deadline_ms = int(extra.get("deadline_ms", DEFAULT_DEADLINE_MS))
         self._source_node = str(extra.get("source_node", ""))
         # D113 层间流水降级开关，connector 自有配置键，缺省 true；关闭时指令
@@ -2093,8 +2119,8 @@ class KVFerryConnector(KVConnectorBase_V1):
         # scheduler 侧状态：一次命中登记的生命周期，全部留在本实例内。
         self._bindings: dict[str, Binding] = {}
         self._bindings_lock = threading.Lock()
-        # 位图版本计数（D262）：成功扫描递增，失败扫描不推进。开关解析由
-        # 后续里程碑接入，当前按缺省开启运行。
+        # 位图版本计数（D262）：成功扫描递增，失败扫描不推进。
+        # 当前按缺省开启运行。
         self._bitmap_counter = BitmapVersionCounter()
         self._non_contiguous_hit_enabled = NonContiguousHitConfig.from_extra(
             extra
@@ -2138,7 +2164,8 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         logger.info(
             "kvferry upstream init role=%s block_size=%d hash_block_size=%s "
-            "kv_groups=%s deadline_ms=%d source_node=%s transfer_path=%s",
+            "kv_groups=%s deadline_ms=%d source_node=%s transfer_path=%s "
+            "model_identity=%s",
             role.name,
             self._block_size,
             self._hash_block_size,
@@ -2146,6 +2173,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             self._deadline_ms,
             self._source_node or "none",
             self._transfer_path,
+            self._model_identity,
         )
 
     # ---------------------------------------------------------- 配置解析
@@ -2410,6 +2438,7 @@ class KVFerryConnector(KVConnectorBase_V1):
             grpc.insecure_channel(str(address)),
             timeout_ms=timeout_ms,
             replica_id=replica_id,
+            token=decision_token_from_extra(extra),
             # 决策查询与保留查询的块键两段（D312）。
             scope=self._scope,
         )
@@ -2428,7 +2457,9 @@ class KVFerryConnector(KVConnectorBase_V1):
             extra.get("decision_rpc_timeout_ms", DEFAULT_DECISION_RPC_TIMEOUT_MS)
         )
         return GrpcReportClient(
-            grpc.insecure_channel(str(address)), timeout_ms=timeout_ms
+            grpc.insecure_channel(str(address)),
+            timeout_ms=timeout_ms,
+            token=decision_token_from_extra(extra),
         )
 
     def _build_step_stats_hub(self, extra: dict[str, Any]) -> StepStatsHub:
@@ -2616,6 +2647,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                         gid_index=cfg.rdma_gid_index,
                         mtu_bytes=cfg.rdma_mtu_bytes,
                         cq_depth=max(int(cfg.rdma_cq_poll_batch) * 8, 256),
+                        auth_token=cfg.storage_token,
                     )
                 except RdmaUnavailable:
                     raise
@@ -2697,7 +2729,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _default_decide(request: Any, matched_blocks: int) -> int:
-        """默认决策：命中多少块就取回多少块。决策算术由后续里程碑接入。"""
+        """默认决策：命中多少块就取回多少块。当前未接入决策算术。"""
         return matched_blocks
 
     @staticmethod
@@ -3260,7 +3292,7 @@ class KVFerryConnector(KVConnectorBase_V1):
                     rate_bytes_per_ms,
                 )
                 return None
-            # 放行分支同样落账（M1）：est_ms/remaining_ms 按拒绝分支同一口径，
+            # 放行分支同样落账：est_ms/remaining_ms 按拒绝分支同一口径，
             # 速率或块字节不可算时记空值，速率与队列块数仍照常写。
             (
                 queue_blocks,
@@ -3331,7 +3363,7 @@ class KVFerryConnector(KVConnectorBase_V1):
     def _admission_reading(
         self, blocks: int, deadlines: tuple[int, ...]
     ) -> tuple[int, int | None, int | None, int]:
-        """准入放行分支的观测读数（M1）：不参与放行判定，口径与
+        """准入放行分支的观测读数：不参与放行判定，口径与
         _admission_overrun 一致。
 
         积压块数只作观测值写入返回元组与账本；分子只按本请求 `blocks`
@@ -3920,7 +3952,7 @@ class KVFerryConnector(KVConnectorBase_V1):
 
         绑定不存在返回 None；位图、位图版本、起始块号、块大小与驻留/缺失
         段一次读出，三处读点取同一版本（R151）。开关关闭时预留返回 None 的
-        分支，开关解析由后续里程碑接入。
+        分支，开关解析当前未接入。
         """
         if not self._non_contiguous_hit_enabled:
             return None

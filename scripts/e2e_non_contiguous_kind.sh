@@ -24,6 +24,7 @@ DECISION_DEPLOY="${KVFERRY_DECISION_DEPLOY:-kvferry-decision}"
 GATEWAY_URL="${KVFERRY_E2E_BASE_URL:-http://127.0.0.1:19000}"
 MODEL="${KVFERRY_E2E_MODEL:-Qwen/Qwen3-1.7B}"
 STORAGE_ADMIN_PORT="${KVFERRY_STORAGE_ADMIN_PORT:-9102}"
+LOCAL_STORAGE_ADMIN_PORT="${KVFERRY_LOCAL_STORAGE_ADMIN_PORT:-19102}"
 PROMPT_TOKENS=200
 GEN_TOKENS=8
 # 首 token logprob 容差：取回与重算两条前向路径存在 bf16 级数值差，
@@ -36,10 +37,13 @@ CASE=""
 RUN_ID=""
 EVID=""
 PF_PID=""
+ADMIN_PF_PID=""
 ENGINE_NODE=""
 STORAGE_ADDR=""
 ADMIN_ADDR=""
 DECISION_TOKEN=""
+STORAGE_TOKEN=""
+GATEWAY_TOKEN=""
 H0=""
 H1=""
 H2=""
@@ -89,6 +93,10 @@ cleanup() {
     kill "$PF_PID" 2>/dev/null || true
     wait "$PF_PID" 2>/dev/null || true
   fi
+  if [ -n "$ADMIN_PF_PID" ]; then
+    kill "$ADMIN_PF_PID" 2>/dev/null || true
+    wait "$ADMIN_PF_PID" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
@@ -111,23 +119,45 @@ preflight() {
   STORAGE_ADDR="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["kv_connector_extra_config"]["storage_addr"])' <<<"$cfg")" ||
     die "引擎渲染配置缺 storage_addr"
   ENGINE_NODE="$(kubectl -n "$NAMESPACE" get pod "$REPLICA_POD" -o jsonpath='{.spec.nodeName}')"
-  local node_ip storage_host
+  local node_ip storage_host pod i
   node_ip="$(kubectl get node "$ENGINE_NODE" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
   storage_host="${STORAGE_ADDR%:*}"
   [ -n "$node_ip" ] || die "读不到节点 $ENGINE_NODE 的 InternalIP"
   [ "$storage_host" = "$node_ip" ] ||
     die "storage_addr=$STORAGE_ADDR 未指向引擎所在节点 $ENGINE_NODE($node_ip)"
-  ADMIN_ADDR="$storage_host:$STORAGE_ADMIN_PORT"
 
-  local token
-  token="$(kubectl -n "$NAMESPACE" get secret kvferry-decision-admin -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
-  DECISION_TOKEN="$token"
+  # 管理端点只绑 Pod 回环（D316），经 port-forward 访问。
+  pod="$(kubectl -n "$NAMESPACE" get pods \
+    -l 'app in (kvferry-storage-local,kvferry-storage-remote)' \
+    --field-selector "spec.nodeName=${ENGINE_NODE}" \
+    -o jsonpath='{.items[0].metadata.name}')"
+  [ -n "$pod" ] || die "节点 $ENGINE_NODE 上没有存储 Pod"
+  ADMIN_ADDR="127.0.0.1:$LOCAL_STORAGE_ADMIN_PORT"
+  kubectl -n "$NAMESPACE" port-forward "pod/$pod" \
+    "$LOCAL_STORAGE_ADMIN_PORT:$STORAGE_ADMIN_PORT" >/dev/null 2>&1 &
+  ADMIN_PF_PID=$!
+  for i in $(seq 1 20); do
+    (echo >/dev/tcp/127.0.0.1/"$LOCAL_STORAGE_ADMIN_PORT") >/dev/null 2>&1 && break
+    sleep 0.5
+  done
 
-  log "预检通过：node=$ENGINE_NODE storage=$STORAGE_ADDR admin=$ADMIN_ADDR"
+  STORAGE_TOKEN="$(kubectl -n "$NAMESPACE" get secret kvferry-storage-auth \
+    -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  [ -n "$STORAGE_TOKEN" ] || die "Secret kvferry-storage-auth 缺 token"
+
+  DECISION_TOKEN="$(kubectl -n "$NAMESPACE" get secret kvferry-decision-rpc \
+    -o jsonpath='{.data.admin-token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  [ -n "$DECISION_TOKEN" ] || die "Secret kvferry-decision-rpc 缺 admin-token"
+
+  GATEWAY_TOKEN="$(kubectl -n "$NAMESPACE" get secret kvferry-gateway-auth \
+    -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  [ -n "$GATEWAY_TOKEN" ] || die "Secret kvferry-gateway-auth 缺 token"
+
+  log "预检通过：node=$ENGINE_NODE storage=$STORAGE_ADDR admin=$ADMIN_ADDR storage_pod=$pod"
 }
 
 ensure_gateway() { # 网关不可达时起一条端口转发
-  if curl -fsS -m 3 "$GATEWAY_URL/v1/models" >/dev/null 2>&1; then
+  if curl -fsS -m 3 -H "Authorization: Bearer $GATEWAY_TOKEN" "$GATEWAY_URL/v1/models" >/dev/null 2>&1; then
     return 0
   fi
   local port="${GATEWAY_URL##*:}"
@@ -138,7 +168,7 @@ ensure_gateway() { # 网关不可达时起一条端口转发
   PF_PID=$!
   local i=0
   while [ $i -lt 30 ]; do
-    if curl -fsS -m 2 "$GATEWAY_URL/v1/models" >/dev/null 2>&1; then
+    if curl -fsS -m 2 -H "Authorization: Bearer $GATEWAY_TOKEN" "$GATEWAY_URL/v1/models" >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
@@ -161,7 +191,7 @@ build_storagectl() {
 ctl() { # ctl <子命令> [参数...]
   local sub="$1"
   shift
-  "$EVID/kvferry-storagectl" "$sub" --addr "$ADMIN_ADDR" "$@"
+  "$EVID/kvferry-storagectl" "$sub" --addr "$ADMIN_ADDR" --token "$STORAGE_TOKEN" "$@"
 }
 
 # ---- 存储与决策观测 ---------------------------------------------------
@@ -237,12 +267,12 @@ wait_index_drop() { # wait_index_drop <哈希> <超时秒>
 
 ask() { # ask <标签> <token 数> <must_fetch 0|1> <响应文件>
   local tag="$1" ntok="$2" must="$3" out="$4"
-  python3 - "$GATEWAY_URL" "$MODEL" "$tag" "$EVID/prompt_tokens.json" "$ntok" "$must" <<'PY' >"$out"
+  python3 - "$GATEWAY_URL" "$MODEL" "$tag" "$EVID/prompt_tokens.json" "$ntok" "$must" "$GATEWAY_TOKEN" <<'PY' >"$out"
 import json
 import sys
 import urllib.request
 
-base, model, tag, prompt_path, ntok, must = sys.argv[1:7]
+base, model, tag, prompt_path, ntok, must, token = sys.argv[1:8]
 ids = json.load(open(prompt_path))[: int(ntok)]
 body = {
     "model": model,
@@ -258,7 +288,11 @@ if must == "1":
 req = urllib.request.Request(
     base.rstrip("/") + "/v1/completions",
     data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "X-Request-Id": tag},
+    headers={
+        "Content-Type": "application/json",
+        "X-Request-Id": tag,
+        "Authorization": f"Bearer {token}",
+    },
 )
 try:
     with urllib.request.urlopen(req, timeout=300) as resp:

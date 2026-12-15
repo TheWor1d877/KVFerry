@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,13 +13,17 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	decisionapi "github.com/TheWor1d877/KVFerry/decision/api"
 	"github.com/TheWor1d877/KVFerry/decision/internal/arbitrate"
@@ -62,6 +69,10 @@ const (
 	envDecisionRDMATopology  = "KVFERRY_DECISION_RDMA_TOPOLOGY"  // 装配期拓扑（D183），hbm 或 pinned，缺省 pinned
 	envDecisionDirectMode    = "KVFERRY_DECISION_DIRECT_MODE"    // 装配期直连定档（D248），gds、compat 或 disabled，缺省 disabled
 
+	envDecisionAdminToken   = "KVFERRY_DECISION_ADMIN_TOKEN"   // 管理端点 Bearer token（D286、D315）
+	envDecisionRPCToken     = "KVFERRY_DECISION_RPC_TOKEN"     // 决策 gRPC Bearer token（D315），必填
+	envDecisionStorageToken = "KVFERRY_DECISION_STORAGE_TOKEN" // 存储下发 Bearer token（D315），配置 sink-addr 时必填
+
 	// 期限算式口径（D71）：带宽下界与期限上下限随机器与部署形态变，装配期经
 	// 环境变量注入；未设置时用包内缺省。
 	envDecisionFetchFloorBytesPerSec = "KVFERRY_DECISION_FETCH_FLOOR_BYTES_PER_SEC" // 取回带宽下界（字节/秒），正数
@@ -92,8 +103,10 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("kvferry-decision", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	listen := fs.String("listen", ":9200", "gRPC 监听地址")
-	adminListen := fs.String("admin-listen", "", "HTTP 健康端点监听地址（/healthz 按 D87 判据），空为不监听")
-	adminToken := fs.String("admin-token", "", "管理端点 Bearer token，空则读 KVFERRY_DECISION_ADMIN_TOKEN，再空不校验（D286）")
+	adminListen := fs.String("admin-listen", "", "HTTP 健康端点监听地址（/healthz 按 D87、D317 判据），空为不监听")
+	adminToken := fs.String("admin-token", "", "管理端点 Bearer token，空则读 KVFERRY_DECISION_ADMIN_TOKEN；配置 -admin-listen 时必填（D286、D315）")
+	rpcToken := fs.String("rpc-token", "", "决策 gRPC Bearer token，空则读 KVFERRY_DECISION_RPC_TOKEN，必填（D315）")
+	storageToken := fs.String("storage-token", "", "存储下发 Bearer token，空则读 KVFERRY_DECISION_STORAGE_TOKEN，配置 -sink-addr 时必填（D315）")
 	nodes := fs.String("nodes", "", "存储节点编号名单，逗号分隔，作为重建窗口的登记节点集合（D49）")
 	sinkAddr := fs.String("sink-addr", "", "存储节点 SinkBlock 下发地址，逗号分隔多节点（D76），空为不下发")
 	queryTimeout := fs.Int64("decision_rpc_timeout_ms", server.DefaultTimeoutMs, "决策查询处理时限毫秒数（D69）")
@@ -110,11 +123,32 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "grpc_keepalive_time_s and grpc_keepalive_timeout_s must be positive")
 		return 2
 	}
-	// 管理端点鉴权（D286）：flag 优先，其次环境变量；两者都空不校验。健康探针
-	// 始终放行，指标、违约事件与索引导出在配置 token 后要求 Bearer。
+	// 鉴权 token 解析（D315）：flag 优先，其次环境变量。gRPC 监听始终存在，
+	// rpc token 必填；配置管理监听时 admin token 必填，缺失直接按配置错误退出，
+	// 不存在告警后放行的形态。健康探针始终放行，其余管理端点一律要求 Bearer。
 	adminAuthToken := *adminToken
 	if adminAuthToken == "" {
-		adminAuthToken = os.Getenv("KVFERRY_DECISION_ADMIN_TOKEN")
+		adminAuthToken = os.Getenv(envDecisionAdminToken)
+	}
+	rpcAuthToken := *rpcToken
+	if rpcAuthToken == "" {
+		rpcAuthToken = os.Getenv(envDecisionRPCToken)
+	}
+	storageAuthToken := *storageToken
+	if storageAuthToken == "" {
+		storageAuthToken = os.Getenv(envDecisionStorageToken)
+	}
+	if rpcAuthToken == "" {
+		fmt.Fprintln(os.Stderr, "rpc token is required: set -rpc-token or "+envDecisionRPCToken)
+		return 1
+	}
+	if *adminListen != "" && adminAuthToken == "" {
+		fmt.Fprintln(os.Stderr, "admin token is required when -admin-listen is set: set -admin-token or "+envDecisionAdminToken)
+		return 1
+	}
+	if len(parseNodes(*sinkAddr)) > 0 && storageAuthToken == "" {
+		fmt.Fprintln(os.Stderr, "storage token is required when -sink-addr is set: set -storage-token or "+envDecisionStorageToken)
+		return 1
 	}
 
 	// 配置来源条目收集（/admin/config 与启动打点共用）：flag 显式传值记 L1，
@@ -125,12 +159,14 @@ func run(args []string) int {
 		listen:            *listen,
 		adminListen:       *adminListen,
 		adminToken:        *adminToken,
+		rpcToken:          *rpcToken,
+		storageToken:      *storageToken,
 		nodes:             *nodes,
 		sinkAddr:          *sinkAddr,
 		queryTimeoutMs:    *queryTimeout,
 		keepaliveTimeS:    *keepaliveTimeS,
 		keepaliveTimeoutS: *keepaliveTimeoutS,
-	}, adminAuthToken, os.Getenv)
+	}, adminAuthToken, rpcAuthToken, storageAuthToken, os.Getenv)
 
 	log := telemetry.New()
 	ix := index.New()
@@ -362,7 +398,7 @@ func run(args []string) int {
 	// 哈希发到存储节点 SinkBlock 端点（D50 受理即执行下沉），地址经 -sink-addr
 	// 注入，逗号分隔多节点，地址串作目标标识；未配置时返回 nil 不注入，服务侧
 	// 未注入即不下发（D76）。连接随进程退出关闭。
-	sinkDisp, sinkConns, err := buildSinkDispatcher("decision", *sinkAddr, log)
+	sinkDisp, sinkConns, err := buildSinkDispatcher("decision", *sinkAddr, storageAuthToken, log)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -387,7 +423,7 @@ func run(args []string) int {
 	// 决策 gRPC 服务端（D227）：携带 keepalive 参数，ping 走决策到存储方向，
 	// 存储侧 ack 不到使服务端按 ack 等待断开静默失联的连接，断开经 StorageReporter
 	// 流的 Recv 报错进入失联判定（D51）。
-	gsrv := newDecisionGRPCServer(time.Duration(*keepaliveTimeS)*time.Second, time.Duration(*keepaliveTimeoutS)*time.Second)
+	gsrv := newDecisionGRPCServer(time.Duration(*keepaliveTimeS)*time.Second, time.Duration(*keepaliveTimeoutS)*time.Second, rpcAuthToken, log)
 	api.RegisterStorageReporterServer(gsrv, rep)
 
 	// 决策查询与取回完成回填和存储节点上报同进程同监听并存（D73）。升温判定经
@@ -428,13 +464,11 @@ func run(args []string) int {
 	)
 	decisionapi.RegisterDecisionQueryServer(gsrv, svc)
 
-	// 健康端点（D87）：就绪判据挂重建窗口关闭，窗口开着对外报不健康；失联四态
-	// 并存（D51），存在失联节点同样不健康。复用既有 gRPC server 同监听（D73）。
-	// gRPC health 与 HTTP /healthz 共用同一判据闭包，后者供不引 gRPC 客户端的
-	// 装置侧（bench）就绪门禁轮询。
-	ready := func() bool {
-		return !rb.Open() && !tracker.Unhealthy()
-	}
+	// 健康端点（D87、D317）：就绪判据是进程装配与监听完成、可以承接决策查询；
+	// 索引重建窗口与节点失联状态只影响查询结果与调度池，不参与就绪判定。单副本
+	// 滚动发布时新副本无需等待存储节点重新连入即可就绪（R173）。gRPC health 与
+	// HTTP /healthz 共用同一判据闭包。
+	markReady, ready := newReadinessCriterion()
 	hs := health.NewGrpcServer(ready)
 	grpc_health_v1.RegisterHealthServer(gsrv, hs)
 
@@ -444,19 +478,12 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, fmt.Errorf("listen admin %s: %w", *adminListen, err))
 			return 1
 		}
-		// 管理端点（D161、D189、D286）：-admin-listen 的 HTTP 服务挂 ServeMux，
-		// /healthz 判据不变（D87）且始终放行；/metrics、/promise-events 与
-		// /admin/index 在配置 admin token 后要求 Authorization: Bearer，未配置
-		// 时打 warn 提示端点未鉴权。-admin-listen 为空时全部不暴露。
-		if adminAuthToken == "" {
-			log.Warn("decision admin endpoints unauthenticated", telemetry.Fields{
-				NodeID: "decision",
-				Result: "unauthenticated",
-				Reason: "admin token not configured",
-			})
-		}
+		// 管理端点（D161、D189、D286、D315）：-admin-listen 的 HTTP 服务挂
+		// ServeMux，/healthz 按 D87、D317 判据且始终放行；/metrics、/promise-events
+		// 与 /admin/index、/admin/config 一律要求 Authorization: Bearer。admin
+		// token 缺失已在装配前按配置错误退出。-admin-listen 为空时全部不暴露。
 		adminSrv := &http.Server{
-			Handler:           buildAdminMux(ready, metrics, promiseFetch, ix, adminAuthToken, entries),
+			Handler:           buildAdminMux(ready, metrics, promiseFetch, ix, adminAuthToken, entries, log),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() { _ = adminSrv.Serve(adminLis) }()
@@ -468,6 +495,8 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("listen %s: %w", *listen, err))
 		return 1
 	}
+	// 监听已建立即进入可服务状态：非阻塞的 gRPC Serve 紧接着开始收连接（D317）。
+	markReady()
 	log.Info("decision serving", telemetry.Fields{
 		NodeID:  "decision",
 		Result:  *listen,
@@ -481,6 +510,13 @@ func run(args []string) int {
 	return 0
 }
 
+// newReadinessCriterion 返回进程级就绪判据闭包（D317）：装配与监听完成后由
+// markReady 置为就绪，判据不读取索引重建窗口与节点失联状态。
+func newReadinessCriterion() (markReady func(), ready func() bool) {
+	var serving atomic.Bool
+	return func() { serving.Store(true) }, serving.Load
+}
+
 // serverKeepaliveParams 返回决策 gRPC 服务端 keepalive 参数（D227）：ping 间隔
 // 与 ack 等待经 flag 注入，服务端对空闲连接即发 ping 探测。
 func serverKeepaliveParams(kaTime, kaTimeout time.Duration) keepalive.ServerParameters {
@@ -490,14 +526,91 @@ func serverKeepaliveParams(kaTime, kaTimeout time.Duration) keepalive.ServerPara
 	}
 }
 
-// newDecisionGRPCServer 组装决策 gRPC 服务端（D227）：服务端携带 keepalive 参数，
-// 全部服务方法共用同一 server 同一监听（D73）。
-func newDecisionGRPCServer(kaTime, kaTimeout time.Duration) *grpc.Server {
-	return grpc.NewServer(grpc.KeepaliveParams(serverKeepaliveParams(kaTime, kaTimeout)))
+// newDecisionGRPCServer 组装决策 gRPC 服务端（D227、D315）：服务端携带 keepalive
+// 参数与 Bearer token 一元、流式拦截器，全部服务方法共用同一 server 同一监听
+// （D73）；健康检查 Watch 流只暴露就绪状态，按 full method 豁免。
+func newDecisionGRPCServer(kaTime, kaTimeout time.Duration, token string, log *telemetry.Logger) *grpc.Server {
+	return grpc.NewServer(
+		grpc.KeepaliveParams(serverKeepaliveParams(kaTime, kaTimeout)),
+		grpc.UnaryInterceptor(requireRPCToken(token, log)),
+		grpc.StreamInterceptor(requireRPCStreamToken(token, log)),
+	)
 }
 
-// healthzHandler 把 D87 就绪判据接到 HTTP 探针：就绪 200，未就绪 503。装置
-// 侧就绪门禁（bench）不引 gRPC 客户端，经本探针等窗口关闭（D93 约定 4）。
+// requireRPCToken 校验 gRPC metadata 的 authorization: Bearer <token>（D315），
+// 缺失或不符回 Unauthenticated。
+func requireRPCToken(token string, log *telemetry.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if err := verifyRPCToken(ctx, token, log); err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+}
+
+// healthWatchMethod 是 gRPC 健康检查的 Watch 流（D315）：只回服务就绪状态，
+// 不承载业务数据，按 full method 豁免 Bearer 校验；其余流式 RPC 一律鉴权。
+const healthWatchMethod = "/grpc.health.v1.Health/Watch"
+
+// requireRPCStreamToken 校验流式 RPC 的 Bearer token（D315）：health Watch 豁免，
+// 其余流（含 StreamEvents）与一元方法同一口径。
+func requireRPCStreamToken(token string, log *telemetry.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if info.FullMethod == healthWatchMethod {
+			return handler(srv, ss)
+		}
+		if err := verifyRPCToken(ss.Context(), token, log); err != nil {
+			return err
+		}
+		return handler(srv, ss)
+	}
+}
+
+// verifyRPCToken 是 unary 与 stream 共用的鉴权判定（D315）：日志记拒绝原因与
+// 被拒 token 的摘要前缀，不输出 token 原文。
+func verifyRPCToken(ctx context.Context, token string, log *telemetry.Logger) error {
+	presented := ""
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if values := md.Get("authorization"); len(values) > 0 {
+			presented = parseBearerToken(values[0])
+		}
+	}
+	if token == "" || subtle.ConstantTimeCompare([]byte(presented), []byte(token)) != 1 {
+		reason := "unknown_token"
+		digest := tokenDigest(presented)
+		if presented == "" {
+			reason = "missing_token"
+			digest = ""
+		}
+		log.Warn("auth rejected", telemetry.Fields{
+			NodeID:      "decision",
+			Result:      "unauthenticated",
+			Reason:      reason,
+			TokenDigest: digest,
+		})
+		return status.Error(codes.Unauthenticated, "unauthenticated")
+	}
+	return nil
+}
+
+// parseBearerToken 取 Authorization 头 Bearer 之后的 token，格式不符返回空串。
+func parseBearerToken(header string) string {
+	const prefix = "Bearer "
+	if !strings.HasPrefix(header, prefix) {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(header, prefix))
+}
+
+// tokenDigest 返回 token 的 SHA-256 十六进制摘要前 16 位，供日志关联而不泄露原文。
+func tokenDigest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:8])
+}
+
+// healthzHandler 把 D87、D317 就绪判据接到 HTTP 探针：就绪 200，未就绪 503。
+// 判据只取进程装配与 gRPC 监听完成，不读取重建窗口与节点失联状态；装置侧
+// （bench）经本探针确认进程可服务，重建窗口关闭另看重建完成日志。
 func healthzHandler(ready func() bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		if ready() {
@@ -516,10 +629,10 @@ func healthzHandler(ready func() bool) http.HandlerFunc {
 // 导出节点登记哈希（D280），配置查询端点 /admin/config 输出配置键生效值与来源；
 // token 非空时后四者要求 Bearer 鉴权。违约事件清单路径未注入（fetcher 为 nil）
 // 时拉取端点不挂载（D206）。
-func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher, ix *index.Index, token string, entries []configEntry) *http.ServeMux {
+func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *promise.Fetcher, ix *index.Index, token string, entries []configEntry, log *telemetry.Logger) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", healthzHandler(ready))
-	protected := func(next http.Handler) http.Handler { return requireBearerToken(next, token) }
+	protected := func(next http.Handler) http.Handler { return requireBearerToken(next, token, log) }
 	mux.Handle("/metrics", protected(promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{})))
 	if promiseFetch != nil {
 		mux.Handle("/promise-events", protected(promiseFetch))
@@ -529,15 +642,27 @@ func buildAdminMux(ready func() bool, metrics *telemetry.Metrics, promiseFetch *
 	return mux
 }
 
-// requireBearerToken 在 token 非空时要求 Authorization: Bearer <token>（D286）；
-// 空 token 保持原行为，未认证请求回 401 JSON 并带 WWW-Authenticate。
-func requireBearerToken(next http.Handler, token string) http.Handler {
-	if token == "" {
-		return next
-	}
+// requireBearerToken 要求 Authorization: Bearer <token>（D286、D315），未认证
+// 请求回 401 JSON 并带 WWW-Authenticate；空 token 一律拒绝，启动期已保证管理
+// 监听配置了 token。
+func requireBearerToken(next http.Handler, token string, log *telemetry.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		got := parseBearerToken(r.Header.Get("Authorization"))
+		if token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			if log != nil {
+				reason := "unknown_token"
+				digest := tokenDigest(got)
+				if got == "" {
+					reason = "missing_token"
+					digest = ""
+				}
+				log.Warn("auth rejected", telemetry.Fields{
+					NodeID:      "decision",
+					Result:      "unauthenticated",
+					Reason:      reason,
+					TokenDigest: digest,
+				})
+			}
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -574,6 +699,8 @@ type decisionFlagValues struct {
 	listen            string
 	adminListen       string
 	adminToken        string
+	rpcToken          string
+	storageToken      string
 	nodes             string
 	sinkAddr          string
 	queryTimeoutMs    int64
@@ -601,8 +728,8 @@ var configEnvKeys = []string{
 // 记 L1 来源「命令行 flag」，环境变量设置记 L3 来源为键名，其余记 L0 代码缺省；
 // admin token 与 KVFERRY_DECISION_ADMIN_TOKEN 的值脱敏为 ***，token 原文不落
 // 端点输出与启动打点。
-func buildConfigEntries(visited map[string]bool, values decisionFlagValues, adminAuthToken string, getenv func(string) string) []configEntry {
-	entries := make([]configEntry, 0, len(configEnvKeys)+9)
+func buildConfigEntries(visited map[string]bool, values decisionFlagValues, adminAuthToken, rpcAuthToken, storageAuthToken string, getenv func(string) string) []configEntry {
+	entries := make([]configEntry, 0, len(configEnvKeys)+12)
 	flagEntry := func(name, value string) {
 		e := configEntry{Key: name, Value: value, Layer: layerDecisionDefault, Source: sourceDecisionDefault}
 		if visited[name] {
@@ -613,6 +740,8 @@ func buildConfigEntries(visited map[string]bool, values decisionFlagValues, admi
 	flagEntry("listen", values.listen)
 	flagEntry("admin-listen", values.adminListen)
 	flagEntry("admin-token", maskSecret(values.adminToken))
+	flagEntry("rpc-token", maskSecret(values.rpcToken))
+	flagEntry("storage-token", maskSecret(values.storageToken))
 	flagEntry("nodes", values.nodes)
 	flagEntry("sink-addr", values.sinkAddr)
 	flagEntry("decision_rpc_timeout_ms", strconv.FormatInt(values.queryTimeoutMs, 10))
@@ -625,8 +754,24 @@ func buildConfigEntries(visited map[string]bool, values decisionFlagValues, admi
 	case visited["admin-token"]:
 	case adminAuthToken != "":
 		entries = append(entries, configEntry{
-			Key: "KVFERRY_DECISION_ADMIN_TOKEN", Value: maskSecret(adminAuthToken),
-			Layer: layerDecisionEnv, Source: "KVFERRY_DECISION_ADMIN_TOKEN",
+			Key: envDecisionAdminToken, Value: maskSecret(adminAuthToken),
+			Layer: layerDecisionEnv, Source: envDecisionAdminToken,
+		})
+	}
+	for _, e := range []struct {
+		flag  string
+		key   string
+		value string
+	}{
+		{"rpc-token", envDecisionRPCToken, rpcAuthToken},
+		{"storage-token", envDecisionStorageToken, storageAuthToken},
+	} {
+		if visited[e.flag] || e.value == "" {
+			continue
+		}
+		entries = append(entries, configEntry{
+			Key: e.key, Value: maskSecret(e.value),
+			Layer: layerDecisionEnv, Source: e.key,
 		})
 	}
 
@@ -720,7 +865,7 @@ func parseNodes(s string) []string {
 // nodeID 取决策服务自身标识随下发请求携带供链路排查（storage.proto
 // SinkBlockRequest 口径）；名单为空返回 nil 与 nil 连接，服务侧未注入即不下发
 // （D76）。连接为惰性建连，进程退出时由调用方关闭。
-func buildSinkDispatcher(nodeID, addrs string, log *telemetry.Logger) (*server.SinkDispatcher, []*grpc.ClientConn, error) {
+func buildSinkDispatcher(nodeID, addrs, token string, log *telemetry.Logger) (*server.SinkDispatcher, []*grpc.ClientConn, error) {
 	list := parseNodes(addrs)
 	if len(list) == 0 {
 		return nil, nil, nil
@@ -728,7 +873,10 @@ func buildSinkDispatcher(nodeID, addrs string, log *telemetry.Logger) (*server.S
 	clients := make(map[string]server.SinkClient, len(list))
 	var conns []*grpc.ClientConn
 	for _, addr := range list {
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := grpc.NewClient(addr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(bearerClientInterceptor(token)),
+		)
 		if err != nil {
 			return nil, nil, fmt.Errorf("sink addr %s: %w", addr, err)
 		}
@@ -736,6 +884,17 @@ func buildSinkDispatcher(nodeID, addrs string, log *telemetry.Logger) (*server.S
 		clients[addr] = api.NewBlockStoreClient(conn)
 	}
 	return server.NewSinkDispatcher(nodeID, clients, server.WithSinkLog(log)), conns, nil
+}
+
+// bearerClientInterceptor 给发往存储的 gRPC 请求附加 authorization metadata
+// （D315），token 为空时不做处理。
+func bearerClientInterceptor(token string) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if token != "" {
+			ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+		}
+		return invoker(ctx, method, req, reply, conn, opts...)
+	}
 }
 
 // loadTables 装载代价表（D30、D36）：表库定位与 D32 九键经环境变量读入，装载

@@ -74,19 +74,18 @@ type migrationProvider func() adminMigrationCounters
 
 // adminOptions 是管理端点路由的可选装配项。
 type adminOptions struct {
-	migration    migrationProvider
-	authRequired bool
-	verifier     *server.TokenVerifier
+	migration migrationProvider
+	verifier  *server.TokenVerifier
 	// configEntries 是 GET /admin/config 输出的配置来源条目，装配方在启动期
 	// 构造，Secret 类值已在构造处脱敏。
 	configEntries []config.Entry
-	// role 与环参数供 GET /admin/ring 输出（M4）。
+	// role 与环参数供 GET /admin/ring 输出。
 	role              string
 	members           []string
 	replicationFactor int
 	minAck            int
 	remoteEntryCount  int
-	// sink 是本地角色的下沉入口（M4）：nil 表示当前角色不允许下沉。
+	// sink 是本地角色的下沉入口：nil 表示当前角色不允许下沉。
 	sink func(blockHash string)
 	// cache 是读缓存（D293）：显式释放后同步清缓存，避免删除后仍命中旧数据。
 	cache *cache.LRU
@@ -123,7 +122,7 @@ type adminSinkResult struct {
 	Result   string `json:"result"`
 }
 
-// adminRing 是 GET /admin/ring 的响应体（M4）。
+// adminRing 是 GET /admin/ring 的响应体。
 type adminRing struct {
 	Role              string   `json:"role"`
 	Members           []string `json:"members"`
@@ -143,8 +142,8 @@ func adminMuxWithMigration(store *segment.Store, nodeID string, log *telemetry.L
 	return adminMuxWithOptions(store, nodeID, log, adminOptions{migration: migration})
 }
 
-// adminMuxWithOptions 装配管理端点路由（D276）：authRequired 为 true 时校验
-// Bearer token（D283）。
+// adminMuxWithOptions 装配管理端点路由（D276）：全部端点校验 Bearer token
+// （D283、D316），管理鉴权不随 auth_required 开关关闭。
 func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Logger, opts adminOptions) http.Handler {
 	reset := adminResetHandler(store, nodeID, log)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -187,22 +186,39 @@ func adminMuxWithOptions(store *segment.Store, nodeID string, log *telemetry.Log
 			http.NotFound(w, r)
 		}
 	})
-	if !opts.authRequired {
-		return handler
+	verifier := opts.verifier
+	if verifier == nil {
+		verifier = server.NewTokenVerifier(nil)
 	}
-	return adminAuthMiddleware(handler, opts.verifier)
+	return adminAuthMiddleware(handler, verifier, nodeID, log)
 }
 
-// adminAuthMiddleware 校验 Authorization 头（D283）：token 缺失或不在白名单时
-// 返回 401 JSON。
-func adminAuthMiddleware(next http.Handler, verifier *server.TokenVerifier) http.Handler {
+// adminAuthMiddleware 校验 Authorization 头（D283、D316）：token 缺失或不在
+// 白名单时返回 401 JSON 并带 WWW-Authenticate；拒绝打点记原因与 token 摘要
+// 前缀，不输出 token 原文。
+func adminAuthMiddleware(next http.Handler, verifier *server.TokenVerifier, nodeID string, log *telemetry.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := server.ParseBearerToken(r.Header.Get("Authorization"))
-		if !verifier.Verify(token) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
+		if verifier.Verify(token) {
+			next.ServeHTTP(w, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		reason := "unknown_token"
+		digest := ""
+		if token == "" {
+			reason = "missing_token"
+		} else {
+			summary := server.TokenHex(token)
+			digest = summary[:16]
+		}
+		log.Warn("admin auth rejected", telemetry.Fields{
+			NodeID:      nodeID,
+			Result:      "unauthenticated",
+			Reason:      reason,
+			TokenDigest: digest,
+		})
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 	})
 }
 
@@ -395,7 +411,7 @@ func handleAdminSink(w http.ResponseWriter, r *http.Request, opts adminOptions) 
 	writeJSON(w, http.StatusAccepted, adminSinkResult{BlockKey: key, Result: "accepted"})
 }
 
-// handleAdminRing 返回角色与环参数（M4）：本地角色 members 为空、rf 与 min_ack 为 0。
+// handleAdminRing 返回角色与环参数：本地角色 members 为空、rf 与 min_ack 为 0。
 func handleAdminRing(w http.ResponseWriter, opts adminOptions) {
 	role := opts.role
 	if role == "" {

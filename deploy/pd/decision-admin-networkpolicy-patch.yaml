@@ -1,0 +1,6 @@
+# PD 命名空间下管理口 9201 的来源限制（D315）：base 策略的
+# namespaceSelector 标签值不随 kustomize namespace 变换改写，这里改成
+# kvferry-pd，保持与 base 同口径的“只允许同命名空间来源”。
+- op: replace
+  path: /spec/ingress/1/from/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+  value: kvferry-pd

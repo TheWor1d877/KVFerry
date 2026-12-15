@@ -336,7 +336,10 @@ def _hook_connector(hooks, extra, clock=None):
     cfg = KVTransferConfig(
         kv_connector="KVFerryConnector",
         kv_role="kv_consumer",
-        kv_connector_extra_config=extra,
+        kv_connector_extra_config={
+            "model_identity": "Qwen/Qwen3-1.7B@r20261213",
+            **extra,
+        },
     )
     vllm_config = SimpleNamespace(
         kv_transfer_config=cfg,

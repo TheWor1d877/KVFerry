@@ -87,7 +87,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-replica
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.6.2
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -111,6 +111,25 @@ spec:
                   fieldPath: spec.nodeName
             - name: KVFERRY_CONNECTOR_CRC_IMPL
               value: extension
+            # 引擎 API key（D314）：网关转发时用它覆盖 Authorization，vLLM 按
+            # 同一值校验；只从 Secret 注入。
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-engine-api-key
+                  key: api-key
+            # 决策 RPC 与存储 token（D315、D316）：与 P 侧同口径注入，PD 两份
+            # 引擎清单保持同一认证面。
+            - name: KVFERRY_DECISION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-decision-rpc
+                  key: rpc-token
+            - name: KVFERRY_STORAGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kvferry-storage-auth
+                  key: token
             # Nixl 侧信道（D 侧）：监听地址取 Pod IP，端口 5601（与 P 5600 区分）。
             - name: VLLM_NIXL_SIDE_CHANNEL_HOST
               valueFrom:
@@ -163,9 +182,6 @@ spec:
             - name: kvferry-data
               mountPath: /var/lib/kvferry
               readOnly: true
-            - name: storage-auth
-              mountPath: /etc/kvferry/storage-auth
-              readOnly: true
             - name: cost-tables
               mountPath: /var/lib/kvferry/tables
               readOnly: true
@@ -185,10 +201,6 @@ spec:
           hostPath:
             path: /models/qwen3-1.7b
             type: DirectoryOrCreate
-        - name: storage-auth
-          secret:
-            secretName: kvferry-engine-storage-auth
-            optional: true
         - name: cost-tables
           hostPath:
             path: /var/lib/kvferry/tables

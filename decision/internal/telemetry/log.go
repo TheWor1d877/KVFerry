@@ -51,10 +51,13 @@ type Fields struct {
 	Reason       string
 	// Config 记 resolved 配置键值紧凑描述，启动打点输出；Secret 类值由构造方
 	// 脱敏后传入。
-	Config    string
-	FromState string
-	ToState   string
-	Retry     int64
+	Config string
+	// TokenDigest 是被拒 token 的 SHA-256 摘要前缀，鉴权失败打点使用；token
+	// 原文不进日志（D315）。
+	TokenDigest string
+	FromState   string
+	ToState     string
+	Retry       int64
 	// Version 记二进制版本，启动打点输出（docs/RELEASE.md）。
 	Version string
 }
@@ -166,6 +169,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Config != "" {
 		attrs = append(attrs, slog.String("config", f.Config))
+	}
+	if f.TokenDigest != "" {
+		attrs = append(attrs, slog.String("token_digest", f.TokenDigest))
 	}
 	if f.FromState != "" {
 		attrs = append(attrs, slog.String("state_from", f.FromState))

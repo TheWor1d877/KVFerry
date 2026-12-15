@@ -532,8 +532,13 @@ class GrpcDecisionClient(DecisionClient):
         channel: grpc.Channel,
         timeout_ms: int = DEFAULT_DECISION_RPC_TIMEOUT_MS,
         replica_id: str = "",
+        token: str = "",
         scope: BlockKeyScope | None = None,
     ) -> None:
+        # 决策 RPC 鉴权（D315）：token 非空时每次调用附 Bearer metadata。
+        self._metadata = (
+            (("authorization", f"Bearer {token}"),) if token else ()
+        )
         self._stub = channel.unary_unary(
             "/kvferry.decision.v1.DecisionQuery/QueryDecision",
             request_serializer=decision_pb2.DecisionQueryRequest.SerializeToString,
@@ -556,9 +561,15 @@ class GrpcDecisionClient(DecisionClient):
     def _grpc_call(
         self, request: decision_pb2.DecisionQueryRequest, timeout: float
     ) -> decision_pb2.DecisionQueryResponse:
+        if self._metadata:
+            return self._stub(request, timeout=timeout, metadata=self._metadata)
         return self._stub(request, timeout=timeout)
 
     def _grpc_retention_call(
         self, request: decision_pb2.RetentionQueryRequest, timeout: float
     ) -> decision_pb2.RetentionQueryResponse:
+        if self._metadata:
+            return self._retention_stub(
+                request, timeout=timeout, metadata=self._metadata
+            )
         return self._retention_stub(request, timeout=timeout)

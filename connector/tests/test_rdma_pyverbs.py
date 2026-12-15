@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from kvferry_connector.frame import AUTH_HEADER_SIZE, AUTH_MAGIC, FRAME_AUTH
 from kvferry_connector.rdma import RdmaError
 from kvferry_connector.rdma_pyverbs import (
     EXCHANGE_MAGIC,
@@ -35,6 +36,7 @@ class _FakeState:
         self.qp_seq = 0
         self.mr_seq = 0
         self.failing_status: int | None = None
+        self.context_names: list[str] = []
 
 
 def _build_fake_pyverbs(state: _FakeState) -> dict[str, types.ModuleType]:
@@ -68,6 +70,7 @@ def _build_fake_pyverbs(state: _FakeState) -> dict[str, types.ModuleType]:
             if name is None:
                 raise TypeError("Context requires name=")
             self.name = name
+            state.context_names.append(name)
 
         def query_port(self, _port: int) -> FakePortAttr:
             return FakePortAttr()
@@ -435,9 +438,27 @@ def _recv_exact(conn: socket.socket, size: int) -> bytes:
     return bytes(buf)
 
 
-def _serve_exchange(listener: socket.socket, peers: list[Peer], received: list) -> None:
+def _recv_auth_token(conn: socket.socket) -> str:
+    head = _recv_exact(conn, AUTH_HEADER_SIZE)
+    magic = int.from_bytes(head[0:4], "big")
+    frame_type = head[4]
+    length = int.from_bytes(head[6:8], "big")
+    assert magic == AUTH_MAGIC
+    assert frame_type == FRAME_AUTH
+    tail = _recv_exact(conn, length + 4)
+    return tail[:length].decode()
+
+
+def _serve_exchange(
+    listener: socket.socket,
+    peers: list[Peer],
+    received: list,
+    auth_token: str | None = None,
+) -> None:
     conn, _ = listener.accept()
     with conn:
+        if auth_token is not None:
+            assert _recv_auth_token(conn) == auth_token
         preamble = _recv_exact(conn, EXCHANGE_PREAMBLE.size)
         magic, count, _reserved = EXCHANGE_PREAMBLE.unpack(preamble)
         assert magic == EXCHANGE_MAGIC
@@ -452,14 +473,16 @@ def _serve_exchange(listener: socket.socket, peers: list[Peer], received: list) 
             )
 
 
-def _start_exchange_server(peers: list[Peer]):
+def _start_exchange_server(peers: list[Peer], auth_token: str | None = None):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     addr = f"127.0.0.1:{listener.getsockname()[1]}"
     received: list = []
     thread = threading.Thread(
-        target=_serve_exchange, args=(listener, peers, received), daemon=True
+        target=_serve_exchange,
+        args=(listener, peers, received, auth_token),
+        daemon=True,
     )
     thread.start()
     return listener, addr, received, thread
@@ -478,6 +501,31 @@ def test_default_gid_is_ipv4_mapped(fake_pyverbs):
         assert dev.gid_index == 1
     finally:
         dev.close()
+
+
+def test_device_name_accepts_bytes_and_str(fake_pyverbs):
+    """设备名兼容 pyverbs 的 bytes/str 两形态：自动选首台与按名匹配都用解码后名字。"""
+    device_mod = sys.modules["pyverbs.device"]
+    device_mod.get_device_list = lambda: [
+        SimpleNamespace(name=b"rxe0"),
+        SimpleNamespace(name=bytearray(b"rxe1")),
+    ]
+    auto_dev = _device()
+    try:
+        assert fake_pyverbs.context_names[-1] == "rxe0"
+    finally:
+        auto_dev.close()
+    named_dev = _device(device_name="rxe1")
+    try:
+        assert fake_pyverbs.context_names[-1] == "rxe1"
+    finally:
+        named_dev.close()
+    device_mod.get_device_list = lambda: [SimpleNamespace(name="rxe2")]
+    str_dev = _device(device_name="rxe2")
+    try:
+        assert fake_pyverbs.context_names[-1] == "rxe2"
+    finally:
+        str_dev.close()
 
 
 def test_configured_gid_index_overrides_scan(fake_pyverbs):
@@ -532,6 +580,23 @@ def test_start_group_exchanges_frames_and_moves(fake_pyverbs):
             assert qp.rtr_attr.rq_psn == peers[index].psn
             assert qp.rtr_attr.path_mtu == 3
             assert qp.rts_attr.sq_psn == index
+    finally:
+        dev.close()
+        listener.close()
+
+
+def test_start_group_sends_auth_frame_before_exchange_preamble(fake_pyverbs):
+    """交换连接与数据帧连接同一鉴权口径（D316）：前导前先发 FrameAuth。"""
+    peers = [Peer(1, IPV4_GID, 7001, 0x100)]
+    listener, addr, received, thread = _start_exchange_server(
+        peers, auth_token="channel-token"
+    )
+    dev = _device(auth_token="channel-token")
+    try:
+        handles = dev.start_group("sn-0", addr, 1)
+        thread.join(5)
+        assert len(handles) == 1
+        assert received[0][0] == 1
     finally:
         dev.close()
         listener.close()

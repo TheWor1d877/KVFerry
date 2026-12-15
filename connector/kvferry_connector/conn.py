@@ -20,6 +20,7 @@ from .frame import (
     _parse_header,
     decode_frame,
     encode,
+    encode_auth,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,21 @@ def _split_addr(addr: str | tuple[str, int]) -> tuple[str, int]:
         return host, int(port)
     host, port = addr
     return str(host), int(port)
+
+
+def send_auth(sock: socket.socket, token: str) -> None:
+    """发送数据通道鉴权首帧（D316）：连接建立后、任何 88 字节业务帧之前。
+
+    编码失败或写出失败抛 ConnectionError，调用方关闭连接按建立失败处理。
+    """
+    try:
+        payload = encode_auth(token)
+    except Exception as exc:
+        raise ConnectionError(f"encode auth frame: {exc}") from exc
+    try:
+        sock.sendall(payload)
+    except OSError as exc:
+        raise ConnectionError(f"send auth frame: {exc}") from exc
 
 
 def send_frame(sock: socket.socket, frame: Frame) -> None:

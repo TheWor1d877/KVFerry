@@ -970,7 +970,8 @@ func TestSinkBlockAcceptsWithoutOrchestration(t *testing.T) {
 	}
 }
 
-// writeStorageConfig 写最小合法配置 yaml（必填五项齐），extra 追加被测键（D252-D254）。
+// writeStorageConfig 写最小合法配置 yaml（必填五项齐，鉴权缺省开启故带一条
+// 白名单 token，D316），extra 追加被测键（D252-D254）。
 func writeStorageConfig(t *testing.T, extra string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "storage.yaml")
@@ -981,7 +982,9 @@ func writeStorageConfig(t *testing.T, extra string) string {
 		"capacity_bytes: 1073741824\n" +
 		"role: local\n" +
 		"remote_entry:\n" +
-		"  - \"127.0.0.1:9100\"\n"
+		"  - \"127.0.0.1:9100\"\n" +
+		"auth_tokens:\n" +
+		"  - test-token\n"
 	if err := os.WriteFile(path, []byte(base+extra), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}

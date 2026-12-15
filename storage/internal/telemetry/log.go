@@ -88,6 +88,9 @@ type Fields struct {
 	// 真值登记 pin，假值解除 pin；pin 变更消费打点两字段成对输出。
 	PinnedSet bool
 	Pinned    bool
+	// TokenDigest 是被拒 token 的 SHA-256 摘要前缀，鉴权失败打点使用；token
+	// 原文不进日志（D316）。
+	TokenDigest string
 }
 
 // NewTraceID 从链路要素生成请求级 trace_id：要素含块哈希与时间戳，经短哈希得到，
@@ -156,6 +159,9 @@ func (l *Logger) attrs(f Fields) []slog.Attr {
 	}
 	if f.Reason != "" {
 		attrs = append(attrs, slog.String("reason", f.Reason))
+	}
+	if f.TokenDigest != "" {
+		attrs = append(attrs, slog.String("token_digest", f.TokenDigest))
 	}
 	if f.Layer != "" {
 		attrs = append(attrs, slog.String("layer", f.Layer))

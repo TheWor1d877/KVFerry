@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -42,6 +43,8 @@ BLOCK_BYTES = 8192
 BYTES_PER_TOKEN = 512
 GRPC_TIMEOUT_S = 20.0
 PORT_WAIT_S = 30.0
+# 管理面始终校验 Bearer（D316），装置档关闭数据通道与 gRPC 鉴权时仍要带 token。
+AUTH_TOKEN = "kvferry-shard-it-token"
 
 
 def _free_port() -> int:
@@ -94,7 +97,9 @@ class StorageNode:
     def delete_key(self, canonical: str) -> int:
         """管理端点删一个三段键，返回 HTTP 状态码。"""
         req = urllib.request.Request(
-            f"http://{self.admin_addr}/admin/blocks/{canonical}", method="DELETE"
+            f"http://{self.admin_addr}/admin/blocks/{canonical}",
+            method="DELETE",
+            headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
         )
         with urllib.request.urlopen(req, timeout=GRPC_TIMEOUT_S) as resp:
             return resp.status
@@ -128,6 +133,10 @@ def _spawn(bin_path: Path, workdir: Path, node_id: str) -> StorageNode:
                 f"listen: 127.0.0.1:{grpc_port}",
                 f"transfer_listen: 127.0.0.1:{transfer_port}",
                 "transfer_path: tcp",
+                # 鉴权缺省开启（D316）：本机装置显式关闭数据通道与 gRPC 鉴权，
+                # 管理面仍按白名单校验，token 由用例携带。
+                "auth_required: false",
+                f'auth_tokens: ["{AUTH_TOKEN}"]',
                 "heartbeat_interval_s: 30",
             ]
         )
@@ -147,6 +156,10 @@ def _spawn(bin_path: Path, workdir: Path, node_id: str) -> StorageNode:
         encoding="utf-8",
     )
     log_path = workdir / f"storage-{node_id}.log"
+    # 决策 RPC token 经环境变量注入（D315）：配置了决策地址就必须有 token，
+    # 本用例不连决策服务，token 只用于通过启动校验。
+    env = dict(os.environ)
+    env["KVFERRY_STORAGE_DECISION_TOKEN"] = AUTH_TOKEN
     with log_path.open("wb") as logf:
         proc = subprocess.Popen(
             [
@@ -160,6 +173,7 @@ def _spawn(bin_path: Path, workdir: Path, node_id: str) -> StorageNode:
             ],
             stdout=logf,
             stderr=subprocess.STDOUT,
+            env=env,
         )
     try:
         _wait_port(grpc_port, PORT_WAIT_S)

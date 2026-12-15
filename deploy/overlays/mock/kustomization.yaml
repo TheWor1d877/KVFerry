@@ -17,6 +17,12 @@ resources:
   - ../../decision-deployment.yaml
   - ../../gateway-deployment.yaml
   - ../../gateway-service.yaml
+  - ../../gateway-pdb.yaml
+  - ../../secret-gateway-auth.yaml
+  - ../../secret-decision-rpc.yaml
+  - ../../secret-storage-auth.yaml
+  - ../../secret-engine-api-key.yaml
+  - ../../decision-admin-networkpolicy.yaml
   - replica-mock-service.yaml
   - replica-mock-statefulset.yaml
   - replica-mock-configmap.yaml
@@ -42,4 +48,4 @@ configMapGenerator:
       - cluster/gateway/config.yaml
 images:
   - name: ghcr.io/thewor1d877/kvferry/kvferry-replica-mock
-    newTag: v0.6.2
+    newTag: v0.7.0

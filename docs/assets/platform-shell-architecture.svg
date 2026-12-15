@@ -22,7 +22,7 @@
   <rect x="36" y="36" width="700" height="340" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
   <rect x="52" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
   <text x="66" y="62" class="tt">① 接入与路由</text>
-  <text x="66" y="79" class="ts">透传 · 粘性 · 探针摘除</text>
+  <text x="66" y="79" class="ts">透传 · 确定性路由 · 探针摘除</text>
 
   <rect x="796" y="36" width="728" height="340" rx="13" fill="#EEF0FF" stroke="#C7D2FE" stroke-width="1.3"/>
   <rect x="812" y="50" width="4" height="15" rx="2" fill="#4F46E5"/>
@@ -49,17 +49,17 @@
     <rect x="52" y="110" width="208" height="190" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
     <text x="68" y="138" class="t">网关</text>
     <text x="68" y="168" class="b">透传会话编号与策略字段</text>
-    <text x="68" y="192" class="b">按会话粘性执行路由</text>
+    <text x="68" y="192" class="b">按确定性路由选副本</text>
     <text x="68" y="216" class="b">探针失败摘除副本</text>
     <text x="68" y="272" class="s">接入 · 透传 · 路由 · 摘除</text>
   </g>
   <g>
     <rect x="280" y="110" width="208" height="190" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.2"/>
-    <text x="296" y="138" class="t">会话粘性</text>
+    <text x="296" y="138" class="t">确定性路由</text>
     <text x="296" y="168" class="b">同会话请求发往同一副本</text>
-    <text x="296" y="192" class="b">粘性映射在网关进程内</text>
-    <text x="296" y="216" class="b">重启后按下一请求重新粘</text>
-    <text x="296" y="272" class="s">改路成功重写粘性映射</text>
+    <text x="296" y="192" class="b">无进程内会话状态</text>
+    <text x="296" y="216" class="b">多副本与重启选同一副本</text>
+    <text x="296" y="272" class="s">改路按同路由键排除原节点</text>
   </g>
   <g>
     <rect x="508" y="110" width="208" height="190" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
@@ -94,7 +94,7 @@
     <text x="68" y="498" class="t">决策服务</text>
     <text x="68" y="526" class="b">命中仲裁 · 块索引同进程</text>
     <text x="68" y="550" class="b">响应动作与块期限</text>
-    <text x="68" y="574" class="b">就绪判据含重建窗口关闭</text>
+    <text x="68" y="574" class="b">就绪判据按进程装配与监听完成</text>
     <text x="68" y="598" class="s">失联四态兜网络故障</text>
   </g>
   <g>
@@ -152,7 +152,7 @@
     <path d="M1000,300 L1000,460" marker-end="url(#m334155)"/>
     <path d="M716,240 L820,240" marker-end="url(#m334155)"/>
   </g>
-  <text x="560" y="80" class="lab" text-anchor="middle">会话编号透传 · sticky 路由</text>
+  <text x="560" y="80" class="lab" text-anchor="middle">会话编号透传 · 确定性路由</text>
   <text x="1010" y="392" class="lab">块读 · 字节回</text>
   <text x="768" y="262" class="lab" text-anchor="middle">改路请求</text>
 
