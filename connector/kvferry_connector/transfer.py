@@ -243,6 +243,8 @@ class TransferEngine:
         self._recv_thread: threading.Thread | None = None
         self._payloads: dict[str, bytes] = {}
         self._offsets: dict[str, int] = {}
+        # 逻辑块到全部分片槽基址：多分片帧只带逻辑哈希，接收侧按区间反查。
+        self._shard_bases: dict[str, list[int]] = {}
         # 共享中转区账本（D63）：block_requests 记块哈希到请求 id，received
         # 记已收块的请求 id 与槽字节偏移，供 meta 下发与装配回执释放槽。
         self._block_requests: dict[str, str] = {}
@@ -630,12 +632,13 @@ class TransferEngine:
         with self._lock:
             direct_ids: list[str] = []
             for plan in plans:
-                # 偏移对全部分片登记：直连分片也要登记，层段接收按它把帧偏移
-                # 换成块内相对偏移，缺登记会算成 None 而抛 TypeError。
-                self._offsets[plan.shard_id] = plan.offset
+                # 分片基址全量登记：多分片帧只带逻辑哈希，接收侧按区间反查。
+                self._shard_bases.setdefault(plan.block_hash, []).append(plan.offset)
                 if plan.direct is not None:
                     self._direct_segments[plan.shard_id] = plan.direct
                     direct_ids.append(plan.shard_id)
+                else:
+                    self._offsets[plan.shard_id] = plan.offset
                 self._shard_logical[plan.shard_id] = plan.block_hash
                 self._shard_index_of[plan.shard_id] = plan.shard_index
                 self._shard_nodes[plan.shard_id] = plan.node
@@ -997,6 +1000,7 @@ class TransferEngine:
                 defer_slot_release=True,
                 num_layers=self._num_layers,
                 block_offset_of=self._offsets.get,
+                block_bases_of=self._shard_bases.get,
                 on_segment_failed=self._on_segment_failed,
                 on_segment_assembled=self._on_segment_assembled,
             )
@@ -1007,6 +1011,7 @@ class TransferEngine:
                 self._on_assembly_single_stage,
                 num_layers=self._num_layers,
                 block_offset_of=self._offsets.get,
+                block_bases_of=self._shard_bases.get,
                 on_segment_failed=self._on_segment_failed,
                 on_segment_assembled=self._on_segment_assembled,
             )

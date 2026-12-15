@@ -339,6 +339,7 @@ class Assembly:
         slot_provider: Callable[[str], object | None] | None = None,
         num_layers: int = 1,
         block_offset_of: Callable[[str], int] | None = None,
+        block_bases_of: Callable[[str], Sequence[int]] | None = None,
         on_segment_failed: Callable[[str, int, str], None] | None = None,
         on_segment_assembled: Callable[[str, str, int], None] | None = None,
     ) -> None:
@@ -363,6 +364,9 @@ class Assembly:
         self._num_layers = max(int(num_layers), 1)
         self._layer_bytes = pool.block_bytes // self._num_layers
         self._block_offset_of = block_offset_of
+        # 多分片布局的帧只带逻辑块哈希（分片两段不进帧），单值偏移查不到
+        # 分片槽位；按块登记全部分片槽基址，接收时用时序区间反查。
+        self._block_bases_of = block_bases_of
         self._on_segment_failed = on_segment_failed
         self._on_segment_assembled = on_segment_assembled
         self._segments: dict[str, _SegmentLedger] = {}
@@ -484,11 +488,19 @@ class Assembly:
     ) -> bool:
         """层段接收（D149）：段按块内相对偏移写进同块槽位，段收齐才算块完成。"""
         # 段寻址本地推导（D146/D148）：帧偏移换算块内相对偏移再推段号。
-        rel = (
-            offset - self._block_offset_of(block_id)
-            if self._block_offset_of
-            else offset
-        )
+        base = self._block_offset_of(block_id) if self._block_offset_of else None
+        if base is None and self._block_bases_of is not None:
+            # 多分片布局：按帧偏移落在哪个分片槽区间反查基址（同块两片
+            # 基址不同，单值查表取不到；帧本身不带分片下标）。
+            span = self._pool.block_bytes
+            bases = [
+                value
+                for value in self._block_bases_of(block_id)
+                if value <= offset < value + span
+            ]
+            if bases:
+                base = max(bases)
+        rel = offset - base if base is not None else offset
         if (
             length == 0
             or length > self._layer_bytes
