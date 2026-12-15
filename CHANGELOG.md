@@ -4,16 +4,19 @@
 没有镜像内容改动的版本不发版，也不写条目：清单组织（含 Helm chart）、部署方式、文档与 bench 装置改动都不写入 CHANGELOG。
 CHANGELOG不要长篇大论，每个version字数控制在500字之内
 
-## 未发布
+## [v0.7.1] - 2026-12-15
 
 - TP 分片取回（D323-D325）：调度侧按布局分片集把逻辑块展开成全部分片查询与登记，全分片命中才算命中，终态事件在传输引擎边界翻译回逻辑块、前缀按逻辑块重算；分片可落不同存储节点、按节点各建连接，装配按分片偏移写进 worker 槽位；复制布局只由组内首个 rank 保存、非 owner 空提交回报完成；决策查询携带分片集、响应逐块带逐分片来源、取回成本逐片累加；准入与在飞额度按分片字节计
-- 存储节点删除租户与配额半成品：移除 `tenant_quotas` 配置键、token 到租户的映射、PutBlock 配额预留与回滚、`tenants.snapshot` 快照、`quota_rejected_total{tenant}` 指标与 `/admin/stats` 的 `tenants` 分组，token 只做鉴权；`auth_tokens` 与 `auth_tokens_file` 改为 token 列表（D283），空 token 与重复 token 仍装载报错
+- 分片取回接收修正：帧只带逻辑哈希，按槽区间反查分片基址与分片块 id 后再记账，修复 TypeError 与取回终态 bytes=0
+- 分片登记表按请求引用计数释放，长跑不随请求数增长
+- 决策新增代价表覆盖自检与 kvferry-costcheck 账目预演命令，缺路径行启动退 1
 
 ## [v0.7.0] - 2026-12-14
 
 - gateway 路由改为 rendezvous 哈希：同一会话固定选中同一引擎副本，引擎增删只迁移必要会话（D19、R11）
 - connector 新增必填配置 model_identity（name@revision），缺失或非法时装配失败；块 ID 按模型身份命名空间（D322）
 - 鉴权默认收紧（D314、D315、D316）：gateway、decision、storage 默认要求 token，仅健康检查与 /metrics 豁免；connector 携带 token
+- 存储节点删除租户与配额半成品：移除 `tenant_quotas` 配置键、token 到租户的映射、PutBlock 配额预留与回滚、`tenants.snapshot` 快照、`quota_rejected_total{tenant}` 指标与 `/admin/stats` 的 `tenants` 分组，token 只做鉴权；`auth_tokens` 与 `auth_tokens_file` 改为 token 列表（D283），空 token 与重复 token 仍装载报错
 - 决策服务滚动发布不中断（D317、D318、R173），就绪判据为进程装配与监听完成；存储节点断联后自动重连
 - gateway 新增 /metrics 端点，与 /health 同端口、免鉴权（D20、D21）
 - 空闲节点断联可被摘除并自动恢复；重启后清单重报可重新登记（D321、D257）

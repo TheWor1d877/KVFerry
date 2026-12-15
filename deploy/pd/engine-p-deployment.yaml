@@ -30,7 +30,7 @@ spec:
         kvferry.io/storage: local
       initContainers:
         - name: check-model
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -46,7 +46,7 @@ spec:
               mountPath: /models
               readOnly: true
         - name: render-config
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
@@ -72,7 +72,7 @@ spec:
               mountPath: /config-out
       containers:
         - name: kvferry-engine-p
-          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.0
+          image: ghcr.io/thewor1d877/kvferry/kvferry-replica:v0.7.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
