@@ -40,6 +40,7 @@
 | 决策进程 env 沿用操作者 shell，FORM 精度与对齐键缺失 | 登记记录 spec 与决策 form.Spec 不匹配，决策索引命中全空、恒判重算且 reason 空，现象与「表带宽口径错」难区分 | 起决策（常驻或经 bench 沿用环境）带全 FORM 五键：BLOCK_BYTES、BYTES_PER_TOKEN、CHUNKED、KV_PRECISION、ALIGNMENT_PAD；恒判重算时先核对决策 spec 四项与 storage 登记的 spec 逐项相等 |
 | 起跑前不归档上一跑的轮目录产物（smoke/runs/S/） | bench 撞「轮目录已有产物，拒绝覆盖」保护异常退出（bench/loadgen.py ensure_round_dir_available），本轮未起跑 | 起跑前归档或清理上一跑的轮目录产物，确认轮目录无同名产物再开跑 |
 | 真服务探针的负载构造与真跑负载档不一致 | 零负载下 T3 干扰表正向折扣取钳界边界格 1.0，判向与真跑（prefill 段量 1024 档折扣 0.9）相反；探针判取回通过不代表真跑判向成立，按探针口径校准的分界深度全错 | 探针构造负载对齐真跑命中的 T3 干扰表正向子表档位（D176），校准与判向复验按真跑档位口径 |
+| MLA tiny 模型把 kv_lora_rank 随 hidden/heads 一起缩 | vllm 0.34 非 Blackwell 下 MLA 有两道维度闸门：解码侧 head_size = kv_lora_rank + qk_rope_head_dim 必须落在 {320, 512, 576}，预填侧 (qk_nope, qk_rope, v_head) 必须在 FLASH_ATTN 白名单 {(128,64,128),(192,64,256),(64,64,128),(256,0,256)}；缩 kv_lora_rank 到 64 使 head_size=128，引擎构造即失败，第一道修完还会撞第二道，GPU 机器时间空烧 | MLA 四键保持 DeepSeek-V3 原值（512/128/64/128，head_size=576），只缩 hidden/heads/layers/intermediate；生成模型前用 MLACommonBackend.supports_head_size 与 FlashAttnPrefillBackend.supports_mla_dimensions 在 CPU 上过一遍两道校验（scripts/pd_make_tiny.py 的 mla 分支已按此定稿） |
 
 ## 最小块存储
 

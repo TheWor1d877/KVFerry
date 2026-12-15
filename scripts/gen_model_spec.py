@@ -8,9 +8,11 @@
 
 算式：bytes_per_token = num_key_value_heads × head_dim × dtype 字节数 × 2
 （K 与 V 各一份）× num_hidden_layers，block_bytes = bytes_per_token ×
-block_tokens。Qwen3-1.7B 算例（8 × 128 × 2 × 2 = 4096 B/token/层，28 层）与
-bench/config.py 档位表 S 档逐值一致，一致性由 scripts/test_gen_model_spec.py
-断言。
+block_tokens。MLA 布局（config 带 kv_lora_rank 与 qk_rope_head_dim）单
+latent 存放，算式取 (kv_lora_rank + qk_rope_head_dim) × dtype 字节数 ×
+num_hidden_layers，KV 头数按 1 计。Qwen3-1.7B 算例（8 × 128 × 2 × 2 =
+4096 B/token/层，28 层）与 bench/config.py 档位表 S 档逐值一致，一致性由
+scripts/test_gen_model_spec.py 断言。
 
 用法：
   python3 scripts/gen_model_spec.py Qwen/Qwen3-1.7B
@@ -93,8 +95,13 @@ def compute_spec(
     dtype: str,
     block_tokens: int,
     alignment_pad: int,
+    mla: bool = False,
 ) -> dict[str, object]:
-    """按算式推算单模型 KV 口径，返回携带结构参数与四个口径数字的字典。"""
+    """按算式推算单模型 KV 口径，返回携带结构参数与四个口径数字的字典。
+
+    mla=True 时 KV 缓存按单 latent 存放（K 与 V 共用同一份压缩向量），
+    bytes_per_token 不再乘 2，head_dim 取 kv_lora_rank + qk_rope_head_dim。
+    """
     if dtype not in DTYPE_BYTES:
         raise ValueError(f"未知精度 {dtype!r}（取值 {'/'.join(DTYPE_BYTES)}）")
     for name, value in (
@@ -106,12 +113,14 @@ def compute_spec(
     ):
         if value < 0 or (name != "对齐修正 alignment_pad" and value == 0):
             raise ValueError(f"{name} 必须为正整数，got {value}")
-    bytes_per_token = layers * kv_heads * head_dim * DTYPE_BYTES[dtype] * 2
+    kv_copies = 1 if mla else 2
+    bytes_per_token = layers * kv_heads * head_dim * DTYPE_BYTES[dtype] * kv_copies
     return {
         "layers": layers,
         "kv_heads": kv_heads,
         "head_dim": head_dim,
         "dtype": dtype,
+        "mla": mla,
         "bytes_per_token": bytes_per_token,
         "block_tokens": block_tokens,
         "block_bytes": bytes_per_token * block_tokens,
@@ -181,10 +190,19 @@ def spec_from_model_config(
 ) -> dict[str, object]:
     """从 config.json 结构字段取参数后走统一算式；字段缺失逐名报错。
 
-    head_dim 缺失时按 hidden_size 除以 num_attention_heads 推算（头维度未
-    显式声明的模型走该口径）。
+    config 带 kv_lora_rank 与 qk_rope_head_dim 时按 MLA 布局取参：
+    head_dim = kv_lora_rank + qk_rope_head_dim，KV 头数按 1 计，单 latent
+    不乘 2。head_dim 缺失时按 hidden_size 除以 num_attention_heads 推算
+    （头维度未显式声明的模型走该口径）。
     """
     layers = config.get("num_hidden_layers")
+    kv_lora_rank = config.get("kv_lora_rank")
+    qk_rope = config.get("qk_rope_head_dim")
+    if kv_lora_rank and qk_rope:
+        return compute_spec(
+            int(layers), 1, int(kv_lora_rank) + int(qk_rope),
+            dtype, block_tokens, alignment_pad, mla=True,
+        )
     kv_heads = config.get("num_key_value_heads")
     head_dim = config.get("head_dim")
     if head_dim is None:

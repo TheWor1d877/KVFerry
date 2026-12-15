@@ -121,6 +121,26 @@ def test_spec_from_model_config_reports_missing_fields():
         )
 
 
+def test_spec_from_model_config_mla_layout():
+    # MLA 布局按单 latent 取参：head_dim = kv_lora_rank + qk_rope_head_dim，
+    # KV 头数按 1 计，不乘 2。4.8 装置算例（512+64=576、fp16、2 层、16 token
+    # 块）→ 2304 B/token、36864 B/块。
+    config = {
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 1,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "qk_nope_head_dim": 128,
+        "v_head_dim": 128,
+    }
+    spec = gen.spec_from_model_config(config, "fp16", 16, 0)
+    assert spec["mla"] is True
+    assert spec["head_dim"] == 576
+    assert spec["kv_heads"] == 1
+    assert spec["bytes_per_token"] == 2304
+    assert spec["block_bytes"] == 36864
+
+
 def test_load_model_config_accepts_directory(tmp_path):
     # 目录输入取目录下 config.json；文件输入直接读。
     config = {"num_hidden_layers": 28, "num_key_value_heads": 8, "head_dim": 128}
