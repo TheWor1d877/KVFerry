@@ -1,11 +1,14 @@
 # L1 快速 CI：lint + build + 单测。
-# 分支保护的 required check 只挂本文件的 `gate` job（check 名：CI / gate）。
+# 分支保护的 required check 只挂本文件的 `gate` job：ruleset 的 context 填
+# `gate`，Checks 面板显示为 `CI / gate`。
 # L2（push main 全量 e2e/smoke）与 L3（tag 门禁 + release）的设计与决策记录见 .github/PIPELINE.md
 name: CI
 
 on:
   push:
-    branches: ['**']
+    # main 的 push 由 main.yml 的 verify job 经 workflow_call 跑同一套 L1，
+    # 顶层再跑一份是重复；两份同 group 还会互相取消。
+    branches-ignore: ['main']
   pull_request:
     branches: [main]
   workflow_call:
@@ -14,7 +17,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # 带 workflow 名：workflow_call 场景下 github.workflow 是调用方名，与
+  # push 触发的 group 天然分开，不会互杀。
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
