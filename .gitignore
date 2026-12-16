@@ -1,6 +1,8 @@
 .idea/
 .venv/
 __pycache__/
+.pytest_cache/
+.ruff_cache/
 survey/results/
 issue/
 docs/*.4-*.md

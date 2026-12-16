@@ -21,9 +21,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_PREFIX="ghcr.io/thewor1d877/kvferry"
 KIND_NODE_GPU_IMAGE="kindest/node-gpu:v1.37.0"
 DEVICE_PLUGIN_IMAGE="nvidia/k8s-device-plugin:v0.20.2"
-REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:v0.7.2"
-STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:v0.7.2"
-DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:v0.7.2"
+# 镜像 tag 由 resolve_image_tags 在 die 定义之后从 kustomization images 块的
+# newTag 取，与 scripts/cluster.sh 同源（D193），这里先留空。
+REPLICA_IMAGE=""
+STORAGE_IMAGE=""
+DECISION_IMAGE=""
 ENGINE_NODE="kvferry-pd-worker"        # P 引擎与本地存储同节点（storage=local）
 DECODE_NODE="kvferry-pd-worker2"       # D 引擎节点
 KIND_TMPDIR="${KVFERRY_CLUSTER_TMPDIR:-/var/tmp/kind-load}"
@@ -41,6 +43,27 @@ trap cleanup EXIT
 
 die() { echo "pd_cluster_new: $1" >&2; exit 1; }
 note() { echo "pd_cluster_new: $1"; }
+
+# read_new_tag 从 kustomization.yaml 的 images 块读指定镜像的 newTag（D193：
+# tag 取 images 块的 newTag），读不到输出空串。
+read_new_tag() { # read_new_tag <文件> <镜像全名>
+  grep -A1 "name: $2\$" "$1" 2>/dev/null | awk '/newTag:/{print $2; exit}'
+}
+
+# resolve_image_tags 定镜像 tag：四组件取 deploy/kustomization.yaml，真副本
+# 引擎镜像的 newTag 在 real overlay 块里，两处都读不到即退出。
+resolve_image_tags() {
+  local rtag stag dtag
+  rtag="$(read_new_tag "$REPO_ROOT/deploy/overlays/real/kustomization.yaml" "$IMAGE_PREFIX/kvferry-replica")"
+  stag="$(read_new_tag "$REPO_ROOT/deploy/kustomization.yaml" "$IMAGE_PREFIX/kvferry-storage")"
+  dtag="$(read_new_tag "$REPO_ROOT/deploy/kustomization.yaml" "$IMAGE_PREFIX/kvferry-decision")"
+  [ -n "$rtag" ] || die "real overlay 缺 $IMAGE_PREFIX/kvferry-replica 的 newTag"
+  [ -n "$stag" ] || die "deploy/kustomization.yaml 缺 $IMAGE_PREFIX/kvferry-storage 的 newTag"
+  [ -n "$dtag" ] || die "deploy/kustomization.yaml 缺 $IMAGE_PREFIX/kvferry-decision 的 newTag"
+  REPLICA_IMAGE="$IMAGE_PREFIX/kvferry-replica:$rtag"
+  STORAGE_IMAGE="$IMAGE_PREFIX/kvferry-storage:$stag"
+  DECISION_IMAGE="$IMAGE_PREFIX/kvferry-decision:$dtag"
+}
 
 kc() { kubectl --context "$KCTX" "$@"; }
 
@@ -178,6 +201,7 @@ prepare_data_dirs() {
 stage_images() {
   # 小镜像灌全节点，引擎镜像只灌 P/D 两个节点（initContainer 同用引擎镜像）。
   local image
+  resolve_image_tags
   for image in "$STORAGE_IMAGE" "$DECISION_IMAGE"; do
     docker image inspect "$image" >/dev/null 2>&1 || die "缺镜像 $image"
     kind load docker-image "$image" --name "$CLUSTER_NAME" >/dev/null \
