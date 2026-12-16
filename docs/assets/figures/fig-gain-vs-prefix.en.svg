@@ -1,0 +1,97 @@
+<svg width="900" height="400" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.1" baseProfile="full" viewBox="0 0 900 400">
+<rect width="900" height="400" x="0" y="0" fill="#ffffff"></rect>
+<path d="M96 368.5L846.7 368.5" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M96 328.5L846.7 328.5" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M96 289.5L846.7 289.5" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M96 250.5L846.7 250.5" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M96 210.5L846.7 210.5" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M96 171.5L846.7 171.5" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M96 132.5L846.7 132.5" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" xml:space="preserve" y="-5.5" transform="matrix(0,-1,1,0,42,250)" fill="#5f6773">TTFT reduction (%)</text>
+<path d="M96 368.5L846.7 368.5" fill="transparent" stroke="#d7dbe1" stroke-linecap="round" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" xml:space="preserve" y="5.5" transform="translate(471.345 402)" fill="#5f6773">Prefix hit ratio (%)</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" transform="translate(88 368)" fill="#8a919c">0</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" transform="translate(88 328.6667)" fill="#8a919c">5</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" transform="translate(88 289.3333)" fill="#8a919c">10</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" transform="translate(88 250)" fill="#8a919c">15</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" transform="translate(88 210.6667)" fill="#8a919c">20</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" transform="translate(88 171.3333)" fill="#8a919c">25</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" transform="translate(88 132)" fill="#8a919c">30</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(142.9181 376)" fill="#5f6773">0</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(236.7544 376)" fill="#5f6773">10</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(330.5906 376)" fill="#5f6773">20</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(424.4269 376)" fill="#5f6773">25</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(518.2631 376)" fill="#5f6773">40</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(612.0994 376)" fill="#5f6773">50</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(705.9356 376)" fill="#5f6773">75</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(799.7719 376)" fill="#5f6773">100</text>
+<g clip-path="url(#zr0-c0)">
+<path d="M142.9 367.8L236.8 346.1L330.6 324.2L424.4 313.3L518.3 280.6L612.1 276.9L705.9 276.9L799.8 276.9" fill="transparent" stroke="#6fa9e0" stroke-width="2" stroke-linejoin="bevel" class="zr0-cls-2"></path>
+</g>
+<g clip-path="url(#zr0-c1)">
+<path d="M142.9 367.9L236.8 335.1L330.6 302.2L424.4 285.9L518.3 236.5L612.1 220.7L705.9 189.6L799.8 158.4" fill="transparent" stroke="#1f5f9e" stroke-width="2" stroke-linejoin="bevel" class="zr0-cls-2"></path>
+</g>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,142.9181,367.8427)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="0" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,236.7544,346.052)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="1" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,330.5906,324.1827)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="2" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,424.4269,313.3267)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="3" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,518.2631,280.6013)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="4" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,612.0994,276.904)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="5" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,705.9356,276.904)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="6" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,799.7719,276.904)" fill="#6fa9e0" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="0" ecmeta_data_index="7" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,142.9181,367.9213)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="0" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,236.7544,335.1173)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="1" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,330.5906,302.2347)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="2" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,424.4269,285.872)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="3" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,518.2631,236.548)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="4" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,612.0994,220.736)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="5" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,705.9356,189.584)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="6" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M1 0A1 1 0 1 1 1 -0.1A1 1 0 0 1 1 0" transform="matrix(3,0,0,3,799.7719,158.432)" fill="#1f5f9e" stroke="#ffffff" stroke-width="0.6666666666666666" ecmeta_series_index="1" ecmeta_data_index="7" ecmeta_ssr_type="chart" class="zr0-cls-4"></path>
+<path d="M-5 -5l148.9 0l0 22l-148.9 0Z" transform="translate(39 83)" fill="rgb(0,0,0)" fill-opacity="0" stroke="#ccc" stroke-width="0" class="zr0-cls-0"></path>
+<path d="M2.5 0L7.5 0A2.5 2.5 0 0 1 10 2.5L10 7.5A2.5 2.5 0 0 1 7.5 10L2.5 10A2.5 2.5 0 0 1 0 7.5L0 2.5A2.5 2.5 0 0 1 2.5 0" transform="translate(40 84)" fill="#6fa9e0" stroke="#ffffff" stroke-width="2" stroke-linecap="butt" stroke-miterlimit="10" ecmeta_series_index="0" ecmeta_data_index="0" ecmeta_ssr_type="legend" ecmeta_silent="true" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="start" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" xml:space="preserve" x="15" y="5" transform="translate(40 84)" fill="#5f6773">Low load</text>
+<path d="M-1 -1l60.2 0l0 12l-60.2 0Z" transform="translate(40 84)" fill="transparent" ecmeta_series_index="0" ecmeta_data_index="0" ecmeta_ssr_type="legend" class="zr0-cls-5"></path>
+<path d="M2.5 0L7.5 0A2.5 2.5 0 0 1 10 2.5L10 7.5A2.5 2.5 0 0 1 7.5 10L2.5 10A2.5 2.5 0 0 1 0 7.5L0 2.5A2.5 2.5 0 0 1 2.5 0" transform="translate(116.22 84)" fill="#1f5f9e" stroke="#ffffff" stroke-width="2" stroke-linecap="butt" stroke-miterlimit="10" ecmeta_series_index="1" ecmeta_data_index="1" ecmeta_ssr_type="legend" ecmeta_silent="true" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="start" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" xml:space="preserve" x="15" y="5" transform="translate(116.22 84)" fill="#5f6773">High load</text>
+<path d="M-1 -1l62.6 0l0 12l-62.6 0Z" transform="translate(116.22 84)" fill="transparent" ecmeta_series_index="1" ecmeta_data_index="1" ecmeta_ssr_type="legend" class="zr0-cls-5"></path>
+<path d="M612.5 368L612.5 132" fill="transparent" stroke="#b9bec7" stroke-dasharray="4,2" ecmeta_series_index="1" ecmeta_data_index="0" ecmeta_ssr_type="chart" ecmeta_silent="true" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="-5" transform="translate(606.0994 126)" fill="#5f6773">p50</text>
+<path d="M-5 -5l445.3 0l0 44l-445.3 0Z" transform="translate(39 27)" fill="rgb(0,0,0)" fill-opacity="0" stroke="#ccc" stroke-width="0" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="start" style="font-size:15px;font-family:Noto Sans CJK SC;font-weight:700;" xml:space="preserve" y="7.5" transform="translate(39 27)" fill="#15181d">Gain grows with the prefix hit ratio</text>
+<text dominant-baseline="central" text-anchor="start" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:500;" xml:space="preserve" y="28.5" transform="translate(39 27)" fill="#5f6773">KVFerry against native on the same apparatus; dashed line marks the measured p50 cell</text>
+<defs >
+<clipPath id="zr0-c0">
+<path d="M95 131l753 0l0 238l-753 0Z" fill="#000" class="zr0-cls-1"></path>
+</clipPath>
+<clipPath id="zr0-c1">
+<path d="M95 131l753 0l0 238l-753 0Z" fill="#000" class="zr0-cls-1"></path>
+</clipPath>
+</defs>
+<style ><![CDATA[
+.zr0-cls-0:hover {
+pointer-events:none;
+}
+.zr0-cls-1:hover {
+cursor:pointer;
+fill:rgba(0,0,0,1);
+}
+.zr0-cls-2:hover {
+cursor:pointer;
+}
+.zr0-cls-3:hover {
+cursor:pointer;
+fill:rgba(122,185,246,1);
+}
+.zr0-cls-4:hover {
+cursor:pointer;
+fill:rgba(34,104,173,1);
+}
+.zr0-cls-5:hover {
+cursor:pointer;
+fill:rgba(0,0,0,0);
+}
+
+]]>
+
+</style>
+</svg>

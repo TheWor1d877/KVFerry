@@ -39,7 +39,7 @@ def _split_url(url, label):
     return parsed.scheme, parsed.hostname, port, f"{prefix}/completions"
 
 
-def _post(scheme, host, port, endpoint, body, timeout_s):
+def _post(scheme, host, port, endpoint, body, timeout_s, api_key=None):
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     conn_cls = (
         http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
@@ -47,11 +47,14 @@ def _post(scheme, host, port, endpoint, body, timeout_s):
     conn = conn_cls(host, port, timeout=timeout_s)
     started = time.perf_counter()
     try:
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         conn.request(
             "POST",
             endpoint,
             body=payload,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=headers,
         )
         response = conn.getresponse()
         raw = response.read().decode("utf-8", "replace")
@@ -143,6 +146,11 @@ def main(argv):
     parser.add_argument("--baseline-url", help="对照段地址（不经 PD）")
     parser.add_argument("--out", help="结果 JSON 落盘路径")
     parser.add_argument("--timeout-s", type=float, default=120.0)
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("KVFERRY_PD_ENGINE_API_KEY"),
+        help="引擎 Bearer 凭据；缺省读 KVFERRY_PD_ENGINE_API_KEY",
+    )
     parser.add_argument("--dry-run", action="store_true", help="只打印请求体，不发请求")
     args = parser.parse_args(argv)
 
@@ -179,7 +187,7 @@ def main(argv):
         print(json.dumps(printable, ensure_ascii=False, indent=2))
         return 0
 
-    status, elapsed, response = _post(*p_target, prefill_body, args.timeout_s)
+    status, elapsed, response = _post(*p_target, prefill_body, args.timeout_s, args.api_key)
     p_choice = _choice(response)
     p_tokens, p_text = _first_token(p_choice)
     kv_params = response.get("kv_transfer_params")
@@ -203,7 +211,7 @@ def main(argv):
     decode_params["do_remote_decode"] = False
     decode_body = _body(args.model, prompt, args.max_tokens, args, decode_params)
     stages["decode"] = {"url": args.d_url, "request_body": decode_body}
-    status, elapsed, response = _post(*d_target, decode_body, args.timeout_s)
+    status, elapsed, response = _post(*d_target, decode_body, args.timeout_s, args.api_key)
     d_choice = _choice(response)
     d_tokens, d_text = _first_token(d_choice)
     stages["decode"].update(
@@ -223,7 +231,7 @@ def main(argv):
     if b_target:
         baseline_body = _body(args.model, prompt, args.max_tokens, args)
         stages["baseline"] = {"url": args.baseline_url, "request_body": baseline_body}
-        status, elapsed, response = _post(*b_target, baseline_body, args.timeout_s)
+        status, elapsed, response = _post(*b_target, baseline_body, args.timeout_s, args.api_key)
         b_choice = _choice(response)
         b_tokens, b_text = _first_token(b_choice)
         stages["baseline"].update(

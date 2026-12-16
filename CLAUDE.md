@@ -33,7 +33,7 @@
 #### 版本与镜像命名规范
 版本号唯一来源：以 git tag `vX.Y.Z` 为唯一权威来源。镜像 tag、二进制注入版本、CHANGELOG 标题三处必须逐字一致，统一带 `v` 前缀。
 镜像命名与标签策略：镜像名固定为 `ghcr.io/<owner>/<仓库名>/<组件>`。开发镜像使用与清单一致的版本标签（取最新 git tag）；候选镜像打 `sha-<7位短sha>`；发布清单使用 `@sha256` 固定摘要。
-版本一致性约束：发版时镜像 tag 与 git tag 逐字一致。仓库内清单、kustomization `images:` 配置及 `values.yaml` 中的镜像统一写同一版本标签，集群内所有组件镜像保持同一版本。发布清单由 kustomize `images:` 渲染，全部业务镜像用 `@sha256` 固定。
+版本一致性约束：发版时镜像 tag 与 git tag 逐字一致。仓库内清单与 kustomization `images:` 配置中的镜像统一写同一版本标签，集群内所有组件镜像保持同一版本。发布清单由 kustomize `images:` 渲染，全部业务镜像用 `@sha256` 固定。
 #### 仓库内容约束
 禁止私有域名：仓库内任何文件（Dockerfile、清单、脚本、文档）不得出现私有镜像站域名。
 基础镜像与代理配置：Dockerfile 中基础镜像写官方短名，不写私人镜像站前缀。拉取加速交由 docker daemon 的 `registry-mirrors` 处理。Go module 通过 `ARG GOPROXY` 配置，默认值使用公共代理（如 `goproxy.cn`）。
