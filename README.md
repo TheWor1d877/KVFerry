@@ -96,7 +96,10 @@ The decision service keeps the block index and the form index in one process and
 
 The transfer engine sends from the storage node process and receives inside the replica's fetch component. It queues blocks by priority and deadline, collects them in a shared pinned staging buffer, copies them into HBM on a CUDA stream separate from the inference compute, and marks completion with a CUDA event. Its two data paths are TCP and RDMA, and the path switch is fixed at assembly time. Storage nodes run one image and one process in two roles: the local node sits on the engine host and serves local hits, the far node runs on separate machines and holds a consistent-hash ring. Same-host NVMe direct read is a separate module, described in `docs/13.0-gds-direct-path.md`.
 
-![Architecture](docs/assets/kvferry-architecture.en.svg)
+<picture>
+  <source srcset="docs/assets/kvferry-architecture.en.svg" type="image/svg+xml">
+  <img src="docs/assets/kvferry-architecture.en.png" alt="Architecture overview">
+</picture>
 
 *Figure 3: The gateway, the decision service and the storage nodes run in the cluster, the connector runs inside the engine replica, and the transfer engine spans both sides.*
 

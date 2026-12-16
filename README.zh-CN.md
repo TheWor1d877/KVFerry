@@ -102,7 +102,10 @@ KVFerry 在请求到达时按块回答同一个问题，依据是与机器绑定
 
 传输引擎的发送端在存储节点进程内，接收端在引擎副本的取回组件进程内。块按优先级与期限排队，收进共享 pinned 中转区后由副本 worker 在独立于推理计算的 CUDA stream 上拷进 HBM，用 CUDA event 标记完成。它的数据路径只有 TCP 与 RDMA 两条，路径开关在装配期定一次。存储节点跑同一个镜像、同一个进程，分本地与远端两种角色：本地节点与引擎同机并服务本地命中，远端节点独立部署并持有一致性哈希环。同主机 NVMe 直读是独立模块，见 `docs/13.0-gds-direct-path.md`。
 
-![架构总览](docs/assets/kvferry-architecture.zh.svg)
+<picture>
+  <source srcset="docs/assets/kvferry-architecture.zh.svg" type="image/svg+xml">
+  <img src="docs/assets/kvferry-architecture.zh.png" alt="架构总览">
+</picture>
 
 *Figure 3: 网关、决策服务与存储节点跑在集群内，连接器跑在引擎副本内，传输引擎跨两侧。*
 
