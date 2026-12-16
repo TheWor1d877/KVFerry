@@ -1,0 +1,66 @@
+<svg width="900" height="400" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.1" baseProfile="full" viewBox="0 0 900 400">
+<rect width="900" height="400" x="0" y="0" fill="#ffffff"></rect>
+<path d="M96.5 132L96.5 298" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M252.5 132L252.5 298" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M409.5 132L409.5 298" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M565.5 132L565.5 298" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M721.5 132L721.5 298" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<path d="M846.5 132L846.5 298" fill="transparent" stroke="#eef1f5" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" y="5.5" transform="translate(471.345 326)" fill="#5f6773">Blocks</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" xml:space="preserve" transform="translate(88 256.5)" fill="#5f6773">High load</text>
+<text dominant-baseline="central" text-anchor="end" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" xml:space="preserve" transform="translate(88 173.5)" fill="#5f6773">Low load</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(96 306)" fill="#8a919c">0</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(252.3938 306)" fill="#8a919c">20</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(408.7875 306)" fill="#8a919c">40</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(565.1813 306)" fill="#8a919c">60</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(721.575 306)" fill="#8a919c">80</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:500;" y="5" transform="translate(846.69 306)" fill="#8a919c">96</text>
+<path d="M96 243.5l312.8 0l0 26l-312.8 0Z" fill="#5b2a82" ecmeta_series_index="0" ecmeta_data_index="0" ecmeta_ssr_type="chart" class="zr0-cls-1"></path>
+<path d="M96 160.5l312.8 0l0 26l-312.8 0Z" fill="#5b2a82" ecmeta_series_index="0" ecmeta_data_index="1" ecmeta_ssr_type="chart" class="zr0-cls-1"></path>
+<path d="M408.8 243.5l62.6 0l0 26l-62.6 0Z" fill="#a973d1" ecmeta_series_index="1" ecmeta_data_index="0" ecmeta_ssr_type="chart" class="zr0-cls-2"></path>
+<path d="M408.8 160.5l0 0l0 26l0 0Z" fill="#a973d1" ecmeta_series_index="1" ecmeta_data_index="1" ecmeta_ssr_type="chart" class="zr0-cls-2"></path>
+<path d="M471.3 243.5l375.3 0l0 26l-375.3 0Z" fill="#d9dde3" ecmeta_series_index="2" ecmeta_data_index="0" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<path d="M408.8 160.5l437.9 0l0 26l-437.9 0Z" fill="#d9dde3" ecmeta_series_index="2" ecmeta_data_index="1" ecmeta_ssr_type="chart" class="zr0-cls-3"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:600;" transform="translate(252.3938 256.5)" fill="#ffffff">40</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:600;" transform="translate(252.3938 173.5)" fill="#ffffff">40</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:600;" transform="translate(440.0663 256.5)" fill="#ffffff">8</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:600;" transform="translate(659.0175 256.5)" fill="#3c434e">48</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:10px;font-family:Noto Sans CJK SC;font-weight:600;" transform="translate(627.7388 173.5)" fill="#3c434e">56</text>
+<path d="M-5 -5l261.8 0l0 21l-261.8 0Z" transform="translate(39 83)" fill="rgb(0,0,0)" fill-opacity="0" stroke="#ccc" stroke-width="0" class="zr0-cls-0"></path>
+<path d="M2.5 0L7.5 0A2.5 2.5 0 0 1 10 2.5L10 7.5A2.5 2.5 0 0 1 7.5 10L2.5 10A2.5 2.5 0 0 1 0 7.5L0 2.5A2.5 2.5 0 0 1 2.5 0" transform="translate(39 83.5)" fill="#5b2a82" ecmeta_series_index="0" ecmeta_data_index="0" ecmeta_ssr_type="legend" ecmeta_silent="true" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="start" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" xml:space="preserve" x="15" y="5" transform="translate(39 83.5)" fill="#5f6773">Fetch local</text>
+<path d="M0 -0.5l68.4 0l0 11l-68.4 0Z" transform="translate(39 83.5)" fill="transparent" ecmeta_series_index="0" ecmeta_data_index="0" ecmeta_ssr_type="legend" class="zr0-cls-4"></path>
+<path d="M2.5 0L7.5 0A2.5 2.5 0 0 1 10 2.5L10 7.5A2.5 2.5 0 0 1 7.5 10L2.5 10A2.5 2.5 0 0 1 0 7.5L0 2.5A2.5 2.5 0 0 1 2.5 0" transform="translate(123.35 83.5)" fill="#a973d1" ecmeta_series_index="1" ecmeta_data_index="1" ecmeta_ssr_type="legend" ecmeta_silent="true" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="start" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" xml:space="preserve" x="15" y="5" transform="translate(123.35 83.5)" fill="#5f6773">Fetch remote</text>
+<path d="M0 -0.5l80 0l0 11l-80 0Z" transform="translate(123.35 83.5)" fill="transparent" ecmeta_series_index="1" ecmeta_data_index="1" ecmeta_ssr_type="legend" class="zr0-cls-4"></path>
+<path d="M2.5 0L7.5 0A2.5 2.5 0 0 1 10 2.5L10 7.5A2.5 2.5 0 0 1 7.5 10L2.5 10A2.5 2.5 0 0 1 0 7.5L0 2.5A2.5 2.5 0 0 1 2.5 0" transform="translate(219.36 83.5)" fill="#d9dde3" ecmeta_series_index="2" ecmeta_data_index="2" ecmeta_ssr_type="legend" ecmeta_silent="true" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="start" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:600;" x="15" y="5" transform="translate(219.36 83.5)" fill="#5f6773">Recompute</text>
+<path d="M0 -0.5l71.4 0l0 11l-71.4 0Z" transform="translate(219.36 83.5)" fill="transparent" ecmeta_series_index="2" ecmeta_data_index="2" ecmeta_ssr_type="legend" class="zr0-cls-4"></path>
+<path d="M-5 -5l384.2 0l0 44l-384.2 0Z" transform="translate(39 27)" fill="rgb(0,0,0)" fill-opacity="0" stroke="#ccc" stroke-width="0" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="start" style="font-size:15px;font-family:Noto Sans CJK SC;font-weight:700;" xml:space="preserve" y="7.5" transform="translate(39 27)" fill="#15181d">The decision shifts blocks between fetch and recompute</text>
+<text dominant-baseline="central" text-anchor="start" style="font-size:11px;font-family:Noto Sans CJK SC;font-weight:500;" xml:space="preserve" y="28.5" transform="translate(39 27)" fill="#5f6773">Blocks per request at 50% prefix hit (96 blocks of 64 tokens)</text>
+<style ><![CDATA[
+.zr0-cls-0:hover {
+pointer-events:none;
+}
+.zr0-cls-1:hover {
+cursor:pointer;
+fill:rgba(100,46,143,1);
+}
+.zr0-cls-2:hover {
+cursor:pointer;
+fill:rgba(185,126,229,1);
+}
+.zr0-cls-3:hover {
+cursor:pointer;
+fill:rgba(238,243,249,1);
+}
+.zr0-cls-4:hover {
+cursor:pointer;
+fill:rgba(0,0,0,0);
+}
+
+]]>
+
+</style>
+</svg>
