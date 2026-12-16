@@ -8,13 +8,22 @@
 KVFerry is the KV decision layer between an inference engine and a tiered store: it rules per block whether to fetch the prefix KV into HBM or to recompute that prefix, and overlaps the transfer with GPU compute.
 
 [![CI](https://github.com/TheWor1d877/KVFerry/actions/workflows/ci.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.7.2-blue)](https://github.com/TheWor1d877/KVFerry/releases)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
-[![Languages](https://img.shields.io/badge/Python-3.12%20%7C%20Go-1.23-blue)](docs/1-kvferry-introduction.md)
+[![Main](https://github.com/TheWor1d877/KVFerry/actions/workflows/main.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/main.yml)
+[![DR Check](https://github.com/TheWor1d877/KVFerry/actions/workflows/check-dr.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/check-dr.yml)
+[![Release](https://github.com/TheWor1d877/KVFerry/actions/workflows/release.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/release.yml)
+
+[![v0.7.2](https://img.shields.io/badge/release-v0.7.2-blue)](https://github.com/TheWor1d877/KVFerry/releases)
+[![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Python 3.12 and Go 1.23](https://img.shields.io/badge/Python-3.12%20%7C%20Go-1.23-blue)](docs/1-kvferry-introduction.md)
+[![vLLM 0.34.0](https://img.shields.io/badge/vLLM-0.34.0-green)](docs/1-kvferry-introduction.md)
+
+[![RDMA and TCP](https://img.shields.io/badge/transport-RDMA%20%7C%20TCP-blue)](docs/8.0-transmission-engine.md)
+[![Kubernetes](https://img.shields.io/badge/deploy-Kubernetes-blue)](deploy/)
+[![Bilingual docs](https://img.shields.io/badge/docs-English%20%7C%20%E4%B8%AD%E6%96%87-blue)](README.zh-CN.md)
 
 ![How a batch moves through the tiers](docs/assets/gifs/kvferry-flow.gif)
 
-*Figure 1: How a batch moves through the tiers.*
+*Figure 1: One session, three requests: a full recompute, a fetch that copies the blocks out of the tiers, and a non-contiguous hit that keeps the blocks after the gap.*
 
 ## The gap
 
@@ -101,7 +110,7 @@ The transfer engine sends from the storage node process and receives inside the 
   <img src="docs/assets/kvferry-architecture.en.png" alt="Architecture overview">
 </picture>
 
-*Figure 3: The gateway, the decision service and the storage nodes run in the cluster, the connector runs inside the engine replica, and the transfer engine spans both sides.*
+*Figure 3: The control plane, the data plane, the storage nodes and the offline work, and the three steps that keep a later block usable after an earlier one is gone.*
 
 ## Results
 

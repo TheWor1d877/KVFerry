@@ -8,13 +8,22 @@
 KVFerry 是推理引擎与分层存储之间的 KV 决策层：按块裁决这次是把前缀 KV 取回 HBM，还是对这段前缀重算，并让搬运与 GPU 计算重叠。
 
 [![CI](https://github.com/TheWor1d877/KVFerry/actions/workflows/ci.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.7.2-blue)](https://github.com/TheWor1d877/KVFerry/releases)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
-[![Languages](https://img.shields.io/badge/Python-3.12%20%7C%20Go-1.23-blue)](docs/1-kvferry-introduction.md)
+[![Main](https://github.com/TheWor1d877/KVFerry/actions/workflows/main.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/main.yml)
+[![DR Check](https://github.com/TheWor1d877/KVFerry/actions/workflows/check-dr.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/check-dr.yml)
+[![Release](https://github.com/TheWor1d877/KVFerry/actions/workflows/release.yml/badge.svg)](https://github.com/TheWor1d877/KVFerry/actions/workflows/release.yml)
+
+[![v0.7.2](https://img.shields.io/badge/release-v0.7.2-blue)](https://github.com/TheWor1d877/KVFerry/releases)
+[![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Python 3.12 and Go 1.23](https://img.shields.io/badge/Python-3.12%20%7C%20Go-1.23-blue)](docs/1-kvferry-introduction.md)
+[![vLLM 0.34.0](https://img.shields.io/badge/vLLM-0.34.0-green)](docs/1-kvferry-introduction.md)
+
+[![RDMA and TCP](https://img.shields.io/badge/transport-RDMA%20%7C%20TCP-blue)](docs/8.0-transmission-engine.md)
+[![Kubernetes](https://img.shields.io/badge/deploy-Kubernetes-blue)](deploy/)
+[![Bilingual docs](https://img.shields.io/badge/docs-English%20%7C%20%E4%B8%AD%E6%96%87-blue)](README.md)
 
 ![一个批次在各层之间的流动](docs/assets/gifs/kvferry-flow.gif)
 
-*Figure 1: 一个批次在各层之间的流动。*
+*Figure 1: 同一个会话的三次请求：首轮全量重算，次轮把块从存储复制回 HBM，第三轮命中位图出现缺口，后续块照样取回。*
 
 ## 差距
 
@@ -107,7 +116,7 @@ KVFerry 在请求到达时按块回答同一个问题，依据是与机器绑定
   <img src="docs/assets/kvferry-architecture.zh.png" alt="架构总览">
 </picture>
 
-*Figure 3: 网关、决策服务与存储节点跑在集群内，连接器跑在引擎副本内，传输引擎跨两侧。*
+*Figure 3: 控制面、数据面、存储节点与离线工作，以及前序块缺失后后续块仍可用的三步流程。*
 
 ## 结果
 
