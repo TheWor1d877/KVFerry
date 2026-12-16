@@ -7,7 +7,7 @@
 
 | 层 | 触发 | 内容 | 状态 |
 |----|------|------|------|
-| L1 | push 任意分支 / PR → main | lint + build + 单测（gateway + calibrate） | ✅ 已实现 |
+| L1 | push 非 main 分支 / PR → main | lint + build + 单测（gateway + calibrate） | ✅ 已实现 |
 | L2 | push 到 main | L1 + 网关起服冒烟（`.github/workflows/main.yml`） | ✅ 已实现，e2e 实体扩容待定 |
 | L3 | push tag `v*` | 对 tag commit 重跑 L2，通过后构建镜像并发布（`.github/workflows/release.yml`） | ✅ 已实现 |
 
@@ -16,10 +16,12 @@
 
 ## L1 现状（ci.yml）
 
-- changes job（dorny/paths-filter）按路径拆分：`gateway/**` → go job，`calibrate/**` + `ruff.toml` → python job；workflow 自身变更时全部强制跑。
+- changes job（dorny/paths-filter）按路径拆分：`gateway/**` → go job，`calibrate/**` + `ruff.toml` → python job，`connector/**` → connector job；workflow 自身变更时全部强制跑。
+- 触发面：push 到非 main 分支、PR → main、以及被 `main.yml` / `release.yml` 经 `workflow_call` 复用。push 到 main 不再单独触发顶层 L1——那一层已由 L2 的 `verify` job 复用同一套 L1。
+- concurrency group 取 `ci-${{ github.workflow }}-${{ github.ref }}`：workflow_call 场景下 `github.workflow` 是调用方名，与 push 触发的 group 天然分开，两条路径不会互相取消。
 - go job：build + vet + golangci-lint（v2.15.0，standard 默认集，配置在 `gateway/.golangci.yml`）+ `go test -race`。
 - python job：ruff check（默认集 + B/I/UP，配置在根 `ruff.toml`）+ ruff format --check + pytest。
-- `gate` job（`if: always()`）汇总：skip 视为通过，failure/cancelled 视为失败。分支保护唯一 required check。
+- `gate` job（`if: always()`）汇总：skip 视为通过，failure/cancelled 视为失败。分支保护唯一 required check，context 名为 `gate`。
 - 工具版本钉死：golangci-lint v2.15.0、ruff 0.17.6、pytest 9.2.0、Python 3.12。
 
 ## L2 现状（main.yml）
@@ -43,4 +45,4 @@
 
 ### 决策记录：分支工作流
 
-双分支制（main + dev），单人仓库。main 与 dev 均通过 Rulesets 挂 `CI / gate` 为 required check，禁 force push / 禁删除；**不开 approval 要求**（GitHub 不允许 approve 自己的 PR，单人仓库会锁死）。合并方式 squash only。
+双分支制（main + dev），单人仓库。main 与 dev 均通过 Rulesets 挂 `gate` 为 required check，禁 force push / 禁删除；**不开 approval 要求**（GitHub 不允许 approve 自己的 PR，单人仓库会锁死）。合并方式用 merge commit，不用 squash。
