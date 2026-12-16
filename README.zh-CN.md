@@ -14,7 +14,8 @@ KVFerry 是推理引擎与分层存储之间的 KV 决策层：按块裁决这�
 
 [![v0.7.2](https://img.shields.io/badge/release-v0.7.2-blue)](https://github.com/TheWor1d877/KVFerry/releases)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
-[![Python 3.12 and Go 1.23](https://img.shields.io/badge/Python-3.12%20%7C%20Go-1.23-blue)](docs/1-kvferry-introduction.md)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-blue)](docs/1-kvferry-introduction.md)
+[![Go 1.23](https://img.shields.io/badge/Go-1.23-blue)](docs/1-kvferry-introduction.md)
 [![vLLM 0.34.0](https://img.shields.io/badge/vLLM-0.34.0-green)](docs/1-kvferry-introduction.md)
 
 [![RDMA and TCP](https://img.shields.io/badge/transport-RDMA%20%7C%20TCP-blue)](docs/8.0-transmission-engine.md)
